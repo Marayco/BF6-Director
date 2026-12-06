@@ -5,8 +5,8 @@
 //                             [--backdrop picture.png] [--hover x,y]
 //                                                render one frame off screen to a PNG
 //
-// States for --shot: actor (default), camera, world, shot, palette, shortcuts, clean,
-// collapsed, recording, empty, toast.
+// States for --shot: camera (default), onkey, update, look, world, frozen, playing, palette,
+// shortcuts, clean, collapsed, empty, toast.
 //
 // The picture is a stand-in (a drawn dawn street, or --backdrop). Nothing here talks to the
 // game; the lab exists so the interface can be built, looked at and judged on its own.
@@ -44,7 +44,7 @@ void Release(T*& pointer) {
 struct Options {
   std::wstring shot;
   std::wstring backdrop;
-  std::string state = "actor";
+  std::string state = "camera";
   int width = 1920;
   int height = 1080;
   float scale = 0;         // 0: from the window height
@@ -311,34 +311,94 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
 
 // --- the editor ------------------------------------------------------------------------------
 
-// Where the lab pretends each actor and vehicle stands in the picture. The plugin will
-// project real positions instead.
-std::vector<ui::Mark> StandInMarks(const Shot& shot) {
-  static const float spots[][2] = {{0.46f, 0.80f}, {0.33f, 0.74f}, {0.60f, 0.70f}, {0.72f, 0.26f}, {0.20f, 0.66f}, {0.84f, 0.62f}};
-  std::vector<ui::Mark> marks;
-  size_t next = 0;
-  for (const Item& item : shot.items) {
-    if (item.kind != ItemKind::Actor && item.kind != ItemKind::Vehicle) continue;
-    const size_t spot = item.kind == ItemKind::Vehicle ? 3 : next++ % 6;
-    marks.push_back({item.id, spots[spot][0], spots[spot][1]});
-    if (next == 3) ++next;   // spot 3 is the sky: vehicles only
+// Stands in for the game: every knob is there and keeps what it is given, and the camera
+// sees from one fixed view.
+class LabHost : public ui::Host {
+ public:
+  LabHost() {
+    const float defaults[] = {55.0f, 0.0f, 6.0f,                      // fov, roll, fly speed
+                              0.0f, 0.0f, 0.0f, 0.0f,                 // brightness, fade, exposure
+                              1.0f, 1.0f, 1.0f,                       // bloom, vignette, grain
+                              0.0f, 12.0f, 0.5f,                      // depth of field
+                              0.0f, 1.0f};                            // frozen, speed
+    static_assert(sizeof(defaults) / sizeof(defaults[0]) == static_cast<size_t>(ui::Knob::Count), "one default a knob");
+    for (size_t i = 0; i < kCount; ++i) defaults_[i] = values_[i] = defaults[i];
+    view_.position[0] = 12.0f;
+    view_.position[1] = 1.7f;
+    view_.position[2] = -4.0f;
   }
-  return marks;
+  bool Has(ui::Knob) const override { return true; }
+  float Get(ui::Knob knob) const override { return values_[Index(knob)]; }
+  void Set(ui::Knob knob, float value) override { values_[Index(knob)] = value; }
+  void Reset(ui::Knob knob) override { values_[Index(knob)] = defaults_[Index(knob)]; }
+  bool View(CameraView* view) const override {
+    *view = view_;
+    view->fov = values_[Index(ui::Knob::CameraFov)];
+    return true;
+  }
+  bool CanFly() const override { return true; }
+  void Fly() override { fly_ = true; }
+
+  // The lab has nothing to fly: a request to fly shows the picture alone instead.
+  bool TakeFly() {
+    const bool fly = fly_;
+    fly_ = false;
+    return fly;
+  }
+  CameraView view_;
+
+ private:
+  static constexpr size_t kCount = static_cast<size_t>(ui::Knob::Count);
+  static size_t Index(ui::Knob knob) { return static_cast<size_t>(knob); }
+  float values_[kCount] = {};
+  float defaults_[kCount] = {};
+  bool fly_ = false;
+};
+
+// The game's film with a few keys on its camera and a second camera, as after some work.
+void KeySample(Document* doc, LabHost* host) {
+  const auto key = [&](int camera, int frame, float x, float yaw, float fov) {
+    CameraView view;
+    view.position[0] = x;
+    view.position[1] = 1.6f + 0.1f * yaw;
+    view.position[2] = -6.0f + x * 0.3f;
+    view.yaw = yaw;
+    view.pitch = -0.05f;
+    view.fov = fov;
+    doc->SetPlayhead(frame);
+    doc->KeyCamera(camera, view);
+  };
+  const int first = doc->shot().items.front().id;
+  key(first, 0, 0.0f, 0.0f, 55.0f);
+  key(first, 150, 4.0f, 0.4f, 50.0f);
+  key(first, 330, 9.0f, 0.9f, 42.0f);
+  key(first, 540, 12.0f, 1.2f, 38.0f);
+  const int second = doc->AddItem(ItemKind::Camera, "Camera 2");
+  key(second, 60, -3.0f, -0.3f, 70.0f);
+  key(second, 420, 2.0f, 0.2f, 65.0f);
+  doc->Select(first);
+  doc->EndGesture();
+  host->view_ = *doc->KeyView(first, 150);
 }
 
-void ApplyState(const std::string& state, Document* doc, ui::DirectorUi* editor) {
-  const auto select_kind = [doc](ItemKind kind) {
-    for (const Item& item : doc->shot().items) {
-      if (item.kind == kind) {
-        doc->Select(item.id);
-        return;
-      }
-    }
-  };
-  doc->SetPlayhead(150);
-  if (state == "actor" || state == "toast" || state == "recording") select_kind(ItemKind::Actor);
-  if (state == "camera" || state == "palette") select_kind(ItemKind::Camera);
-  if (state == "world") select_kind(ItemKind::World);
+void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::DirectorUi* editor) {
+  if (state != "empty") KeySample(doc, host);
+  doc->SetPlayhead(240);
+  if (state == "update") {
+    doc->SetPlayhead(150);
+    host->view_.yaw += 0.2f;   // the camera has been flown since this key
+  }
+  if (state == "onkey") doc->SetPlayhead(150);
+  if (state == "look") editor->ShowPage(ui::DirectorUi::Page::Look);
+  if (state == "world") editor->ShowPage(ui::DirectorUi::Page::World);
+  if (state == "frozen") {
+    editor->ShowPage(ui::DirectorUi::Page::World);
+    host->Set(ui::Knob::WorldFrozen, 1.0f);
+  }
+  if (state == "playing") {
+    doc->SetPlayhead(60);
+    doc->Play();
+  }
   if (state == "palette") editor->OpenPalette("key");
   if (state == "shortcuts") editor->ShowShortcuts(true);
   if (state == "clean") editor->panels().clean = true;
@@ -347,15 +407,9 @@ void ApplyState(const std::string& state, Document* doc, ui::DirectorUi* editor)
     editor->panels().right = false;
     editor->panels().timeline = false;
   }
-  if (state == "recording") {
-    doc->SetPlayhead(96);
-    editor->RunAction("record");
-  }
-  if (state == "empty") editor->RunAction("new-shot");
   if (state == "toast") {
-    doc->EditSelected("Move Squad lead")->position[0] += 1.0f;
-    editor->RunAction("key");
-    editor->RunAction("undo");
+    doc->SetPlayhead(150);
+    editor->RunAction("unkey");
   }
 }
 
@@ -392,7 +446,7 @@ int wmain(int argc, wchar_t** argv) {
     std::fprintf(stderr,
                  "usage: bf6-ui-lab [--shot out.png] [--size WxH] [--scale S] [--state name]\n"
                  "                  [--backdrop picture.png] [--hover x,y]\n"
-                 "states: actor camera world shot palette shortcuts clean collapsed recording empty toast\n");
+                 "states: camera onkey update look world frozen playing palette shortcuts clean collapsed empty toast\n");
     return 2;
   }
   const bool offscreen = !options.shot.empty();
@@ -426,8 +480,9 @@ int wmain(int argc, wchar_t** argv) {
   ImGui_ImplWin32_Init(hwnd);
   ImGui_ImplDX11_Init(g_gpu.device, g_gpu.context);
 
-  Document document(SampleFilm());
-  ui::DirectorUi editor(&document);
+  Document document(GameFilm());
+  LabHost host;
+  ui::DirectorUi editor(&document, &host);
 
   float scale = 0;
   const auto set_scale = [&](float wanted) {
@@ -449,8 +504,8 @@ int wmain(int argc, wchar_t** argv) {
     input.picture_aspect = g_gpu.picture_aspect;
     input.connected = false;
     input.link = "Stand-in picture, not the game";
-    input.marks = StandInMarks(document.shot());
     editor.Frame(input);
+    if (host.TakeFly()) editor.panels().clean = !editor.panels().clean;
     ImGui::Render();
     const float clear[4] = {0.047f, 0.047f, 0.047f, 1.0f};
     g_gpu.context->OMSetRenderTargets(1, &g_gpu.target, nullptr);
@@ -462,7 +517,7 @@ int wmain(int argc, wchar_t** argv) {
     const float width = static_cast<float>(options.width);
     const float height = static_cast<float>(options.height);
     set_scale(options.scale > 0 ? options.scale : AutoScale(height));
-    ApplyState(options.state, &document, &editor);
+    ApplyState(options.state, &document, &host, &editor);
     // A few frames: scroll regions and popups take one to measure themselves.
     for (int i = 0; i < 6; ++i) {
       ImGui_ImplDX11_NewFrame();
@@ -471,7 +526,7 @@ int wmain(int argc, wchar_t** argv) {
       io.DeltaTime = 0.1f;   // long enough for a hovered control to show its tooltip
       if (options.hover) io.AddMousePosEvent(options.hover_x, options.hover_y);
       ImGui::NewFrame();
-      draw(width, height, options.state == "recording" ? 0.0f : 0.5f * (i == 3 ? 1.0f : 0.0f));
+      draw(width, height, i == 3 ? 0.5f : 0.0f);
     }
     D3D11_TEXTURE2D_DESC desc{};
     g_gpu.offscreen->GetDesc(&desc);

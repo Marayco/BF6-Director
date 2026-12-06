@@ -24,13 +24,14 @@ struct SlotInfo {
   uintptr_t function = 0;   // what the slot really points at
   uint64_t hits = 0;
   uint32_t thread = 0;      // the thread of the last call through it
+  uintptr_t redirect = 0;   // where the slot leads instead, when it has been pointed elsewhere
 };
 
 struct ProbeInfo {
   uintptr_t object = 0;
   uintptr_t table = 0;      // the object's own function table
   uint32_t slots = 0;       // how many entries are watched
-  std::vector<SlotInfo> passed;   // the slots that have been called, in slot order
+  std::vector<SlotInfo> passed;   // the slots that have been called or redirected, in slot order
 };
 
 // Watches the first `slots` entries of the object's table. With 0, every entry up to the
@@ -40,6 +41,22 @@ bool Remove(uintptr_t object, std::string* error);
 std::vector<ProbeInfo> List();
 // True when a table probe is on `object` and the object still carries the probe's table.
 bool Has(uintptr_t object);
+
+// Points `slot` of a probed object at `function`: the host's calls through that slot run it
+// instead, with the same arguments, and are no longer counted. The function must take and
+// return what the slot's own does. A function of the plugin that is used this way holds an
+// Inside for as long as it runs, so the plugin is not unloaded under it.
+bool Redirect(uintptr_t object, uint32_t slot, uintptr_t function, std::string* error);
+// Points the slot back at its own function, watched as before.
+bool Restore(uintptr_t object, uint32_t slot, std::string* error);
+
+// Marks a call as being inside the plugin for RemoveAll to wait for.
+struct Inside {
+  Inside();
+  ~Inside();
+  Inside(const Inside&) = delete;
+  Inside& operator=(const Inside&) = delete;
+};
 
 // Gives every object its own table back. False when a call was still inside the plugin
 // afterwards; the plugin must then stay mapped.

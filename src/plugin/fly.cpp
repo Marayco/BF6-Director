@@ -9,6 +9,7 @@
 #include <thread>
 #include <vector>
 
+#include "core/camera_path.h"
 #include "core/fly_camera.h"
 #include "plugin/log.h"
 #include "xhook/core/memory.hpp"
@@ -32,6 +33,26 @@ State g_state;
 std::atomic<float> g_speed{6.0f};
 std::atomic<float> g_fov_request{kNoRequest};   // a field of view asked for by command
 std::atomic<bool> g_has_fov{false};
+std::atomic<bool> g_hold{false};                // the hands on the mouse and keys do not steer
+std::atomic<uint64_t> g_steps{0};               // steps taken and published, over all flights
+
+constexpr size_t kMostKeys = 4096;
+constexpr float kLensWithoutOne = 55.0f;        // degrees, for a key placed on a flight that cannot zoom
+
+std::mutex g_path_mutex;         // the path, its playback, and a move waiting to be taken
+CameraPath g_path;
+bool g_path_playing = false;
+bool g_path_paused = false;
+float g_path_time = 0;
+bool g_move_pending = false;
+bool g_move_angles = false;
+FlyPose g_move;
+bool g_place_pending = false;    // a Place for the next step
+FlyPose g_place;
+float g_place_fov = 0;
+
+std::atomic<Tick> g_tick{nullptr};
+std::atomic<float> g_held_wheel{0.0f};
 
 // Owned by the flying thread.
 struct Session {
@@ -185,9 +206,42 @@ void Publish(const Session& session, bool flying) {
 // One step: turn what was pressed and moved since the last step into a new pose, and write
 // it. False when the transform can no longer be written (its object is gone).
 bool Step(Session* session, float seconds) {
+  // A move asked for by command, or the camera path being played, decides this step's pose;
+  // the hands on the mouse and keys do not steer while a path plays.
+  bool on_path = false;
+  float path_fov = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_path_mutex);
+    if (g_move_pending) {
+      for (int i = 0; i < 3; ++i) session->pose.position[i] = g_move.position[i];
+      if (g_move_angles) {
+        session->pose.yaw = g_move.yaw;
+        session->pose.pitch = g_move.pitch;
+        session->pose.roll = g_move.roll;
+      }
+      g_move_pending = false;
+      g_path_playing = false;
+    }
+    if (g_place_pending) {
+      session->pose = g_place;
+      path_fov = g_place_fov;
+      on_path = true;
+      g_place_pending = false;
+      g_path_playing = false;
+    }
+    if (g_path_playing) {
+      if (!g_path_paused) g_path_time += seconds;
+      FlyPose pose;
+      on_path = g_path.Sample(g_path_time, &pose, &path_fov);
+      if (on_path) session->pose = pose;
+      // At the end the camera stays on the last key, and the hands have it again.
+      if (!on_path || g_path_time >= g_path.duration()) g_path_playing = false;
+    }
+  }
+
   FlyInput input;
   float wheel = 0;
-  if (InFront()) {
+  if (InFront() && !g_hold.load(std::memory_order_acquire)) {
     const bool* k = session->keys;
     input.forward = (k['W'] ? 1.0f : 0.0f) - (k['S'] ? 1.0f : 0.0f);
     input.right = (k['D'] ? 1.0f : 0.0f) - (k['A'] ? 1.0f : 0.0f);
@@ -200,8 +254,14 @@ bool Step(Session* session, float seconds) {
     if (session->speed_steps != 0) g_speed.store(StepFlySpeed(g_speed.load(), session->speed_steps));
     wheel = session->wheel;
   } else {
-    // Not ours to read: forget held keys, so nothing is stuck when the window comes back.
+    // Not ours to read, or held: forget held keys, so nothing is stuck afterwards. A wheel
+    // turned while held belongs to whoever holds the camera.
     std::fill(std::begin(session->keys), std::end(session->keys), false);
+    if (session->wheel != 0 && InFront()) {
+      float held = g_held_wheel.load();
+      while (!g_held_wheel.compare_exchange_weak(held, held + session->wheel)) {
+      }
+    }
   }
   session->mouse_x = 0;
   session->mouse_y = 0;
@@ -215,17 +275,23 @@ bool Step(Session* session, float seconds) {
     if (xhook::memory::ReadSafe(session->fov_address, &fov, sizeof(fov)) && std::isfinite(fov)) session->fov = fov;
     const float asked = g_fov_request.exchange(kNoRequest);
     float wanted = session->fov;
-    if (asked != kNoRequest) wanted = StepFlyFov(asked, 0);
-    if (wheel != 0) wanted = StepFlyFov(wanted, wheel);
+    if (on_path) {
+      if (path_fov > 0) wanted = StepFlyFov(path_fov, 0);
+    } else {
+      if (asked != kNoRequest) wanted = StepFlyFov(asked, 0);
+      if (wheel != 0) wanted = StepFlyFov(wanted, wheel);
+    }
     if (wanted != session->fov && xhook::memory::WriteSafe(session->fov_address, &wanted, sizeof(wanted))) {
       session->fov = wanted;
     }
   }
 
-  FlyTuning tuning;
-  tuning.speed = g_speed.load();
-  if (session->fov_address) tuning.radians_per_count *= FlyLookScale(session->fov);
-  session->pose = StepFly(session->pose, input, seconds, tuning);
+  if (!on_path) {
+    FlyTuning tuning;
+    tuning.speed = g_speed.load();
+    if (session->fov_address) tuning.radians_per_count *= FlyLookScale(session->fov);
+    session->pose = StepFly(session->pose, input, seconds, tuning);
+  }
 
   float matrix[16];
   if (!xhook::memory::ReadSafe(session->matrix, matrix, sizeof(matrix))) return false;
@@ -316,17 +382,28 @@ void Run(uintptr_t matrix_address, uintptr_t fov_address, HANDLE ready, bool* st
       since_check = 0;
       TakeInput(&session);
     }
+    if (const Tick tick = g_tick.load(std::memory_order_acquire)) tick(seconds);
     if (!Step(&session, seconds)) {
       lost = true;
       break;
     }
     Publish(session, true);
+    g_steps.fetch_add(1);
   }
   ReturnInput(&session);
   DestroyWindow(session.window);
   UnregisterClassW(class_name, cls.hInstance);
   g_flying.store(false);
   g_has_fov.store(false);
+  {
+    // The keys stay for the next flight; a playback or a move belonged to this one.
+    std::lock_guard<std::mutex> lock(g_path_mutex);
+    g_path_playing = false;
+    g_path_paused = false;
+    g_move_pending = false;
+    g_place_pending = false;
+  }
+  g_held_wheel.store(0.0f);
   Publish(session, false);
   log::Line(lost ? "fly: the transform went away; stopped and gave the input back"
                  : "fly: stopped and gave the input back");
@@ -341,6 +418,7 @@ bool Start(uintptr_t matrix, uintptr_t fov, std::string* error) {
     return false;
   }
   if (g_thread.joinable()) g_thread.join();   // a flight that ended by itself
+  g_hold.store(false);                        // a new flight starts with the hands on
   if (!g_stop) g_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   const HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   if (!g_stop || !ready) {
@@ -369,8 +447,11 @@ State Get() {
   State state = g_state;
   state.flying = g_flying.load();
   state.speed = g_speed.load();
+  state.held = g_hold.load();
   return state;
 }
+
+void Hold(bool hold) { g_hold.store(hold, std::memory_order_release); }
 
 void SetSpeed(float metres_per_second) {
   if (!std::isfinite(metres_per_second)) return;
@@ -381,6 +462,141 @@ bool SetFov(float degrees) {
   if (!std::isfinite(degrees) || !g_flying.load() || !g_has_fov.load()) return false;
   g_fov_request.store(StepFlyFov(degrees, 0));
   return true;
+}
+
+bool MoveTo(const float position[3], const float* angles, std::string* error) {
+  if (!g_flying.load()) {
+    *error = "not flying: there is no camera to move";
+    return false;
+  }
+  uint64_t before = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_path_mutex);
+    for (int i = 0; i < 3; ++i) g_move.position[i] = position[i];
+    g_move_angles = angles != nullptr;
+    if (angles) {
+      const float limit = FlyTuning().pitch_limit;
+      g_move.yaw = angles[0];
+      g_move.pitch = std::max(-limit, std::min(limit, angles[1]));
+      g_move.roll = angles[2];
+    }
+    g_move_pending = true;
+    before = g_steps.load();
+  }
+  // A step that was under way when the move was asked for may publish without it; the one
+  // after has taken it.
+  for (int i = 0; i < 250 && g_flying.load() && g_steps.load() < before + 2; ++i) Sleep(2);
+  std::lock_guard<std::mutex> lock(g_path_mutex);
+  if (g_move_pending || g_steps.load() < before + 2) {
+    g_move_pending = false;
+    *error = "the flight ended before it took the move";
+    return false;
+  }
+  return true;
+}
+
+void Place(const float position[3], const float angles[3], float fov) {
+  if (!g_flying.load()) return;
+  for (int i = 0; i < 3; ++i) {
+    if (!std::isfinite(position[i]) || !std::isfinite(angles[i])) return;
+  }
+  std::lock_guard<std::mutex> lock(g_path_mutex);
+  for (int i = 0; i < 3; ++i) g_place.position[i] = position[i];
+  const float limit = FlyTuning().pitch_limit;
+  g_place.yaw = angles[0];
+  g_place.pitch = std::max(-limit, std::min(limit, angles[1]));
+  g_place.roll = angles[2];
+  g_place_fov = std::isfinite(fov) && fov > 0 ? fov : 0.0f;
+  g_place_pending = true;
+}
+
+void SetTick(Tick tick) { g_tick.store(tick, std::memory_order_release); }
+
+float TakeWheel() { return g_held_wheel.exchange(0.0f); }
+
+bool PathAdd(std::string* error) {
+  if (!g_flying.load()) {
+    *error = "not flying: a key is placed at the view being flown";
+    return false;
+  }
+  FlyPose pose;
+  float fov = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    for (int i = 0; i < 3; ++i) pose.position[i] = g_state.position[i];
+    pose.yaw = g_state.yaw;
+    pose.pitch = g_state.pitch;
+    pose.roll = g_state.roll;
+    fov = g_state.fov;
+  }
+  if (!(fov >= 1.0f)) fov = kLensWithoutOne;
+  std::lock_guard<std::mutex> lock(g_path_mutex);
+  if (g_path.size() >= kMostKeys) {
+    *error = "the path is full";
+    return false;
+  }
+  g_path.Add(pose, fov);
+  return true;
+}
+
+bool PathRemoveLast() {
+  std::lock_guard<std::mutex> lock(g_path_mutex);
+  const bool removed = g_path.RemoveLast();
+  if (g_path.size() < 2) g_path_playing = false;
+  return removed;
+}
+
+void PathClear() {
+  std::lock_guard<std::mutex> lock(g_path_mutex);
+  g_path.Clear();
+  g_path_playing = false;
+}
+
+void PathSetSeconds(float seconds) {
+  std::lock_guard<std::mutex> lock(g_path_mutex);
+  const float old = g_path.segment_seconds();
+  g_path.SetSegmentSeconds(seconds);
+  // A flight under way keeps its place on the path.
+  g_path_time *= g_path.segment_seconds() / old;
+}
+
+bool PathPlay(std::string* error) {
+  if (!g_flying.load()) {
+    *error = "not flying: a path is played by the camera being flown";
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(g_path_mutex);
+  if (g_path.size() < 2) {
+    *error = "a path needs two keys";
+    return false;
+  }
+  g_path_time = 0;
+  g_path_paused = false;
+  g_path_playing = true;
+  return true;
+}
+
+void PathStop() {
+  std::lock_guard<std::mutex> lock(g_path_mutex);
+  g_path_playing = false;
+  g_path_paused = false;
+}
+
+void PathPause(bool paused) {
+  std::lock_guard<std::mutex> lock(g_path_mutex);
+  if (g_path_playing) g_path_paused = paused;
+}
+
+PathState GetPath() {
+  std::lock_guard<std::mutex> lock(g_path_mutex);
+  PathState state;
+  state.keys = static_cast<uint32_t>(g_path.size());
+  state.seconds = g_path.segment_seconds();
+  state.duration = g_path.duration();
+  state.playing = g_path_playing;
+  state.paused = g_path_playing && g_path_paused;
+  state.time = g_path_time;
+  return state;
 }
 
 }  // namespace bf6d::fly

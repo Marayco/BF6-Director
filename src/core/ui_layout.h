@@ -15,8 +15,8 @@ struct Rect {
 };
 
 struct PanelState {
-  bool left = true;       // shots and what is in the shot
-  bool right = true;      // inspector
+  bool left = true;       // the outliner: cameras and their keys
+  bool right = true;      // properties
   bool timeline = true;   // false leaves the transport strip only
   bool clean = false;     // nothing but the picture
 };

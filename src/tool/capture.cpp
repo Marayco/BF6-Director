@@ -56,6 +56,17 @@ struct Surface {
   }
 };
 
+// True when the window, or another window of its process, is the one the user is working in.
+bool InFront(HWND hwnd) {
+  const HWND front = GetForegroundWindow();
+  if (!front) return false;
+  DWORD front_pid = 0;
+  DWORD pid = 0;
+  GetWindowThreadProcessId(front, &front_pid);
+  GetWindowThreadProcessId(hwnd, &pid);
+  return pid != 0 && front_pid == pid;
+}
+
 template <typename T>
 void Release(T*& p) {
   if (p) {
@@ -130,6 +141,15 @@ bool CaptureWindowPng(HWND hwnd, const std::wstring& path, int max_width, bool f
   if (!from_screen) {
     const BOOL printed = PrintWindow(hwnd, full.dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT);
     if (!printed || full.AllBlack()) from_screen = true;
+  }
+  // The desktop shows whatever is in front. Unless that is this window, a copy of its
+  // rectangle is a picture of something else the user has open, so it is not taken.
+  if (from_screen && !InFront(hwnd)) {
+    ReleaseDC(nullptr, screen);
+    *error = force_screen ? "the window is not in front: a copy of the screen would show whatever covers it"
+                          : "the window does not give its own picture and is not in front: a copy of the screen "
+                            "would show whatever covers it. Bring the window to the front and try again";
+    return false;
   }
   if (from_screen) {
     POINT origin{0, 0};

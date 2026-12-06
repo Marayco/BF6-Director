@@ -12,11 +12,14 @@
 
 #include "core/game_build.h"
 #include "plugin/commands.h"
+#include "plugin/director.h"
 #include "plugin/free_camera.h"
 #include "plugin/log.h"
+#include "plugin/overlay.h"
 #include "plugin/pipe_server.h"
 #include "plugin/safe_point.h"
 #include "plugin/vtable_probe.h"
+#include "plugin/world_time.h"
 
 namespace {
 
@@ -64,6 +67,8 @@ DWORD WINAPI Worker(LPVOID) {
               context.build->version, static_cast<unsigned long long>(context.exe.base));
   }
 
+  world_time::Init(context.build != nullptr);
+  director::Init(context.build != nullptr);
   free_camera::Init(context.build != nullptr);
   const bool served = RunPipeServer(context.pid, [&context](const std::string& line, bool* stop) {
     return Execute(context, line, stop);
@@ -71,10 +76,15 @@ DWORD WINAPI Worker(LPVOID) {
   // Every probe comes out before the code they call into is unmapped. If one will not come
   // out cleanly, this copy stays mapped (and idle) for the rest of the process's life.
   // The free camera leaves first: it needs its table probe to hand the view back, and the
-  // mouse and keyboard go back to the host.
+  // mouse and keyboard go back to the host. Then the world gets its own speed back.
+  // The interface goes before any of that: the host's present call gets its own bytes back.
+  // The director puts the game's look back once nothing draws or flies any more.
+  const bool picture_clean = overlay::Shutdown();
   free_camera::Shutdown();
+  director::Shutdown();
+  world_time::Shutdown();
   const bool tables_clean = vtable_probe::RemoveAll();
-  if (!safe_point::RemoveAll() || !tables_clean) {
+  if (!safe_point::RemoveAll() || !tables_clean || !picture_clean) {
     log::Line("a probe could not be removed: staying mapped, no longer serving");
     log::Close();
     ExitThread(0);

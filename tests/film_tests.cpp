@@ -1,5 +1,6 @@
 #include <set>
 #include <string>
+#include <vector>
 
 #include "check.h"
 #include "core/film.h"
@@ -260,6 +261,151 @@ void TestViewCamera() {
   CHECK(ViewCamera(TwoShots().shots[1], 0) == nullptr);
 }
 
+bool Close(double a, double b) { return a - b < 1e-4 && b - a < 1e-4; }
+
+CameraView Seen(float x, float fov = 55.0f) {
+  CameraView view;
+  view.position[0] = x;
+  view.fov = fov;
+  return view;
+}
+
+void TestCameraKeysCarryTheirViews() {
+  Document doc(TwoShots());                           // the camera, id 3, comes with keys at 0 and 60
+  doc.Select(3);
+  CHECK(doc.selected()->views.size() == 2);           // every key of a camera has a view
+  doc.SetPlayhead(30);
+  CHECK(doc.KeyCamera(3, Seen(5.0f, 40.0f)));         // a new key, between the two
+  CHECK(doc.selected()->keys == std::vector<int>({0, 30, 60}));
+  CHECK(doc.selected()->views.size() == 3 && doc.selected()->views[1].position[0] == 5.0f &&
+        doc.selected()->views[1].fov == 40.0f);
+  CHECK(doc.UndoLabel() == "Add key");
+  CHECK(doc.KeyCamera(3, Seen(7.0f)));                // on a key: the key is seen anew
+  CHECK(doc.selected()->keys.size() == 3 && doc.selected()->views[1].position[0] == 7.0f);
+  CHECK(doc.UndoLabel() == "Update key");
+  CHECK(!doc.KeyCamera(2, Seen(1.0f)));               // an actor has no view to key
+  CHECK(!doc.KeyCamera(999, Seen(1.0f)));
+
+  const CameraView* at = doc.KeyView(3, 30);
+  CHECK(at && at->position[0] == 7.0f);
+  CHECK(doc.KeyView(3, 31) == nullptr && doc.KeyView(2, 10) == nullptr);
+
+  CHECK(doc.Undo() && doc.selected()->views[1].position[0] == 5.0f);
+  CHECK(doc.Undo() && doc.selected()->keys.size() == 2 && doc.selected()->views.size() == 2);
+  CHECK(doc.Redo() && doc.Redo() && doc.selected()->views[1].position[0] == 7.0f);
+
+  // Taking a key away takes its view with it, and the others keep theirs.
+  doc.SetPlayhead(60);
+  CHECK(doc.KeyCamera(3, Seen(9.0f)));
+  doc.SetPlayhead(30);
+  CHECK(doc.ToggleKey());
+  CHECK(doc.selected()->keys == std::vector<int>({0, 60}));
+  CHECK(doc.selected()->views.size() == 2 && doc.selected()->views[1].position[0] == 9.0f);
+  CHECK(doc.RemoveKey(3, 60) && doc.selected()->keys == std::vector<int>({0}) && doc.selected()->views.size() == 1);
+  CHECK(!doc.RemoveKey(3, 60) && !doc.RemoveKey(999, 0));
+
+  // A key toggled on without a view still has one, so the two lists never part.
+  doc.SetPlayhead(45);
+  CHECK(doc.ToggleKey() && doc.selected()->keys.size() == 2 && doc.selected()->views.size() == 2);
+}
+
+void TestSameView() {
+  CameraView a = Seen(1.0f, 50.0f);
+  CameraView b = a;
+  CHECK(SameView(a, b));
+  b.position[2] += 0.0001f;                           // a tenth of a millimetre: the same view
+  CHECK(SameView(a, b));
+  b.position[2] += 0.01f;
+  CHECK(!SameView(a, b));
+  b = a;
+  b.yaw += 0.01f;
+  CHECK(!SameView(a, b));
+  b = a;
+  b.fov += 0.5f;
+  CHECK(!SameView(a, b));
+}
+
+void TestMovingAKey() {
+  Document doc(TwoShots());
+  doc.Select(3);
+  doc.SetPlayhead(0);
+  doc.KeyCamera(3, Seen(1.0f));
+  doc.SetPlayhead(60);
+  doc.KeyCamera(3, Seen(2.0f));
+  doc.EndGesture();
+  const size_t steps_before = 2;                      // the two keys above
+
+  CHECK(doc.MoveKey(3, 60, 20, "drag"));
+  CHECK(doc.MoveKey(3, 20, 25, "drag"));              // the same drag: one step to undo
+  CHECK(doc.selected()->keys == std::vector<int>({0, 25}) && doc.selected()->views[1].position[0] == 2.0f);
+  CHECK(!doc.MoveKey(3, 25, 0, "drag"));              // onto another key: it stays where it is
+  CHECK(!doc.MoveKey(3, 77, 10, "drag"));             // there is no key at 77
+  doc.EndGesture();
+
+  CHECK(doc.MoveKey(3, 0, 40, {}));                   // past the other key: the order is kept
+  CHECK(doc.selected()->keys == std::vector<int>({25, 40}));
+  CHECK(doc.selected()->views[0].position[0] == 2.0f && doc.selected()->views[1].position[0] == 1.0f);
+  CHECK(doc.MoveKey(3, 40, 5000, {}));                // never past the end of the shot
+  CHECK(doc.selected()->keys == std::vector<int>({25, 99}));
+  CHECK(doc.MoveKey(3, 25, -40, {}));                 // nor before its start
+  CHECK(doc.selected()->keys == std::vector<int>({0, 99}));
+
+  CHECK(doc.Undo() && doc.Undo() && doc.Undo());
+  CHECK(doc.selected()->keys == std::vector<int>({0, 25}));
+  CHECK(doc.Undo());                                  // the whole drag
+  CHECK(doc.selected()->keys == std::vector<int>({0, 60}));
+  size_t left = 0;
+  while (doc.Undo()) ++left;
+  CHECK(left == steps_before);
+}
+
+void TestMovingAKeyOfSomethingElse() {
+  Document doc(TwoShots());                           // the actor, id 2, has keys at 10 and 40
+  CHECK(doc.MoveKey(2, 10, 11, {}));                  // anything with keys can be retimed
+  doc.Select(2);
+  CHECK(doc.selected()->keys == std::vector<int>({11, 40}) && doc.selected()->views.empty());
+}
+
+void TestTransport() {
+  Document doc(TwoShots());                           // 24 frames a second, 100 frames
+  CHECK(!doc.playing() && Close(doc.time(), 0.0));
+  doc.Advance(1.0f);
+  CHECK(doc.playhead() == 0);                         // a film that is not playing does not move
+  doc.Play();
+  CHECK(doc.playing());
+  doc.Advance(0.5f);                                  // twelve frames
+  CHECK(doc.playhead() == 12 && Close(doc.time(), 12.0));
+  doc.Advance(1.0f / 48.0f);                          // half a frame: the playhead waits, the time does not
+  CHECK(doc.playhead() == 12 && Close(doc.time(), 12.5));
+  doc.Advance(1.0f / 48.0f);
+  CHECK(doc.playhead() == 13 && Close(doc.time(), 13.0));
+  doc.SetPlayhead(50);                                // a new place starts on the frame
+  CHECK(doc.playing() && Close(doc.time(), 50.0));
+  doc.Advance(60.0f);                                 // runs to the last frame and stops there
+  CHECK(doc.playhead() == 99 && !doc.playing() && Close(doc.time(), 99.0));
+  doc.Play();                                         // from the end: it starts over
+  CHECK(doc.playing() && doc.playhead() == 0);
+  doc.Stop();
+  doc.Advance(1.0f);
+  CHECK(!doc.playing() && doc.playhead() == 0);
+  doc.Play();
+  doc.Advance(-5.0f);                                 // time does not run backwards
+  doc.Advance(0.0f);
+  CHECK(doc.playhead() == 0);
+  CHECK(!doc.dirty() && !doc.CanUndo());              // playing is not an edit
+}
+
+void TestGameFilm() {
+  const Film film = GameFilm();
+  CHECK(film.fps == 60 && film.shots.size() == 1);
+  const Shot& shot = film.shots[0];
+  CHECK(shot.length == 600);                          // ten seconds to start with
+  CHECK(shot.items.size() == 1 && shot.items[0].kind == ItemKind::Camera);
+  CHECK(shot.items[0].keys.empty() && shot.items[0].views.empty() && shot.items[0].id != 0);
+  Document doc(film);
+  CHECK(ViewCamera(doc.shot(), 0) != nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -273,5 +419,11 @@ int main() {
   TestKeys();
   TestShotEdits();
   TestViewCamera();
+  TestCameraKeysCarryTheirViews();
+  TestSameView();
+  TestMovingAKey();
+  TestMovingAKeyOfSomethingElse();
+  TestTransport();
+  TestGameFilm();
   return test::Finish("film_tests");
 }

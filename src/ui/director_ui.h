@@ -3,14 +3,17 @@
 // The BF6 Director editor interface. It draws with Dear ImGui into whatever host gives it
 // a frame: the injected plugin, or the stand-alone UI lab (tools/ui-lab).
 //
-// One workspace, docked to the window edges, built around the shot:
+// One workspace, docked to the window edges:
 //
-//   top bar     film and shot, search for any action, undo, record
-//   left        the shots of the film, and what is in the current shot
+//   top bar     search for any action, undo, back to flying the camera
+//   left        the outliner: the cameras of the film and the keys of the one in use
 //   picture     the game's frame as a monitor, never covered by a panel
-//   right       properties of whatever is selected (or of the shot)
-//   timeline    transport, timecode, one track per thing in the shot
+//   right       properties, one page at a time: Camera, Look, World
+//   timeline    transport, timecode, one track per camera with its keys
 //   status      what the next key press does, and the link to the game
+//
+// The film is one timeline: there are no shots to choose between. What a page shows is
+// what the host can reach in the game (Host::Has): a control is there only when it works.
 //
 // Every action lives in one registry. The command palette, the keyboard shortcuts, the
 // tooltips and the shortcut sheet are all generated from it, so they cannot disagree.
@@ -26,12 +29,39 @@
 
 namespace bf6d::ui {
 
-// Where an item's mark is in the picture: 0..1 across and down the monitor. The host
-// supplies these (the plugin by projecting world positions).
-struct Mark {
-  int item_id = 0;
-  float x = 0.5f;
-  float y = 0.5f;
+// A value of the game that a properties page shows and changes. Switches read 0 or 1.
+// Each one was seen to change the game's picture before it went in (2026-12-06, measured on
+// the frames the game presents); settings the game ignored are not here.
+enum class Knob {
+  CameraFov,          // degrees
+  CameraRoll,         // degrees, positive tips the camera to the right
+  FlySpeed,           // metres a second
+  LookBrightness,     // 0 is the game's own; -1 darker to 1 brighter
+  LookFade,           // 0 none to 1 black
+  LookExposureFixed,  // switch: the exposure below instead of the game's metering
+  LookExposure,       // EV
+  LookBloom,          // switch
+  LookVignette,       // switch
+  LookGrain,          // switch
+  LookDof,            // switch: depth of field as set below
+  LookDofFocus,       // metres
+  LookDofBlur,
+  WorldFrozen,        // switch
+  WorldSpeed,         // 1 is real time
+  Count,
+};
+
+// What the editor is hosted by: the game through the plugin, or a stand-in.
+class Host {
+ public:
+  virtual ~Host() = default;
+  virtual bool Has(Knob knob) const = 0;             // it can be reached: the editor shows it
+  virtual float Get(Knob knob) const = 0;
+  virtual void Set(Knob knob, float value) = 0;
+  virtual void Reset(Knob knob) = 0;                 // back to the game's own
+  virtual bool View(CameraView* view) const = 0;     // what the camera sees now; false with none to read
+  virtual bool CanFly() const = 0;                   // there is a flight to hand the keys back to
+  virtual void Fly() = 0;                            // the editor goes down and the camera is flown
 };
 
 struct FrameInput {
@@ -43,21 +73,29 @@ struct FrameInput {
   float picture_aspect = 16.0f / 9.0f;
   bool connected = false;              // true when the picture comes from the game
   std::string link;                    // one line for the status bar
-  std::vector<Mark> marks;
+  bool own_clock = true;               // the editor moves a playing film on; false: the host does
+  bool held = false;                   // a playing film waits (the world is frozen with it)
 };
 
 class DirectorUi {
  public:
-  explicit DirectorUi(Document* document);
+  enum class Page { Camera, Look, World };
+
+  DirectorUi(Document* document, Host* host);
 
   void SetFonts(const Fonts& fonts) { fonts_ = fonts; }
   void Frame(const FrameInput& input);
 
   PanelState& panels() { return panels_; }
+  void ShowPage(Page page) { page_ = page; }
   void OpenPalette(const std::string& query = {});
   void ShowShortcuts(bool show) { shortcuts_open_ = show; }
   void Notify(const std::string& text, int level = 0);   // 0 note, 1 done, 2 problem
   bool RunAction(const std::string& id);
+  // Where the picture was drawn in the last frame.
+  const Rect& monitor() const { return monitor_; }
+  // True while a text field has the keyboard.
+  bool typing() const { return typing_; }
 
  private:
   struct Action {
@@ -88,8 +126,12 @@ class DirectorUi {
   void HandleShortcuts();
   void Advance(float dt);
   void StopPlayback();
-  void ToggleRecord();
-  const Item* ViewCamera() const;
+  const Item* Camera() const;          // the camera in use: the selected one, else the first
+  // What the key button does now: 0 nothing to key, 1 add, 2 update, 3 remove.
+  int KeyState() const;
+  void KeyCamera();
+  void RemoveKeyAtPlayhead();
+  void RemoveCamera(int item_id);
 
   // director_ui.cpp
   void DrawPicture();
@@ -100,11 +142,11 @@ class DirectorUi {
   void DrawShortcutSheet();
 
   // director_panels.cpp
-  void DrawLeft();
-  void DrawInspector();
+  void DrawOutliner();
+  void DrawProperties();
   void DrawTimeline();
-  void InspectItem(const Item& item);
-  void InspectShot();
+  void DrawPage(Page page);
+  float PageStrip(ImVec2 pos, float width);
 
   // Building blocks.
   float px(float units) const;
@@ -114,21 +156,16 @@ class DirectorUi {
                     ImU32 tint = 0);
   float ButtonGroup(ImVec2 pos, float cell, float height, const GroupButton* buttons, int count);
   void RowPlate(ImDrawList* list, ImVec2 min, ImVec2 max, bool selected, bool hovered);
-  bool WellText(const char* id, std::string* text, float width, float height);
   void Tooltip(const std::string& text, const std::string& shortcut);
   float KeyCap(ImDrawList* list, ImVec2 pos, const std::string& text, bool draw = true);
   bool SectionHeader(const char* title, bool with_add, const char* add_tip);
-  void Section(const char* title);
+  bool Section(const char* title, bool with_reset);
   void RowLabel(const char* label);
-  bool FloatField(const char* label, float* value, float speed, float low, float high, const char* format);
-  bool NumberWell(const char* id, ImVec2 pos, float width, float* value, float speed, float low, float high,
-                  const char* format, const char* tag, ImU32 tag_colour);
   bool SliderField(const char* label, float* value, float low, float high, const std::string& text);
   bool ToggleField(const char* label, bool* value);
-  bool TextField(const char* label, std::string* value);
-  int Segmented(const char* label, const std::vector<std::string>& options, int current);
 
   Document* doc_;
+  Host* host_;
   Fonts fonts_;
   PanelState panels_;
   Layout layout_;
@@ -137,12 +174,9 @@ class DirectorUi {
   float s_ = 1.0f;
   std::vector<Action> actions_;
   std::vector<Toast> toasts_;
+  Page page_ = Page::Camera;
+  bool typing_ = false;
 
-  bool playing_ = false;
-  float play_accum_ = 0;
-  bool recording_ = false;
-  int take_ = 0;
-  int record_start_ = 0;
   bool guides_ = true;
   int aspect_ = 0;
 
@@ -154,12 +188,9 @@ class DirectorUi {
 
   char length_text_[32] = {};
   bool length_active_ = false;
-  bool note_editing_ = false;
-  bool note_focus_ = false;
-  ImGuiID editing_id_ = 0;             // the number field being typed into, if any
-  bool edit_focus_ = false;
-  char edit_text_[32] = {};
-  float row_width_ = 0;                // inspector content width for the current frame
+  int drag_item_ = 0;                  // the track whose key is being dragged, if any
+  int drag_key_ = 0;                   // the frame that key is at now
+  float row_width_ = 0;                // properties content width for the current frame
 };
 
 }  // namespace bf6d::ui
