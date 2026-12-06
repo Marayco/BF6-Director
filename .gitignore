@@ -1,0 +1,18 @@
+# Reverse-engineering workspace: executable copies, IDA databases, dumps. Never commit.
+/re/
+
+# Build output
+/build/
+
+# IDA databases, wherever they land
+*.i64
+*.idb
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
+
+# Python
+__pycache__/
+*.pyc
