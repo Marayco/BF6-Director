@@ -1,0 +1,52 @@
+#pragma once
+
+// A fly camera: where it is, which way it looks, and how a step of input moves it.
+//
+// The matrix is the engine's: four rows of four floats, the rows being right, up and back,
+// then the position. The camera looks along the NEGATIVE of the third row; the axes are
+// right-handed with Y up (right x up = back). The fourth float of each row is the engine's
+// own and is never written.
+//
+// The pose is a heading, a pitch and a roll about the view. Flying is level whatever the
+// roll: sideways keys move along the level right axis and the up keys straight up.
+
+namespace bf6d {
+
+struct FlyPose {
+  float position[3] = {0, 0, 0};
+  float yaw = 0;     // radians; 0 looks along -z, turning right makes it smaller
+  float pitch = 0;   // radians; positive looks up
+  float roll = 0;    // radians; positive tips the camera to the right (its right side down)
+};
+
+struct FlyInput {
+  float forward = 0;       // -1..1
+  float right = 0;         // -1..1
+  float up = 0;            // -1..1, straight up whatever the camera looks at
+  float turn = 0;          // mouse counts to the right since the last step
+  float look_up = 0;       // mouse counts away from the user since the last step
+  float speed_scale = 1;   // held modifier: faster or slower
+  float roll = 0;          // -1..1: rolling to the left or to the right
+  bool level = false;      // put the roll back to none
+};
+
+struct FlyTuning {
+  float speed = 6.0f;                // metres a second
+  float radians_per_count = 0.0022f;
+  float pitch_limit = 1.553f;        // 89 degrees
+  float roll_rate = 0.7853981634f;   // radians a second: 45 degrees
+};
+
+FlyPose ReadFlyMatrix(const float matrix[16]);
+void WriteFlyMatrix(const FlyPose& pose, float matrix[16]);
+FlyPose StepFly(const FlyPose& pose, const FlyInput& input, float seconds, const FlyTuning& tuning);
+
+// The flight speed after `steps` presses of the faster key (negative: of the slower key).
+float StepFlySpeed(float metres_per_second, int steps);
+// The field of view, in degrees, after the wheel turned `notches` away from the user
+// (negative: towards the user). Away zooms in.
+float StepFlyFov(float degrees, float notches);
+// How much slower the mouse turns the view at this field of view than at the usual one.
+float FlyLookScale(float degrees);
+
+}  // namespace bf6d
