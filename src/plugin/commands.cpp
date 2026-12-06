@@ -2,6 +2,7 @@
 
 #include <tlhelp32.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -9,9 +10,12 @@
 
 #include "core/pointer_census.h"
 #include "core/protocol.h"
+#include "plugin/director.h"
 #include "plugin/log.h"
 #include "plugin/fly.h"
+#include "plugin/world_time.h"
 #include "plugin/free_camera.h"
+#include "plugin/overlay.h"
 #include "plugin/safe_point.h"
 #include "plugin/vtable_probe.h"
 #include "xhook/core/memory.hpp"
@@ -605,9 +609,27 @@ std::string Call(const Context& context, const Tokens& t) {
   return protocol::Error("call failed");
 }
 
-// vprobe add <object> [slots] | vprobe remove <object> | vprobe list
+// vprobe add <object> [slots] | vprobe remove <object> | vprobe list |
+// vprobe redirect <object> <slot> <function> | vprobe restore <object> <slot>
 std::string TableProbe(const Context& context, const Tokens& t) {
-  const std::string usage = "usage: vprobe add <object> [slots] | vprobe remove <object> | vprobe list";
+  const std::string usage = "usage: vprobe add <object> [slots] | vprobe remove <object> | vprobe list | "
+                            "vprobe redirect <object> <slot> <function> | vprobe restore <object> <slot>";
+  if ((t.size() == 5 && t[1] == "redirect") || (t.size() == 4 && t[1] == "restore")) {
+    uintptr_t object = 0;
+    uintptr_t slot = 0;
+    uintptr_t function = 0;
+    std::string error;
+    if (!ResolveAddress(context, t[2], &object, &error)) return protocol::Error(error);
+    if (!ResolveAddress(context, t[3], &slot, &error)) return protocol::Error(error);
+    if (slot > 0xFFFF) return protocol::Error("no such slot");
+    if (t[1] == "redirect") {
+      if (!ResolveAddress(context, t[4], &function, &error)) return protocol::Error(error);
+      if (!vtable_probe::Redirect(object, static_cast<uint32_t>(slot), function, &error)) return protocol::Error(error);
+    } else if (!vtable_probe::Restore(object, static_cast<uint32_t>(slot), &error)) {
+      return protocol::Error(error);
+    }
+    return Reply().Bool("ok", true).Addr("object", object).U64("slot", slot).Addr("function", function).Done();
+  }
   if (t.size() == 2 && t[1] == "list") {
     std::string list = "[";
     for (const auto& probe : vtable_probe::List()) {
@@ -619,6 +641,7 @@ std::string TableProbe(const Context& context, const Tokens& t) {
                       .Addr("function", slot.function)
                       .U64("hits", slot.hits)
                       .U64("thread", slot.thread)
+                      .Addr("redirect", slot.redirect)
                       .Done();
       }
       passed.push_back(']');
@@ -703,17 +726,42 @@ std::string Number(double value) {
   return text;
 }
 
+// A finite number, the whole of the text.
+bool ParseNumber(const std::string& text, float* out) {
+  char* end = nullptr;
+  const double value = std::strtod(text.c_str(), &end);
+  if (end == text.c_str() || *end != 0 || !std::isfinite(value)) return false;
+  *out = static_cast<float>(value);
+  return true;
+}
+
 // fly on <transform address> [field of view address] | fly off | fly state |
-// fly speed <metres a second> | fly fov <degrees>
+// fly speed <metres a second> | fly fov <degrees> | fly to <x> <y> <z> [<yaw> <pitch> <roll>]
 std::string Fly(const Context& context, const Tokens& t) {
   const std::string usage = "usage: fly on <transform address> [field of view address] | fly off | fly state | "
-                            "fly speed <metres a second> | fly fov <degrees>";
+                            "fly speed <metres a second> | fly fov <degrees> | fly hold on|off | "
+                            "fly to <x> <y> <z> [<yaw> <pitch> <roll>, in radians]";
+  if ((t.size() == 5 || t.size() == 8) && t[1] == "to") {
+    float numbers[6] = {};
+    for (size_t i = 2; i < t.size(); ++i) {
+      if (!ParseNumber(t[i], &numbers[i - 2])) return protocol::Error("not a number: " + t[i]);
+    }
+    std::string error;
+    if (!fly::MoveTo(numbers, t.size() == 8 ? numbers + 3 : nullptr, &error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Done();
+  }
+  if (t.size() == 3 && t[1] == "hold" && (t[2] == "on" || t[2] == "off")) {
+    if (!fly::Get().flying) return protocol::Error("nothing is being flown");
+    fly::Hold(t[2] == "on");
+    return Reply().Bool("ok", true).Bool("held", fly::Get().held).Done();
+  }
   if (t.size() == 2 && t[1] == "state") {
     const fly::State state = fly::Get();
     return Reply()
         .Bool("ok", true)
         .Bool("flying", state.flying)
         .Bool("input", state.input)
+        .Bool("held", state.held)
         .Addr("transform", state.matrix)
         .Raw("x", Number(state.position[0]))
         .Raw("y", Number(state.position[1]))
@@ -760,19 +808,295 @@ std::string Fly(const Context& context, const Tokens& t) {
   return protocol::Error(usage);
 }
 
-// freecam on | freecam off | freecam state: the engine's free camera, flown by the plugin.
-std::string FreeCam(const Tokens& t) {
-  if (t.size() != 2 || (t[1] != "on" && t[1] != "off" && t[1] != "state")) {
-    return protocol::Error("usage: freecam on | freecam off | freecam state");
-  }
+std::string PathReply() {
+  const fly::PathState state = fly::GetPath();
+  return Reply()
+      .Bool("ok", true)
+      .U64("keys", state.keys)
+      .Raw("seconds", Number(state.seconds))
+      .Raw("duration", Number(state.duration))
+      .Bool("playing", state.playing)
+      .Bool("paused", state.paused)
+      .Raw("time", Number(state.time))
+      .Done();
+}
+
+// path add | remove | clear | seconds <n> | play | stop | pause | resume | state: the camera
+// path of the view being flown.
+std::string Path(const Tokens& t) {
+  const std::string usage = "usage: path add | path remove | path clear | path seconds <from key to key> | "
+                            "path play | path stop | path pause | path resume | path state";
   std::string error;
+  if (t.size() == 3 && t[1] == "seconds") {
+    float seconds = 0;
+    if (!ParseNumber(t[2], &seconds) || !(seconds > 0)) return protocol::Error("the time from key to key is a number of seconds");
+    fly::PathSetSeconds(seconds);
+    return PathReply();
+  }
+  if (t.size() != 2) return protocol::Error(usage);
+  if (t[1] == "add") {
+    if (!fly::PathAdd(&error)) return protocol::Error(error);
+  } else if (t[1] == "remove") {
+    if (!fly::PathRemoveLast()) return protocol::Error("the path has no keys");
+  } else if (t[1] == "clear") {
+    fly::PathClear();
+  } else if (t[1] == "play") {
+    if (!fly::PathPlay(&error)) return protocol::Error(error);
+  } else if (t[1] == "stop") {
+    fly::PathStop();
+  } else if (t[1] == "pause" || t[1] == "resume") {
+    fly::PathPause(t[1] == "pause");
+  } else if (t[1] != "state") {
+    return protocol::Error(usage);
+  }
+  return PathReply();
+}
+
+// time state | freeze | resume | toggle | scale <x> | faster | slower | restore | use <address>:
+// the speed of the host's world.
+std::string Time(const Context& context, const Tokens& t) {
+  const std::string usage = "usage: time state | time freeze | time resume | time toggle | time scale <x> | "
+                            "time faster | time slower | time restore | time use <address of the time scale>";
+  std::string error;
+  bool done = true;
+  if (t.size() == 3 && t[1] == "scale") {
+    float scale = 0;
+    if (!ParseNumber(t[2], &scale)) return protocol::Error("the scale is a number: 1 is normal, 0 freezes");
+    done = world_time::SetScale(scale, &error);
+  } else if (t.size() == 3 && t[1] == "use") {
+    uintptr_t address = 0;
+    if (!ResolveAddress(context, t[2], &address, &error)) return protocol::Error(error);
+    done = world_time::Use(address, &error);
+  } else if (t.size() != 2) {
+    return protocol::Error(usage);
+  } else if (t[1] == "freeze") {
+    done = world_time::Freeze(&error);
+  } else if (t[1] == "resume") {
+    done = world_time::Resume(&error);
+  } else if (t[1] == "toggle") {
+    done = world_time::Toggle(&error);
+  } else if (t[1] == "faster" || t[1] == "slower") {
+    done = world_time::Step(t[1] == "faster" ? 1 : -1, &error);
+  } else if (t[1] == "restore") {
+    done = world_time::Restore(&error);
+  } else if (t[1] != "state") {
+    return protocol::Error(usage);
+  }
+  if (!done) return protocol::Error(error);
+  const world_time::State state = world_time::Get();
+  return Reply()
+      .Bool("ok", true)
+      .Bool("found", state.found)
+      .Addr("address", state.address)
+      .Bool("held", state.held)
+      .Bool("frozen", state.frozen)
+      .Raw("scale", Number(state.scale))
+      .Raw("resume", Number(state.resume))
+      .Raw("game", Number(state.game))
+      .Raw("value", Number(state.value))
+      .Done();
+}
+
+// ui on | ui off | ui state: the editor's interface, drawn into the frames the host presents.
+std::string Ui(const Tokens& t) {
+  if (t.size() != 2 || (t[1] != "on" && t[1] != "off" && t[1] != "state")) {
+    return protocol::Error("usage: ui on | ui off | ui state");
+  }
+  if (t[1] != "state") {
+    std::string error;
+    if (!overlay::Show(t[1] == "on", &error)) return protocol::Error(error);
+  }
+  const overlay::State state = overlay::Get();
+  Reply reply;
+  reply.Bool("ok", true)
+      .Bool("hooked", state.hooked)
+      .Bool("bound", state.bound)
+      .Bool("visible", state.visible)
+      .U64("presents", state.presents)
+      .U64("frames", state.frames)
+      .U64("skipped", state.skipped)
+      .Addr("swap_chain", state.swap_chain)
+      .Addr("queue", state.queue)
+      .U64("width", state.width)
+      .U64("height", state.height)
+      .U64("buffers", state.buffers)
+      .U64("format", state.format)
+      .U64("thread", state.thread)
+      .Raw("monitor", "[" + Number(state.monitor[0]) + "," + Number(state.monitor[1]) + "," + Number(state.monitor[2]) +
+                          "," + Number(state.monitor[3]) + "]")
+      .Str("problem", state.problem);
+  return reply.Done();
+}
+
+// A frame number, the whole of the text.
+bool ParseFrame(const std::string& text, int* out) {
+  char* end = nullptr;
+  const long value = std::strtol(text.c_str(), &end, 10);
+  if (end == text.c_str() || *end != 0 || value < 0 || value > 10000000) return false;
+  *out = static_cast<int>(value);
+  return true;
+}
+
+std::string FilmReply() {
+  const director::State state = director::Get();
+  std::string keys = "[";
+  for (const int key : state.keys) {
+    if (keys.size() > 1) keys.push_back(',');
+    keys += std::to_string(key);
+  }
+  keys.push_back(']');
+  return Reply()
+      .Bool("ok", true)
+      .U64("fps", static_cast<uint64_t>(state.fps))
+      .U64("length", static_cast<uint64_t>(state.length))
+      .U64("playhead", static_cast<uint64_t>(state.playhead))
+      .Raw("time", Number(state.time))
+      .Bool("playing", state.playing)
+      .Bool("held", state.held)
+      .U64("camera", static_cast<uint64_t>(state.camera))
+      .Str("camera_name", state.camera_name)
+      .U64("cameras", static_cast<uint64_t>(state.cameras))
+      .Raw("keys", keys)
+      .Done();
+}
+
+// film state | key | unkey [frame] | playhead <frame> | play [start] | stop | clear |
+// length <frames> | move <from> <to>: the film the editor shows, for the camera in use.
+std::string FilmCommand(const Tokens& t) {
+  const std::string usage = "usage: film state | film key | film unkey [frame] | film playhead <frame> | "
+                            "film play [start] | film stop | film clear | film length <frames> | film move <from> <to>";
+  if (t.size() < 2) return protocol::Error(usage);
+  std::string error;
+  bool done = true;
+  int a = 0;
+  int b = 0;
+  const std::string& verb = t[1];
+  if (verb == "state" && t.size() == 2) {
+  } else if (verb == "key" && t.size() == 2) {
+    done = director::KeyHere(&error);
+  } else if (verb == "unkey" && t.size() == 2) {
+    done = director::UnkeyLast(&error);
+  } else if (verb == "unkey" && t.size() == 3) {
+    if (!ParseFrame(t[2], &a)) return protocol::Error("not a frame: " + t[2]);
+    done = director::Unkey(a, &error);
+  } else if (verb == "playhead" && t.size() == 3) {
+    if (!ParseFrame(t[2], &a)) return protocol::Error("not a frame: " + t[2]);
+    done = director::SetPlayhead(a, &error);
+  } else if (verb == "play" && t.size() == 2) {
+    done = director::Play(&error);
+  } else if (verb == "play" && t.size() == 3 && t[2] == "start") {
+    done = director::PlayFromStart(&error);
+  } else if (verb == "stop" && t.size() == 2) {
+    director::Stop();
+  } else if (verb == "clear" && t.size() == 2) {
+    director::Clear();
+  } else if (verb == "length" && t.size() == 3) {
+    if (!ParseFrame(t[2], &a)) return protocol::Error("not a number of frames: " + t[2]);
+    done = director::SetLength(a, &error);
+  } else if (verb == "move" && t.size() == 4) {
+    if (!ParseFrame(t[2], &a) || !ParseFrame(t[3], &b)) return protocol::Error("not frames: " + t[2] + " " + t[3]);
+    done = director::MoveKey(a, b, &error);
+  } else {
+    return protocol::Error(usage);
+  }
+  if (!done) return protocol::Error(error);
+  return FilmReply();
+}
+
+// look state | look set <name> <value> | look reset <name>: the values the editor's Camera,
+// Look and World pages change, by name.
+std::string Look(const Tokens& t) {
+  const std::string usage = "usage: look state | look set <name> <value> | look reset <name>";
+  std::string error;
+  if (t.size() == 4 && t[1] == "set") {
+    float value = 0;
+    if (!ParseNumber(t[3], &value)) return protocol::Error("not a number: " + t[3]);
+    if (!director::SetKnob(t[2], value, &error)) return protocol::Error(error);
+  } else if (t.size() == 3 && t[1] == "reset") {
+    if (!director::ResetKnob(t[2], &error)) return protocol::Error(error);
+  } else if (t.size() != 2 || t[1] != "state") {
+    return protocol::Error(usage);
+  }
+  std::string list = "[";
+  for (const director::KnobState& knob : director::Knobs()) {
+    if (list.size() > 1) list.push_back(',');
+    Reply item;
+    item.Str("name", knob.name).Bool("reached", knob.reached);
+    if (knob.reached) item.Raw("value", Number(knob.value));
+    item.Bool("changed", knob.changed);
+    list += item.Done();
+  }
+  list.push_back(']');
+  return Reply().Bool("ok", true).Raw("knobs", list).Done();
+}
+
+// frame stats: the mean colour of the next frame the host presents, before the editor is
+// drawn over it.
+std::string Frame(const Tokens& t) {
+  if (t.size() != 2 || t[1] != "stats") return protocol::Error("usage: frame stats");
+  overlay::Stats stats;
+  std::string error;
+  if (!overlay::Measure(&stats, &error)) return protocol::Error(error);
+  return Reply()
+      .Bool("ok", true)
+      .U64("width", stats.width)
+      .U64("height", stats.height)
+      .U64("format", stats.format)
+      .Raw("r", Number(stats.mean[0]))
+      .Raw("g", Number(stats.mean[1]))
+      .Raw("b", Number(stats.mean[2]))
+      .Raw("detail", Number(stats.detail))
+      .Raw("change", Number(stats.change))
+      .U64("samples", stats.samples)
+      .Done();
+}
+
+// freecam on | freecam off | freecam state: the engine's free camera, flown by the plugin.
+std::string FreeCam(const Context& context, const Tokens& t) {
+  const std::string usage = "usage: freecam on | freecam off | freecam state | freecam eyes player|camera|all | "
+                            "freecam eyes only <place>... | freecam askers";
+  std::string error;
+  if (t.size() == 2 && t[1] == "askers") {
+    std::string list = "[";
+    for (const auto& asker : free_camera::Askers()) {
+      if (list.size() > 1) list.push_back(',');
+      list += Reply().Addr("place", asker.place).U64("asked", asker.asked).Bool("player", asker.player).Done();
+    }
+    list.push_back(']');
+    return Reply().Bool("ok", true).Raw("askers", list).Done();
+  }
+  if (t.size() >= 4 && t[1] == "eyes" && t[2] == "only") {
+    std::vector<uintptr_t> places;
+    for (size_t i = 3; i < t.size(); ++i) {
+      uintptr_t place = 0;
+      if (!ResolveAddress(context, t[i], &place, &error)) return protocol::Error(error);
+      places.push_back(place);
+    }
+    free_camera::SetEyesOnlyFor(places);
+    free_camera::SetEyesWithPlayer(true);
+    return Reply().Bool("ok", true).U64("places", places.size()).Done();
+  }
+  const bool eyes = t.size() == 3 && t[1] == "eyes" && (t[2] == "player" || t[2] == "camera" || t[2] == "all");
+  if (!eyes && (t.size() != 2 || (t[1] != "on" && t[1] != "off" && t[1] != "state"))) return protocol::Error(usage);
+  if (eyes) {
+    // player: the places that ask where the player is. all: every place that asks.
+    if (t[2] == "all") {
+      free_camera::SetEyesOnlyFor({});
+    } else {
+      free_camera::SetEyesForPlayerAskers();
+    }
+    free_camera::SetEyesWithPlayer(t[2] != "camera");
+  }
   if (t[1] == "on" && !free_camera::Enter(&error)) return protocol::Error(error);
   if (t[1] == "off" && !free_camera::Leave(&error)) return protocol::Error(error);
   const free_camera::State state = free_camera::Get();
-  if (t[1] == "state" && !state.supported) return protocol::Error("the free camera needs the supported game build");
+  if (t[1] != "on" && t[1] != "off" && !state.supported) {
+    return protocol::Error("the free camera needs the supported game build");
+  }
   return Reply()
       .Bool("ok", true)
       .Bool("on", state.on)
+      .Str("eyes", state.eyes_with_player ? "player" : "camera")
       .U64("mode", state.mode)
       .Addr("game_view", state.game_view)
       .Addr("camera", state.camera)
@@ -834,7 +1158,13 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "vprobe") return TableProbe(context, t);
   if (name == "vcall") return TableCall(context, t);
   if (name == "fly") return Fly(context, t);
-  if (name == "freecam") return FreeCam(t);
+  if (name == "freecam") return FreeCam(context, t);
+  if (name == "path") return Path(t);
+  if (name == "time") return Time(context, t);
+  if (name == "ui") return Ui(t);
+  if (name == "film") return FilmCommand(t);
+  if (name == "look") return Look(t);
+  if (name == "frame") return Frame(t);
   if (name == "load") return Load(context, t);
   if (name == "log") {
     if (t.size() != 2) return protocol::Error("usage: log <text>");

@@ -1,4 +1,4 @@
-// The three panels around the picture: the shot list, the properties, the timeline.
+// The three panels around the picture: the outliner, the properties, the timeline.
 
 #include <algorithm>
 #include <cmath>
@@ -13,26 +13,10 @@
 namespace bf6d::ui {
 namespace {
 
+using Page = DirectorUi::Page;
+
 ImVec2 Min(const Rect& r) { return ImVec2(r.x, r.y); }
 ImVec2 Max(const Rect& r) { return ImVec2(r.right(), r.bottom()); }
-
-Icon KindIcon(ItemKind kind) {
-  switch (kind) {
-    case ItemKind::Actor: return Icon::Actor;
-    case ItemKind::Vehicle: return Icon::Vehicle;
-    case ItemKind::Camera: return Icon::Camera;
-    default: return Icon::World;
-  }
-}
-
-const char* KindName(ItemKind kind) {
-  switch (kind) {
-    case ItemKind::Actor: return "Actor";
-    case ItemKind::Vehicle: return "Vehicle";
-    case ItemKind::Camera: return "Camera";
-    default: return "World";
-  }
-}
 
 std::string Format(const char* format, double value) {
   char text[48];
@@ -90,6 +74,14 @@ void TapeStrip(ImDrawList* list, ImVec2 min, ImVec2 max, ImU32 tape, float round
   FillV(list, min, max, Shade(tape, 1.12f), Shade(tape, 0.82f), rounding);
 }
 
+// A key: a small lit diamond with a dark rim, so it reads on any lane.
+void KeyDiamond(ImDrawList* list, ImVec2 c, float r, ImU32 fill) {
+  list->AddQuadFilled(ImVec2(c.x, c.y - r - 1), ImVec2(c.x + r + 1, c.y), ImVec2(c.x, c.y + r + 1), ImVec2(c.x - r - 1, c.y),
+                      Hex(0x080808));
+  list->AddQuadFilled(ImVec2(c.x, c.y - r + 1), ImVec2(c.x + r - 1, c.y), ImVec2(c.x, c.y + r - 1), ImVec2(c.x - r + 1, c.y), fill);
+  list->AddTriangleFilled(ImVec2(c.x, c.y - r + 1), ImVec2(c.x + r - 1, c.y), ImVec2(c.x - r + 1, c.y), Hex(0xFFFFFF, 46));
+}
+
 // A panel body: shaded from the top, with a seam along the side that faces the picture.
 void PanelBody(ImDrawList* list, const Rect& panel, bool seam_right) {
   FillV(list, Min(panel), Max(panel), color::kPanelTop, color::kPanelBottom);
@@ -103,16 +95,65 @@ void PanelBody(ImDrawList* list, const Rect& panel, bool seam_right) {
   }
 }
 
+// Faint text that wraps inside the current column.
+void Note(ImFont* font, float x, float y, float width, const char* text) {
+  ImGui::SetCursorScreenPos(ImVec2(x, y));
+  ImGui::PushFont(font);
+  ImGui::PushStyleColor(ImGuiCol_Text, color::kTextFaint);
+  ImGui::PushTextWrapPos(x + width - ImGui::GetWindowPos().x);
+  ImGui::TextUnformatted(text);
+  ImGui::PopTextWrapPos();
+  ImGui::PopStyleColor();
+  ImGui::PopFont();
+}
+
+std::string KeyCount(size_t keys) {
+  if (keys == 0) return "No keys";
+  return keys == 1 ? "1 key" : std::to_string(keys) + " keys";
+}
+
+// What each page shows. A row appears only when the host can reach its value; a row that
+// `needs` a switch is dimmed while that switch is off.
+struct KnobRow {
+  Page page;
+  const char* section;
+  Knob knob;
+  const char* label;
+  float low;
+  float high;
+  const char* format;   // null: a switch
+  Knob needs;
+};
+
+constexpr Knob kNone = Knob::Count;
+const KnobRow kRows[] = {
+    {Page::Camera, "Lens", Knob::CameraFov, "Field of view", 5.0f, 150.0f, "%.0f\xC2\xB0", kNone},
+    {Page::Camera, "Lens", Knob::CameraRoll, "Roll", -180.0f, 180.0f, "%.1f\xC2\xB0", kNone},
+    {Page::Camera, "Flight", Knob::FlySpeed, "Fly speed", 0.5f, 50.0f, "%.1f m/s", kNone},
+    {Page::Look, "Picture", Knob::LookBrightness, "Brightness", -1.0f, 1.0f, "%+.2f", kNone},
+    {Page::Look, "Picture", Knob::LookFade, "Fade to black", 0.0f, 1.0f, "%.2f", kNone},
+    {Page::Look, "Exposure", Knob::LookExposureFixed, "Fixed exposure", 0, 0, nullptr, kNone},
+    {Page::Look, "Exposure", Knob::LookExposure, "Exposure", -6.0f, 6.0f, "%+.1f EV", Knob::LookExposureFixed},
+    {Page::Look, "Depth of field", Knob::LookDof, "Depth of field", 0, 0, nullptr, kNone},
+    {Page::Look, "Depth of field", Knob::LookDofFocus, "Focus distance", 0.1f, 200.0f, "%.1f m", Knob::LookDof},
+    {Page::Look, "Depth of field", Knob::LookDofBlur, "Blur", 0.0f, 2.0f, "%.2f", Knob::LookDof},
+    {Page::Look, "Lens effects", Knob::LookBloom, "Bloom", 0, 0, nullptr, kNone},
+    {Page::Look, "Lens effects", Knob::LookVignette, "Vignette", 0, 0, nullptr, kNone},
+    {Page::Look, "Lens effects", Knob::LookGrain, "Film grain", 0, 0, nullptr, kNone},
+    {Page::World, "Time", Knob::WorldFrozen, "Frozen", 0, 0, nullptr, kNone},
+    {Page::World, "Time", Knob::WorldSpeed, "Speed", 0.0f, 2.0f, "%.2f\xC3\x97", kNone},
+};
+
 }  // namespace
 
-// --- left: shots, and what is in the shot --------------------------------------------------------
+// --- left: the outliner ----------------------------------------------------------------------
 
 bool DirectorUi::SectionHeader(const char* title, bool with_add, const char* add_tip) {
   const ImVec2 at = ImGui::GetCursorScreenPos();
   const float width = ImGui::GetContentRegionAvail().x;
   const float height = px(34);
   ImDrawList* list = ImGui::GetWindowDrawList();
-  list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(at.x + px(14), at.y + px(13)), color::kTextFaint, title);
+  DrawTextFit(list, fonts_.caption, ImVec2(at.x + px(14), at.y + px(13)), width - px(52), color::kTextFaint, title);
   bool clicked = false;
   if (with_add) {
     clicked = IconButton(title, Icon::Plus, ImVec2(at.x + width - px(34), at.y + px(6)), px(24), add_tip, {});
@@ -122,144 +163,125 @@ bool DirectorUi::SectionHeader(const char* title, bool with_add, const char* add
   return clicked;
 }
 
-void DirectorUi::DrawLeft() {
+void DirectorUi::DrawOutliner() {
   const Rect& panel = layout_.left;
   if (panel.w <= 0 || panel.h <= 0) return;
   PanelBody(ImGui::GetWindowDrawList(), panel, true);
 
   ImGui::SetCursorScreenPos(Min(panel));
   ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
-  ImGui::BeginChild("##left", ImVec2(panel.w - 1, panel.h), false);
+  ImGui::BeginChild("##outliner", ImVec2(panel.w - 1, panel.h), false);
   ImDrawList* list = ImGui::GetWindowDrawList();
   const float width = ImGui::GetContentRegionAvail().x;
-  const Film& film = doc_->film();
+  const int fps = std::max(1, doc_->film().fps);
+  const Item* in_use = Camera();
 
-  if (SectionHeader("Shots", true, "New shot")) RunAction("new-shot");
-  for (size_t i = 0; i < film.shots.size(); ++i) {
-    const Shot& shot = film.shots[i];
-    const ImVec2 at = ImGui::GetCursorScreenPos();
-    const float height = px(30);
-    ImGui::PushID(shot.id);
-    if (ImGui::InvisibleButton("##shot", ImVec2(width, height))) {
-      StopPlayback();
-      doc_->SelectShot(static_cast<int>(i));
-    }
-    const bool hovered = ImGui::IsItemHovered();
-    ImGui::PopID();
-    const bool current = static_cast<int>(i) == doc_->shot_index();
-    RowPlate(list, ImVec2(at.x + px(6), at.y + px(1)), ImVec2(at.x + width - px(6), at.y + height - px(1)), current, hovered);
-    if (current) {
-      // Where you are: a lit amber bar.
-      const ImVec2 bar_min(at.x + px(6), at.y + px(7));
-      const ImVec2 bar_max(at.x + px(9), at.y + height - px(7));
-      Glow(list, bar_min, bar_max, px(1.5f), px(5), color::kAccent, 70);
-      list->AddRectFilled(bar_min, bar_max, color::kAccent, px(1.5f));
-    }
-    const float text_y = at.y + std::round((height - fonts_.body->FontSize) * 0.5f);
-    const std::string number = std::to_string(i + 1);
-    list->AddText(fonts_.caption, fonts_.caption->FontSize,
-                  ImVec2(at.x + px(30) - TextWidth(fonts_.caption, number), at.y + std::round((height - fonts_.caption->FontSize) * 0.5f)),
-                  color::kTextFaint, number.c_str());
-    const std::string length = Format("%.1f s", static_cast<double>(shot.length) / std::max(1, film.fps));
-    const float length_width = TextWidth(fonts_.caption, length);
-    DrawTextFit(list, fonts_.body, ImVec2(at.x + px(40), text_y), width - px(40) - length_width - px(28),
-                current ? color::kText : color::kTextDim, shot.name);
-    list->AddText(fonts_.caption, fonts_.caption->FontSize,
-                  ImVec2(at.x + width - px(14) - length_width, at.y + std::round((height - fonts_.caption->FontSize) * 0.5f)),
-                  color::kTextFaint, length.c_str());
-  }
-
-  ImGui::Dummy(ImVec2(width, px(8)));
-  {
-    const ImVec2 at = ImGui::GetCursorScreenPos();
-    EtchH(list, at.x + px(14), at.x + width - px(14), at.y);
-  }
-  if (SectionHeader("In this shot", true, "Add to this shot")) ImGui::OpenPopup("##add");
-
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(6), px(6)));
-  if (ImGui::BeginPopup("##add")) {
-    const struct {
-      Icon icon;
-      const char* label;
-      const char* action;
-    } entries[] = {{Icon::Actor, "Actor", "add-actor"}, {Icon::Vehicle, "Vehicle", "add-vehicle"}, {Icon::Camera, "Camera", "add-camera"}};
-    ImDrawList* popup = ImGui::GetWindowDrawList();
-    for (const auto& entry : entries) {
-      const ImVec2 at = ImGui::GetCursorScreenPos();
-      const ImVec2 size(px(170), px(30));
-      if (ImGui::InvisibleButton(entry.label, size)) {
-        RunAction(entry.action);
-        ImGui::CloseCurrentPopup();
-      }
-      const bool hovered = ImGui::IsItemHovered();
-      if (hovered) {
-        Raised(popup, at, ImVec2(at.x + size.x, at.y + size.y), px(5), Hex(0x444444), Hex(0x383838));
-      }
-      DrawIcon(popup, entry.icon, ImVec2(at.x + px(16), at.y + size.y * 0.5f), px(16), hovered ? color::kText : color::kTextDim);
-      popup->AddText(fonts_.body, fonts_.body->FontSize, ImVec2(at.x + px(34), at.y + std::round((size.y - fonts_.body->FontSize) * 0.5f)),
-                     color::kText, entry.label);
-    }
-    ImGui::EndPopup();
-  }
-  ImGui::PopStyleVar();
-
-  int toggle_hidden = 0;
-  int toggle_locked = 0;
+  // Cameras.
+  if (SectionHeader("Cameras", true, "Add a camera")) RunAction("add-camera");
+  int cameras = 0;
+  for (const Item& item : doc_->shot().items) cameras += item.kind == ItemKind::Camera ? 1 : 0;
+  int remove = 0;
   for (const Item& item : doc_->shot().items) {
+    if (item.kind != ItemKind::Camera) continue;
     const ImVec2 at = ImGui::GetCursorScreenPos();
-    const float height = px(44);
+    const float height = px(42);
     ImGui::PushID(item.id);
-    if (ImGui::InvisibleButton("##item", ImVec2(width, height))) doc_->Select(item.id);
-    ImGui::SetItemAllowOverlap();
-    const bool row_hovered = ImGui::IsMouseHoveringRect(at, ImVec2(at.x + width, at.y + height));
-    const bool current = item.id == doc_->selected_id();
-    RowPlate(list, ImVec2(at.x + px(6), at.y + px(1)), ImVec2(at.x + width - px(6), at.y + height - px(1)), current, row_hovered);
-    // The strip of tape that identifies it everywhere.
-    TapeStrip(list, ImVec2(at.x + px(14), at.y + px(10)), ImVec2(at.x + px(19), at.y + height - px(10)),
-              Tape(item.tape, item.hidden ? 110u : 255u), px(1.5f));
-    const ImU32 name_colour = item.hidden ? color::kTextFaint : current ? color::kText : Hex(0xD0D0D0);
-    DrawIcon(list, KindIcon(item.kind), ImVec2(at.x + px(36), at.y + height * 0.5f), px(17),
-             item.hidden ? color::kTextFaint : color::kTextDim);
-    const float text_x = at.x + px(54);
-    const float buttons = row_hovered || item.hidden || item.locked ? px(58) : px(10);
-    DrawTextFit(list, fonts_.body, ImVec2(text_x, at.y + px(6)), width - (text_x - at.x) - buttons, name_colour, item.name);
-    DrawTextFit(list, fonts_.caption, ImVec2(text_x, at.y + px(6) + fonts_.body->FontSize + px(2)),
-                width - (text_x - at.x) - buttons, color::kTextFaint, item.detail);
-    if (row_hovered || item.locked) {
-      if (IconButton("lock", item.locked ? Icon::Lock : Icon::Unlock, ImVec2(at.x + width - px(34), at.y + px(10)), px(24),
-                     item.locked ? "Unlock" : "Lock so it cannot be changed", {}, item.locked)) {
-        toggle_locked = item.id;
-      }
+    if (ImGui::InvisibleButton("##camera", ImVec2(width, height))) {
+      doc_->Select(item.id);
+      page_ = Page::Camera;
     }
-    if (row_hovered || item.hidden) {
-      if (IconButton("eye", item.hidden ? Icon::EyeOff : Icon::Eye, ImVec2(at.x + width - px(60), at.y + px(10)), px(24),
-                     item.hidden ? "Show in the shot" : "Hide from the shot", {}, item.hidden)) {
-        toggle_hidden = item.id;
+    ImGui::SetItemAllowOverlap();
+    const bool hovered = ImGui::IsMouseHoveringRect(at, ImVec2(at.x + width, at.y + height));
+    const bool current = in_use && item.id == in_use->id;
+    RowPlate(list, ImVec2(at.x + px(6), at.y + px(1)), ImVec2(at.x + width - px(6), at.y + height - px(1)), current, hovered);
+    TapeStrip(list, ImVec2(at.x + px(14), at.y + px(10)), ImVec2(at.x + px(19), at.y + height - px(10)), Tape(item.tape),
+              px(1.5f));
+    DrawIcon(list, Icon::Camera, ImVec2(at.x + px(36), at.y + height * 0.5f), px(17), current ? color::kText : color::kTextDim);
+    const float text_x = at.x + px(54);
+    const float room = width - (text_x - at.x) - (hovered && cameras > 1 ? px(40) : px(12));
+    DrawTextFit(list, fonts_.body, ImVec2(text_x, at.y + px(5)), room, current ? color::kText : Hex(0xD0D0D0), item.name);
+    DrawTextFit(list, fonts_.caption, ImVec2(text_x, at.y + px(6) + fonts_.body->FontSize + px(1)), room, color::kTextFaint,
+                KeyCount(item.keys.size()));
+    if (hovered && cameras > 1) {
+      if (IconButton("remove", Icon::Close, ImVec2(at.x + width - px(36), at.y + std::round((height - px(24)) * 0.5f)), px(24),
+                     "Remove " + item.name, {})) {
+        remove = item.id;
       }
     }
     ImGui::PopID();
     ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + height));
     ImGui::Dummy(ImVec2(width, 0));
   }
-  if (toggle_hidden) {
-    if (Item* item = doc_->EditItem(toggle_hidden, "Show or hide")) item->hidden = !item->hidden;
-  }
-  if (toggle_locked) {
-    if (Item* item = doc_->EditItem(toggle_locked, "Lock or unlock")) item->locked = !item->locked;
-  }
+  if (remove) RemoveCamera(remove);
 
-  bool only_world = true;
-  for (const Item& item : doc_->shot().items) only_world = only_world && item.kind == ItemKind::World;
-  if (only_world) {
+  // The keys of the camera in use.
+  ImGui::Dummy(ImVec2(width, px(8)));
+  {
     const ImVec2 at = ImGui::GetCursorScreenPos();
-    ImGui::SetCursorScreenPos(ImVec2(at.x + px(14), at.y + px(10)));
-    ImGui::PushFont(fonts_.caption);
-    ImGui::PushStyleColor(ImGuiCol_Text, color::kTextFaint);
-    ImGui::PushTextWrapPos(at.x + width - px(14) - ImGui::GetWindowPos().x);
-    ImGui::TextUnformatted("This shot is empty. Use the plus above to add an actor, a vehicle or a camera.");
-    ImGui::PopTextWrapPos();
-    ImGui::PopStyleColor();
-    ImGui::PopFont();
+    EtchH(list, at.x + px(14), at.x + width - px(14), at.y);
+  }
+  in_use = Camera();
+  if (!in_use) {
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    return;
+  }
+  const std::string heading = "Keys of " + in_use->name;
+  SectionHeader(heading.c_str(), false, nullptr);
+  const Item camera = *in_use;   // a copy: removing a key below changes the document
+  int remove_key = -1;
+  for (size_t i = 0; i < camera.keys.size(); ++i) {
+    const int frame = camera.keys[i];
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    const float height = px(30);
+    ImGui::PushID(frame);
+    if (ImGui::InvisibleButton("##key", ImVec2(width, height))) {
+      StopPlayback();
+      doc_->SetPlayhead(frame);
+    }
+    ImGui::SetItemAllowOverlap();
+    const bool hovered = ImGui::IsMouseHoveringRect(at, ImVec2(at.x + width, at.y + height));
+    const bool here = frame == doc_->playhead();
+    RowPlate(list, ImVec2(at.x + px(6), at.y + px(1)), ImVec2(at.x + width - px(6), at.y + height - px(1)), here, hovered);
+    if (here) {
+      // Where you are: a lit amber bar.
+      const ImVec2 bar_min(at.x + px(6), at.y + px(8));
+      const ImVec2 bar_max(at.x + px(9), at.y + height - px(8));
+      Glow(list, bar_min, bar_max, px(1.5f), px(5), color::kAccent, 70);
+      list->AddRectFilled(bar_min, bar_max, color::kAccent, px(1.5f));
+    }
+    KeyDiamond(list, ImVec2(at.x + px(24), at.y + height * 0.5f), px(5), Tape(camera.tape));
+    const std::string number = std::to_string(i + 1);
+    list->AddText(fonts_.caption, fonts_.caption->FontSize,
+                  ImVec2(at.x + px(36), at.y + std::round((height - fonts_.caption->FontSize) * 0.5f)), color::kTextFaint,
+                  number.c_str());
+    list->AddText(fonts_.body, fonts_.body->FontSize,
+                  ImVec2(at.x + px(54), at.y + std::round((height - fonts_.body->FontSize) * 0.5f)),
+                  here ? color::kText : Hex(0xD0D0D0), FormatTimecode(frame, fps).c_str());
+    if (hovered) {
+      if (IconButton("remove", Icon::Close, ImVec2(at.x + width - px(34), at.y + std::round((height - px(22)) * 0.5f)), px(22),
+                     "Remove this key", "Del")) {
+        remove_key = frame;
+      }
+    } else if (i < camera.views.size()) {
+      const std::string lens = Format("%.0f\xC2\xB0", camera.views[i].fov);
+      list->AddText(fonts_.caption, fonts_.caption->FontSize,
+                    ImVec2(at.x + width - px(16) - TextWidth(fonts_.caption, lens),
+                           at.y + std::round((height - fonts_.caption->FontSize) * 0.5f)),
+                    color::kTextFaint, lens.c_str());
+    }
+    ImGui::PopID();
+    ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + height));
+    ImGui::Dummy(ImVec2(width, 0));
+  }
+  if (remove_key >= 0) {
+    if (doc_->RemoveKey(camera.id, remove_key)) Notify("Key removed. Ctrl+Z brings it back.", 1);
+  }
+  if (camera.keys.empty()) {
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    Note(fonts_.caption, at.x + px(14), at.y + px(2), width - px(28),
+         "No keys yet. Tab flies the camera: find a view and click the middle mouse button, or come back with Tab "
+         "and press K.");
   }
   ImGui::Dummy(ImVec2(width, px(12)));
   ImGui::EndChild();
@@ -268,119 +290,79 @@ void DirectorUi::DrawLeft() {
 
 // --- right: properties -----------------------------------------------------------------------
 
-void DirectorUi::Section(const char* title) {
+float DirectorUi::PageStrip(ImVec2 pos, float width) {
+  struct Tab {
+    Page page;
+    Icon icon;
+    const char* label;
+  };
+  static const Tab tabs[] = {{Page::Camera, Icon::Camera, "Camera"}, {Page::Look, Icon::Look, "Look"}, {Page::World, Icon::World, "World"}};
+  const float height = px(32);
+  const float cell = std::floor(width / 3.0f);
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  Recessed(list, pos, ImVec2(pos.x + cell * 3.0f, pos.y + height), px(7), color::kInset);
+  for (int i = 0; i < 3; ++i) {
+    const Tab& tab = tabs[i];
+    const ImVec2 min(pos.x + cell * static_cast<float>(i), pos.y);
+    ImGui::SetCursorScreenPos(min);
+    ImGui::PushID(i);
+    const bool clicked = ImGui::InvisibleButton("##page", ImVec2(cell, height));
+    const bool hovered = ImGui::IsItemHovered();
+    ImGui::PopID();
+    if (clicked) page_ = tab.page;
+    const bool on = page_ == tab.page;
+    if (on) {
+      const ImVec2 thumb_min(min.x + px(2), min.y + px(2));
+      const ImVec2 thumb_max(min.x + cell - px(2), min.y + height - px(2));
+      SoftShadow(list, thumb_min, thumb_max, px(5), px(3), 130);
+      Raised(list, thumb_min, thumb_max, px(5), Hex(0x505050), Hex(0x3E3E3E));
+    }
+    const ImU32 colour = on || hovered ? color::kText : color::kTextDim;
+    const float label_width = TextWidth(fonts_.body, tab.label);
+    const float icon = px(15);
+    const float total = icon + px(7) + label_width;
+    const float x = std::round(min.x + (cell - total) * 0.5f);
+    DrawIcon(list, tab.icon, ImVec2(x + icon * 0.5f, min.y + height * 0.5f), icon, on ? color::kAccent : colour);
+    list->AddText(fonts_.body, fonts_.body->FontSize, ImVec2(x + icon + px(7), min.y + std::round((height - fonts_.body->FontSize) * 0.5f)),
+                  colour, tab.label);
+  }
+  return height;
+}
+
+// A section of a page: a groove, its title, and a reset that puts the game's own values back.
+bool DirectorUi::Section(const char* title, bool with_reset) {
   const ImVec2 at = ImGui::GetCursorScreenPos();
   ImDrawList* list = ImGui::GetWindowDrawList();
   EtchH(list, at.x, at.x + row_width_, at.y + px(10));
   list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(at.x, at.y + px(20)), color::kTextFaint, title);
+  bool clicked = false;
+  if (with_reset) {
+    const char* label = "Reset";
+    const float width = TextWidth(fonts_.caption, label) + px(12);
+    const ImVec2 min(at.x + row_width_ - width, at.y + px(16));
+    ImGui::SetCursorScreenPos(min);
+    ImGui::PushID(title);
+    clicked = ImGui::InvisibleButton("##reset", ImVec2(width, fonts_.caption->FontSize + px(8)));
+    const bool hovered = ImGui::IsItemHovered();
+    ImGui::PopID();
+    if (hovered) list->AddRectFilled(min, ImVec2(min.x + width, min.y + fonts_.caption->FontSize + px(8)), color::kRaised, px(4));
+    list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(min.x + px(6), min.y + px(4)),
+                  hovered ? color::kText : color::kTextFaint, label);
+    if (hovered) Tooltip(std::string("Put the game's own ") + title + " back", {});
+  }
   ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(44)));
   ImGui::Dummy(ImVec2(row_width_, 0));
+  return clicked;
 }
 
 // Draws the label and leaves the cursor at the control, with the control's width set.
 void DirectorUi::RowLabel(const char* label) {
   const ImVec2 at = ImGui::GetCursorScreenPos();
-  const float label_width = std::round(row_width_ * 0.40f);
+  const float label_width = std::round(row_width_ * 0.42f);
   DrawTextFit(ImGui::GetWindowDrawList(), fonts_.body, ImVec2(at.x, at.y + std::round((px(28) - fonts_.body->FontSize) * 0.5f)),
               label_width - px(8), color::kTextDim, label);
   ImGui::SetCursorScreenPos(ImVec2(at.x + label_width, at.y));
   ImGui::SetNextItemWidth(row_width_ - label_width);
-}
-
-// A text field as a well: recessed into the panel, the text and the caret inside it.
-bool DirectorUi::WellText(const char* id, std::string* text, float width, float height) {
-  const ImVec2 min = ImGui::GetCursorScreenPos();
-  const ImVec2 max(min.x + width, min.y + height);
-  ImDrawList* list = ImGui::GetWindowDrawList();
-  Recessed(list, min, max, px(5), ImGui::IsMouseHoveringRect(min, max) ? color::kInsetHover : color::kInset);
-  PushWellStyle(px(8), height);
-  ImGui::SetNextItemWidth(width);
-  const bool changed = InputString(id, text);
-  PopWellStyle();
-  if (ImGui::IsItemActive()) FocusRim(list, min, max, px(5));
-  return changed;
-}
-
-// A number in a well. Drag it sideways to change it, double-click to type. `tag` is a short
-// name shown at its left (an axis letter), with the value then set to the right.
-bool DirectorUi::NumberWell(const char* id, ImVec2 pos, float width, float* value, float speed, float low, float high,
-                            const char* format, const char* tag, ImU32 tag_colour) {
-  const float height = px(28);
-  const ImVec2 max(pos.x + width, pos.y + height);
-  const float tag_width = tag ? TextWidth(fonts_.caption, tag) + px(12) : 0.0f;
-  const auto clamp = [low, high](float v) { return std::max(low, std::min(high, v)); };
-  ImDrawList* list = ImGui::GetWindowDrawList();
-  ImGui::PushID(id);
-  const ImGuiID item = ImGui::GetID("##number");
-  bool changed = false;
-  if (editing_id_ == item) {
-    Recessed(list, pos, max, px(5), color::kInsetHover);
-    ImGui::SetCursorScreenPos(ImVec2(pos.x + tag_width, pos.y));
-    PushWellStyle(px(8), height);
-    ImGui::SetNextItemWidth(width - tag_width);
-    if (edit_focus_) {
-      ImGui::SetKeyboardFocusHere();
-      edit_focus_ = false;
-    }
-    const bool enter = ImGui::InputText("##edit", edit_text_, sizeof(edit_text_),
-                                        ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll |
-                                            ImGuiInputTextFlags_CharsDecimal);
-    PopWellStyle();
-    FocusRim(list, pos, max, px(5));
-    if (enter || ImGui::IsItemDeactivated()) {
-      char* end = nullptr;
-      const float typed = clamp(static_cast<float>(std::strtod(edit_text_, &end)));
-      if (end != edit_text_ && typed != *value) {
-        *value = typed;
-        changed = true;
-      }
-      editing_id_ = 0;
-    }
-  } else {
-    ImGui::SetCursorScreenPos(pos);
-    ImGui::InvisibleButton("##number", ImVec2(width, height));
-    const bool hovered = ImGui::IsItemHovered();
-    const bool active = ImGui::IsItemActive();
-    const float delta = ImGui::GetIO().MouseDelta.x;
-    if (active && delta != 0) {
-      *value = clamp(*value + delta * speed);
-      changed = true;
-    }
-    if (ImGui::IsItemDeactivated()) doc_->EndGesture();
-    if (hovered && ImGui::IsMouseDoubleClicked(0)) {
-      editing_id_ = item;
-      edit_focus_ = true;
-      std::snprintf(edit_text_, sizeof(edit_text_), "%.2f", static_cast<double>(*value));
-    }
-    if (hovered || active) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-    Recessed(list, pos, max, px(5), hovered || active ? color::kInsetHover : color::kInset);
-    if (active) FocusRim(list, pos, max, px(5));
-    char text[48];
-    std::snprintf(text, sizeof(text), format, static_cast<double>(*value));
-    const float text_y = pos.y + std::round((height - fonts_.body->FontSize) * 0.5f);
-    list->PushClipRect(ImVec2(pos.x + tag_width, pos.y), ImVec2(max.x - px(4), max.y), true);
-    const float text_x = tag ? std::max(pos.x + tag_width + px(2), max.x - px(8) - TextWidth(fonts_.body, text)) : pos.x + px(8);
-    list->AddText(fonts_.body, fonts_.body->FontSize, ImVec2(text_x, text_y), color::kText, text);
-    list->PopClipRect();
-    if (hovered && !active) Tooltip("Drag sideways to change. Double-click to type.", {});
-  }
-  if (tag) {
-    list->AddText(fonts_.caption, fonts_.caption->FontSize,
-                  ImVec2(pos.x + px(8), pos.y + std::round((height - fonts_.caption->FontSize) * 0.5f)), tag_colour, tag);
-  }
-  ImGui::PopID();
-  return changed;
-}
-
-bool DirectorUi::FloatField(const char* label, float* value, float speed, float low, float high, const char* format) {
-  const ImVec2 at = ImGui::GetCursorScreenPos();
-  RowLabel(label);
-  const ImVec2 box_min = ImGui::GetCursorScreenPos();
-  const bool changed = NumberWell(label, box_min, row_width_ - (box_min.x - at.x), value, speed, low, high, format,
-                                  nullptr, 0);
-  ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(34)));
-  ImGui::Dummy(ImVec2(row_width_, 0));
-  return changed;
 }
 
 bool DirectorUi::SliderField(const char* label, float* value, float low, float high, const std::string& text) {
@@ -402,7 +384,6 @@ bool DirectorUi::SliderField(const char* label, float* value, float low, float h
       changed = true;
     }
   }
-  if (ImGui::IsItemDeactivated()) doc_->EndGesture();
   ImGui::PopID();
   ImDrawList* list = ImGui::GetWindowDrawList();
   const float t = std::max(0.0f, std::min(1.0f, (*value - low) / (high - low)));
@@ -411,7 +392,7 @@ bool DirectorUi::SliderField(const char* label, float* value, float low, float h
   Recessed(list, box_min, box_max, px(5), hovered || active ? color::kInsetHover : color::kInset);
   const float inset = px(6);
   const float groove_y = box_max.y - px(6);
-  const float groove_h = px(2);
+  const float groove_h = std::max(2.0f, px(2));
   const ImVec2 groove_min(box_min.x + inset, groove_y);
   const ImVec2 groove_max(box_max.x - inset, groove_y + groove_h);
   list->AddRectFilled(groove_min, groove_max, color::kSeam, groove_h * 0.5f);
@@ -460,340 +441,90 @@ bool DirectorUi::ToggleField(const char* label, bool* value) {
   return clicked;
 }
 
-bool DirectorUi::TextField(const char* label, std::string* value) {
-  const ImVec2 at = ImGui::GetCursorScreenPos();
-  RowLabel(label);
-  const ImVec2 box_min = ImGui::GetCursorScreenPos();
-  ImGui::PushID(label);
-  const bool changed = WellText("##text", value, row_width_ - (box_min.x - at.x), px(28));
-  if (ImGui::IsItemDeactivated()) doc_->EndGesture();
-  ImGui::PopID();
-  ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(34)));
-  ImGui::Dummy(ImVec2(row_width_, 0));
-  return changed;
-}
-
-// One of a few: a recessed track, and a raised thumb on the one that is chosen.
-int DirectorUi::Segmented(const char* label, const std::vector<std::string>& options, int current) {
-  const ImVec2 at = ImGui::GetCursorScreenPos();
-  RowLabel(label);
-  const ImVec2 box_min = ImGui::GetCursorScreenPos();
-  const float width = row_width_ - (box_min.x - at.x);
-  const float cell = std::floor(width / static_cast<float>(options.size()));
-  ImDrawList* list = ImGui::GetWindowDrawList();
-  Recessed(list, box_min, ImVec2(box_min.x + cell * static_cast<float>(options.size()), box_min.y + px(28)), px(6), color::kInset);
-  int picked = -1;
-  ImGui::PushID(label);
-  for (size_t i = 0; i < options.size(); ++i) {
-    const ImVec2 cell_min(box_min.x + cell * static_cast<float>(i), box_min.y);
-    ImGui::SetCursorScreenPos(cell_min);
-    ImGui::PushID(static_cast<int>(i));
-    if (ImGui::InvisibleButton("##cell", ImVec2(cell, px(28)))) picked = static_cast<int>(i);
-    const bool hovered = ImGui::IsItemHovered();
-    ImGui::PopID();
-    const bool on = static_cast<int>(i) == current;
-    if (on) {
-      const ImVec2 thumb_min(cell_min.x + px(2), cell_min.y + px(2));
-      const ImVec2 thumb_max(cell_min.x + cell - px(2), cell_min.y + px(26));
-      SoftShadow(list, thumb_min, thumb_max, px(4), px(3), 130);
-      Raised(list, thumb_min, thumb_max, px(4), Hex(0x505050), Hex(0x3E3E3E));
-    }
-    list->AddText(fonts_.body, fonts_.body->FontSize,
-                  ImVec2(cell_min.x + std::round((cell - TextWidth(fonts_.body, options[i])) * 0.5f),
-                         cell_min.y + std::round((px(28) - fonts_.body->FontSize) * 0.5f)),
-                  on || hovered ? color::kText : color::kTextDim, options[i].c_str());
-  }
-  ImGui::PopID();
-  ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(34)));
-  ImGui::Dummy(ImVec2(row_width_, 0));
-  return picked;
-}
-
-void DirectorUi::InspectItem(const Item& shown) {
-  // Work on a copy: an edit may reallocate nothing, but reading through one snapshot of the
-  // values keeps every control of this frame consistent.
-  const Item item = shown;
+void DirectorUi::DrawPage(Page page) {
   ImDrawList* list = ImGui::GetWindowDrawList();
 
-  // Header: tape, kind, name.
-  {
+  if (page == Page::Camera) {
+    const Item* camera = Camera();
     const ImVec2 at = ImGui::GetCursorScreenPos();
-    TapeStrip(list, ImVec2(at.x, at.y + px(4)), ImVec2(at.x + px(5), at.y + px(46)), Tape(item.tape), px(1.5f));
-    DrawIcon(list, KindIcon(item.kind), ImVec2(at.x + px(24), at.y + px(16)), px(18), color::kTextDim);
-    list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(at.x + px(16), at.y + px(32)), color::kTextFaint, KindName(item.kind));
+    if (!camera) {
+      Note(fonts_.body, at.x, at.y, row_width_, "No camera. Add one with the plus in the outliner.");
+      return;
+    }
+    // Header: tape and name, then how many keys it has.
+    TapeStrip(list, ImVec2(at.x, at.y + px(4)), ImVec2(at.x + px(5), at.y + px(46)), Tape(camera->tape), px(1.5f));
     ImGui::PushFont(fonts_.title);
-    std::string name = item.name;
-    if (TitleField("##name", &name, ImVec2(at.x + px(36), at.y + px(1)), row_width_ - px(36), px(30), px(6), px(5)) &&
+    std::string name = camera->name;
+    const int id = camera->id;
+    const std::string old_name = camera->name;
+    if (TitleField("##name", &name, ImVec2(at.x + px(12), at.y + px(1)), row_width_ - px(12), px(30), px(6), px(5)) &&
         !name.empty()) {
-      doc_->EditSelected("Rename " + item.name, "name")->name = name;
+      if (Item* item = doc_->EditItem(id, "Rename " + old_name, "name")) item->name = name;
     }
     if (ImGui::IsItemDeactivated()) doc_->EndGesture();
     ImGui::PopFont();
-    ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(52)));
-    ImGui::Dummy(ImVec2(row_width_, 0));
-  }
-  if (item.locked) {
-    const ImVec2 at = ImGui::GetCursorScreenPos();
-    Recessed(list, at, ImVec2(at.x + row_width_, at.y + px(30)), px(5), color::kInset);
-    DrawIcon(list, Icon::Lock, ImVec2(at.x + px(15), at.y + px(15)), px(14), color::kTextDim);
-    list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(at.x + px(30), at.y + std::round((px(30) - fonts_.caption->FontSize) * 0.5f)),
-                  color::kTextDim, "Locked. Unlock it in the shot list to edit.");
-    ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(36)));
-    ImGui::Dummy(ImVec2(row_width_, 0));
-  }
-  ImGui::BeginDisabled(item.locked);
-
-  std::string detail = item.detail;
-  if (TextField("Note", &detail)) doc_->EditSelected("Change note", "detail")->detail = detail;
-
-  if (item.kind == ItemKind::Actor || item.kind == ItemKind::Vehicle) {
-    Section("Mark");
-    static const char* axes[3] = {"Position X", "Position Y", "Position Z"};
-    for (int axis = 0; axis < 3; ++axis) {
-      float value = item.position[axis];
-      if (FloatField(axes[axis], &value, 0.05f, -100000.0f, 100000.0f, "%.2f m")) {
-        doc_->EditSelected("Move " + item.name, axes[axis])->position[axis] = value;
-      }
+    if (const Item* now = Camera()) {
+      list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(at.x + px(18), at.y + px(32)), color::kTextFaint,
+                    KeyCount(now->keys.size()).c_str());
     }
-    float heading = item.heading;
-    if (SliderField("Heading", &heading, 0.0f, 360.0f, Format("%.0f\xC2\xB0", heading))) {
-      doc_->EditSelected("Turn " + item.name, "heading")->heading = heading;
-    }
-    Section("Performance");
-    std::string animation = item.animation;
-    if (TextField(item.kind == ItemKind::Actor ? "Animation" : "Manoeuvre", &animation)) {
-      doc_->EditSelected("Change animation", "animation")->animation = animation;
-    }
-    float speed = item.speed;
-    if (SliderField("Speed", &speed, 0.0f, 3.0f, Format("%.2f\xC3\x97", speed))) {
-      doc_->EditSelected("Change speed", "speed")->speed = speed;
-    }
-  } else if (item.kind == ItemKind::Camera) {
-    Section("Lens");
-    static const float presets[] = {24.0f, 35.0f, 50.0f, 85.0f, 135.0f};
-    int current = -1;
-    for (int i = 0; i < 5; ++i) {
-      if (std::fabs(item.focal_mm - presets[i]) < 0.5f) current = i;
-    }
-    const int picked = Segmented("Prime", {"24", "35", "50", "85", "135"}, current);
-    if (picked >= 0) doc_->EditSelected("Change focal length")->focal_mm = presets[picked];
-    float focal = item.focal_mm;
-    if (SliderField("Focal length", &focal, 12.0f, 200.0f, Format("%.0f mm", focal))) {
-      doc_->EditSelected("Change focal length", "focal")->focal_mm = std::round(focal);
-    }
-    float aperture = item.aperture;
-    if (SliderField("Aperture", &aperture, 1.2f, 22.0f, Format("f/%.1f", aperture))) {
-      doc_->EditSelected("Change aperture", "aperture")->aperture = aperture;
-    }
-    float focus = item.focus_m;
-    if (FloatField("Focus distance", &focus, 0.05f, 0.1f, 5000.0f, "%.2f m")) {
-      doc_->EditSelected("Change focus", "focus")->focus_m = focus;
-    }
-    Section("Movement");
-    float shake = item.shake;
-    if (SliderField("Handheld shake", &shake, 0.0f, 1.0f, Format("%.0f%%", shake * 100.0f))) {
-      doc_->EditSelected("Change shake", "shake")->shake = shake;
-    }
-  } else {
-    Section("Light and air");
-    float hours = item.time_of_day;
-    char clock[16];
-    std::snprintf(clock, sizeof(clock), "%02d:%02d", static_cast<int>(hours) % 24,
-                  static_cast<int>((hours - std::floor(hours)) * 60.0f));
-    if (SliderField("Time of day", &hours, 0.0f, 24.0f, clock)) {
-      doc_->EditSelected("Change time of day", "tod")->time_of_day = hours;
-    }
-    float fog = item.fog;
-    if (SliderField("Haze", &fog, 0.0f, 1.0f, Format("%.0f%%", fog * 100.0f))) {
-      doc_->EditSelected("Change haze", "fog")->fog = fog;
-    }
-    Section("Time and screen");
-    float time_scale = item.time_scale;
-    if (SliderField("Time scale", &time_scale, 0.05f, 2.0f, Format("%.2f\xC3\x97", time_scale))) {
-      doc_->EditSelected("Change time scale", "timescale")->time_scale = time_scale;
-    }
-    bool hud = item.hud;
-    if (ToggleField("Game HUD", &hud)) doc_->EditSelected("Show or hide the game HUD")->hud = hud;
-  }
-  ImGui::EndDisabled();
-
-  if (!item.clips.empty()) {
-    Section(item.kind == ItemKind::Camera ? "Moves in this shot" : "Does in this shot");
-    const int fps = doc_->film().fps;
-    for (const Clip& clip : item.clips) {
-      const ImVec2 at = ImGui::GetCursorScreenPos();
-      ImGui::PushID(&clip);
-      if (ImGui::InvisibleButton("##clip", ImVec2(row_width_, px(26)))) {
-        StopPlayback();
-        doc_->SetPlayhead(clip.start);
-      }
-      const bool hovered = ImGui::IsItemHovered();
-      if (hovered) Tooltip("Go to the start of this", {});
-      ImGui::PopID();
-      RowPlate(list, at, ImVec2(at.x + row_width_, at.y + px(26)), false, hovered);
-      const std::string span = FormatTimecode(clip.start, fps).substr(6) + " to " + FormatTimecode(clip.start + clip.length, fps).substr(6);
-      const float span_width = TextWidth(fonts_.caption, span);
-      TapeStrip(list, ImVec2(at.x + px(6), at.y + px(9)), ImVec2(at.x + px(14), at.y + px(17)), Tape(item.tape, 200), px(2));
-      DrawTextFit(list, fonts_.body, ImVec2(at.x + px(22), at.y + std::round((px(26) - fonts_.body->FontSize) * 0.5f)),
-                  row_width_ - px(36) - span_width, color::kText, clip.label);
-      list->AddText(fonts_.caption, fonts_.caption->FontSize,
-                    ImVec2(at.x + row_width_ - px(6) - span_width, at.y + std::round((px(26) - fonts_.caption->FontSize) * 0.5f)),
-                    color::kTextFaint, span.c_str());
-    }
-  }
-}
-
-void DirectorUi::InspectShot() {
-  ImDrawList* list = ImGui::GetWindowDrawList();
-  const Shot shot = doc_->shot();
-  const Film& film = doc_->film();
-  {
-    const ImVec2 at = ImGui::GetCursorScreenPos();
-    DrawIcon(list, Icon::Shot, ImVec2(at.x + px(12), at.y + px(16)), px(20), color::kTextDim);
-    char where[48];
-    std::snprintf(where, sizeof(where), "Shot %d of %d", doc_->shot_index() + 1, static_cast<int>(film.shots.size()));
-    list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(at.x + px(4), at.y + px(32)), color::kTextFaint, where);
-    ImGui::PushFont(fonts_.title);
-    std::string name = shot.name;
-    if (TitleField("##shotname", &name, ImVec2(at.x + px(26), at.y + px(1)), row_width_ - px(26), px(30), px(6), px(5)) &&
-        !name.empty()) {
-      doc_->EditShot("Rename shot", "shotname")->name = name;
-    }
-    if (ImGui::IsItemDeactivated()) doc_->EndGesture();
-    ImGui::PopFont();
     ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(52)));
     ImGui::Dummy(ImVec2(row_width_, 0));
   }
 
-  // Length, typed as timecode, frames or seconds.
-  {
-    const ImVec2 at = ImGui::GetCursorScreenPos();
-    RowLabel("Length");
-    if (!length_active_) strncpy_s(length_text_, FormatTimecode(shot.length, film.fps).c_str(), _TRUNCATE);
-    {
-      const ImVec2 well_min = ImGui::GetCursorScreenPos();
-      const ImVec2 well_max(at.x + row_width_, well_min.y + px(28));
-      Recessed(list, well_min, well_max, px(5),
-               length_active_ || ImGui::IsMouseHoveringRect(well_min, well_max) ? color::kInsetHover : color::kInset);
-      PushWellStyle(px(8), px(28));
-      ImGui::SetNextItemWidth(well_max.x - well_min.x);
-      ImGui::InputText("##length", length_text_, sizeof(length_text_), ImGuiInputTextFlags_AutoSelectAll);
-      PopWellStyle();
-      length_active_ = ImGui::IsItemActive();
-      if (length_active_) FocusRim(list, well_min, well_max, px(5));
-    }
-    if (ImGui::IsItemHovered()) Tooltip("Timecode, frames (240) or seconds (10.0)", {});
-    if (ImGui::IsItemDeactivatedAfterEdit()) {
-      int64_t frames = 0;
-      if (ParseTimecode(length_text_, film.fps, &frames) && frames >= 1 && frames <= 24 * 60 * 60 * 60) {
-        doc_->EditShot("Change shot length")->length = static_cast<int>(frames);
-        doc_->SetPlayhead(doc_->playhead());
-      } else {
-        Notify("That is not a length. Type timecode (00:00:10:00), frames (240) or seconds (10.0).", 2);
+  bool any = false;
+  const char* section = nullptr;
+  for (const KnobRow& row : kRows) {
+    if (row.page != page || !host_->Has(row.knob)) continue;
+    if (!section || std::strcmp(section, row.section) != 0) {
+      section = row.section;
+      if (Section(section, true)) {
+        for (const KnobRow& other : kRows) {
+          if (other.page == page && std::strcmp(other.section, section) == 0 && host_->Has(other.knob)) host_->Reset(other.knob);
+        }
       }
     }
-    ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(34)));
-    ImGui::Dummy(ImVec2(row_width_, 0));
-  }
-  {
-    const ImVec2 at = ImGui::GetCursorScreenPos();
-    list->AddText(fonts_.body, fonts_.body->FontSize, ImVec2(at.x, at.y + px(4)), color::kTextDim, "Direction");
-    const ImVec2 box_min(at.x, at.y + px(28));
-    const ImVec2 box_size(row_width_, px(84));
-    ImGui::SetCursorScreenPos(box_min);
-    if (note_editing_) {
-      char note[512];
-      strncpy_s(note, shot.note.c_str(), _TRUNCATE);
-      const ImVec2 box_max(box_min.x + box_size.x, box_min.y + box_size.y);
-      Recessed(list, box_min, box_max, px(5), color::kInsetHover);
-      FocusRim(list, box_min, box_max, px(5));
-      for (const ImGuiCol slot : {ImGuiCol_FrameBg, ImGuiCol_FrameBgHovered, ImGuiCol_FrameBgActive}) {
-        ImGui::PushStyleColor(slot, ImVec4(0, 0, 0, 0));
-      }
-      ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(px(8), px(7)));
-      if (note_focus_) {
-        ImGui::SetKeyboardFocusHere();
-        note_focus_ = false;
-      }
-      if (ImGui::InputTextMultiline("##note", note, sizeof(note), box_size)) {
-        doc_->EditShot("Change direction", "note")->note = note;
-      }
-      ImGui::PopStyleVar();
-      ImGui::PopStyleColor(3);
-      if (ImGui::IsItemDeactivated()) {
-        doc_->EndGesture();
-        note_editing_ = false;
-      }
+    any = true;
+    const bool live = row.needs == kNone || (host_->Has(row.needs) && host_->Get(row.needs) > 0.5f);
+    const int first = list->VtxBuffer.Size;
+    ImGui::BeginDisabled(!live);
+    if (row.format) {
+      float value = host_->Get(row.knob);
+      if (SliderField(row.label, &value, row.low, row.high, Format(row.format, value))) host_->Set(row.knob, value);
     } else {
-      // Read as wrapped text; a click turns it into the editor.
-      if (ImGui::InvisibleButton("##noteview", box_size)) {
-        note_editing_ = true;
-        note_focus_ = true;
-      }
-      const bool hovered = ImGui::IsItemHovered();
-      if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
-      Recessed(list, box_min, ImVec2(box_min.x + box_size.x, box_min.y + box_size.y), px(5),
-               hovered ? color::kInsetHover : color::kInset);
-      list->PushClipRect(box_min, ImVec2(box_min.x + box_size.x, box_min.y + box_size.y - px(5)), true);
-      if (shot.note.empty()) {
-        list->AddText(fonts_.body, fonts_.body->FontSize, ImVec2(box_min.x + px(8), box_min.y + px(7)), color::kTextFaint,
-                      "What happens in this shot", nullptr, box_size.x - px(16));
-      } else {
-        list->AddText(fonts_.body, fonts_.body->FontSize, ImVec2(box_min.x + px(8), box_min.y + px(7)), color::kText,
-                      shot.note.c_str(), nullptr, box_size.x - px(16));
-      }
-      list->PopClipRect();
+      bool on = host_->Get(row.knob) > 0.5f;
+      if (ToggleField(row.label, &on)) host_->Set(row.knob, on ? 1.0f : 0.0f);
     }
-    ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(120)));
-    ImGui::Dummy(ImVec2(row_width_, 0));
+    ImGui::EndDisabled();
+    if (!live) Fade(list, first, 0.4f);
   }
-
-  Section("Film");
-  std::string title = film.title;
-  if (TextField("Title", &title)) doc_->EditFilm("Rename film", "title")->title = title;
-  static const int rates[] = {24, 25, 30, 60};
-  int current = -1;
-  for (int i = 0; i < 4; ++i) {
-    if (film.fps == rates[i]) current = i;
+  if (!any && page != Page::Camera) {
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    Note(fonts_.body, at.x, at.y + px(6), row_width_,
+         page == Page::Look ? "None of the game's picture settings can be reached yet."
+                            : "None of the world's settings can be reached yet.");
   }
-  const int picked = Segmented("Frame rate", {"24", "25", "30", "60"}, current);
-  if (picked >= 0 && picked != current) doc_->EditFilm("Change frame rate")->fps = rates[picked];
-
-  Section("In this shot");
-  int counts[4] = {0, 0, 0, 0};
-  for (const Item& item : shot.items) ++counts[static_cast<int>(item.kind)];
-  char summary[128];
-  std::snprintf(summary, sizeof(summary), "%d actors, %d vehicles, %d cameras", counts[0], counts[1], counts[2]);
-  const ImVec2 at = ImGui::GetCursorScreenPos();
-  list->AddText(fonts_.body, fonts_.body->FontSize, at, color::kText, summary);
-  ImGui::PushFont(fonts_.caption);
-  ImGui::PushStyleColor(ImGuiCol_Text, color::kTextFaint);
-  ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(26)));
-  ImGui::PushTextWrapPos(at.x + row_width_ - ImGui::GetWindowPos().x);
-  ImGui::TextUnformatted("Click one in the list, in the picture or on its track to edit it.");
-  ImGui::PopTextWrapPos();
-  ImGui::PopStyleColor();
-  ImGui::PopFont();
 }
 
-void DirectorUi::DrawInspector() {
+void DirectorUi::DrawProperties() {
   const Rect& panel = layout_.right;
   if (panel.w <= 0 || panel.h <= 0) return;
   PanelBody(ImGui::GetWindowDrawList(), panel, false);
 
-  ImGui::SetCursorScreenPos(ImVec2(panel.x + 1, panel.y));
+  // The page strip stays put; the page under it scrolls.
+  const float pad = px(14);
+  const float strip_y = panel.y + px(12);
+  const float strip = PageStrip(ImVec2(panel.x + pad, strip_y), panel.w - pad * 2);
+  const float top = strip_y + strip + px(4);
+  if (panel.bottom() - top < px(40)) return;
+
+  ImGui::SetCursorScreenPos(ImVec2(panel.x + 1, top));
   ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
-  ImGui::BeginChild("##inspector", ImVec2(panel.w - 1, panel.h), false);
-  const float pad = px(16);
+  ImGui::BeginChild("##properties", ImVec2(panel.w - 1, panel.bottom() - top), false);
   row_width_ = panel.w - 1 - pad * 2 - (ImGui::GetScrollMaxY() > 0 ? ImGui::GetStyle().ScrollbarSize : 0.0f);
-  ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x + pad, ImGui::GetCursorScreenPos().y + px(14)));
+  ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x + pad, ImGui::GetCursorScreenPos().y + px(10)));
   ImGui::BeginGroup();
-  ImGui::PushID(doc_->selected_id() * 1000 + doc_->shot_index());
-  if (const Item* item = doc_->selected()) {
-    InspectItem(*item);
-  } else {
-    InspectShot();
-  }
+  ImGui::PushID(static_cast<int>(page_));
+  DrawPage(page_);
   ImGui::PopID();
   ImGui::Dummy(ImVec2(row_width_, px(16)));
   ImGui::EndGroup();
@@ -820,37 +551,74 @@ void DirectorUi::DrawTimeline() {
   const float button = px(28);
   const float by = area.y + std::round((strip - button) * 0.5f);
   float x = area.x + px(10);
+  const bool playing = doc_->playing();
   const GroupButton transport[] = {{"to-start", Icon::ToStart},
                                    {"step-back", Icon::StepBack},
-                                   {"play", playing_ ? Icon::Pause : Icon::Play, playing_, color::kGo},
+                                   {"play", playing ? Icon::Pause : Icon::Play, playing, color::kGo},
                                    {"step-forward", Icon::StepForward},
                                    {"to-end", Icon::ToEnd}};
   x += ButtonGroup(ImVec2(x, by), px(31), button, transport, 5) + px(14);
 
   // The timecode: lit digits behind glass, set into the bar.
   {
-    const float slate_height = px(18);
+    const float slate_height = std::max(14.0f, px(18));
     const std::string now = FormatTimecode(doc_->playhead(), fps);
     const float well_w = SlateWidth(now, slate_height) + px(20);
     const ImVec2 well_min(x, by);
     const ImVec2 well_max(x + well_w, by + button);
-    const ImU32 lit = recording_ ? color::kRecord : color::kAccent;
+    const ImU32 lit = color::kAccent;
     Recessed(list, well_min, well_max, px(5), Hex(0x0C0C0C));
     DrawSlate(list, ImVec2(x + px(10), by + std::round((button - slate_height) * 0.5f)), slate_height, now, lit,
-              Blend(Hex(0x0C0C0C), lit, 0.09f), lit);
-    x += well_w + px(12);
-    const std::string total = "of " + FormatTimecode(shot.length, fps);
-    list->AddText(fonts_.caption, fonts_.caption->FontSize,
-                  ImVec2(x, area.y + std::round((strip - fonts_.caption->FontSize) * 0.5f)), color::kTextFaint, total.c_str());
+              Blend(Hex(0x0C0C0C), lit, 0.08f), WithAlpha(lit, 34));
+    x += well_w + px(10);
   }
 
-  // Key button, right.
+  // The length, typed as timecode, frames or seconds.
   {
-    const Item* item = doc_->selected();
-    const bool on_key = item && std::binary_search(item->keys.begin(), item->keys.end(), doc_->playhead());
-    const std::string label = on_key ? "Remove key" : "Add key";
+    const char* of = "of";
+    list->AddText(fonts_.caption, fonts_.caption->FontSize,
+                  ImVec2(x, area.y + std::round((strip - fonts_.caption->FontSize) * 0.5f)), color::kTextFaint, of);
+    x += TextWidth(fonts_.caption, of) + px(8);
+    if (!length_active_) strncpy_s(length_text_, FormatTimecode(shot.length, fps).c_str(), _TRUNCATE);
+    const float width = TextWidth(fonts_.body, "00:00:00:00") + px(18);
+    const ImVec2 well_min(x, by);
+    const ImVec2 well_max(x + width, by + button);
+    Recessed(list, well_min, well_max, px(5),
+             length_active_ || ImGui::IsMouseHoveringRect(well_min, well_max) ? color::kInsetHover : color::kInset);
+    ImGui::SetCursorScreenPos(well_min);
+    PushWellStyle(px(8), button);
+    ImGui::PushStyleColor(ImGuiCol_Text, color::kTextDim);
+    ImGui::SetNextItemWidth(width);
+    ImGui::InputText("##length", length_text_, sizeof(length_text_), ImGuiInputTextFlags_AutoSelectAll);
+    ImGui::PopStyleColor();
+    PopWellStyle();
+    length_active_ = ImGui::IsItemActive();
+    if (length_active_) FocusRim(list, well_min, well_max, px(5));
+    if (ImGui::IsItemHovered() && !length_active_) Tooltip("Length of the film: timecode, frames (600) or seconds (10.0)", {});
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+      int64_t frames = 0;
+      int last_key = -1;
+      for (const Item& item : shot.items) {
+        if (!item.keys.empty()) last_key = std::max(last_key, item.keys.back());
+      }
+      if (!ParseTimecode(length_text_, fps, &frames) || frames < 1 || frames > static_cast<int64_t>(fps) * 60 * 60) {
+        Notify("That is not a length. Type timecode (00:00:10:00), frames (600) or seconds (10.0).", 2);
+      } else if (frames <= last_key) {
+        Notify("A key is at " + FormatTimecode(last_key, fps) + ". Move or remove it first.", 2);
+      } else if (frames != shot.length) {
+        doc_->EditShot("Change length")->length = static_cast<int>(frames);
+        doc_->SetPlayhead(doc_->playhead());
+      }
+    }
+  }
+
+  // Key button, right: what K does here.
+  {
+    const int state = KeyState();
+    const char* label = state == 3 ? "Remove key" : state == 2 ? "Update key" : "Add key";
+    const Item* camera = Camera();
     const float cap = KeyCap(list, ImVec2(0, 0), "K", false);
-    const float width = TextWidth(fonts_.body, label) + cap + px(48);
+    const float width = TextWidth(fonts_.body, "Remove key") + cap + px(48);
     const ImVec2 key_min(area.right() - px(10) - width, by);
     const ImVec2 key_max(area.right() - px(10), by + button);
     ImGui::SetCursorScreenPos(key_min);
@@ -859,16 +627,22 @@ void DirectorUi::DrawTimeline() {
     const bool held = ImGui::IsItemActive();
     const int first = list->VtxBuffer.Size;
     SoftShadow(list, key_min, key_max, px(6), px(3), 120);
-    ButtonFace(list, key_min, key_max, px(6), held ? Face::Held : hovered && item ? Face::Hover : Face::Rest);
+    ButtonFace(list, key_min, key_max, px(6), held ? Face::Held : hovered && state ? Face::Hover : Face::Rest);
     const float nudge = held ? Pixel() : 0.0f;
     DrawIcon(list, Icon::Key, ImVec2(key_min.x + px(15), key_min.y + button * 0.5f + nudge), px(13),
-             item ? Tape(item->tape) : color::kTextFaint);
+             camera ? Tape(camera->tape) : color::kTextFaint);
     list->AddText(fonts_.body, fonts_.body->FontSize,
                   ImVec2(key_min.x + px(28), key_min.y + std::round((button - fonts_.body->FontSize) * 0.5f) + nudge),
-                  item ? color::kText : color::kTextFaint, label.c_str());
+                  state ? color::kText : color::kTextFaint, label);
     KeyCap(list, ImVec2(key_max.x - cap - px(6), key_min.y + std::round((button - fonts_.caption->FontSize - px(4)) * 0.5f) + nudge), "K");
-    if (!item) Fade(list, first, 0.55f);
-    if (hovered && !item) Tooltip("Select something in the shot first", {});
+    if (!state) Fade(list, first, 0.55f);
+    if (hovered) {
+      Tooltip(state == 0   ? "Add a camera first"
+              : state == 1 ? "Key the camera here with what it sees now"
+              : state == 2 ? "The view has changed: key it anew here"
+                           : "This key is what the camera sees: remove it",
+              {});
+    }
     if (clicked) RunAction("key");
   }
 
@@ -881,10 +655,11 @@ void DirectorUi::DrawTimeline() {
   const float ruler = px(24);
   const float lane_x = area.x + header + px(12);
   const float lane_w = std::max(px(40), area.right() - px(18) - lane_x);
-  const float length = static_cast<float>(std::max(1, shot.length));
-  const auto frame_x = [&](int frame) { return std::round(lane_x + lane_w * static_cast<float>(frame) / length); };
+  const float length = static_cast<float>(std::max(1, shot.length - 1));
+  const auto time_x = [&](double frame) { return std::round(lane_x + lane_w * static_cast<float>(frame) / length); };
+  const auto frame_x = [&](int frame) { return time_x(static_cast<double>(frame)); };
   const auto x_frame = [&](float mouse_x) {
-    return static_cast<int>(std::round((mouse_x - lane_x) / lane_w * length));
+    return std::max(0, std::min(shot.length - 1, static_cast<int>(std::round((mouse_x - lane_x) / lane_w * length))));
   };
 
   // The track names stand on a panel; the lanes lie below it, in the well, with the strip
@@ -900,7 +675,7 @@ void DirectorUi::DrawTimeline() {
   // Ruler: labels at a step that keeps them apart.
   {
     const float per_frame = lane_w / length;
-    // Whole seconds unless the shot is short enough to show single frames.
+    // Whole seconds unless the film is short enough to show single frames.
     const int steps[] = {1, 2, 5, 10, fps, fps * 2, fps * 5, fps * 10, fps * 30, fps * 60, fps * 300};
     int step = steps[10];
     const bool show_frames = static_cast<float>(fps) * per_frame >= px(360);
@@ -912,7 +687,7 @@ void DirectorUi::DrawTimeline() {
       }
     }
     const int minor = step % 4 == 0 && static_cast<float>(step / 4) * per_frame >= px(7) ? step / 4 : step % 2 == 0 ? step / 2 : step;
-    for (int frame = 0; frame <= shot.length; frame += std::max(1, minor)) {
+    for (int frame = 0; frame < shot.length; frame += std::max(1, minor)) {
       const bool major = frame % step == 0;
       const float tx = frame_x(frame);
       VLine(list, tx, body_top + ruler - (major ? px(9) : px(4)), body_top + ruler, major ? color::kLineStrong : color::kLine);
@@ -926,7 +701,7 @@ void DirectorUi::DrawTimeline() {
         list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(tx + px(5), body_top + px(3)), color::kTextFaint, label);
       }
     }
-    list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(area.x + px(14), body_top + px(5)), color::kTextFaint, "Tracks");
+    list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(area.x + px(14), body_top + px(5)), color::kTextFaint, "Cameras");
 
     // Scrub by dragging in the ruler.
     ImGui::SetCursorScreenPos(ImVec2(area.x + header, body_top));
@@ -945,31 +720,67 @@ void DirectorUi::DrawTimeline() {
   ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
   ImGui::BeginChild("##tracks", ImVec2(area.w, rows_height), false);
   ImDrawList* rows = ImGui::GetWindowDrawList();
-  const float row = px(28);
+  const float row = px(30);
+  const ImVec2 mouse = ImGui::GetIO().MousePos;
+  const Item* in_use = Camera();
   for (const Item& item : shot.items) {
+    if (item.kind != ItemKind::Camera) continue;
     const ImVec2 at = ImGui::GetCursorScreenPos();
-    const bool current = item.id == doc_->selected_id();
+    const bool current = in_use && item.id == in_use->id;
     ImGui::PushID(item.id);
     if (ImGui::InvisibleButton("##head", ImVec2(header, row))) doc_->Select(item.id);
     const bool head_hovered = ImGui::IsItemHovered();
     ImGui::SameLine(0, 0);
     ImGui::InvisibleButton("##lane", ImVec2(area.w - header, row));
-    if (ImGui::IsItemActivated()) doc_->Select(item.id);
+    const bool lane_hovered = ImGui::IsItemHovered();
+    // The key under the pointer, if any: it can be picked up and dragged to a new time.
+    int under = -1;
+    if (lane_hovered || ImGui::IsItemActivated()) {
+      float best = px(7);
+      for (const int key : item.keys) {
+        const float distance = std::fabs(frame_x(key) - mouse.x);
+        if (distance <= best) {
+          best = distance;
+          under = key;
+        }
+      }
+    }
+    if (ImGui::IsItemActivated()) {
+      doc_->Select(item.id);
+      StopPlayback();
+      if (under >= 0) {
+        drag_item_ = item.id;
+        drag_key_ = under;
+      }
+    }
     if (ImGui::IsItemActive()) {
       StopPlayback();
-      doc_->SetPlayhead(x_frame(ImGui::GetIO().MousePos.x));
+      if (drag_item_ == item.id) {
+        const int target = x_frame(mouse.x);
+        if (target != drag_key_ && doc_->MoveKey(item.id, drag_key_, target, "drag-key")) drag_key_ = target;
+        doc_->SetPlayhead(drag_key_);
+      } else {
+        doc_->SetPlayhead(x_frame(mouse.x));
+      }
     }
-    const bool lane_hovered = ImGui::IsItemHovered();
+    if (ImGui::IsItemDeactivated() && drag_item_ == item.id) {
+      doc_->EndGesture();
+      drag_item_ = 0;
+    }
+    const bool dragging = drag_item_ == item.id;
+    if ((under >= 0 && lane_hovered) || dragging) {
+      ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+      if (!dragging) Tooltip("Drag to retime this key", {});
+    }
     ImGui::PopID();
 
     // The name plate, on the panel.
     RowPlate(rows, ImVec2(at.x + px(6), at.y + px(1)), ImVec2(at.x + header - px(6), at.y + row - px(1)), current,
              head_hovered || lane_hovered);
-    TapeStrip(rows, ImVec2(at.x + px(14), at.y + px(8)), ImVec2(at.x + px(19), at.y + row - px(8)),
-              Tape(item.tape, item.hidden ? 110u : 255u), px(1.5f));
-    DrawIcon(rows, KindIcon(item.kind), ImVec2(at.x + px(34), at.y + row * 0.5f), px(15), item.hidden ? color::kTextFaint : color::kTextDim);
+    TapeStrip(rows, ImVec2(at.x + px(14), at.y + px(8)), ImVec2(at.x + px(19), at.y + row - px(8)), Tape(item.tape), px(1.5f));
+    DrawIcon(rows, Icon::Camera, ImVec2(at.x + px(34), at.y + row * 0.5f), px(15), current ? color::kText : color::kTextDim);
     DrawTextFit(rows, fonts_.body, ImVec2(at.x + px(50), at.y + std::round((row - fonts_.body->FontSize) * 0.5f)),
-                header - px(62), item.hidden ? color::kTextFaint : current ? color::kText : Hex(0xC8C8C8), item.name);
+                header - px(62), current ? color::kText : Hex(0xC8C8C8), item.name);
 
     // The lane, in the well.
     const ImVec2 lane_min(area.x + header + Pixel(), at.y);
@@ -981,38 +792,23 @@ void DirectorUi::DrawTimeline() {
     }
     HLine(rows, lane_min.x, lane_max.x, at.y + row - Pixel(), Hex(0x0B0B0B));
 
-    const uint32_t strength = item.hidden ? 70u : 255u;
-    for (const Clip& clip : item.clips) {
-      // A clip is a block lying in the lane: its tape colour, darkened, lit along the top.
-      const float x0 = frame_x(clip.start);
-      const float x1 = std::max(x0 + px(4), frame_x(clip.start + clip.length) - 1);
-      const ImVec2 clip_min(x0, at.y + px(5));
-      const ImVec2 clip_max(x1, at.y + row - px(5));
-      const ImU32 tape = Tape(item.tape);
-      const int first = rows->VtxBuffer.Size;
-      SoftShadow(rows, clip_min, clip_max, px(3), px(2), 110);
-      Raised(rows, clip_min, clip_max, px(3), Blend(Hex(0x2A2A2A), tape, 0.42f), Blend(Hex(0x202020), tape, 0.30f));
-      rows->AddRectFilled(clip_min, ImVec2(x0 + px(3), clip_max.y), tape, px(3), ImDrawFlags_RoundCornersLeft);
-      rows->PushClipRect(ImVec2(x0, at.y), ImVec2(x1 - px(4), at.y + row), true);
-      rows->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(x0 + px(9), at.y + std::round((row - fonts_.caption->FontSize) * 0.5f)),
-                    color::kText, clip.label.c_str());
-      rows->PopClipRect();
-      if (strength != 255u) Fade(rows, first, static_cast<float>(strength) / 255.0f);
+    // Where the camera moves: a band from its first key to its last.
+    const float cy = at.y + row * 0.5f;
+    if (item.keys.size() >= 2) {
+      const float x0 = frame_x(item.keys.front());
+      const float x1 = frame_x(item.keys.back());
+      rows->AddRectFilled(ImVec2(x0, cy - px(2)), ImVec2(x1, cy + px(2)), Tape(item.tape, current ? 120u : 70u), px(2));
     }
     for (const int key : item.keys) {
-      // A key is a small lit diamond with a dark rim, so it reads on a clip and on the lane.
-      const ImVec2 c(frame_x(key), at.y + row * 0.5f);
-      const float r = px(5);
       const bool here = key == doc_->playhead() && current;
-      const ImU32 fill = here ? color::kText : Tape(item.tape, item.hidden ? 130u : 255u);
-      rows->AddQuadFilled(ImVec2(c.x, c.y - r - 1), ImVec2(c.x + r + 1, c.y), ImVec2(c.x, c.y + r + 1), ImVec2(c.x - r - 1, c.y),
-                          Hex(0x080808));
-      rows->AddQuadFilled(ImVec2(c.x, c.y - r + 1), ImVec2(c.x + r - 1, c.y), ImVec2(c.x, c.y + r - 1), ImVec2(c.x - r + 1, c.y), fill);
-      rows->AddTriangleFilled(ImVec2(c.x, c.y - r + 1), ImVec2(c.x + r - 1, c.y), ImVec2(c.x - r + 1, c.y), Hex(0xFFFFFF, 46));
+      const bool lifted = dragging && key == drag_key_;
+      const float r = lifted || (key == under && lane_hovered) ? px(6.5f) : px(5.5f);
+      KeyDiamond(rows, ImVec2(frame_x(key), cy), r, here || lifted ? color::kText : Tape(item.tape));
     }
   }
+
   // Playhead through the rows.
-  const float head_x = frame_x(doc_->playhead());
+  const float head_x = time_x(doc_->time());
   const ImVec2 clip_min = ImGui::GetWindowPos();
   const float head_w = std::max(1.0f, std::round(s_));
   rows->PushClipRect(ImVec2(area.x + header, clip_min.y), ImVec2(area.right(), clip_min.y + rows_height), true);

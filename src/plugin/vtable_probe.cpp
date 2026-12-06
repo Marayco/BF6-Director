@@ -24,6 +24,7 @@ struct Slot {
   uintptr_t function = 0;
   std::atomic<uint64_t> hits{0};
   std::atomic<uint32_t> thread{0};
+  std::atomic<uintptr_t> redirect{0};   // not 0: the slot leads here, not through its thunk
   std::atomic<bool> wanted{false};   // a call is waiting: only then does a pass take the lock
   std::atomic<uint32_t> call_thread{0};
   CallQueue queue;
@@ -184,6 +185,50 @@ bool Remove(uintptr_t object, std::string* error) {
   return true;
 }
 
+bool Redirect(uintptr_t object, uint32_t slot, uintptr_t function, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  DropStale();
+  Probe* probe = Find(object);
+  if (!probe || slot >= probe->count) {
+    *error = "no table probe on that object with that slot";
+    return false;
+  }
+  if (!safe_point::IsCode(function)) {
+    *error = "that address is not code";
+    return false;
+  }
+  // One pointer changes: a call sees the old way in or the new one, never half of each.
+  if (!probe->hook.HookSlot(slot, reinterpret_cast<void*>(function), nullptr)) {
+    *error = "cannot point the slot there";
+    return false;
+  }
+  probe->slots[slot].redirect.store(function);
+  log::Line("table probe on %s: slot %u now leads to %s", xhook::HexAddress(object).c_str(), slot,
+            xhook::HexAddress(function).c_str());
+  return true;
+}
+
+bool Restore(uintptr_t object, uint32_t slot, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  DropStale();
+  Probe* probe = Find(object);
+  if (!probe || slot >= probe->count) {
+    *error = "no table probe on that object with that slot";
+    return false;
+  }
+  if (!probe->hook.HookSlot(slot, probe->code + static_cast<size_t>(slot) * kPassThunkSize, nullptr)) {
+    *error = "cannot point the slot back";
+    return false;
+  }
+  if (probe->slots[slot].redirect.exchange(0)) {
+    log::Line("table probe on %s: slot %u leads to its own function again", xhook::HexAddress(object).c_str(), slot);
+  }
+  return true;
+}
+
+Inside::Inside() { g_inside.fetch_add(1, std::memory_order_acq_rel); }
+Inside::~Inside() { g_inside.fetch_sub(1, std::memory_order_acq_rel); }
+
 bool Has(uintptr_t object) {
   std::lock_guard<std::mutex> lock(g_mutex);
   DropStale();
@@ -203,12 +248,14 @@ std::vector<ProbeInfo> List() {
     for (uint32_t i = 0; i < probe->count; ++i) {
       const Slot& slot = probe->slots[i];
       const uint64_t hits = slot.hits.load();
-      if (!hits) continue;
+      const uintptr_t redirect = slot.redirect.load();
+      if (!hits && !redirect) continue;
       SlotInfo passed;
       passed.slot = i;
       passed.function = slot.function;
       passed.hits = hits;
       passed.thread = slot.thread.load();
+      passed.redirect = redirect;
       info.passed.push_back(passed);
     }
     out.push_back(std::move(info));

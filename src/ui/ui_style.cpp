@@ -489,6 +489,13 @@ void DrawIcon(ImDrawList* list, Icon icon, ImVec2 center, float size, ImU32 colo
       list->AddRectFilled(p(2.5f, 6.8f), p(13.5f, 13), colour, u * 1.2f);
       list->AddQuadFilled(p(2.5f, 5.8f), p(3.3f, 3.2f), p(13.6f, 2.4f), p(13.4f, 4.6f), colour);
       break;
+    case Icon::Look:
+      // The contrast disc: a ring with one half filled.
+      list->AddCircle(p(8, 8), 5.6f * u, colour, 24, stroke);
+      list->PathClear();
+      list->PathArcTo(p(8, 8), 5.6f * u, -kPi * 0.5f, kPi * 0.5f, 14);
+      list->PathFillConvex(colour);
+      break;
   }
 }
 
@@ -550,7 +557,7 @@ void DrawSlate(ImDrawList* list, ImVec2 top_left, float height, const std::strin
       const auto segment = [&](int bit, ImVec2 a, ImVec2 b) {
         const bool on = ((mask >> bit) & 1) != 0;
         if (pass == 0) {
-          if (on) DrawSegment(list, a, b, thickness * 2.6f, glow);
+          if (on) DrawSegment(list, a, b, thickness * 2.2f, glow);
         } else {
           DrawSegment(list, a, b, thickness, on ? lit : unlit);
         }

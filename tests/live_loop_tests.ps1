@@ -67,12 +67,14 @@ function Tool {
   [pscustomobject]@{ code = $code; json = $json; raw = ($out -join "`n") }
 }
 
-function Start-Stub([bool]$allowForeign) {
+function Start-Stub([bool]$allowForeign, [string]$mode = '') {
   $status = Join-Path $scratch ("stub-{0}.txt" -f ([guid]::NewGuid().ToString('N')))
   $old = $env:BF6D_ALLOW_FOREIGN
   if ($allowForeign) { $env:BF6D_ALLOW_FOREIGN = '1' } else { Remove-Item Env:BF6D_ALLOW_FOREIGN -ErrorAction SilentlyContinue }
   try {
-    $proc = Start-Process -FilePath $stub -ArgumentList "`"$status`"" -PassThru -WindowStyle Hidden
+    $stubArgs = "`"$status`""
+    if ($mode) { $stubArgs += " $mode" }
+    $proc = Start-Process -FilePath $stub -ArgumentList $stubArgs -PassThru -WindowStyle Hidden
   } finally {
     if ($null -ne $old) { $env:BF6D_ALLOW_FOREIGN = $old } else { Remove-Item Env:BF6D_ALLOW_FOREIGN -ErrorAction SilentlyContinue }
   }
@@ -81,8 +83,27 @@ function Start-Stub([bool]$allowForeign) {
   if (-not $info.marker) { throw "stub did not publish its status file" }
   [pscustomobject]@{ proc = $proc; id = $proc.Id; marker = $info.marker; value = $info.value
                      thread = $info.thread; tick = $info.tick; add = $info.add; addThread = $info.add_thread
-                     object = $info.object; objectTotal = $info.object_total; camera = $info.camera; fov = $info.fov }
+                     object = $info.object; objectTotal = $info.object_total; camera = $info.camera; fov = $info.fov
+                     timeScale = $info.time_scale
+                     presenting = $info.presenting; debugLayer = $info.debug_layer; swap = $info.swap; queue = $info.queue
+                     frames = $info.frames; framesLooked = $info.frames_looked; drawnPixels = $info.drawn_pixels
+                     gpuErrors = $info.gpu_errors; gpuError = $info.gpu_error
+                     pictureWidth = $info.picture_width; pictureHeight = $info.picture_height
+                     rect = $info.rect; rectFlat = $info.rect_flat; rectTotal = $info.rect_total }
 }
+
+# Floats as the little-endian hex a write takes.
+function FloatsHex([double[]]$values) {
+  -join ($values | ForEach-Object { [BitConverter]::GetBytes([single]$_) | ForEach-Object { $_.ToString('x2') } })
+}
+
+function Near($a, $b) { $null -ne $a -and [math]::Abs([double]$a - [double]$b) -lt 0.001 }
+
+# An address a number of bytes further on.
+function Offset([string]$address, [int]$bytes) { '0x{0:X}' -f ([Convert]::ToUInt64($address.Substring(2), 16) + $bytes) }
+
+# What the plugin reads at an address, as upper-case hex.
+function Bytes([int]$id, [string]$address, [int]$count) { "$((Tool cmd --pid $id r $address $count).json.hex)".ToUpper() }
 
 # The 64-bit number a read of eight bytes returned.
 function U64Of($reply) {
@@ -133,6 +154,7 @@ Get-ChildItem $scratch -Filter 'stub-*.txt' -ErrorAction SilentlyContinue | Remo
 $markerHex = -join ([Text.Encoding]::ASCII.GetBytes('BF6D-STUB-MARKER') | ForEach-Object { $_.ToString('x2') })
 $a = $null
 $b = $null
+$g = $null
 $launched = @()
 $layerSet = $false
 # Per-user compatibility flags: where Windows keeps "Run this program as an administrator".
@@ -301,6 +323,31 @@ try {
   $r = Tool cmd --pid $b.id vcall $b.marker 1 $b.add 1 1
   Check 'vcall: needs a table probe on the object' ($r.code -ne 0 -and "$($r.json.error)" -match 'probe')
 
+  # A slot can be pointed at another function: the host's calls then run that one instead.
+  # The stand-in's object is asked for a total every tick; pointed at the adder, the answer
+  # it gets is the object's own address plus the 1 it passes.
+  $objectPlusOne = [Convert]::ToUInt64($b.object.Substring(2), 16) + 1
+  $r = Tool cmd --pid $b.id vprobe redirect $b.object 1 $b.add
+  Start-Sleep -Milliseconds 200
+  Check 'vprobe redirect: the host''s calls run the other function' ($r.code -eq 0 -and $r.json.ok -eq $true -and
+    (U64Of (Tool cmd --pid $b.id r $b.objectTotal 8)) -eq $objectPlusOne)
+  $o = (Tool cmd --pid $b.id vprobe list).json.probes | Where-Object { $_.object -eq $b.object }
+  $step = $o.passed | Where-Object { $_.slot -eq 1 }
+  Check 'vprobe redirect: the list says where the slot leads' ($step -and $step.redirect -eq $b.add)
+  $r = Tool cmd --pid $b.id vprobe redirect $b.object 1 $b.marker
+  Check 'vprobe redirect: something that is not code is refused' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $r = Tool cmd --pid $b.id vprobe redirect $b.object 900 $b.add
+  Check 'vprobe redirect: a slot the probe does not have is refused' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $r = Tool cmd --pid $b.id vprobe restore $b.object 1
+  Start-Sleep -Milliseconds 200
+  $totalA = U64Of (Tool cmd --pid $b.id r $b.objectTotal 8)
+  Start-Sleep -Milliseconds 200
+  $totalB = U64Of (Tool cmd --pid $b.id r $b.objectTotal 8)
+  Check 'vprobe restore: the slot runs its own function again' ($r.code -eq 0 -and $totalB -gt $totalA -and
+    $totalA -ne $objectPlusOne -and ($totalB % 3) -eq 0)
+  # Left pointing elsewhere for the removal below: taking the probe off must undo it too.
+  $null = Tool cmd --pid $b.id vprobe redirect $b.object 1 $b.add
+
   $r = Tool cmd --pid $b.id vprobe remove $b.object
   Check 'vprobe: removes' ($r.code -eq 0 -and $r.json.ok -eq $true)
   Check 'vprobe: the object has its own table back' ((Tool cmd --pid $b.id r $b.object 8).json.hex -eq $table)
@@ -354,12 +401,216 @@ try {
   $r = Tool cmd --pid $b.id fly fov 900
   Start-Sleep -Milliseconds 150
   Check 'fly: the field of view stops at the widest lens' ([math]::Abs((Tool cmd --pid $b.id fly state).json.fov - 150) -lt 0.001)
+
+  # The camera can be put somewhere by command, which is also how these tests move it.
+  # Angles are in radians, as `fly state` reports them.
+  $r = Tool cmd --pid $b.id fly to 10 20 30
+  $s = (Tool cmd --pid $b.id fly state).json
+  Check 'fly to: the camera goes where it is sent' ($r.code -eq 0 -and (Near $s.x 10) -and (Near $s.y 20) -and (Near $s.z 30))
+  Check 'fly to: the host''s transform holds the new position' ((Bytes $b.id (Offset $b.camera 0x30) 12) -eq '000020410000A0410000F041')
+  $r = Tool cmd --pid $b.id fly to 1 2 3 1.0 0.25 0.5
+  $s = (Tool cmd --pid $b.id fly state).json
+  Check 'fly to: takes a heading, a pitch and a roll' ($r.code -eq 0 -and (Near $s.yaw 1.0) -and (Near $s.pitch 0.25) -and (Near $s.roll 0.5))
+  $r = Tool cmd --pid $b.id fly to 1 2 nowhere
+  Check 'fly to: something that is not a number is an error' ($r.code -ne 0 -and $r.json.ok -eq $false)
+
+  # A camera path: views placed one after another, then flown through in one smooth move.
+  # Each key keeps the field of view it was placed with.
+  $r = Tool cmd --pid $b.id path state
+  Check 'path: starts with no keys' ($r.code -eq 0 -and $r.json.keys -eq 0 -and $r.json.playing -eq $false)
+  $null = Tool cmd --pid $b.id fly fov 40
+  Start-Sleep -Milliseconds 150
+  $null = Tool cmd --pid $b.id fly to 0 0 0 0 0 0
+  $r = Tool cmd --pid $b.id path add
+  Check 'path: a key is placed at the view being flown' ($r.code -eq 0 -and $r.json.keys -eq 1)
+  $r = Tool cmd --pid $b.id path play
+  Check 'path: one key is not a path to fly' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $null = Tool cmd --pid $b.id fly fov 80
+  Start-Sleep -Milliseconds 150
+  $null = Tool cmd --pid $b.id fly to 10 0 0
+  $null = Tool cmd --pid $b.id path add
+  $null = Tool cmd --pid $b.id fly to 10 0 10
+  $r = Tool cmd --pid $b.id path add
+  Check 'path: keys are three seconds apart until told otherwise' ($r.json.keys -eq 3 -and (Near $r.json.duration 6))
+  $r = Tool cmd --pid $b.id path seconds 1
+  Check 'path: the time from key to key can be set' ($r.code -eq 0 -and (Near $r.json.duration 2))
+  $null = Tool cmd --pid $b.id path seconds 3
+  $r = Tool cmd --pid $b.id path play
+  Check 'path: plays' ($r.code -eq 0 -and $r.json.playing -eq $true)
+  Start-Sleep -Milliseconds 400
+  $s = (Tool cmd --pid $b.id fly state).json
+  $p = (Tool cmd --pid $b.id path state).json
+  Check 'path: the camera is on its way from the first key to the second' ($p.playing -eq $true -and $p.time -gt 0.2 -and
+    $p.time -lt 3.0 -and $s.x -gt 0.2 -and $s.x -lt 10)
+  $null = Tool cmd --pid $b.id path pause
+  $t1 = (Tool cmd --pid $b.id path state).json
+  Start-Sleep -Milliseconds 200
+  $t2 = (Tool cmd --pid $b.id path state).json
+  Check 'path: a pause holds the flight where it is' ($t1.paused -eq $true -and $t2.playing -eq $true -and $t2.time -eq $t1.time)
+  $null = Tool cmd --pid $b.id path resume
+  Start-Sleep -Milliseconds 150
+  $t3 = (Tool cmd --pid $b.id path state).json
+  Check 'path: and it goes on from there' ($t3.paused -eq $false -and $t3.time -gt $t2.time)
+  $r = Tool cmd --pid $b.id path stop
+  $s = (Tool cmd --pid $b.id fly state).json
+  Check 'path: stops, and leaves the camera where it had got to' ($r.code -eq 0 -and $r.json.playing -eq $false -and $s.x -gt 0.2)
+  $r = Tool cmd --pid $b.id path remove
+  Check 'path: the last key can be taken away' ($r.code -eq 0 -and $r.json.keys -eq 2)
+  $null = Tool cmd --pid $b.id path seconds 0.2
+  $null = Tool cmd --pid $b.id fly fov 40
+  Start-Sleep -Milliseconds 150
+  $null = Tool cmd --pid $b.id fly to 5 5 5
+  $null = Tool cmd --pid $b.id path play
+  $deadline = (Get-Date).AddSeconds(5)
+  do {
+    Start-Sleep -Milliseconds 50
+    $p = (Tool cmd --pid $b.id path state).json
+  } while ($p.playing -and (Get-Date) -lt $deadline)
+  $s = (Tool cmd --pid $b.id fly state).json
+  Check 'path: ends on its last key' ($p.playing -eq $false -and (Near $s.x 10) -and (Near $s.y 0) -and (Near $s.z 0))
+  Check 'path: the host''s transform and field of view are the last key''s' (
+    (Bytes $b.id (Offset $b.camera 0x30) 12) -eq '000020410000000000000000' -and (Bytes $b.id $b.fov 4) -eq '0000A042')
+  $r = Tool cmd --pid $b.id path clear
+  Check 'path: can be cleared' ($r.code -eq 0 -and $r.json.keys -eq 0)
+
+  # The film: the editor's timeline, run by command. A key is the flown camera's view at a
+  # frame; wherever the playhead goes, the camera goes where its keys say.
+  $r = Tool cmd --pid $b.id film clear
+  Check 'film: starts with one camera and no keys' ($r.code -eq 0 -and $r.json.cameras -eq 1 -and "$($r.json.keys)" -eq '' -and
+    $r.json.fps -eq 60 -and $r.json.playhead -eq 0)
+  $null = Tool cmd --pid $b.id fly fov 40
+  Start-Sleep -Milliseconds 150
+  $null = Tool cmd --pid $b.id fly to 0 0 0 0 0 0
+  $r = Tool cmd --pid $b.id film key
+  Check 'film: a key goes at the playhead, and the playhead moves on three seconds' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0' -and
+    $r.json.playhead -eq 180)
+  $null = Tool cmd --pid $b.id fly fov 80
+  Start-Sleep -Milliseconds 150
+  $null = Tool cmd --pid $b.id fly to 10 0 0
+  $r = Tool cmd --pid $b.id film key
+  Check 'film: a second key' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0 180' -and $r.json.playhead -eq 360)
+  $r = Tool cmd --pid $b.id film playhead 90
+  Start-Sleep -Milliseconds 150
+  $s = (Tool cmd --pid $b.id fly state).json
+  Check 'film: halfway between two keys the camera is halfway' ($r.code -eq 0 -and [math]::Abs($s.x - 5) -lt 0.01 -and
+    [math]::Abs($s.y) -lt 0.01 -and [math]::Abs($s.fov - 60) -lt 0.5)
+  Check 'film: the host''s transform follows the playhead' ([BitConverter]::ToSingle([byte[]]((Bytes $b.id (Offset $b.camera 0x30) 4) -split '(..)' -ne '' | ForEach-Object { [Convert]::ToByte($_, 16) }), 0) -gt 4.99)
+  $r = Tool cmd --pid $b.id film move 180 30
+  Check 'film: a key can be moved' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0 30')
+  $r = Tool cmd --pid $b.id film move 5 6
+  Check 'film: no key to move is an error' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $r = Tool cmd --pid $b.id film length 20
+  Check 'film: cannot end before its last key' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $r = Tool cmd --pid $b.id film length 40
+  Check 'film: its length can be set' ($r.code -eq 0 -and $r.json.length -eq 40)
+  $r = Tool cmd --pid $b.id film play start
+  Check 'film: plays from the first key' ($r.code -eq 0 -and $r.json.playing -eq $true -and $r.json.playhead -eq 0)
+  Start-Sleep -Milliseconds 200
+  $s = (Tool cmd --pid $b.id fly state).json
+  $p = (Tool cmd --pid $b.id film state).json
+  Check 'film: playing, the camera moves along on its own' ($p.playing -eq $true -and $s.x -gt 0.1 -and $s.x -lt 9.9)
+  $deadline = (Get-Date).AddSeconds(5)
+  do {
+    Start-Sleep -Milliseconds 50
+    $p = (Tool cmd --pid $b.id film state).json
+  } while ($p.playing -and (Get-Date) -lt $deadline)
+  $s = (Tool cmd --pid $b.id fly state).json
+  Check 'film: playing ends at the end of the film, on the last key' ($p.playing -eq $false -and $p.playhead -eq 39 -and
+    (Near $s.x 10) -and (Near $s.y 0) -and [math]::Abs($s.fov - 80) -lt 0.01)
+  $r = Tool cmd --pid $b.id film unkey 30
+  Check 'film: a key can be taken away by its frame' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0')
+  $r = Tool cmd --pid $b.id film unkey
+  Check 'film: and the last one without' ($r.code -eq 0 -and "$($r.json.keys)" -eq '')
+  $r = Tool cmd --pid $b.id film unkey
+  Check 'film: no key to take away is an error' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $r = Tool cmd --pid $b.id film playhead 40
+  Check 'film: a playhead past the end is an error' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $r = Tool cmd --pid $b.id film sideways
+  Check 'film: an unknown word is an error' ($r.code -ne 0 -and $r.json.ok -eq $false)
+
+  # What the editor's pages change, by name. Outside the game only the camera's own reach.
+  $r = Tool cmd --pid $b.id look state
+  $fov = @($r.json.knobs | Where-Object { $_.name -eq 'fov' })[0]
+  $brightness = @($r.json.knobs | Where-Object { $_.name -eq 'brightness' })[0]
+  Check 'look: lists what the pages change' ($r.code -eq 0 -and @($r.json.knobs).Count -ge 15 -and $fov.reached -eq $true -and
+    $brightness.reached -eq $false)
+  $r = Tool cmd --pid $b.id look set fov 50
+  Start-Sleep -Milliseconds 150
+  Check 'look: sets the lens' ($r.code -eq 0 -and [math]::Abs((Tool cmd --pid $b.id fly state).json.fov - 50) -lt 0.01)
+  $r = Tool cmd --pid $b.id look set brightness 1.2
+  Check 'look: a setting the host does not have is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'reached')
+  $r = Tool cmd --pid $b.id look set sparkle 1
+  Check 'look: an unknown name is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'no such')
+
+  # Held, the hands on the mouse and keys do not steer (the editor has them); a move by
+  # command still lands. A new flight starts with the hands on.
+  $r = Tool cmd --pid $b.id fly hold on
+  Check 'fly hold: holds the camera' ($r.code -eq 0 -and $r.json.held -eq $true)
+  $r = Tool cmd --pid $b.id fly to 7 8 9
+  $s = (Tool cmd --pid $b.id fly state).json
+  Check 'fly hold: a move by command still lands' ($r.code -eq 0 -and $s.held -eq $true -and (Near $s.x 7) -and (Near $s.y 8) -and (Near $s.z 9))
+  $r = Tool cmd --pid $b.id fly hold off
+  Check 'fly hold: lets go' ($r.code -eq 0 -and $r.json.held -eq $false)
+  $null = Tool cmd --pid $b.id fly hold on
   $r = Tool cmd --pid $b.id fly off
   Check 'fly: stops' ($r.code -eq 0 -and $r.json.ok -eq $true -and (Tool cmd --pid $b.id fly state).json.flying -eq $false)
+  $null = Tool cmd --pid $b.id fly on $b.camera $b.fov
+  Check 'fly hold: a new flight is not held' ((Tool cmd --pid $b.id fly state).json.held -eq $false)
+  $null = Tool cmd --pid $b.id fly off
+  $r = Tool cmd --pid $b.id path add
+  Check 'path: no key without a view being flown' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $r = Tool cmd --pid $b.id film key
+  Check 'film: no key without a view being flown' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $r = Tool cmd --pid $b.id fly to 1 2 3
+  Check 'fly to: refused when nothing is being flown' ($r.code -ne 0 -and $r.json.ok -eq $false)
   $r = Tool cmd --pid $b.id fly on 0x10
   Check 'fly: a transform that cannot be read is an error, not a crash' ($r.code -ne 0 -and $r.json.ok -eq $false -and -not $b.proc.HasExited)
   $r = Tool cmd --pid $b.id freecam on
   Check 'freecam: refused outside the supported game build' ($r.code -ne 0 -and "$($r.json.error)" -match 'build')
+
+  # The editor's interface in a host that presents nothing: it can be switched on, and it
+  # has no picture to draw on. (A host that does present comes further down.)
+  $r = Tool cmd --pid $b.id ui on
+  Check 'ui: switches on in a host without a picture' ($r.code -eq 0 -and $r.json.hooked -eq $true -and $r.json.visible -eq $true)
+  Start-Sleep -Milliseconds 300
+  $r = Tool cmd --pid $b.id ui state
+  Check 'ui: without a picture nothing is drawn' ($r.code -eq 0 -and $r.json.bound -eq $false -and $r.json.frames -eq 0)
+  $r = Tool cmd --pid $b.id ui off
+  Check 'ui: switches off in a host without a picture' ($r.code -eq 0 -and $r.json.visible -eq $false)
+
+  # Time: the plugin holds the host's time scale, a float. In the game it finds it by itself;
+  # anywhere else it has to be told where it is.
+  $r = Tool cmd --pid $b.id time state
+  Check 'time: nothing to hold until it is told where' ($r.code -eq 0 -and $r.json.found -eq $false)
+  $r = Tool cmd --pid $b.id time freeze
+  Check 'time: refused while there is no time scale' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $r = Tool cmd --pid $b.id time use 0x10
+  Check 'time: an address that cannot be read is an error' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $r = Tool cmd --pid $b.id time use $b.timeScale
+  Check 'time: takes the address of a time scale' ($r.code -eq 0 -and $r.json.found -eq $true -and (Near $r.json.scale 1))
+  $r = Tool cmd --pid $b.id time freeze
+  Check 'time: freezes' ($r.code -eq 0 -and $r.json.frozen -eq $true -and (Bytes $b.id $b.timeScale 4) -eq '00000000')
+  $r = Tool cmd --pid $b.id time resume
+  Check 'time: resumes' ($r.code -eq 0 -and $r.json.frozen -eq $false -and (Bytes $b.id $b.timeScale 4) -eq '0000803F')
+  $r = Tool cmd --pid $b.id time scale 0.25
+  Check 'time: slow motion' ($r.code -eq 0 -and (Bytes $b.id $b.timeScale 4) -eq '0000803E')
+  $null = Tool cmd --pid $b.id time toggle
+  $r = Tool cmd --pid $b.id time toggle
+  Check 'time: a pause and an unpause come back to the slow motion' ($r.json.frozen -eq $false -and (Bytes $b.id $b.timeScale 4) -eq '0000803E')
+  $r = Tool cmd --pid $b.id time faster
+  Check 'time: one step faster' ((Near $r.json.scale 0.5) -and (Bytes $b.id $b.timeScale 4) -eq '0000003F')
+  $r = Tool cmd --pid $b.id time slower
+  Check 'time: one step slower' ((Near $r.json.scale 0.25) -and (Bytes $b.id $b.timeScale 4) -eq '0000803E')
+  $null = Tool cmd --pid $b.id time scale 99
+  Check 'time: no faster than four times' ((Bytes $b.id $b.timeScale 4) -eq '00008040')
+  $r = Tool cmd --pid $b.id time scale fast
+  Check 'time: something that is not a number is an error' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $r = Tool cmd --pid $b.id time restore
+  Check 'time: gives the host its own speed back' ($r.code -eq 0 -and $r.json.held -eq $false -and (Bytes $b.id $b.timeScale 4) -eq '0000803F')
+  # Left slowed down for the eject below: leaving has to put the host's own speed back.
+  $r = Tool cmd --pid $b.id time scale 0.5
+  Check 'time: is held again' ($r.code -eq 0 -and $r.json.held -eq $true -and (Bytes $b.id $b.timeScale 4) -eq '0000003F')
+
   $r = Tool cmd --pid $b.id fly on $b.camera
   Check 'fly: starts again' ($r.code -eq 0 -and $r.json.ok -eq $true)
 
@@ -385,6 +636,7 @@ try {
   Check 'ping answers after reload' ($r.code -eq 0 -and $r.json.ok -eq $true)
   Check 'the code under the removed probe is what it was' ((Tool cmd --pid $b.id r $b.tick 16).json.hex -eq $before)
   Check 'the object the table probe was on has its own table back' ((Tool cmd --pid $b.id r $b.object 8).json.hex -eq $table)
+  Check 'the host has its own time scale back' ((Bytes $b.id $b.timeScale 4) -eq '0000803F')
   $totalA = U64Of (Tool cmd --pid $b.id r $b.objectTotal 8)
   Start-Sleep -Milliseconds 200
   $totalB = U64Of (Tool cmd --pid $b.id r $b.objectTotal 8)
@@ -413,7 +665,92 @@ try {
   $s = Tool status --pid $b.id
   Check 'status reports a process that is gone' ($s.json -and $s.json.running -eq $false)
 
-  # 5. Launch: starts a process, passes arguments through, and can decline elevation.
+  # 5. The editor's frame. A stand-in that presents through Direct3D 12, the way the game
+  # does. The plugin finds the present call by itself, draws its interface into each frame
+  # on the way out, and leaves the frames alone again when it is switched off or leaves.
+  # The stand-in counts, in the frames it has presented, the pixels that are not its own
+  # flat colour, and the errors Direct3D's debug layer reports.
+  $g = Start-Stub $true '--d3d12'
+  Check 'picture: the stand-in presents frames' ($g.presenting -eq '1')
+  if ($g.presenting -eq '1') {
+    $r = Tool inject --pid $g.id --dll $dll
+    Check 'picture: inject succeeds' ($r.code -eq 0 -and $r.json.ok -eq $true)
+    Start-Sleep -Milliseconds 700
+    Check 'picture: the host''s own frame is one flat colour' ((U64Of (Tool cmd --pid $g.id r $g.framesLooked 8)) -gt 0 -and
+      (U64Of (Tool cmd --pid $g.id r $g.drawnPixels 8)) -eq 0)
+    $r = Tool cmd --pid $g.id ui state
+    Check 'ui: off to begin with, with nothing hooked' ($r.code -eq 0 -and $r.json.visible -eq $false -and $r.json.hooked -eq $false)
+    $r = Tool cmd --pid $g.id ui on
+    Check 'ui: switches on' ($r.code -eq 0 -and $r.json.ok -eq $true -and $r.json.hooked -eq $true -and $r.json.visible -eq $true)
+    Start-Sleep -Milliseconds 900
+    $s = (Tool cmd --pid $g.id ui state).json
+    Check 'ui: found the swap chain the host presents with' ($s.bound -eq $true -and $s.swap_chain -eq $g.swap)
+    Check 'ui: found the command queue that swap chain was made with' ($s.queue -eq $g.queue)
+    Check 'ui: knows the picture''s size and buffers' ("$($s.width)" -eq $g.pictureWidth -and "$($s.height)" -eq $g.pictureHeight -and $s.buffers -eq 2)
+    Check 'ui: draws frames' ($s.frames -gt 0 -and $s.presents -ge $s.frames)
+    Check 'ui: what it draws is in the frame the host presents' ((U64Of (Tool cmd --pid $g.id r $g.drawnPixels 8)) -gt 500)
+
+    # The editor shows the host's own picture in its monitor: a copy of the frame as the host
+    # made it, whatever the host left in its alpha (the stand-in leaves 0 there).
+    $m = @($s.monitor)
+    Check 'editor: says where it shows the host''s picture' ($m.Count -eq 4 -and $m[2] -gt 300 -and $m[3] -gt 150 -and
+      $m[0] -ge 0 -and $m[1] -ge 0 -and ($m[0] + $m[2]) -le 1280.5 -and ($m[1] + $m[3]) -le 720.5)
+    if ($m.Count -eq 4) {
+      # A little inside the edges, away from its frame line.
+      $null = Tool cmd --pid $g.id w $g.rect (FloatsHex @(($m[0] + 4), ($m[1] + 4), ($m[2] - 8), ($m[3] - 8)))
+      Start-Sleep -Milliseconds 500
+      $flat = U64Of (Tool cmd --pid $g.id r $g.rectFlat 8)
+      $total = U64Of (Tool cmd --pid $g.id r $g.rectTotal 8)
+      Check 'editor: its monitor shows the host''s picture' ($total -gt 10000 -and $flat -gt 0.9 * $total)
+      if (-not ($total -gt 10000 -and $flat -gt 0.9 * $total)) { Write-Host "  monitor: $flat of $total pixels are the host's own" }
+    }
+    $r = Tool cmd --pid $g.id frame stats
+    Check 'frame stats: measures the host''s frame, not the editor over it' ($r.code -eq 0 -and $r.json.width -eq 1280 -and
+      [math]::Abs($r.json.r - 0.2) -lt 0.01 -and [math]::Abs($r.json.g - 0.4) -lt 0.01 -and [math]::Abs($r.json.b - 0.6) -lt 0.01)
+    Check 'frame stats: a flat picture has no detail' ($r.json.detail -lt 0.0001)
+    $r = Tool cmd --pid $g.id frame stats
+    Check 'frame stats: an unchanged picture has not changed since the last' ($r.code -eq 0 -and $r.json.change -ge 0 -and $r.json.change -lt 0.0001)
+    $r = Tool cmd --pid $g.id ui on
+    Check 'ui: on twice is still on' ($r.code -eq 0 -and $r.json.visible -eq $true)
+    $r = Tool cmd --pid $g.id ui off
+    Check 'ui: switches off' ($r.code -eq 0 -and $r.json.visible -eq $false)
+    Start-Sleep -Milliseconds 700
+    Check 'ui off: the host''s frame is its own again' ((U64Of (Tool cmd --pid $g.id r $g.drawnPixels 8)) -eq 0)
+    $s1 = (Tool cmd --pid $g.id ui state).json
+    Start-Sleep -Milliseconds 300
+    $s2 = (Tool cmd --pid $g.id ui state).json
+    Check 'ui off: frames go by and none is drawn on' ($s2.frames -eq $s1.frames -and $s2.presents -gt $s1.presents)
+    $r = Tool cmd --pid $g.id ui sideways
+    Check 'ui: an unknown word is an error' ($r.code -ne 0 -and $r.json.ok -eq $false)
+    $r = Tool cmd --pid $g.id frame stats
+    Check 'frame stats: also with the editor down' ($r.code -eq 0 -and [math]::Abs($r.json.g - 0.4) -lt 0.01)
+    $s3 = (Tool cmd --pid $g.id ui state).json
+    Check 'frame stats: draws nothing into the frame' ($s3.frames -eq $s2.frames -and (U64Of (Tool cmd --pid $g.id r $g.drawnPixels 8)) -eq 0)
+
+    # Leaving with the interface up: the present call is the host's own again, and the host
+    # goes on presenting.
+    $null = Tool cmd --pid $g.id ui on
+    Start-Sleep -Milliseconds 700
+    Check 'ui: on again' ((U64Of (Tool cmd --pid $g.id r $g.drawnPixels 8)) -gt 500)
+    $r = Tool eject --pid $g.id
+    Check 'ui: eject with the interface up succeeds' ($r.code -eq 0 -and $r.json.ok -eq $true)
+    Start-Sleep -Milliseconds 500
+    Check 'ui: the host survives the plugin leaving' (-not $g.proc.HasExited)
+    $r = Tool inject --pid $g.id --dll $dll
+    Check 'ui: inject after leaving succeeds' ($r.code -eq 0 -and $r.json.ok -eq $true)
+    $f1 = U64Of (Tool cmd --pid $g.id r $g.frames 8)
+    Start-Sleep -Milliseconds 700
+    $f2 = U64Of (Tool cmd --pid $g.id r $g.frames 8)
+    Check 'after leaving: the host goes on presenting' ($f2 -gt $f1)
+    Check 'after leaving: the host''s frame is its own' ((U64Of (Tool cmd --pid $g.id r $g.drawnPixels 8)) -eq 0)
+    $errors = U64Of (Tool cmd --pid $g.id r $g.gpuErrors 8)
+    if ($errors -ne 0) { Write-Host "Direct3D: $((Tool cmd --pid $g.id str $g.gpuError 250).raw)" }
+    Check 'Direct3D reported no error while the interface was drawn' ($errors -eq 0)
+    if ($g.debugLayer -ne '1') { Write-Host 'NOTE the Direct3D debug layer is not installed: drawing errors were not looked for' }
+  }
+  Stop-Stub $g
+
+  # 6. Launch: starts a process, passes arguments through, and can decline elevation.
   $spaced = Join-Path $scratch 'stub launch with spaces.txt'
   Remove-Item $spaced -ErrorAction SilentlyContinue
   $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -459,6 +796,20 @@ try {
   if ($r.json.pid) { $launched += $r.json.pid }
   Check 'a window is reported with its title and size' ($r.code -eq 0 -and $r.json.width -ge 320 -and $r.json.title -eq 'bf6d stand-in')
 
+  # A screenshot is the window's own picture. Where a window cannot give one, the picture
+  # would have to be copied off the screen, and the screen shows whatever is in front of the
+  # window: that copy is refused unless the window is the one in front. The stand-in never
+  # takes the foreground, so here it is always refused.
+  $shotPid = $r.json.pid
+  $png = Join-Path $scratch 'shot.png'
+  Remove-Item $png -ErrorAction SilentlyContinue
+  $r = Tool shot --pid $shotPid --out $png
+  Check 'shot: a window gives its own picture' ($r.code -eq 0 -and $r.json.source -eq 'window' -and (Test-Path $png))
+  Remove-Item $png -ErrorAction SilentlyContinue
+  $r = Tool shot --pid $shotPid --out $png --screen
+  Check 'shot: the screen is not copied for a window that is not in front' ($r.code -ne 0 -and
+    "$($r.json.error)" -match 'front' -and -not (Test-Path $png))
+
   # A target that hands over to a second process and exits, as the campaign executable does:
   # the second process is the one to wait for, inject into and report.
   $handed = Join-Path $scratch 'stub-handover.txt'
@@ -502,6 +853,7 @@ try {
   if ($layerSet) { Remove-ItemProperty -Path $layersKey -Name $stub -ErrorAction SilentlyContinue }
   Stop-Stub $a
   Stop-Stub $b
+  Stop-Stub $g
   foreach ($id in $launched) { Stop-Pid $id }
 }
 

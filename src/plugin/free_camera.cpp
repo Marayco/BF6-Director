@@ -2,14 +2,20 @@
 
 #include <windows.h>
 
+#include <intrin.h>
+
 #include <atomic>
 #include <mutex>
 #include <thread>
 
+#include "core/director_keys.h"
+#include "plugin/director.h"
 #include "plugin/fly.h"
 #include "plugin/log.h"
+#include "plugin/overlay.h"
 #include "plugin/safe_point.h"
 #include "plugin/vtable_probe.h"
+#include "plugin/world_time.h"
 #include "xhook/core/memory.hpp"
 #include "xhook/core/types.hpp"
 
@@ -33,12 +39,69 @@ constexpr uint32_t kSafeSlot = 28;                    // a GameView slot the gam
 constexpr uint32_t kModeGame = 2;
 constexpr uint32_t kModeFree = 1;
 constexpr uint32_t kCallTimeoutMs = 3000;
+// The camera manager keeps one view for the player; the view keeps the active camera, and
+// the game asks for it through one function of the view's table.
+constexpr uintptr_t kCameraManager = 0x149876348;     // -> the camera manager
+constexpr uintptr_t kViewsOffset = 0x08;              // first and one-past-last of its views
+constexpr uintptr_t kViewTable = 0x148851538;
+constexpr uintptr_t kActiveCameraOffset = 0x2B0;      // the view's active camera
+constexpr uint32_t kActiveCameraSlot = 31;            // the view's getter for it
+constexpr uintptr_t kPlayerCameraTable = 0x1486F7DB0; // EvaluatedCamera: what the player sees through
 
 std::mutex g_mutex;                 // Enter and Leave, one at a time
 bool g_supported = false;
 std::atomic<bool> g_on{false};
 std::thread g_watcher;
 HANDLE g_stop = nullptr;
+
+// Whose eyes the game takes the player's for while the free camera is on. With the free
+// camera active the game would take it for them: characters look at it, and whatever
+// else follows the player follows the camera. So the view's "active camera" answers with
+// the player's own camera instead; the picture comes from the free camera all the same.
+std::atomic<bool> g_eyes_with_player{true};
+std::atomic<uintptr_t> g_player_camera{0};   // what the view answered before the free camera took over
+std::atomic<uintptr_t> g_free_camera{0};
+std::atomic<uintptr_t> g_stand_in{0};        // not 0: answer with this camera instead of the free camera
+uintptr_t g_view = 0;                        // the view whose getter is replaced; under g_mutex
+
+// Who asks. A fixed table filled without locks: a place is claimed once and then counted.
+constexpr int kMostAskers = 128;
+std::atomic<uintptr_t> g_asker[kMostAskers];
+std::atomic<uint64_t> g_asked[kMostAskers];
+// Twelve places in the game's code ask (seen live, 2026-12-06). These four want to know
+// where the player is: level logic that reacts to the player coming near, a player event,
+// and the camera transform published to level logic. They are answered with the player's
+// camera. The other eight are about the picture and the sound (which characters get full
+// animation, the field of view, camera blends, level sound) and keep the free camera.
+constexpr uintptr_t kPlayerAskers[] = {
+    0x140DADE00,   // AreaProximityEntity
+    0x140D3EEA4,   // an entity around ClientPlayerEvent
+    0x143608EF3,   // CameraTransform, CameraParentTransform for level logic
+    0x143608ACB,   // CameraTransform, CameraAdjustedTransform for level logic
+};
+constexpr int kMostOnly = 64;
+std::atomic<uintptr_t> g_only[kMostOnly] = {kPlayerAskers[0], kPlayerAskers[1], kPlayerAskers[2], kPlayerAskers[3]};
+std::atomic<int> g_only_count{4};   // 0: every place is answered with the player's camera
+
+void Count(uintptr_t place) {
+  for (int i = 0; i < kMostAskers; ++i) {
+    uintptr_t seen = g_asker[i].load(std::memory_order_relaxed);
+    if (seen == 0 && g_asker[i].compare_exchange_strong(seen, place)) seen = place;
+    if (seen == place) {
+      g_asked[i].fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+  }
+}
+
+bool AnswerWithPlayer(uintptr_t place) {
+  const int count = g_only_count.load(std::memory_order_acquire);
+  if (count == 0) return true;
+  for (int i = 0; i < count; ++i) {
+    if (g_only[i].load(std::memory_order_relaxed) == place) return true;
+  }
+  return false;
+}
 
 struct Objects {
   uintptr_t game_view = 0;
@@ -103,6 +166,71 @@ bool SetMode(const Objects& objects, uint32_t mode, std::string* error) {
   return true;
 }
 
+// The view's "active camera" while the free camera is on. Runs on the game's threads,
+// about two thousand times a second.
+uintptr_t ActiveCamera(uintptr_t view) {
+  // Where the answer goes back to. The camera manager's own accessor jumps here, so for a
+  // question asked through it this is the place that asked the manager.
+  const uintptr_t place = reinterpret_cast<uintptr_t>(_ReturnAddress());
+  vtable_probe::Inside inside;
+  uintptr_t active = 0;
+  if (!xhook::memory::ReadValue(view + kActiveCameraOffset, &active)) return 0;
+  const uintptr_t player = g_stand_in.load(std::memory_order_acquire);
+  if (!player || active != g_free_camera.load(std::memory_order_acquire)) return active;
+  Count(place);
+  if (!AnswerWithPlayer(place)) return active;
+  // Only while the player's camera is still the object it was.
+  uintptr_t table = 0;
+  if (!xhook::memory::ReadValue(player, &table) || table != kPlayerCameraTable) return active;
+  return player;
+}
+
+// The player's view and the camera it has active now.
+bool ResolveView(uintptr_t* view, uintptr_t* active) {
+  uintptr_t manager = 0;
+  uintptr_t first = 0;
+  uintptr_t last = 0;
+  uintptr_t table = 0;
+  return xhook::memory::ReadValue(kCameraManager, &manager) && manager &&
+         xhook::memory::ReadValue(manager + kViewsOffset, &first) &&
+         xhook::memory::ReadValue(manager + kViewsOffset + 8, &last) && first && last >= first + 8 &&
+         xhook::memory::ReadValue(first, view) && *view &&
+         ((xhook::memory::ReadValue(*view, &table) && table == kViewTable) || vtable_probe::Has(*view)) &&
+         xhook::memory::ReadValue(*view + kActiveCameraOffset, active);
+}
+
+// Starts or stops answering the game with the player's camera. Call with g_mutex held.
+void ApplyEyes() {
+  const uintptr_t player = g_player_camera.load();
+  const bool wanted = g_on.load() && g_eyes_with_player.load() && player != 0;
+  std::string error;
+  if (!wanted) {
+    g_stand_in.store(0, std::memory_order_release);
+    if (g_view) {
+      vtable_probe::Restore(g_view, kActiveCameraSlot, &error);
+      g_view = 0;
+    }
+    return;
+  }
+  if (g_view) return;
+  uintptr_t view = 0;
+  uintptr_t active = 0;
+  uint32_t watched = 0;
+  if (!ResolveView(&view, &active) || (!vtable_probe::Has(view) && !vtable_probe::Add(view, 0, &error, &watched))) {
+    log::Line("free camera: the game will take the camera for the player's eyes (%s)",
+              error.empty() ? "no view" : error.c_str());
+    return;
+  }
+  g_stand_in.store(player, std::memory_order_release);
+  if (!vtable_probe::Redirect(view, kActiveCameraSlot, reinterpret_cast<uintptr_t>(&ActiveCamera), &error)) {
+    g_stand_in.store(0, std::memory_order_release);
+    log::Line("free camera: the game will take the camera for the player's eyes (%s)", error.c_str());
+    return;
+  }
+  g_view = view;
+  log::Line("free camera: the game is answered with the player's camera %s", xhook::HexAddress(player).c_str());
+}
+
 bool InFront() {
   const HWND front = GetForegroundWindow();
   if (!front) return false;
@@ -111,19 +239,120 @@ bool InFront() {
   return pid == GetCurrentProcessId();
 }
 
-void Watch() {
-  bool was_down = false;
-  while (WaitForSingleObject(g_stop, 30) == WAIT_TIMEOUT) {
-    // A flight that ended by itself (the camera went away with its level) ends the mode.
-    if (g_on.load() && !fly::Get().flying) g_on.store(false);
-    const bool down = InFront() && (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
-    if (down && !was_down) {
-      std::string error;
-      const bool entering = !g_on.load();
-      const bool done = entering ? Enter(&error) : Leave(&error);
-      log::Line("F8: free camera %s%s%s", entering ? "on" : "off", done ? "" : " failed: ", done ? "" : error.c_str());
+// While the editor is up, the mouse and most keys are its own: only these still act.
+bool ActsOverEditor(DirectorAction action) {
+  switch (action) {
+    case DirectorAction::ToggleFreeCamera:
+    case DirectorAction::TogglePause:
+    case DirectorAction::PlayPath:
+    case DirectorAction::StopPath:
+    case DirectorAction::ToggleEyes:
+    case DirectorAction::ToggleEditor:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// One press of a director key. Everything but the free camera's own toggle belongs to the
+// free camera and does nothing while it is off: the game has those keys then.
+void Act(DirectorAction action) {
+  std::string error;
+  if (action == DirectorAction::ToggleFreeCamera) {
+    const bool entering = !g_on.load();
+    const bool done = entering ? Enter(&error) : Leave(&error);
+    log::Line("key: free camera %s%s%s", entering ? "on" : "off", done ? "" : " failed: ", done ? "" : error.c_str());
+    return;
+  }
+  if (!g_on.load()) return;
+  const bool editor = overlay::Get().visible;
+  if (editor && !ActsOverEditor(action)) return;
+  bool done = true;
+  switch (action) {
+    case DirectorAction::TogglePause:
+      // N types an n while a text field of the editor has the keyboard.
+      if (editor && director::Typing()) return;
+      // The world and a film being played stop and go together. (A film started in a
+      // frozen world plays through it: starting one always lets it run.)
+      done = world_time::Toggle(&error);
+      if (done) {
+        const bool frozen = world_time::Get().frozen;
+        fly::PathPause(frozen);
+        director::HoldWithWorld(frozen);
+      }
+      break;
+    case DirectorAction::Slower:
+      done = world_time::Step(-1, &error);
+      break;
+    case DirectorAction::Faster:
+      done = world_time::Step(1, &error);
+      break;
+    case DirectorAction::PlaceKey:
+      // The camera's key at the playhead, and the playhead moves on (core/film.h).
+      done = director::KeyHere(&error);
+      if (done) log::Line("key: keyed the camera; %zu keys", director::Get().keys.size());
+      break;
+    case DirectorAction::RemoveKey:
+      done = director::UnkeyLast(&error);
+      if (done) log::Line("key: took the camera's last key away; %zu left", director::Get().keys.size());
+      break;
+    case DirectorAction::PlayPath:
+      done = director::PlayFromStart(&error);
+      if (done) log::Line("key: playing the film from the camera's first key");
+      break;
+    case DirectorAction::StopPath:
+      fly::PathStop();
+      director::Stop();
+      log::Line("key: film stopped");
+      break;
+    case DirectorAction::ToggleEditor: {
+      // The editor and the pointer come up and the camera holds still; Tab again, and the
+      // hands are back on the camera.
+      const bool show = !overlay::Get().visible;
+      done = overlay::Show(show, &error);
+      if (done) fly::Hold(show);
+      if (done) log::Line("key: editor %s", show ? "up, camera held" : "down, camera flown again");
+      break;
     }
-    was_down = down;
+    case DirectorAction::ToggleEyes: {
+      const bool with_player = !g_eyes_with_player.load();
+      SetEyesWithPlayer(with_player);
+      log::Line("key: the game takes %s for the player's eyes", with_player ? "the player's camera" : "the free camera");
+      break;
+    }
+    default:
+      break;
+  }
+  if (!done) log::Line("key: not done: %s", error.c_str());
+}
+
+void Watch() {
+  bool was_down[kDirectorKeyCount] = {};
+  while (WaitForSingleObject(g_stop, 10) == WAIT_TIMEOUT) {
+    // A flight that ended by itself (the camera went away with its level) ends the mode,
+    // and a world left slowed or frozen gets its speed back.
+    if (g_on.load() && !fly::Get().flying) {
+      // Looked at again with the lock: a switch that was under way has finished by then.
+      std::lock_guard<std::mutex> lock(g_mutex);
+      if (g_on.load() && !fly::Get().flying) {
+        g_on.store(false);
+        ApplyEyes();
+        std::string ignored;
+        overlay::Show(false, &ignored);
+        world_time::Restore(&ignored);
+        director::Stop();
+        director::RestoreLook();
+      }
+    }
+    // The editor's Fly button: the same as Tab, done here and not in the drawing call that
+    // asked for it.
+    if (director::TakeFlyRequest() && g_on.load() && overlay::Get().visible) Act(DirectorAction::ToggleEditor);
+    const bool front = InFront();
+    for (int i = 0; i < kDirectorKeyCount; ++i) {
+      const bool down = front && (GetAsyncKeyState(kDirectorKeys[i]) & 0x8000) != 0;
+      if (down && !was_down[i]) Act(DirectorActionForKey(kDirectorKeys[i]));
+      was_down[i] = down;
+    }
   }
 }
 
@@ -157,6 +386,13 @@ bool Enter(std::string* error) {
   Objects objects;
   if (!Resolve(&objects, error)) return false;
   if (objects.mode != kModeFree) {
+    // What the player sees through, while it is still the active camera.
+    uintptr_t view = 0;
+    uintptr_t active = 0;
+    uintptr_t table = 0;
+    const bool known = ResolveView(&view, &active) && xhook::memory::ReadValue(active, &table) &&
+                       table == kPlayerCameraTable;
+    g_player_camera.store(known ? active : 0);
     // Start from what the player is looking at, with the game's lens: the engine places the
     // free camera at the current view only while this flag is clear, and after the first
     // time it would come back wherever it was left.
@@ -176,8 +412,11 @@ bool Enter(std::string* error) {
     return false;
   }
   g_on.store(true);
+  g_free_camera.store(objects.camera);
+  director::FlightStarted();
   log::Line("free camera on: game view %s, camera %s", xhook::HexAddress(objects.game_view).c_str(),
             xhook::HexAddress(objects.camera).c_str());
+  ApplyEyes();
   return true;
 }
 
@@ -189,6 +428,15 @@ bool Leave(std::string* error) {
   }
   fly::Stop();
   g_on.store(false);
+  ApplyEyes();
+  // The editor goes down with the free camera: outside it the keys are the game's.
+  std::string editor_error;
+  overlay::Show(false, &editor_error);
+  // The game goes back to the player as it was: at its own speed and with its own look.
+  std::string time_error;
+  if (!world_time::Restore(&time_error)) log::Line("free camera off: %s", time_error.c_str());
+  director::Stop();
+  director::RestoreLook();
   Objects objects;
   if (!Resolve(&objects, error)) return false;
   if (objects.mode != kModeGame && !SetMode(objects, kModeGame, error)) return false;
@@ -196,10 +444,41 @@ bool Leave(std::string* error) {
   return true;
 }
 
+void SetEyesWithPlayer(bool with_player) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_eyes_with_player.store(with_player);
+  ApplyEyes();
+}
+
+void SetEyesForPlayerAskers() {
+  SetEyesOnlyFor(std::vector<uintptr_t>(std::begin(kPlayerAskers), std::end(kPlayerAskers)));
+}
+
+void SetEyesOnlyFor(const std::vector<uintptr_t>& places) {
+  g_only_count.store(0, std::memory_order_release);
+  const int count = static_cast<int>(places.size() < kMostOnly ? places.size() : kMostOnly);
+  for (int i = 0; i < count; ++i) g_only[i].store(places[static_cast<size_t>(i)], std::memory_order_relaxed);
+  g_only_count.store(count, std::memory_order_release);
+}
+
+std::vector<Asker> Askers() {
+  std::vector<Asker> out;
+  for (int i = 0; i < kMostAskers; ++i) {
+    Asker asker;
+    asker.place = g_asker[i].load();
+    if (!asker.place) break;
+    asker.asked = g_asked[i].load();
+    asker.player = AnswerWithPlayer(asker.place);
+    out.push_back(asker);
+  }
+  return out;
+}
+
 State Get() {
   State state;
   state.supported = g_supported;
   state.on = g_on.load();
+  state.eyes_with_player = g_stand_in.load() != 0;
   if (g_supported) {
     Objects objects;
     std::string ignored;

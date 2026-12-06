@@ -32,8 +32,6 @@ std::string KeyName(ImGuiKey key) {
     case ImGuiKey_RightArrow: return "Right";
     case ImGuiKey_Home: return "Home";
     case ImGuiKey_End: return "End";
-    case ImGuiKey_PageUp: return "Page Up";
-    case ImGuiKey_PageDown: return "Page Down";
     case ImGuiKey_Delete: return "Del";
     case ImGuiKey_Tab: return "Tab";
     case ImGuiKey_F1: return "F1";
@@ -44,15 +42,9 @@ std::string KeyName(ImGuiKey key) {
   }
 }
 
-std::string Seconds(int frames, int fps) {
-  char text[32];
-  std::snprintf(text, sizeof(text), "%.1f s", static_cast<double>(frames) / std::max(1, fps));
-  return text;
-}
-
 }  // namespace
 
-DirectorUi::DirectorUi(Document* document) : doc_(document) { BuildActions(); }
+DirectorUi::DirectorUi(Document* document, Host* host) : doc_(document), host_(host) { BuildActions(); }
 
 float DirectorUi::px(float units) const { return std::round(units * s_); }
 
@@ -77,19 +69,16 @@ void DirectorUi::BuildActions() {
   };
 
   add("play", "Play or pause", "Playback", ImGuiKey_Space, 0, false, [this] {
-    if (playing_) {
+    if (doc_->playing()) {
       StopPlayback();
-      return;
+    } else {
+      doc_->Play();
     }
-    if (doc_->playhead() >= doc_->shot().length - 1) doc_->SetPlayhead(0);
-    playing_ = true;
-    play_accum_ = 0;
   });
   add("step-back", "Step back one frame", "Playback", ImGuiKey_LeftArrow, 0, true, [step] { step(-1); });
   add("step-forward", "Step forward one frame", "Playback", ImGuiKey_RightArrow, 0, true, [step] { step(1); });
-  add("to-start", "Go to the start of the shot", "Playback", ImGuiKey_Home, 0, false,
-      [step] { step(-1000000); });
-  add("to-end", "Go to the end of the shot", "Playback", ImGuiKey_End, 0, false, [step] { step(1000000); });
+  add("to-start", "Go to the start", "Playback", ImGuiKey_Home, 0, false, [step] { step(-1000000); });
+  add("to-end", "Go to the end", "Playback", ImGuiKey_End, 0, false, [step] { step(1000000); });
   add("prev-key", "Go to the previous key", "Playback", ImGuiKey_LeftBracket, 0, true, [this] {
     int frame = 0;
     if (doc_->PrevKey(&frame)) {
@@ -108,7 +97,42 @@ void DirectorUi::BuildActions() {
       Notify("No key after the playhead.");
     }
   });
-  add("record", "Record a take", "Playback", ImGuiKey_R, 0, false, [this] { ToggleRecord(); });
+
+  add("key", "Key the camera at the playhead", "Camera", ImGuiKey_K, 0, false, [this] {
+    if (KeyState() == 3) {
+      RemoveKeyAtPlayhead();
+    } else {
+      KeyCamera();
+    }
+  });
+  add("unkey", "Remove the key at the playhead", "Camera", ImGuiKey_Delete, 0, false,
+      [this] { RemoveKeyAtPlayhead(); });
+  add("add-camera", "Add a camera", "Camera", ImGuiKey_None, 0, false, [this] {
+    int count = 0;
+    for (const Item& item : doc_->shot().items) count += item.kind == ItemKind::Camera ? 1 : 0;
+    doc_->AddItem(ItemKind::Camera, "Camera " + std::to_string(count + 1));
+    page_ = Page::Camera;
+  });
+  add("remove-camera", "Remove this camera", "Camera", ImGuiKey_None, 0, false, [this] {
+    if (const Item* camera = Camera()) RemoveCamera(camera->id);
+  });
+  add("fly", "Fly the camera", "Camera", ImGuiKey_Tab, 0, false, [this] {
+    if (!host_->CanFly()) {
+      Notify("Turn the free camera on first: F8.", 2);
+      return;
+    }
+    StopPlayback();
+    host_->Fly();
+  });
+
+  add("freeze", "Freeze or unfreeze the world", "World", ImGuiKey_N, 0, false, [this] {
+    if (!host_->Has(Knob::WorldFrozen)) {
+      Notify("The world's clock is out of reach here.", 2);
+      return;
+    }
+    const bool frozen = host_->Get(Knob::WorldFrozen) > 0.5f;
+    host_->Set(Knob::WorldFrozen, frozen ? 0.0f : 1.0f);
+  });
 
   add("undo", "Undo", "Edit", ImGuiKey_Z, 1, true, [this] {
     const std::string label = doc_->UndoLabel();
@@ -126,64 +150,25 @@ void DirectorUi::BuildActions() {
       Notify("Nothing to redo.");
     }
   });
-  add("key", "Add or remove a key at the playhead", "Edit", ImGuiKey_K, 0, false, [this] {
-    if (!doc_->ToggleKey()) Notify("Select an actor, vehicle or camera first, then key it.");
-  });
-  add("remove", "Remove the selection from the shot", "Edit", ImGuiKey_Delete, 0, false, [this] {
-    const Item* item = doc_->selected();
-    if (!item) {
-      Notify("Nothing is selected.");
-    } else if (item->kind == ItemKind::World) {
-      Notify("The world stays in every shot.");
-    } else {
-      const std::string name = item->name;
-      doc_->RemoveSelected();
-      Notify("Removed " + name + ". Ctrl+Z brings it back.", 1);
-    }
-  });
-  add("add-actor", "Add an actor", "Edit", ImGuiKey_None, 0, false,
-      [this] { doc_->AddItem(ItemKind::Actor, "New actor"); });
-  add("add-vehicle", "Add a vehicle", "Edit", ImGuiKey_None, 0, false,
-      [this] { doc_->AddItem(ItemKind::Vehicle, "New vehicle"); });
-  add("add-camera", "Add a camera", "Edit", ImGuiKey_None, 0, false,
-      [this] { doc_->AddItem(ItemKind::Camera, "New camera"); });
 
-  add("new-shot", "New shot", "Shots", ImGuiKey_N, 1, false, [this] {
-    StopPlayback();
-    doc_->AddShot("Shot " + std::to_string(doc_->film().shots.size() + 1));
+  add("page-camera", "Show the camera page", "View", ImGuiKey_None, 0, false, [this] {
+    page_ = Page::Camera;
+    panels_.right = true;
   });
-  add("duplicate-shot", "Duplicate this shot", "Shots", ImGuiKey_D, 1, false, [this] {
-    StopPlayback();
-    doc_->DuplicateShot();
+  add("page-look", "Show the look page", "View", ImGuiKey_None, 0, false, [this] {
+    page_ = Page::Look;
+    panels_.right = true;
   });
-  add("delete-shot", "Delete this shot", "Shots", ImGuiKey_None, 0, false, [this] {
-    StopPlayback();
-    const std::string name = doc_->shot().name;
-    if (doc_->DeleteShot()) {
-      Notify("Deleted " + name + ". Ctrl+Z brings it back.", 1);
-    } else {
-      Notify("A film needs at least one shot.");
-    }
+  add("page-world", "Show the world page", "View", ImGuiKey_None, 0, false, [this] {
+    page_ = Page::World;
+    panels_.right = true;
   });
-  add("prev-shot", "Previous shot", "Shots", ImGuiKey_PageUp, 0, false, [this] {
-    StopPlayback();
-    doc_->SelectShot(doc_->shot_index() - 1);
-  });
-  add("next-shot", "Next shot", "Shots", ImGuiKey_PageDown, 0, false, [this] {
-    StopPlayback();
-    doc_->SelectShot(doc_->shot_index() + 1);
-  });
-
-  add("toggle-left", "Show or hide the shot list", "View", ImGuiKey_1, 1, false,
+  add("toggle-left", "Show or hide the outliner", "View", ImGuiKey_1, 1, false,
       [this] { panels_.left = !panels_.left; });
   add("toggle-timeline", "Show or hide the timeline", "View", ImGuiKey_2, 1, false,
       [this] { panels_.timeline = !panels_.timeline; });
   add("toggle-right", "Show or hide the properties", "View", ImGuiKey_3, 1, false,
       [this] { panels_.right = !panels_.right; });
-  add("clean", "Clean view: picture only", "View", ImGuiKey_Tab, 0, false, [this] {
-    panels_.clean = !panels_.clean;
-    if (panels_.clean) Notify("Clean view. Tab brings the editor back.");
-  });
   add("guides", "Show or hide framing guides", "View", ImGuiKey_G, 0, false, [this] { guides_ = !guides_; });
   add("aspect", "Next picture aspect", "View", ImGuiKey_G, 2, false, [this] {
     aspect_ = (aspect_ + 1) % kAspectCount;
@@ -234,46 +219,65 @@ void DirectorUi::Notify(const std::string& text, int level) {
   if (toasts_.size() > 4) toasts_.erase(toasts_.begin());
 }
 
-void DirectorUi::StopPlayback() {
-  if (recording_) {
-    ToggleRecord();
-    return;
-  }
-  playing_ = false;
-}
+void DirectorUi::StopPlayback() { doc_->Stop(); }
 
-void DirectorUi::ToggleRecord() {
-  if (!recording_) {
-    recording_ = true;
-    playing_ = true;
-    play_accum_ = 0;
-    ++take_;
-    if (doc_->playhead() >= doc_->shot().length - 1) doc_->SetPlayhead(0);
-    record_start_ = doc_->playhead();
-    return;
-  }
-  recording_ = false;
-  playing_ = false;
-  const int frames = std::max(0, doc_->playhead() - record_start_);
-  Notify("Take " + std::to_string(take_) + " kept, " + Seconds(frames, doc_->film().fps) + ".", 1);
-}
-
-const Item* DirectorUi::ViewCamera() const {
-  // Through the selected camera while one is selected, else the first one in the shot.
+const Item* DirectorUi::Camera() const {
+  // The selected camera while one is selected, else the first one.
   return bf6d::ViewCamera(doc_->shot(), doc_->selected_id());
 }
 
-void DirectorUi::Advance(float dt) {
-  if (playing_) {
-    play_accum_ += dt * static_cast<float>(doc_->film().fps);
-    const int frames = static_cast<int>(play_accum_);
-    if (frames > 0) {
-      play_accum_ -= static_cast<float>(frames);
-      const int last = doc_->shot().length - 1;
-      doc_->SetPlayhead(std::min(last, doc_->playhead() + frames));
-      if (doc_->playhead() >= last) StopPlayback();
-    }
+int DirectorUi::KeyState() const {
+  const Item* camera = Camera();
+  if (!camera) return 0;
+  const CameraView* key = doc_->KeyView(camera->id, doc_->playhead());
+  if (!key) return 1;
+  CameraView now;
+  if (host_->View(&now) && !SameView(now, *key)) return 2;
+  return 3;
+}
+
+void DirectorUi::KeyCamera() {
+  const Item* camera = Camera();
+  if (!camera) {
+    Notify("Add a camera first: the plus in the outliner.", 2);
+    return;
   }
+  CameraView view;
+  if (!host_->View(&view)) {
+    Notify("There is no view to key. Turn the free camera on first: F8.", 2);
+    return;
+  }
+  StopPlayback();
+  const bool update = doc_->KeyView(camera->id, doc_->playhead()) != nullptr;
+  if (doc_->KeyCamera(camera->id, view)) Notify(update ? "Key updated from the view." : "Key added.", 1);
+}
+
+void DirectorUi::RemoveKeyAtPlayhead() {
+  const Item* camera = Camera();
+  if (!camera || !doc_->RemoveKey(camera->id, doc_->playhead())) {
+    Notify("No key at the playhead.");
+    return;
+  }
+  Notify("Key removed. Ctrl+Z brings it back.", 1);
+}
+
+void DirectorUi::RemoveCamera(int item_id) {
+  int count = 0;
+  for (const Item& item : doc_->shot().items) count += item.kind == ItemKind::Camera ? 1 : 0;
+  if (count <= 1) {
+    Notify("The film needs one camera.");
+    return;
+  }
+  doc_->Select(item_id);
+  const Item* item = doc_->selected();
+  if (!item) return;
+  const std::string name = item->name;
+  doc_->RemoveSelected();
+  Notify("Removed " + name + ". Ctrl+Z brings it back.", 1);
+}
+
+void DirectorUi::Advance(float dt) {
+  if (in_->own_clock && !in_->held) doc_->Advance(dt);
   for (Toast& toast : toasts_) toast.age += dt;
   toasts_.erase(std::remove_if(toasts_.begin(), toasts_.end(), [](const Toast& t) { return t.age > 4.0f; }),
                 toasts_.end());
@@ -288,8 +292,6 @@ void DirectorUi::HandleShortcuts() {
       shortcuts_open_ = false;
     } else if (panels_.clean) {
       panels_.clean = false;
-    } else if (!io.WantTextInput) {
-      doc_->Select(0);
     }
     return;
   }
@@ -405,7 +407,7 @@ float DirectorUi::ButtonGroup(ImVec2 pos, float cell, float height, const GroupB
     }
     DrawIcon(list, button.icon, center, std::round(height * 0.6f), colour);
     if (hovered) Tooltip(action->title, ShortcutText(*action));
-    if (clicked) action->run();
+    if (clicked && button.enabled) action->run();
   }
   return width;
 }
@@ -426,6 +428,7 @@ void DirectorUi::Frame(const FrameInput& input) {
   in_ = &input;
   s_ = input.scale;
   SetPixel(input.scale);
+  typing_ = ImGui::GetIO().WantTextInput;
   Advance(input.dt);
   HandleShortcuts();
   layout_ = ComputeLayout(input.width, input.height, input.scale, panels_);
@@ -438,8 +441,8 @@ void DirectorUi::Frame(const FrameInput& input) {
   ImGui::Begin("##director", nullptr, flags);
   DrawPicture();
   if (!panels_.clean) {
-    DrawLeft();
-    DrawInspector();
+    DrawOutliner();
+    DrawProperties();
     DrawTimeline();
     DrawStatus();
     DrawTopBar();   // last: it is the highest surface and shades what lies under its edge
@@ -478,7 +481,7 @@ void DirectorUi::DrawPicture() {
   }
 
   if (in_->picture) {
-    // Fill the monitor: crop the frame to the film's aspect, never stretch it.
+    // Fill the monitor: crop the frame to the chosen aspect, never stretch it.
     ImVec2 uv0(0, 0);
     ImVec2 uv1(1, 1);
     if (in_->picture_aspect > aspect) {
@@ -493,7 +496,7 @@ void DirectorUi::DrawPicture() {
     list->AddImage(in_->picture, Min(monitor_), Max(monitor_), uv0, uv1);
   } else {
     FillV(list, Min(monitor_), Max(monitor_), Hex(0x1C1C1C), Hex(0x161616));
-    const std::string text = "No picture yet. Start the campaign and the game's frame shows here.";
+    const std::string text = "No picture from the game yet.";
     list->AddText(fonts_.body, fonts_.body->FontSize,
                   ImVec2(monitor_.x + (monitor_.w - TextWidth(fonts_.body, text)) * 0.5f,
                          monitor_.y + monitor_.h * 0.5f - fonts_.body->FontSize * 0.5f),
@@ -511,67 +514,38 @@ void DirectorUi::DrawPicture() {
     }
   }
 
-  // Marks: where each actor and vehicle stands, in its tape colour.
-  for (const Mark& mark : in_->marks) {
-    const Item* item = nullptr;
-    for (const Item& candidate : doc_->shot().items) {
-      if (candidate.id == mark.item_id) item = &candidate;
-    }
-    if (!item || item->hidden || item->kind == ItemKind::Camera || item->kind == ItemKind::World) continue;
-    const bool selected = item->id == doc_->selected_id();
-    const ImVec2 foot(std::round(monitor_.x + monitor_.w * mark.x), std::round(monitor_.y + monitor_.h * mark.y));
-    const float label_width = TextWidth(fonts_.caption, item->name) + px(16);
-    const float label_height = fonts_.caption->FontSize + px(7);
-    const ImVec2 label_min(std::round(foot.x - label_width * 0.5f), foot.y - px(22) - label_height);
-    const ImVec2 label_max(label_min.x + label_width, label_min.y + label_height);
-
-    ImGui::SetCursorScreenPos(ImVec2(label_min.x, label_min.y));
-    ImGui::PushID(item->id);
-    if (ImGui::InvisibleButton("##mark", ImVec2(label_width, label_height + px(30)))) doc_->Select(item->id);
-    const bool hovered = ImGui::IsItemHovered();
-    ImGui::PopID();
-
-    // A T of tape on the floor, the way a mark is laid on a set; a shadow lifts it off the
-    // picture so it reads on any ground.
-    const ImU32 tape = Tape(item->tape);
-    const float lift = px(1.5f);
-    const ImU32 shadow = IM_COL32(0, 0, 0, 150);
-    list->AddRectFilled(ImVec2(foot.x - px(12), foot.y - px(3) + lift), ImVec2(foot.x + px(12), foot.y + px(2) + lift), shadow, px(1.5f));
-    list->AddRectFilled(ImVec2(foot.x - px(3), foot.y - px(15) + lift), ImVec2(foot.x + px(3), foot.y - px(2) + lift), shadow, px(1.5f));
-    FillV(list, ImVec2(foot.x - px(2.5f), foot.y - px(15)), ImVec2(foot.x + px(2.5f), foot.y - px(2)), Shade(tape, 1.12f), tape, px(1));
-    FillV(list, ImVec2(foot.x - px(11), foot.y - px(3)), ImVec2(foot.x + px(11), foot.y + px(2)), Shade(tape, 1.12f), Shade(tape, 0.8f), px(1));
-
-    Glass(list, label_min, label_max, px(4), selected || hovered ? 228u : 185u);
-    list->AddRectFilled(ImVec2(label_min.x + px(3), label_min.y + px(3)), ImVec2(label_min.x + px(6), label_max.y - px(3)), tape, px(1.5f));
-    if (selected) list->AddRect(label_min, label_max, color::kAccent, px(4), 0, Pixel());
-    list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(label_min.x + px(11), label_min.y + px(3)),
-                  selected ? color::kText : Hex(0xD0D0D0), item->name.c_str());
-  }
-
-  // Which camera this is, in the corner of the monitor.
+  // Which camera this is and its lens, in the corner of the monitor.
   const float chip_height = fonts_.caption->FontSize + px(10);
-  if (const Item* camera = ViewCamera()) {
-    char lens[64];
-    std::snprintf(lens, sizeof(lens), "%.0f mm   f/%.1f", static_cast<double>(camera->focal_mm),
-                  static_cast<double>(camera->aperture));
+  if (const Item* camera = Camera()) {
+    char lens[48] = {};
+    if (host_->Has(Knob::CameraFov)) {
+      std::snprintf(lens, sizeof(lens), "%.0f\xC2\xB0 field of view", static_cast<double>(host_->Get(Knob::CameraFov)));
+    }
     const float name_width = TextWidth(fonts_.caption, camera->name);
-    const float width = name_width + TextWidth(fonts_.caption, lens) + px(38);
+    const float lens_width = lens[0] ? TextWidth(fonts_.caption, lens) + px(12) : 0.0f;
     const ImVec2 chip_min(monitor_.x + px(10), monitor_.y + px(10));
-    const ImVec2 chip_max(chip_min.x + width, chip_min.y + chip_height);
+    const ImVec2 chip_max(chip_min.x + name_width + lens_width + px(26), chip_min.y + chip_height);
     Glass(list, chip_min, chip_max, px(5), 190);
     list->AddRectFilled(ImVec2(chip_min.x + px(4), chip_min.y + px(4)), ImVec2(chip_min.x + px(7), chip_max.y - px(4)),
                         Tape(camera->tape), px(1.5f));
     list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(chip_min.x + px(13), chip_min.y + px(5)),
                   color::kText, camera->name.c_str());
-    list->AddText(fonts_.caption, fonts_.caption->FontSize,
-                  ImVec2(chip_min.x + px(25) + name_width, chip_min.y + px(5)), color::kTextDim, lens);
-  } else {
-    const char* text = "No camera in this shot: this is the game's own camera";
-    const ImVec2 chip_min(monitor_.x + px(10), monitor_.y + px(10));
-    const ImVec2 chip_max(chip_min.x + TextWidth(fonts_.caption, text) + px(20), chip_min.y + chip_height);
-    Glass(list, chip_min, chip_max, px(5), 190);
-    list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(chip_min.x + px(10), chip_min.y + px(5)),
-                  color::kTextDim, text);
+    if (lens[0]) {
+      list->AddText(fonts_.caption, fonts_.caption->FontSize,
+                    ImVec2(chip_min.x + px(25) + name_width, chip_min.y + px(5)), color::kTextDim, lens);
+    }
+  }
+
+  // The world's clock, when it is stopped: centred at the top, where it cannot be missed.
+  if (host_->Has(Knob::WorldFrozen) && host_->Get(Knob::WorldFrozen) > 0.5f) {
+    const std::string label = in_->held ? "World frozen, the film waits for it" : "World frozen";
+    const float width = TextWidth(fonts_.caption, label) + px(34);
+    const ImVec2 chip_min(std::round(monitor_.x + (monitor_.w - width) * 0.5f), monitor_.y + px(10));
+    const ImVec2 chip_max(chip_min.x + width, chip_min.y + chip_height);
+    Glass(list, chip_min, chip_max, px(5), 220);
+    DrawIcon(list, Icon::Pause, ImVec2(chip_min.x + px(14), (chip_min.y + chip_max.y) * 0.5f), px(11), color::kAccent);
+    list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(chip_min.x + px(25), chip_min.y + px(5)),
+                  color::kText, label.c_str());
   }
 
   // Picture aspect, top right. Click for the next one.
@@ -590,18 +564,6 @@ void DirectorUi::DrawPicture() {
       if (hovered) Tooltip(action->title, ShortcutText(*action));
       if (clicked) action->run();
     }
-  }
-
-  if (recording_) {
-    list->AddRect(Min(monitor_), Max(monitor_), color::kRecord, 0, 0, std::max(2.0f, px(2)));
-    const std::string label = "Recording take " + std::to_string(take_);
-    const float width = TextWidth(fonts_.caption, label) + px(34);
-    const ImVec2 chip_min(std::round(monitor_.x + (monitor_.w - width) * 0.5f), monitor_.y + px(10));
-    const ImVec2 chip_max(chip_min.x + width, chip_min.y + chip_height);
-    Glass(list, chip_min, chip_max, px(5), 220);
-    Lamp(list, ImVec2(chip_min.x + px(13), (chip_min.y + chip_max.y) * 0.5f), px(4), color::kRecord, true);
-    list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(chip_min.x + px(24), chip_min.y + px(5)),
-                  color::kText, label.c_str());
   }
 }
 
@@ -627,7 +589,7 @@ void DirectorUi::DrawTopBar() {
                                {"toggle-right", Icon::PanelRight, panels_.right}};
   x += ButtonGroup(ImVec2(x, y), px(31), button, views, 3) + px(14);
 
-  // Film, then where you are in it.
+  // The film's name.
   const Film& film = doc_->film();
   const float text_y = bar.y + std::round((bar.h - fonts_.body->FontSize) * 0.5f);
   const float search_width = std::min(px(340), bar.w * 0.28f);
@@ -635,19 +597,13 @@ void DirectorUi::DrawTopBar() {
   const float title_room = search_x - px(16) - x;
   const std::string title = film.title.empty() ? "Untitled film" : film.title;
   DrawTextFit(list, fonts_.body, ImVec2(x, text_y), title_room, color::kText, title);
-  float after = x + std::min(title_room, TextWidth(fonts_.body, title));
-  if (doc_->dirty() && title_room > 0) {
+  if (doc_->dirty() && title_room > TextWidth(fonts_.body, title) + px(20)) {
+    const float after = x + TextWidth(fonts_.body, title);
     Lamp(list, ImVec2(after + px(10), bar.y + bar.h * 0.5f), px(3.2f), color::kAccent, true);
-    after += px(18);
-    ImGui::SetCursorScreenPos(ImVec2(after - px(16), bar.y + bar.h * 0.5f - px(7)));
+    ImGui::SetCursorScreenPos(ImVec2(after + px(3), bar.y + bar.h * 0.5f - px(7)));
     ImGui::Dummy(ImVec2(px(14), px(14)));
     if (ImGui::IsItemHovered()) Tooltip("Changes since the last save", {});
   }
-  char where[64];
-  std::snprintf(where, sizeof(where), "Shot %d of %d", doc_->shot_index() + 1, static_cast<int>(film.shots.size()));
-  const std::string place = std::string(where) + "   " + doc_->shot().name;
-  DrawTextFit(list, fonts_.body, ImVec2(after + px(14), text_y), search_x - px(16) - (after + px(14)),
-              color::kTextDim, place);
 
   // Search: the way to every action.
   {
@@ -667,46 +623,39 @@ void DirectorUi::DrawTopBar() {
     if (clicked) OpenPalette();
   }
 
-  // Right: undo, redo, clean view, record.
+  // Right: undo and redo, then the way back to flying the camera.
   float right = bar.right() - px(8);
   {
-    const std::string label = recording_ ? "Stop" : "Record";
-    const float width = TextWidth(fonts_.body, label) + px(42);
-    const ImVec2 rec_min(right - width, y);
-    const ImVec2 rec_max(right, y + button);
-    ImGui::SetCursorScreenPos(rec_min);
-    const bool clicked = ImGui::InvisibleButton("##record", ImVec2(width, button));
+    const Action* action = FindAction("fly");
+    const std::string label = "Fly";
+    const std::string shortcut = action ? ShortcutText(*action) : std::string();
+    const float cap = KeyCap(list, ImVec2(0, 0), shortcut, false);
+    const float width = TextWidth(fonts_.body, label) + cap + px(46);
+    const ImVec2 fly_min(right - width, y);
+    const ImVec2 fly_max(right, y + button);
+    ImGui::SetCursorScreenPos(fly_min);
+    const bool clicked = ImGui::InvisibleButton("##fly", ImVec2(width, button));
     const bool hovered = ImGui::IsItemHovered();
     const bool held = ImGui::IsItemActive();
+    const bool can = host_->CanFly();
     const float sink = held ? Pixel() : 0.0f;
-    if (recording_) {
-      // Lit: the whole button is the lamp.
-      Glow(list, rec_min, rec_max, px(6), px(9), color::kRecord, 110);
-      Raised(list, rec_min, rec_max, px(6), hovered ? Hex(0xF4666B) : Hex(0xEC555A), Hex(0xC2363C));
-      DrawIcon(list, Icon::Stop, ImVec2(rec_min.x + px(16), rec_min.y + button * 0.5f + sink), px(13), IM_COL32_WHITE);
-    } else {
-      SoftShadow(list, rec_min, rec_max, px(6), px(3), 120);
-      ButtonFace(list, rec_min, rec_max, px(6), held ? Face::Held : hovered ? Face::Hover : Face::Rest);
-      const ImVec2 dot(rec_min.x + px(16), rec_min.y + button * 0.5f + sink);
-      if (hovered) {
-        Lamp(list, dot, px(4.5f), color::kRecord, true);
-      } else {
-        list->AddCircleFilled(dot, px(4.5f), color::kRecord, 20);
-        list->AddCircleFilled(ImVec2(dot.x - px(1.3f), dot.y - px(1.5f)), px(1.6f), IM_COL32(255, 255, 255, 110), 12);
-      }
-    }
+    const int first = list->VtxBuffer.Size;
+    SoftShadow(list, fly_min, fly_max, px(6), px(3), 120);
+    ButtonFace(list, fly_min, fly_max, px(6), held ? Face::Held : hovered && can ? Face::Hover : Face::Rest);
+    DrawIcon(list, Icon::Camera, ImVec2(fly_min.x + px(16), fly_min.y + button * 0.5f + sink), px(15), color::kText);
     list->AddText(fonts_.body, fonts_.body->FontSize,
-                  ImVec2(rec_min.x + px(29), rec_min.y + std::round((button - fonts_.body->FontSize) * 0.5f) + sink),
+                  ImVec2(fly_min.x + px(30), fly_min.y + std::round((button - fonts_.body->FontSize) * 0.5f) + sink),
                   color::kText, label.c_str());
-    if (const Action* action = FindAction("record")) {
-      if (hovered) Tooltip(recording_ ? "Stop and keep the take" : action->title, ShortcutText(*action));
-      if (clicked) action->run();
+    KeyCap(list, ImVec2(fly_max.x - cap - px(6), fly_min.y + std::round((button - fonts_.caption->FontSize - px(4)) * 0.5f) + sink),
+           shortcut);
+    if (!can) Fade(list, first, 0.55f);
+    if (hovered && action) {
+      Tooltip(can ? "Hide the editor and fly the camera" : "Turn the free camera on first (F8)", shortcut);
     }
+    if (clicked && action) action->run();
     right -= width + px(10);
   }
-  right -= button;
-  ActionButton("clean", Icon::Expand, ImVec2(right, y), button);
-  right -= px(9);
+  right -= px(1);
   EtchV(list, right, bar.y + px(11), bar.bottom() - px(11));
   const GroupButton history[] = {{"undo", Icon::Undo, false, 0, doc_->CanUndo()},
                                  {"redo", Icon::Redo, false, 0, doc_->CanRedo()}};
@@ -745,19 +694,22 @@ void DirectorUi::DrawStatus() {
 
   // Left: what the keys do right now.
   std::string hint;
-  const Item* item = doc_->selected();
-  if (recording_) {
-    hint = "Recording. R or Space stops and keeps the take.";
-  } else if (playing_) {
+  const Item* camera = Camera();
+  const int key = KeyState();
+  if (doc_->playing() && in_->held) {
+    hint = "The film waits for the frozen world. N lets both run, Space stops.";
+  } else if (doc_->playing()) {
     hint = "Playing. Space pauses.";
-  } else if (!item) {
-    hint = "Click something in the shot to edit it. Space plays. Ctrl+K finds any action. F1 lists the keys.";
-  } else if (item->locked) {
-    hint = item->name + " is locked. Unlock it in the shot list to edit.";
-  } else if (item->kind == ItemKind::World) {
-    hint = "World selected. K keys time of day and haze at the playhead.";
+  } else if (!camera) {
+    hint = "Add a camera with the plus in the outliner.";
+  } else if (key == 2) {
+    hint = "The view has changed since this key. K keys it anew, Del removes the key.";
+  } else if (key == 3) {
+    hint = "On a key of " + camera->name + ". Drag it on its track to retime it, Del removes it.";
+  } else if (camera->keys.empty()) {
+    hint = "Tab flies the camera. Find a view, come back with Tab and press K to key it here.";
   } else {
-    hint = item->name + " selected. K keys it at the playhead. [ and ] jump between its keys. Del removes it.";
+    hint = "K keys " + camera->name + " here from the view. [ and ] jump between keys. Space plays.";
   }
   DrawTextFit(list, fonts_.caption, ImVec2(bar.x + px(12), y), right - px(32) - bar.x, color::kTextDim, hint);
 }
@@ -853,7 +805,7 @@ void DirectorUi::DrawPalette() {
   float y = panel_min.y + input_height;
   if (found.empty()) {
     list->AddText(fonts_.body, fonts_.body->FontSize, ImVec2(panel_min.x + px(20), y + std::round((row - fonts_.body->FontSize) * 0.5f)),
-                  color::kTextFaint, "No action matches. Try another word, like key, shot or camera.");
+                  color::kTextFaint, "No action matches. Try another word, like key, camera or look.");
   }
   for (size_t i = 0; i < found.size(); ++i) {
     const Action& action = actions_[found[i]];

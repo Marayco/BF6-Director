@@ -1,6 +1,7 @@
 #include "core/film.h"
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 namespace bf6d {
@@ -162,6 +163,29 @@ Film SampleFilm() {
   return film;
 }
 
+Film GameFilm() {
+  Film film;
+  film.fps = 60;
+  Shot shot;
+  shot.id = 1;
+  shot.name = "Scene";
+  shot.length = 600;
+  shot.items.push_back(MakeItem(2, ItemKind::Camera, "Camera 1", {}, 4));
+  film.shots.push_back(shot);
+  return film;
+}
+
+bool SameView(const CameraView& a, const CameraView& b) {
+  constexpr float kMetres = 0.001f;
+  constexpr float kRadians = 0.000175f;
+  constexpr float kDegrees = 0.01f;
+  for (int i = 0; i < 3; ++i) {
+    if (std::fabs(a.position[i] - b.position[i]) > kMetres) return false;
+  }
+  return std::fabs(a.yaw - b.yaw) <= kRadians && std::fabs(a.pitch - b.pitch) <= kRadians &&
+         std::fabs(a.roll - b.roll) <= kRadians && std::fabs(a.fov - b.fov) <= kDegrees;
+}
+
 Document::Document(Film film) {
   state_.film = std::move(film);
   if (state_.film.shots.empty()) {
@@ -176,6 +200,10 @@ Document::Document(Film film) {
   for (Shot& shot : state_.film.shots) {
     if (shot.id == 0) shot.id = next_id_++;
     if (shot.length < 1) shot.length = 1;
+    // Every key of a camera has a view, so the two lists can be walked together.
+    for (Item& item : shot.items) {
+      if (item.kind == ItemKind::Camera) item.views.resize(item.keys.size());
+    }
   }
 }
 
@@ -215,7 +243,30 @@ void Document::Select(int item_id) {
 
 void Document::SetPlayhead(int frame) {
   playhead_ = frame;
+  fraction_ = 0;
   ClampView();
+}
+
+void Document::Play() {
+  if (playhead_ >= shot().length - 1) playhead_ = 0;
+  fraction_ = 0;
+  playing_ = true;
+}
+
+void Document::Stop() { playing_ = false; }
+
+void Document::Advance(float seconds) {
+  if (!playing_ || !(seconds > 0.0f)) return;
+  const int last = shot().length - 1;
+  const double now = time() + static_cast<double>(seconds) * std::max(1, state_.film.fps);
+  if (now >= static_cast<double>(last)) {
+    playhead_ = last;
+    fraction_ = 0;
+    playing_ = false;
+    return;
+  }
+  playhead_ = static_cast<int>(now);
+  fraction_ = now - static_cast<double>(playhead_);
 }
 
 bool Document::NextKey(int* frame) const {
@@ -361,14 +412,75 @@ bool Document::RemoveSelected() {
 bool Document::ToggleKey() {
   const Item* current = FindItem(state_.selected);
   if (!current) return false;
-  const bool present = std::binary_search(current->keys.begin(), current->keys.end(), playhead_);
-  BeginEdit(present ? "Remove key" : "Add key", {});
-  Item* item = FindItem(state_.selected);
-  if (present) {
-    item->keys.erase(std::remove(item->keys.begin(), item->keys.end(), playhead_), item->keys.end());
-  } else {
-    item->keys.insert(std::upper_bound(item->keys.begin(), item->keys.end(), playhead_), playhead_);
+  if (std::binary_search(current->keys.begin(), current->keys.end(), playhead_)) {
+    return RemoveKey(state_.selected, playhead_);
   }
+  BeginEdit("Add key", {});
+  Item* item = FindItem(state_.selected);
+  const auto at = std::upper_bound(item->keys.begin(), item->keys.end(), playhead_);
+  const auto index = at - item->keys.begin();
+  item->keys.insert(at, playhead_);
+  if (item->kind == ItemKind::Camera) item->views.insert(item->views.begin() + index, CameraView{});
+  return true;
+}
+
+bool Document::KeyCamera(int item_id, const CameraView& view) {
+  const Item* current = FindItem(item_id);
+  if (!current || current->kind != ItemKind::Camera) return false;
+  const bool present = std::binary_search(current->keys.begin(), current->keys.end(), playhead_);
+  BeginEdit(present ? "Update key" : "Add key", {});
+  Item* item = FindItem(item_id);
+  const auto at = std::lower_bound(item->keys.begin(), item->keys.end(), playhead_);
+  const auto index = at - item->keys.begin();
+  if (present) {
+    item->views[static_cast<size_t>(index)] = view;
+  } else {
+    item->keys.insert(at, playhead_);
+    item->views.insert(item->views.begin() + index, view);
+  }
+  return true;
+}
+
+const CameraView* Document::KeyView(int item_id, int frame) const {
+  const Item* item = const_cast<Document*>(this)->FindItem(item_id);
+  if (!item || item->kind != ItemKind::Camera) return nullptr;
+  const auto at = std::lower_bound(item->keys.begin(), item->keys.end(), frame);
+  if (at == item->keys.end() || *at != frame) return nullptr;
+  const size_t index = static_cast<size_t>(at - item->keys.begin());
+  return index < item->views.size() ? &item->views[index] : nullptr;
+}
+
+bool Document::RemoveKey(int item_id, int frame) {
+  const Item* current = FindItem(item_id);
+  if (!current || !std::binary_search(current->keys.begin(), current->keys.end(), frame)) return false;
+  BeginEdit("Remove key", {});
+  Item* item = FindItem(item_id);
+  const auto at = std::lower_bound(item->keys.begin(), item->keys.end(), frame);
+  const auto index = at - item->keys.begin();
+  item->keys.erase(at);
+  if (item->kind == ItemKind::Camera) item->views.erase(item->views.begin() + index);
+  return true;
+}
+
+bool Document::MoveKey(int item_id, int from, int to, std::string_view gesture) {
+  const Item* current = FindItem(item_id);
+  if (!current || !std::binary_search(current->keys.begin(), current->keys.end(), from)) return false;
+  to = std::max(0, std::min(to, shot().length - 1));
+  if (to == from || std::binary_search(current->keys.begin(), current->keys.end(), to)) return false;
+  BeginEdit("Move key", gesture);
+  Item* item = FindItem(item_id);
+  const bool camera = item->kind == ItemKind::Camera;
+  const auto old_index = std::lower_bound(item->keys.begin(), item->keys.end(), from) - item->keys.begin();
+  CameraView view;
+  if (camera) {
+    view = item->views[static_cast<size_t>(old_index)];
+    item->views.erase(item->views.begin() + old_index);
+  }
+  item->keys.erase(item->keys.begin() + old_index);
+  const auto at = std::lower_bound(item->keys.begin(), item->keys.end(), to);
+  const auto index = at - item->keys.begin();
+  item->keys.insert(at, to);
+  if (camera) item->views.insert(item->views.begin() + index, view);
   return true;
 }
 

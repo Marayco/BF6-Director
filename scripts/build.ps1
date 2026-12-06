@@ -87,13 +87,45 @@ $cmds = @(
   "cl $common $inc $(Quote $coreSrc) /Fo`"$($dirs.core)\\`" || exit /b 1"
 )
 
+# Dear ImGui is third-party code: built with its own warning level, and only when its
+# objects are missing or older than its sources. The plugin draws with the Direct3D 12
+# backend (the game's), the stand-alone lab with Direct3D 11 and the Win32 one.
+$imguiRoot = Join-Path $root 'third_party\imgui'
+$iinc = "/I`"$imguiRoot`""
+$imguiCoreSrc = @(Get-ChildItem -Path $imguiRoot -Filter *.cpp | ForEach-Object { $_.FullName })
+$imguiPluginSrc = $imguiCoreSrc + @(Join-Path $imguiRoot 'backends\imgui_impl_dx12.cpp')
+$imguiLabSrc = $imguiCoreSrc + @((Join-Path $imguiRoot 'backends\imgui_impl_dx11.cpp'), (Join-Path $imguiRoot 'backends\imgui_impl_win32.cpp'))
+if ($wantPlugin -or $wantUi) {
+  $imguiSrc = @()
+  if ($wantPlugin) { $imguiSrc += $imguiPluginSrc }
+  if ($wantUi) { $imguiSrc += $imguiLabSrc }
+  $imguiSrc = @($imguiSrc | Select-Object -Unique)
+  $newestSource = (Get-ChildItem -Path $imguiRoot -Recurse -File | Sort-Object LastWriteTime | Select-Object -Last 1).LastWriteTime
+  $stale = @($imguiSrc | Where-Object {
+    $o = Join-Path $dirs.imgui ([IO.Path]::GetFileNameWithoutExtension($_) + '.obj')
+    -not (Test-Path $o) -or (Get-Item $o).LastWriteTime -lt $newestSource
+  })
+  if ($stale) {
+    $thirdParty = "/nologo /c /MP /std:c++17 /EHsc /W3 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE $opt"
+    $cmds += "cl $thirdParty $iinc $(Quote $stale) /Fo`"$($dirs.imgui)\\`" || exit /b 1"
+  }
+}
+
+# The editor (src\ui) is drawn by both: in the game by the plugin, on its own by the lab.
+$uiSrc = Sources 'src\ui'
+$uiObj = Objects $dirs.ui $uiSrc
+if ($wantPlugin -or $wantUi) {
+  $cmds += "cl $common $inc $iinc $(Quote $uiSrc) /Fo`"$($dirs.ui)\\`" || exit /b 1"
+}
+
 if ($wantPlugin) {
   $src = Sources 'src\plugin'
   $obj = Objects $dirs.plugin $src
+  $imguiObj = Objects $dirs.imgui $imguiPluginSrc
   $xinc = "/I`"$XHookRoot\include`" /I`"$XHookRoot\third_party\zydis\amalgamated-dist`" /DZYDIS_STATIC_BUILD /DZYCORE_STATIC_BUILD"
-  $cmds += "cl $common $inc $xinc $(Quote $src) /Fo`"$($dirs.plugin)\\`" || exit /b 1"
+  $cmds += "cl $common $inc $iinc $xinc $(Quote $src) /Fo`"$($dirs.plugin)\\`" || exit /b 1"
   # /MAP: a crash dump's plugin offsets can be named from bf6director.map.
-  $cmds += "link /nologo /DLL /MAP $(Quote $obj) $(Quote $coreObj) `"$xhookLib`" kernel32.lib user32.lib psapi.lib advapi32.lib /OUT:`"$($dirs.outPlugin)\bf6director.dll`" /IMPLIB:`"$($dirs.plugin)\bf6director.lib`" || exit /b 1"
+  $cmds += "link /nologo /DLL /MAP $(Quote $obj) $(Quote $uiObj) $(Quote $imguiObj) $(Quote $coreObj) `"$xhookLib`" kernel32.lib user32.lib psapi.lib advapi32.lib d3d12.lib dxgi.lib dxguid.lib d3dcompiler.lib imm32.lib /OUT:`"$($dirs.outPlugin)\bf6director.dll`" /IMPLIB:`"$($dirs.plugin)\bf6director.lib`" || exit /b 1"
 }
 
 if ($wantTool) {
@@ -104,23 +136,7 @@ if ($wantTool) {
 }
 
 if ($wantUi) {
-  # Dear ImGui is third-party code: built with its own warning level, and only when its
-  # objects are missing or older than its sources.
-  $imguiRoot = Join-Path $root 'third_party\imgui'
-  $imguiSrc = @(Get-ChildItem -Path $imguiRoot -Filter *.cpp | ForEach-Object { $_.FullName })
-  $imguiSrc += Join-Path $imguiRoot 'backends\imgui_impl_dx11.cpp'
-  $imguiSrc += Join-Path $imguiRoot 'backends\imgui_impl_win32.cpp'
-  $imguiObj = Objects $dirs.imgui $imguiSrc
-  $newestSource = (Get-ChildItem -Path $imguiRoot -Recurse -File | Sort-Object LastWriteTime | Select-Object -Last 1).LastWriteTime
-  $stale = $imguiObj | Where-Object { -not (Test-Path $_) -or (Get-Item $_).LastWriteTime -lt $newestSource }
-  $iinc = "/I`"$imguiRoot`""
-  if ($stale) {
-    $thirdParty = "/nologo /c /MP /std:c++17 /EHsc /W3 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE $opt"
-    $cmds += "cl $thirdParty $iinc $(Quote $imguiSrc) /Fo`"$($dirs.imgui)\\`" || exit /b 1"
-  }
-  $uiSrc = Sources 'src\ui'
-  $uiObj = Objects $dirs.ui $uiSrc
-  $cmds += "cl $common $inc $iinc $(Quote $uiSrc) /Fo`"$($dirs.ui)\\`" || exit /b 1"
+  $imguiObj = Objects $dirs.imgui $imguiLabSrc
   $labSrc = Sources 'tools\ui-lab'
   $labObj = Objects $dirs.lab $labSrc
   $cmds += "cl $common $inc $iinc $(Quote $labSrc) /Fo`"$($dirs.lab)\\`" || exit /b 1"
