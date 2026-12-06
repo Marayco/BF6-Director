@@ -4,7 +4,8 @@ A filmmaking suite for the Battlefield 6 campaign, in the same family as MGSV Di
 stage actors, key cameras and motion on a timeline, set the look, and render frame by frame
 with the game's own engine.
 
-**Status: foothold.** There is no editor yet. What exists:
+**Status: foothold.** The editor runs in the game, with cameras on a timeline; there are no
+actors yet. What exists:
 
 - the test bench the rest is built on: a plugin that loads into the campaign executable and
   answers commands, the tool that puts it there and takes it out again, and an offline gate
@@ -13,7 +14,15 @@ with the game's own engine.
   flies it with MGSV Director's keys while the soldier holds still: W A S D, Space and Ctrl,
   the mouse, the wheel to zoom, Z and C to roll, minus and plus for the speed
   ([details](docs/WORKFLOW.md#the-free-camera));
-- the editor's interface as a stand-alone lab, not yet in the game.
+- time control in the free camera: N freezes and unfreezes the world, Left and Right slow
+  it down and speed it up;
+- the editor in the game: Tab while flying brings it up over the game's picture, with the
+  cameras and their keys, a timeline to scrub, retime and play, and pages for the camera,
+  the look (brightness, fade, exposure, depth of field, bloom, vignette, grain) and the
+  world's time ([details](docs/WORKFLOW.md#the-editor)). The middle mouse button keys the
+  camera at the playhead, F3 plays, F4 stops;
+- the same interface as a stand-alone lab (`tools/ui-lab`), for working on it without the
+  game.
 
 - [Feasibility and first plan](docs/2026-12-06-feasibility.md)
 - [Development and live-test workflow](docs/WORKFLOW.md)

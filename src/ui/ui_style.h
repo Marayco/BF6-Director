@@ -63,14 +63,15 @@ void ApplyStyle(float scale);
 enum class Icon {
   Play, Pause, StepBack, StepForward, ToStart, ToEnd, Record, Stop, Key, Plus, Search, Undo, Redo,
   Eye, EyeOff, Lock, Unlock, PanelLeft, PanelRight, PanelBottom, Expand, Actor, Vehicle, Camera,
-  World, Close, Shot,
+  World, Close, Shot, Look,
 };
 
 // Draws an icon centred on `center` inside a square of `size` pixels.
 void DrawIcon(ImDrawList* list, Icon icon, ImVec2 center, float size, ImU32 colour);
 
 // The timecode slate: seven-segment digits drawn as vectors, unlit segments faintly visible.
-// With `glow`, the lit segments shine onto the glass around them.
+// With `glow`, the lit segments shine onto the glass around them; give it a low alpha, or
+// the light swallows the digits.
 float SlateWidth(const std::string& text, float height);
 void DrawSlate(ImDrawList* list, ImVec2 top_left, float height, const std::string& text, ImU32 lit,
                ImU32 unlit, ImU32 glow = 0);

@@ -12,6 +12,20 @@ namespace bf6d {
 
 enum class ItemKind { Actor, Vehicle, Camera, World };
 
+// What a camera sees from: where it is, the way it faces, and its lens. The angles are the
+// fly camera's (core/fly_camera.h), in radians; the field of view is in degrees.
+struct CameraView {
+  float position[3] = {0, 0, 0};
+  float yaw = 0;
+  float pitch = 0;
+  float roll = 0;
+  float fov = 55.0f;
+};
+
+// True when two views are the same picture: less than a millimetre and a hundredth of a
+// degree apart.
+bool SameView(const CameraView& a, const CameraView& b);
+
 // Something an item does for a stretch of the shot: an animation, a move, a cue.
 struct Clip {
   int start = 0;
@@ -29,6 +43,7 @@ struct Item {
   bool locked = false;
   std::vector<Clip> clips;
   std::vector<int> keys;     // keyed frames, ascending, no duplicates
+  std::vector<CameraView> views;   // a camera's view at each of its keys, in the order of `keys`
 
   // Actor and vehicle.
   float position[3] = {0, 0, 0};
@@ -65,6 +80,10 @@ struct Film {
 
 // A small film to open the editor with.
 Film SampleFilm();
+
+// The film the editor starts with in the game: one timeline of ten seconds at sixty frames
+// a second, and one camera with no keys yet.
+Film GameFilm();
 
 // The camera the picture is seen through: `preferred_id` when that is a camera of the shot
 // and not hidden, else the first camera that is not hidden, else none (the game's own).
@@ -103,6 +122,23 @@ class Document {
   int AddItem(ItemKind kind, std::string name);    // returns its id and selects it
   bool RemoveSelected();
   bool ToggleKey();                                // on the selection, at the playhead
+  // Keys a camera at the playhead with what it sees: a new key, or the key there seen anew.
+  bool KeyCamera(int item_id, const CameraView& view);
+  // The view of a camera's key at `frame`, or null when there is no such key.
+  const CameraView* KeyView(int item_id, int frame) const;
+  bool RemoveKey(int item_id, int frame);
+  // Moves a key to another frame of the shot; a camera's key keeps its view. False when
+  // there is no key at `from`, when another key is at `to`, or when it would not move.
+  bool MoveKey(int item_id, int from, int to, std::string_view gesture = {});
+
+  // Playing. None of these is an edit. A playing film moves on by the seconds it is given
+  // and stops on its last frame; playing from there starts over.
+  bool playing() const { return playing_; }
+  void Play();
+  void Stop();
+  void Advance(float seconds);
+  // The playhead in frames, with the part of a frame played since.
+  double time() const { return static_cast<double>(playhead_) + fraction_; }
 
   bool CanUndo() const { return !undo_.empty(); }
   bool CanRedo() const { return !redo_.empty(); }
@@ -132,6 +168,8 @@ class Document {
 
   State state_;
   int playhead_ = 0;
+  double fraction_ = 0;
+  bool playing_ = false;
   int next_id_ = 1;
   uint64_t next_revision_ = 0;
   uint64_t saved_revision_ = 0;

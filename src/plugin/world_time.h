@@ -1,0 +1,47 @@
+#pragma once
+
+// The speed of the game's world: freeze it, slow it down, speed it up, put it back.
+//
+// The host keeps a time scale, a float: 1 is normal, 0 stops the simulation while the game
+// goes on drawing and the camera goes on moving. In the supported game build the plugin
+// finds it by itself (the TimeScale of the SimulationTime settings group); anywhere else it
+// is told where it is with Use. The first change remembers the host's own value, and
+// Restore, or the plugin leaving, puts it back.
+
+#include <cstdint>
+#include <string>
+
+namespace bf6d::world_time {
+
+struct State {
+  bool found = false;       // there is a time scale to hold
+  uintptr_t address = 0;
+  float value = 0;          // what is there now
+  bool held = false;        // the plugin has changed it
+  bool frozen = false;
+  float scale = 1.0f;       // what it is held at (0 when frozen)
+  float resume = 1.0f;      // what a frozen world goes back to
+  float game = 1.0f;        // the host's own value, for Restore
+};
+
+// Call once after the plugin has identified its host.
+void Init(bool supported_build);
+// Puts the host's own time scale back. Call before the plugin leaves.
+void Shutdown();
+
+// Says where the time scale is: a float that reads as a sane scale. For a host that is not
+// the supported build, and for research.
+bool Use(uintptr_t address, std::string* error);
+
+bool Freeze(std::string* error);
+bool Resume(std::string* error);
+bool Toggle(std::string* error);
+// 0 or less freezes; nothing runs faster than core/time_control.h allows.
+bool SetScale(float scale, std::string* error);
+// One preset faster (+1) or slower (-1).
+bool Step(int steps, std::string* error);
+// Back to the host's own value. True when there was nothing to put back, too.
+bool Restore(std::string* error);
+State Get();
+
+}  // namespace bf6d::world_time

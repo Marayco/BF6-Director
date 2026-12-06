@@ -91,6 +91,16 @@ with `"ok"`.
 | `freecam on` / `freecam off` / `freecam state` | The free camera of the supported game build: switches the game view to the engine's free camera, starting from what the player sees, and flies it (see "The free camera"). Refused in any other process |
 | `fly on <transform> [fov]` / `fly off` / `fly state` | Flies the 4x4 transform at an address from the mouse and keyboard, which the plugin takes for itself meanwhile. With a second address, a float holding the field of view in degrees, the wheel zooms. `state` gives the position, heading, pitch, roll, field of view, speed and how many mouse and key events have arrived |
 | `fly speed <m/s>` / `fly fov <degrees>` | Sets the flight speed (0.1 to 400) or the field of view (5 to 150) of the flight in progress |
+| `fly to <x> <y> <z> [<yaw> <pitch> <roll>]` | Puts the camera being flown somewhere, and optionally turns it (radians, as `fly state` reports them). Replies once the flight has taken it |
+| `path add` / `path remove` / `path clear` / `path seconds <n>` / `path play` / `path stop` / `path pause` / `path resume` / `path state` | The camera path of the view being flown: `add` places a key at the view as it is, `remove` takes the last one away, `seconds` sets the time from key to key (3 by default), `play` flies from the first key through all of them. Every reply gives the number of keys, the duration, and whether and where it is playing |
+| `time state` / `time freeze` / `time resume` / `time toggle` / `time scale <x>` / `time faster` / `time slower` / `time restore` | The speed of the world: 1 is normal, 0 is frozen, at most 4. `faster` and `slower` step through 0.1, 0.25, 0.5, 1, 2, 4. `restore` puts back what the game had. In the supported build the plugin finds the time scale by itself |
+| `time use <address>` | Says where the time scale is (a float), for a process that is not the supported build |
+| `ui on` / `ui off` / `ui state` | The editor, drawn into the frames the game presents (see "The editor"). `state` gives the swap chain and queue it draws on, the picture's size and format, frames presented and drawn, and `monitor`: where the editor shows the game's picture, in the picture's pixels |
+| `film state` / `film key` / `film unkey [frame]` / `film playhead <frame>` / `film play [start]` / `film stop` / `film clear` / `film length <frames>` / `film move <from> <to>` | The film the editor shows, for the camera in use: `key` keys the flown view at the playhead and moves the playhead on three seconds, `unkey` without a frame takes the last key away, `play start` plays from the first key. Every reply gives the frame rate, length, playhead, whether it plays, and the camera's keys |
+| `look state` / `look set <name> <value>` / `look reset <name>` | What the editor's Camera, Look and World pages change, by name: `fov`, `roll`, `speed`, `brightness`, `fade`, `exposure-fixed`, `exposure`, `bloom`, `vignette`, `grain`, `dof`, `dof-focus`, `dof-blur`, `frozen`, `world-speed`. `state` says which can be reached now, their values, and which the plugin has changed. `reset` puts the game's own back |
+| `frame stats` | Measures the next frame the game presents, before the editor is drawn over it: mean red, green and blue (0 to 1), `detail` (how much a pixel differs from the next, which grain raises and blur lowers) and `change` (how much the picture differs from the one measured before, -1 for none). One short stall of the game's queue per measurement |
+| `freecam eyes player` / `camera` / `all` / `only <place>...`, `freecam askers` | Whose eyes the game takes for the player's while the free camera is on (see "The free camera"). `askers` lists the places in the game's code that asked for the active camera, how often, and which answer each gets |
+| `vprobe redirect <object> <slot> <function>` / `vprobe restore <object> <slot>` | Points one slot of a table probe at another function with the same arguments and result: the game's calls through that slot run it instead. `restore` points it back. Taking the probe off undoes it too |
 | `load <path>` | Loads another copy of the plugin (a `bf6director*.dll` from the folder the running copy is in). Follow it with `unload`: the new copy takes over the pipe |
 | `log <text>` | Writes a marker line to the log |
 | `unload` | Removes every probe and table probe and makes the plugin leave the process |
@@ -120,9 +130,9 @@ destructor has already put its table back and nothing is left to undo.
 
 ### The free camera
 
-In the supported build, **F8** switches the free camera on and off while the game's window
-is in front; `freecam on` and `freecam off` do the same from outside. The camera starts
-from what the player is looking at, with the game's field of view.
+In the supported build, **F8** (or F2) switches the free camera on and off while the game's
+window is in front; `freecam on` and `freecam off` do the same from outside. The camera
+starts from what the player is looking at, with the game's field of view.
 
 | Key | Action |
 |---|---|
@@ -135,8 +145,37 @@ from what the player is looking at, with the game's field of view.
 | - / + | Flight speed down / up, a quarter a press (0.1 to 400 m/s; starts at 6) |
 | Shift / Alt | Four times as fast / a quarter as fast |
 
-The keys are MGSV Director's. Flying is level whatever the roll: the sideways keys move
-along the level right axis and the up keys straight up.
+Flying is level whatever the roll: the sideways keys move along the level right axis and
+the up keys straight up.
+
+While the free camera is on, these are pressed, not held:
+
+| Key | Action |
+|---|---|
+| Tab | The editor and a pointer come up and the camera holds still; Tab again, and the camera is flown again |
+| N | Pause and unpause: the world freezes and a film that is playing holds with it |
+| Left / Right | Time slower / faster: 0.1, 0.25, 0.5, 1, 2, 4 times |
+| Middle mouse button | Key the camera at the playhead, at the view as it is, and move the playhead on three seconds |
+| L | Take the camera's last key away; the playhead goes where it was |
+| F3 | Play the film from the camera's first key |
+| F4 | Stop playing |
+| F7 | Switch whose eyes the game takes for the player's: the player's own or the camera's (`freecam state` says which) |
+
+The keys are MGSV Director's, except F8 and F7. With the free camera off they do nothing:
+the game has them then. While the editor is up the mouse and most keys are its own; only
+Tab, F8 (F2), N, F3, F4 and F7 still act, and N types an n while a text field has the
+keyboard.
+
+Time. Freezing writes 0 to the game's time scale (`TimeScale` of the `SimulationTime`
+settings group). The simulation stops; the game goes on drawing and the camera goes on
+flying. Leaving the free camera, or unloading the plugin, puts back the value the game had.
+
+Camera paths. The keys above place the camera's keys on the editor's timeline (see "The
+editor"). The `path` commands are the older path without a timeline: keys three seconds
+apart unless `path seconds` says otherwise, flown as one smooth curve through all of them
+(position, heading, pitch, roll and field of view) on the wall clock, so a path can be flown
+through a frozen world or a slowed one. While a path plays the mouse and keys do not steer;
+at the end the camera stays on the last key.
 
 How it works. The engine has a free camera of its own in the retail build; the plugin
 switches the game view to it (`GameView::setMode`, run at a table probe on the game view)
@@ -146,11 +185,66 @@ registrations point at a window of the plugin, so the game receives no input and
 soldier stays where it stands; they are put back exactly as they were when flying stops,
 when the plugin is unloaded, and if the camera goes away with its level.
 
-What it does not do yet. The game still treats the view as the player's eyes, so characters
-that look at the player look at the camera, and the player's own soldier turns a little
-with it. Raw input reaches the plugin whether or not the game is in front; it is counted
-and otherwise ignored unless a window of the game is the foreground window. Nothing is
-recorded.
+Whose eyes. With the engine's free camera active, the game takes the camera for the player's
+eyes: it asks the camera manager's view for the active camera (slot 31 of the view's
+function table, about 2,000 times a second) and gets the free camera. Twelve places in the
+game's code ask. Four of them want to know where the player is (level logic that reacts to
+the player coming near, a player event, the camera transform published to level logic);
+the plugin answers those with the player's own camera, through a redirected slot of a table
+probe on the view. The other eight are about the picture and the sound and keep the free
+camera. `freecam eyes camera` (or F7) gives the engine's own behaviour back, `freecam eyes
+all` answers every place with the player's camera, `freecam askers` shows who asked.
+Whether this stops characters from looking at the camera has not been seen on screen yet.
+
+What it does not do yet. The player's own soldier turns a little when the mouse moves: a
+second path for the mouse into the game that the raw-input switch does not close (turning
+the camera by command does not turn the soldier). Raw input reaches the plugin whether or
+not the game is in front; it is counted and otherwise ignored unless a window of the game
+is the foreground window. The game's own display stays on screen. Nothing is recorded.
+
+### The editor
+
+The editor is drawn into the game's own frames (Dear ImGui, on the game's swap chain and
+command queue). Tab brings it up while the free camera is on, `ui on` from outside. Its parts:
+on the left the cameras and the keys of the one in use; in the middle a monitor with the
+game's picture as it was before the editor was drawn; on the right one page at a time
+(Camera, Look, World); along the bottom the timeline, with a lane of keys for each camera.
+Clicking or dragging on the timeline moves the playhead and the camera goes where its keys
+say; a key dragged along its lane is retimed. K keys the camera at the playhead (an existing
+key there is updated once the view differs), Delete takes the key at the playhead away,
+Space plays, `[` and `]` jump between keys. The Fly button (or Tab) puts the hands back on
+the camera to frame the next shot. Ctrl+K searches every action, F1 lists the keys.
+
+Playing, the flight moves the film on, one step at a time, so a played camera moves as
+smoothly as it is flown; the film runs on the wall clock and waits for a world frozen with N.
+
+The pages change the game's own settings, and only those seen to change the picture (each
+written in the running game and the presented frame measured with `frame stats`, 2026-12-06):
+
+| Page | Control | Setting |
+|---|---|---|
+| Camera | Field of view, roll, fly speed | the free camera itself |
+| Look | Brightness (-1 to 1, 0 the game's own) | `Render.WorldBrightnessAdjustment` (+0xE4) |
+| Look | Fade to black (0 to 1) | `Render.ForceWorldFadeAmount` (+0x158; -1 when not forced) |
+| Look | Fixed exposure, exposure (EV) | `PostProcess.ForceEVEnable` (+0x389), `ForceEV` (+0x260) |
+| Look | Depth of field, focus distance, blur | `PostProcess.ForceDofEnable` (+0x224, an int: 1 forced, -1 not), `ForceDofFocusDistance` (+0x1D8), `ForceDofBlurFactor` (+0x258); switched on it starts from 5 m and 0.5 |
+| Look | Bloom, vignette, film grain | `PostProcess.BloomEnable` (+0x368), `VignetteEnable` (+0x380), `FilmGrainEnable` (+0x364) |
+| World | Frozen, speed | `SimulationTime.TimeScale` (see Time) |
+
+Written, kept by the game and without any effect on the picture, so left out:
+`PostProcess` Brightness, Contrast and Saturation (+0x60, +0x50, +0x20),
+`ColorGradingEnable` (+0x348), `VisualEnvironment.SunRotationX`/`Y` (+0x20, +0x28),
+`UI.DrawEnable` (+0x47). The game's own values are kept at the first change and put back
+when the free camera is left and when the plugin is unloaded.
+
+How the monitor gets the picture: before drawing, the plugin copies the frame the game is
+presenting into a texture of its own (same size and format, 1280x720 R10G10B10A2 in the
+game) and shows it through a view that ignores the frame's alpha. The keyboard is read with
+`GetAsyncKeyState` on the presenting thread, characters through the keyboard layout of the
+game's window; the wheel comes from the free camera's raw input while the camera is held.
+
+Not done yet: nothing is saved; there is one shot; no actor; the film plays on the wall
+clock, not frame by frame for a render.
 
 ### Memory
 
@@ -187,6 +281,11 @@ inside an elevated process.
 (`bf6d help`). Every verb prints one JSON object and exits 0 when `"ok"` is true, so it is
 easy to script. `--pid` selects a process; without it the single running `bf6.exe` is used.
 
+`shot` asks the window for its own picture. A window that cannot give one (this game's
+renders black that way) can only be copied off the screen, and the screen shows whatever is
+in front. So the screen is copied only while the window is the foreground window; otherwise
+`shot` fails and says so. Bring the game to the front before taking a picture of it.
+
 ### Python client
 
 `tools/live/bf6live.py` keeps one pipe connection open and adds engine knowledge on top of
@@ -207,3 +306,10 @@ come from the running game.
 `build\tests\host_stub.exe` is the target the loop test injects into. The plugin enters a
 process that is not the supported build only when that process has `BF6D_ALLOW_FOREIGN=1`
 in its own environment, and then offers the probe commands only.
+
+With `--d3d12` it presents 1280x720 frames of one flat colour through a Direct3D 12 swap
+chain (with the debug layer where Windows has it), leaving the picture's alpha at 0 as a
+game may. It counts the pixels of what it presented that are not its colour, and, inside a
+rectangle the test writes into it (`rect`), how many are: that is how the loop test proves
+that the editor is drawn, that it leaves the frame alone when hidden, and that its monitor
+shows the host's own picture.

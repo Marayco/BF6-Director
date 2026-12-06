@@ -24,7 +24,15 @@ py -3.12 tools/research/live/snap.py <address> <length> [seconds]            # w
 py -3.12 tools/research/live/refs.py <address> ...                           # who points at an address
 py -3.12 tools/research/live/freecam.py state                                # the GameView and its free camera
 py -3.12 tools/research/live/freecam.py survey                               # which camera-system slots the game calls
+py -3.12 tools/research/live/timescale.py measure 3                          # soldier travel, sim ticks, camera updates a second
+py -3.12 tools/research/live/check_time_path.py time                         # the plugin's freeze against the game (also: path, frozen)
+py -3.12 tools/research/live/camcopies.py                                    # every copy of the free camera's position in memory
+py -3.12 tools/research/live/lookat_scan.py                                  # which soldier objects hold the camera's position
+py -3.12 tools/research/live/npc_diff.py 5                                   # what in the nearest soldiers changes with the camera
 ```
+
+The last five switch the free camera on and off or freeze the world: they change what is
+on the screen of whoever is playing. Say so first.
 
 Static helpers that only read the executable copy: `asm.py <address> [length]` and
 `asm.py <vtable> vt [slots]` (disassembly, vtable listing), `fnrange.py <low> <high>`
