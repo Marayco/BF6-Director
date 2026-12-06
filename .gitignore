@@ -4,6 +4,9 @@
 # Build output
 /build/
 
+# Machine-specific paths (see local.example.json)
+/local.json
+
 # IDA databases, wherever they land
 *.i64
 *.idb
