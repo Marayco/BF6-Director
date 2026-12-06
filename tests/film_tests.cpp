@@ -1,0 +1,277 @@
+#include <set>
+#include <string>
+
+#include "check.h"
+#include "core/film.h"
+
+using namespace bf6d;
+
+namespace {
+
+Film TwoShots() {
+  Film film;
+  film.title = "Test";
+  film.fps = 24;
+  Shot a;
+  a.id = 1;
+  a.name = "One";
+  a.length = 100;
+  Item actor;
+  actor.id = 2;
+  actor.kind = ItemKind::Actor;
+  actor.name = "Lead";
+  actor.keys = {10, 40};
+  a.items.push_back(actor);
+  Item camera;
+  camera.id = 3;
+  camera.kind = ItemKind::Camera;
+  camera.name = "A cam";
+  camera.keys = {0, 60};
+  a.items.push_back(camera);
+  Shot b;
+  b.id = 4;
+  b.name = "Two";
+  b.length = 50;
+  film.shots = {a, b};
+  return film;
+}
+
+void TestSample() {
+  const Film film = SampleFilm();
+  CHECK(film.fps > 0 && !film.title.empty() && film.shots.size() >= 3);
+  std::set<int> ids;
+  size_t count = 0;
+  bool has_camera = false;
+  for (const Shot& shot : film.shots) {
+    CHECK(shot.length > 0 && !shot.name.empty());
+    ids.insert(shot.id);
+    ++count;
+    for (const Item& item : shot.items) {
+      ids.insert(item.id);
+      ++count;
+      has_camera = has_camera || item.kind == ItemKind::Camera;
+      for (const Clip& clip : item.clips) CHECK(clip.start >= 0 && clip.start + clip.length <= shot.length);
+      for (size_t i = 1; i < item.keys.size(); ++i) CHECK(item.keys[i - 1] < item.keys[i]);
+    }
+  }
+  CHECK(ids.size() == count);       // every shot and item has its own id
+  CHECK(ids.count(0) == 0);         // 0 means "nothing selected"
+  CHECK(has_camera);
+}
+
+void TestSelectionAndPlayhead() {
+  Document doc(TwoShots());
+  CHECK(doc.shot_index() == 0 && doc.selected_id() == 0 && doc.playhead() == 0);
+  CHECK(!doc.dirty() && !doc.CanUndo() && !doc.CanRedo());
+
+  doc.Select(3);
+  CHECK(doc.selected() && doc.selected()->name == "A cam");
+  doc.Select(999);                                   // not in this shot
+  CHECK(doc.selected_id() == 0 && doc.selected() == nullptr);
+
+  doc.SetPlayhead(60);
+  CHECK(doc.playhead() == 60);
+  doc.SetPlayhead(5000);
+  CHECK(doc.playhead() == 99);                       // last frame of a 100-frame shot
+  doc.SetPlayhead(-3);
+  CHECK(doc.playhead() == 0);
+
+  doc.Select(2);
+  doc.SetPlayhead(80);
+  doc.SelectShot(1);
+  CHECK(doc.shot_index() == 1 && doc.shot().name == "Two");
+  CHECK(doc.selected_id() == 0);                     // selection belongs to a shot
+  CHECK(doc.playhead() == 49);                       // and the playhead stays inside it
+  doc.SelectShot(7);
+  CHECK(doc.shot_index() == 1);                      // out of range: ignored
+  CHECK(!doc.dirty());                               // looking around is not an edit
+}
+
+void TestEditUndoRedo() {
+  Document doc(TwoShots());
+  doc.Select(2);
+  Item* item = doc.EditSelected("Rename actor");
+  CHECK(item != nullptr);
+  item->name = "Point man";
+  CHECK(doc.dirty() && doc.CanUndo() && doc.UndoLabel() == "Rename actor");
+
+  CHECK(doc.Undo());
+  CHECK(doc.shot().items[0].name == "Lead");
+  CHECK(!doc.dirty() && !doc.CanUndo() && doc.CanRedo() && doc.RedoLabel() == "Rename actor");
+  CHECK(doc.selected_id() == 2);                     // undo brings the selection back too
+
+  CHECK(doc.Redo());
+  CHECK(doc.shot().items[0].name == "Point man" && doc.dirty() && !doc.CanRedo());
+
+  CHECK(doc.Undo());
+  doc.EditSelected("Move actor")->position[0] = 4.0f;
+  CHECK(!doc.CanRedo());                             // a new edit ends the redo history
+  CHECK(doc.Undo());                                 // one step back,
+  CHECK(!doc.Undo());                                // then nothing left
+
+  doc.Select(0);
+  CHECK(doc.EditSelected("Nothing") == nullptr);     // nothing selected: no edit, no undo step
+  CHECK(!doc.CanUndo());
+}
+
+void TestGesturesCoalesce() {
+  Document doc(TwoShots());
+  doc.Select(3);
+  // Dragging a slider edits every frame; it is still one undo step.
+  for (int i = 0; i < 20; ++i) doc.EditSelected("Change focal length", "focal")->focal_mm = 35.0f + i;
+  doc.EndGesture();
+  for (int i = 0; i < 5; ++i) doc.EditSelected("Change focal length", "focal")->focal_mm = 85.0f + i;
+  doc.EndGesture();
+  doc.EditSelected("Change aperture", "aperture")->aperture = 1.4f;
+  doc.EditSelected("Change focus", "focus")->focus_m = 9.0f;   // a different field: a new step
+
+  CHECK(doc.selected()->focal_mm == 89.0f);
+  CHECK(doc.Undo() && doc.selected()->focus_m != 9.0f);
+  CHECK(doc.Undo() && doc.selected()->aperture != 1.4f && doc.selected()->focal_mm == 89.0f);
+  CHECK(doc.Undo() && doc.selected()->focal_mm == 54.0f);
+  CHECK(doc.Undo() && doc.selected()->focal_mm != 54.0f && !doc.CanUndo());
+}
+
+void TestSavedState() {
+  Document doc(TwoShots());
+  doc.Select(2);
+  doc.EditSelected("Rename actor")->name = "X";
+  doc.MarkSaved();
+  CHECK(!doc.dirty());
+  doc.Undo();
+  CHECK(doc.dirty());                                // older than the saved state
+  doc.Redo();
+  CHECK(!doc.dirty());                               // back at exactly what was saved
+}
+
+void TestShots() {
+  Document doc(TwoShots());
+  const int index = doc.AddShot("Three");
+  CHECK(index == 2 && doc.shot_index() == 2 && doc.film().shots.size() == 3);
+  CHECK(doc.shot().name == "Three" && doc.shot().length > 0 && doc.shot().id != 0);
+  CHECK(doc.UndoLabel() == "Add shot");
+
+  doc.SelectShot(0);
+  CHECK(doc.DuplicateShot());
+  CHECK(doc.film().shots.size() == 4 && doc.shot_index() == 1);
+  CHECK(doc.shot().name == "One copy" && doc.shot().items.size() == 2);
+  std::set<int> ids;
+  size_t count = 0;
+  for (const Shot& shot : doc.film().shots) {
+    ids.insert(shot.id);
+    ++count;
+    for (const Item& item : shot.items) {
+      ids.insert(item.id);
+      ++count;
+    }
+  }
+  CHECK(ids.size() == count);                        // the copy got ids of its own
+
+  CHECK(doc.DeleteShot());
+  CHECK(doc.film().shots.size() == 3 && doc.shot().name == "One");
+  CHECK(doc.Undo() && doc.film().shots.size() == 4);
+
+  Film single;
+  single.shots.push_back(Shot{});
+  Document last(single);
+  CHECK(!last.DeleteShot());                         // a film always has a shot
+  CHECK(!last.CanUndo());
+}
+
+void TestItems() {
+  Document doc(TwoShots());
+  const int id = doc.AddItem(ItemKind::Vehicle, "Helicopter");
+  CHECK(id != 0 && id != 2 && id != 3 && doc.selected_id() == id);
+  CHECK(doc.shot().items.size() == 3 && doc.selected()->kind == ItemKind::Vehicle);
+  CHECK(doc.selected()->tape == 1);                  // the first tape colour nothing else uses
+
+  CHECK(doc.RemoveSelected());
+  CHECK(doc.shot().items.size() == 2 && doc.selected_id() == 0);
+  CHECK(!doc.RemoveSelected());                      // nothing selected
+  CHECK(doc.Undo() && doc.shot().items.size() == 3 && doc.selected_id() == id);
+
+  // Ids are never reused, not even after an undo.
+  doc.Undo();
+  const int second = doc.AddItem(ItemKind::Actor, "Extra");
+  CHECK(second != id);
+}
+
+void TestKeys() {
+  Document doc(TwoShots());
+  doc.Select(2);                                     // keys at 10 and 40
+  doc.SetPlayhead(25);
+  CHECK(doc.ToggleKey());
+  CHECK((doc.selected()->keys == std::vector<int>{10, 25, 40}));
+  CHECK(doc.UndoLabel() == "Add key");
+  CHECK(doc.ToggleKey());                            // a second press on a key removes it
+  CHECK((doc.selected()->keys == std::vector<int>{10, 40}));
+  CHECK(doc.UndoLabel() == "Remove key");
+
+  int frame = -1;
+  doc.SetPlayhead(25);
+  CHECK(doc.NextKey(&frame) && frame == 40);
+  CHECK(doc.PrevKey(&frame) && frame == 10);
+  doc.SetPlayhead(40);
+  CHECK(!doc.NextKey(&frame));
+  CHECK(doc.PrevKey(&frame) && frame == 10);
+
+  // With nothing selected, the keys of everything in the shot count: 0, 10, 40, 60.
+  doc.Select(0);
+  doc.SetPlayhead(40);
+  CHECK(doc.NextKey(&frame) && frame == 60);
+  doc.SetPlayhead(5);
+  CHECK(doc.PrevKey(&frame) && frame == 0);
+  CHECK(!doc.ToggleKey());                           // a key needs something to belong to
+}
+
+void TestShotEdits() {
+  Document doc(TwoShots());
+  doc.SetPlayhead(90);
+  doc.EditShot("Change shot length")->length = 30;
+  doc.SetPlayhead(doc.playhead());
+  CHECK(doc.playhead() == 29);
+  CHECK(doc.Undo() && doc.shot().length == 100);
+}
+
+void TestViewCamera() {
+  // The monitor looks through the camera that was asked for, as long as it is a camera of
+  // this shot and it is not hidden; otherwise through the first camera that is not hidden.
+  Shot shot = TwoShots().shots[0];
+  Item second;
+  second.id = 9;
+  second.kind = ItemKind::Camera;
+  second.name = "B cam";
+  shot.items.push_back(second);
+
+  const Item* view = ViewCamera(shot, 9);
+  CHECK(view && view->id == 9);
+  view = ViewCamera(shot, 0);
+  CHECK(view && view->id == 3);                     // nothing asked for: the first camera
+  view = ViewCamera(shot, 2);
+  CHECK(view && view->id == 3);                     // an actor is not something to look through
+  view = ViewCamera(shot, 12345);
+  CHECK(view && view->id == 3);                     // a camera that is not in this shot
+
+  shot.items[2].hidden = true;                      // B cam
+  view = ViewCamera(shot, 9);
+  CHECK(view && view->id == 3);                     // a hidden camera is not looked through
+  shot.items[1].hidden = true;                      // A cam as well
+  CHECK(ViewCamera(shot, 9) == nullptr);            // none left: the game's own camera
+  CHECK(ViewCamera(TwoShots().shots[1], 0) == nullptr);
+}
+
+}  // namespace
+
+int main() {
+  TestSample();
+  TestSelectionAndPlayhead();
+  TestEditUndoRedo();
+  TestGesturesCoalesce();
+  TestSavedState();
+  TestShots();
+  TestItems();
+  TestKeys();
+  TestShotEdits();
+  TestViewCamera();
+  return test::Finish("film_tests");
+}

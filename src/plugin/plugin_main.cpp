@@ -1,0 +1,98 @@
+// BF6 Director plugin entry point.
+//
+// DllMain only starts a worker thread. The worker fingerprints the host executable, refuses
+// anything that is not the supported campaign build, and then serves the command pipe until
+// it is told to unload. Unloading always happens from the worker with
+// FreeLibraryAndExitThread, never from DllMain and never from another process calling
+// FreeLibrary, so no plugin thread is ever left running in freed code.
+
+#include <windows.h>
+
+#include <string>
+
+#include "core/game_build.h"
+#include "plugin/commands.h"
+#include "plugin/free_camera.h"
+#include "plugin/log.h"
+#include "plugin/pipe_server.h"
+#include "plugin/safe_point.h"
+#include "plugin/vtable_probe.h"
+
+namespace {
+
+HMODULE g_self = nullptr;
+
+std::wstring ModuleDirectory(HMODULE module) {
+  wchar_t path[MAX_PATH * 2]{};
+  const DWORD n = GetModuleFileNameW(module, path, static_cast<DWORD>(std::size(path)));
+  std::wstring full(path, n < std::size(path) ? n : 0);
+  const size_t slash = full.find_last_of(L"\\/");
+  return slash == std::wstring::npos ? std::wstring(L".") : full.substr(0, slash);
+}
+
+// A process that is not the supported build is only entered when it asks for it itself,
+// through its own environment. The offline loop test uses this with a stand-in process.
+bool ForeignHostAllowed() {
+  wchar_t value[8]{};
+  const DWORD n = GetEnvironmentVariableW(L"BF6D_ALLOW_FOREIGN", value, 8);
+  return n == 1 && value[0] == L'1';
+}
+
+DWORD WINAPI Worker(LPVOID) {
+  using namespace bf6d;
+  log::Open(ModuleDirectory(g_self) + L"\\bf6director.log");
+
+  Context context;
+  context.self = g_self;
+  context.pid = GetCurrentProcessId();
+  const bool queried = xhook::target::QueryMainModule(&context.exe);
+  if (queried) {
+    context.build = MatchBuild({context.exe.timestamp, context.exe.size_of_image});
+  }
+
+  if (!context.build) {
+    if (!ForeignHostAllowed()) {
+      log::Line("refusing: unsupported executable %s (timestamp %u, image size 0x%X)",
+                context.exe.name.c_str(), context.exe.timestamp, context.exe.size_of_image);
+      log::Close();
+      FreeLibraryAndExitThread(g_self, 0);
+    }
+    log::Line("loaded %s in foreign host %s: probe commands only", kPluginVersion,
+              context.exe.name.c_str());
+  } else {
+    log::Line("loaded %s in %s, build %s, base 0x%llX", kPluginVersion, context.exe.name.c_str(),
+              context.build->version, static_cast<unsigned long long>(context.exe.base));
+  }
+
+  free_camera::Init(context.build != nullptr);
+  const bool served = RunPipeServer(context.pid, [&context](const std::string& line, bool* stop) {
+    return Execute(context, line, stop);
+  });
+  // Every probe comes out before the code they call into is unmapped. If one will not come
+  // out cleanly, this copy stays mapped (and idle) for the rest of the process's life.
+  // The free camera leaves first: it needs its table probe to hand the view back, and the
+  // mouse and keyboard go back to the host.
+  free_camera::Shutdown();
+  const bool tables_clean = vtable_probe::RemoveAll();
+  if (!safe_point::RemoveAll() || !tables_clean) {
+    log::Line("a probe could not be removed: staying mapped, no longer serving");
+    log::Close();
+    ExitThread(0);
+  }
+  log::Line(served ? "unloading on request" : "unloading: command pipe unavailable");
+  log::Close();
+  FreeLibraryAndExitThread(g_self, 0);
+}
+
+}  // namespace
+
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
+  if (reason == DLL_PROCESS_ATTACH) {
+    g_self = module;
+    DisableThreadLibraryCalls(module);
+    const HANDLE thread = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
+    if (!thread) return FALSE;
+    CloseHandle(thread);
+  }
+  return TRUE;
+}

@@ -1,0 +1,410 @@
+#include "core/film.h"
+
+#include <algorithm>
+#include <utility>
+
+namespace bf6d {
+namespace {
+
+constexpr int kTapeColours = 8;
+constexpr size_t kUndoLimit = 200;
+const std::string kNoLabel;
+
+Item MakeItem(int id, ItemKind kind, std::string name, std::string detail, int tape) {
+  Item item;
+  item.id = id;
+  item.kind = kind;
+  item.name = std::move(name);
+  item.detail = std::move(detail);
+  item.tape = tape;
+  return item;
+}
+
+}  // namespace
+
+Film SampleFilm() {
+  Film film;
+  film.title = "First light";
+  film.fps = 24;
+  int id = 0;
+
+  {
+    Shot shot;
+    shot.id = ++id;
+    shot.name = "Going to war";
+    shot.length = 288;
+    shot.note = "Column moves up the street at dawn. Helicopter crosses left to right.";
+    Item lead = MakeItem(++id, ItemKind::Actor, "Squad lead", "Rifleman, front of column", 0);
+    lead.position[0] = 12.4f;
+    lead.position[2] = -3.0f;
+    lead.heading = 85.0f;
+    lead.animation = "Patrol walk, rifle low";
+    lead.clips = {{0, 150, "Patrol walk"}, {150, 60, "Halt, raise fist"}, {210, 78, "Move out"}};
+    lead.keys = {0, 150, 210, 287};
+    Item gunner = MakeItem(++id, ItemKind::Actor, "Machine gunner", "Second in column", 1);
+    gunner.position[0] = 9.8f;
+    gunner.position[2] = -3.4f;
+    gunner.heading = 85.0f;
+    gunner.animation = "Patrol walk, heavy weapon";
+    gunner.clips = {{12, 160, "Patrol walk"}, {172, 116, "Take a knee"}};
+    gunner.keys = {12, 172};
+    Item medic = MakeItem(++id, ItemKind::Actor, "Medic", "Rear of column", 2);
+    medic.position[0] = 6.9f;
+    medic.position[2] = -2.7f;
+    medic.heading = 80.0f;
+    medic.animation = "Patrol walk, looking back";
+    medic.clips = {{24, 190, "Patrol walk"}, {214, 74, "Look back"}};
+    medic.keys = {24, 214};
+    Item heli = MakeItem(++id, ItemKind::Vehicle, "Transport helicopter", "Flyover, 40 m", 3);
+    heli.position[1] = 40.0f;
+    heli.heading = 110.0f;
+    heli.speed = 1.2f;
+    heli.animation = "Low pass";
+    heli.clips = {{96, 132, "Low pass"}};
+    heli.keys = {96, 228};
+    Item a_cam = MakeItem(++id, ItemKind::Camera, "A camera", "35 mm, dolly back", 4);
+    a_cam.focal_mm = 35.0f;
+    a_cam.aperture = 2.8f;
+    a_cam.focus_m = 6.5f;
+    a_cam.clips = {{0, 288, "Dolly back"}};
+    a_cam.keys = {0, 120, 287};
+    Item b_cam = MakeItem(++id, ItemKind::Camera, "B camera", "85 mm, handheld", 5);
+    b_cam.focal_mm = 85.0f;
+    b_cam.aperture = 2.0f;
+    b_cam.focus_m = 14.0f;
+    b_cam.shake = 0.35f;
+    b_cam.clips = {{150, 90, "Push in on lead"}};
+    b_cam.keys = {150, 239};
+    Item world = MakeItem(++id, ItemKind::World, "World", "Dawn, light haze", 6);
+    world.time_of_day = 6.25f;
+    world.fog = 0.3f;
+    world.keys = {0};
+    shot.items = {lead, gunner, medic, heli, a_cam, b_cam, world};
+    film.shots.push_back(shot);
+  }
+  {
+    Shot shot;
+    shot.id = ++id;
+    shot.name = "Reloading in a panic";
+    shot.length = 120;
+    shot.note = "Close on hands, then the face. Rounds land close.";
+    Item soldier = MakeItem(++id, ItemKind::Actor, "Rifleman", "Behind the wall", 0);
+    soldier.animation = "Fumbled reload, crouched";
+    soldier.clips = {{0, 40, "Fire from cover"}, {40, 64, "Fumbled reload"}, {104, 16, "Back up"}};
+    soldier.keys = {0, 40, 104};
+    Item cam = MakeItem(++id, ItemKind::Camera, "A camera", "50 mm, handheld", 4);
+    cam.focal_mm = 50.0f;
+    cam.aperture = 1.8f;
+    cam.focus_m = 0.9f;
+    cam.shake = 0.6f;
+    cam.clips = {{0, 120, "Handheld close"}};
+    cam.keys = {0, 60, 119};
+    Item world = MakeItem(++id, ItemKind::World, "World", "Noon, dust", 6);
+    world.fog = 0.15f;
+    world.keys = {0};
+    shot.items = {soldier, cam, world};
+    film.shots.push_back(shot);
+  }
+  {
+    Shot shot;
+    shot.id = ++id;
+    shot.name = "Giving up";
+    shot.length = 192;
+    shot.note = "Two men lay their rifles down. Hold on the wide.";
+    Item first = MakeItem(++id, ItemKind::Actor, "First man", "Steps out of the doorway", 0);
+    first.animation = "Hands up, slow walk";
+    first.clips = {{0, 96, "Hands up, slow walk"}, {96, 96, "Kneel"}};
+    first.keys = {0, 96};
+    Item second = MakeItem(++id, ItemKind::Actor, "Second man", "Follows", 1);
+    second.animation = "Drop rifle";
+    second.clips = {{30, 50, "Drop rifle"}, {80, 112, "Hands on head"}};
+    second.keys = {30, 80};
+    Item cam = MakeItem(++id, ItemKind::Camera, "A camera", "24 mm, locked off", 4);
+    cam.focal_mm = 24.0f;
+    cam.aperture = 5.6f;
+    cam.focus_m = 11.0f;
+    cam.clips = {{0, 192, "Locked off"}};
+    cam.keys = {0};
+    Item world = MakeItem(++id, ItemKind::World, "World", "Late afternoon", 6);
+    world.time_of_day = 17.5f;
+    world.keys = {0};
+    shot.items = {first, second, cam, world};
+    film.shots.push_back(shot);
+  }
+  {
+    Shot shot;
+    shot.id = ++id;
+    shot.name = "Jets overhead";
+    shot.length = 144;
+    shot.note = "Pair of jets, then the strike on the ridge.";
+    Item jets = MakeItem(++id, ItemKind::Vehicle, "Jet pair", "Low and fast, north to south", 3);
+    jets.speed = 2.0f;
+    jets.animation = "Formation pass";
+    jets.clips = {{20, 48, "Formation pass"}};
+    jets.keys = {20, 68};
+    Item strike = MakeItem(++id, ItemKind::Vehicle, "Air strike", "Ridge line", 7);
+    strike.animation = "Impact sequence";
+    strike.clips = {{76, 60, "Impact sequence"}};
+    strike.keys = {76};
+    Item cam = MakeItem(++id, ItemKind::Camera, "A camera", "135 mm, pan with jets", 4);
+    cam.focal_mm = 135.0f;
+    cam.aperture = 4.0f;
+    cam.focus_m = 300.0f;
+    cam.clips = {{0, 76, "Pan with jets"}, {76, 68, "Hold on ridge"}};
+    cam.keys = {0, 76, 143};
+    Item world = MakeItem(++id, ItemKind::World, "World", "Overcast", 6);
+    world.time_of_day = 14.0f;
+    world.fog = 0.2f;
+    world.keys = {0};
+    shot.items = {jets, strike, cam, world};
+    film.shots.push_back(shot);
+  }
+  return film;
+}
+
+Document::Document(Film film) {
+  state_.film = std::move(film);
+  if (state_.film.shots.empty()) {
+    Shot shot;
+    shot.name = "Shot 1";
+    state_.film.shots.push_back(shot);
+  }
+  for (Shot& shot : state_.film.shots) {
+    next_id_ = std::max(next_id_, shot.id + 1);
+    for (const Item& item : shot.items) next_id_ = std::max(next_id_, item.id + 1);
+  }
+  for (Shot& shot : state_.film.shots) {
+    if (shot.id == 0) shot.id = next_id_++;
+    if (shot.length < 1) shot.length = 1;
+  }
+}
+
+Item* Document::FindItem(int item_id) {
+  if (item_id == 0) return nullptr;
+  for (Item& item : state_.film.shots[static_cast<size_t>(state_.shot)].items) {
+    if (item.id == item_id) return &item;
+  }
+  return nullptr;
+}
+
+const Item* Document::selected() const {
+  return const_cast<Document*>(this)->FindItem(state_.selected);
+}
+
+// After anything that may have changed the film under the view: the shot index, the
+// selection and the playhead must still point at something that exists.
+void Document::ClampView() {
+  const int last = static_cast<int>(state_.film.shots.size()) - 1;
+  state_.shot = std::max(0, std::min(state_.shot, last));
+  if (!FindItem(state_.selected)) state_.selected = 0;
+  playhead_ = std::max(0, std::min(playhead_, shot().length - 1));
+}
+
+void Document::SelectShot(int index) {
+  if (index < 0 || index >= static_cast<int>(state_.film.shots.size()) || index == state_.shot) return;
+  state_.shot = index;
+  state_.selected = 0;
+  gesture_.clear();
+  ClampView();
+}
+
+void Document::Select(int item_id) {
+  state_.selected = FindItem(item_id) ? item_id : 0;
+  gesture_.clear();
+}
+
+void Document::SetPlayhead(int frame) {
+  playhead_ = frame;
+  ClampView();
+}
+
+bool Document::NextKey(int* frame) const {
+  bool found = false;
+  int best = 0;
+  for (const Item& item : shot().items) {
+    if (state_.selected != 0 && item.id != state_.selected) continue;
+    for (const int key : item.keys) {
+      if (key > playhead_ && (!found || key < best)) {
+        best = key;
+        found = true;
+      }
+    }
+  }
+  if (found) *frame = best;
+  return found;
+}
+
+bool Document::PrevKey(int* frame) const {
+  bool found = false;
+  int best = 0;
+  for (const Item& item : shot().items) {
+    if (state_.selected != 0 && item.id != state_.selected) continue;
+    for (const int key : item.keys) {
+      if (key < playhead_ && (!found || key > best)) {
+        best = key;
+        found = true;
+      }
+    }
+  }
+  if (found) *frame = best;
+  return found;
+}
+
+void Document::BeginEdit(std::string_view label, std::string_view gesture) {
+  const bool same_gesture = !gesture.empty() && gesture == gesture_ && !undo_.empty();
+  if (!same_gesture) {
+    undo_.push_back({state_, std::string(label)});
+    if (undo_.size() > kUndoLimit) undo_.erase(undo_.begin());
+    redo_.clear();
+  }
+  gesture_ = std::string(gesture);
+  state_.revision = ++next_revision_;
+}
+
+Item* Document::EditSelected(std::string_view label, std::string_view gesture) {
+  return EditItem(state_.selected, label, gesture);
+}
+
+Item* Document::EditItem(int item_id, std::string_view label, std::string_view gesture) {
+  if (!FindItem(item_id)) return nullptr;
+  BeginEdit(label, gesture);
+  return FindItem(item_id);
+}
+
+Shot* Document::EditShot(std::string_view label, std::string_view gesture) {
+  BeginEdit(label, gesture);
+  return &state_.film.shots[static_cast<size_t>(state_.shot)];
+}
+
+Film* Document::EditFilm(std::string_view label, std::string_view gesture) {
+  BeginEdit(label, gesture);
+  return &state_.film;
+}
+
+void Document::EndGesture() { gesture_.clear(); }
+
+int Document::AddShot(std::string name) {
+  BeginEdit("Add shot", {});
+  Shot shot;
+  shot.id = next_id_++;
+  shot.name = std::move(name);
+  shot.length = 240;
+  Item world = MakeItem(next_id_++, ItemKind::World, "World", "As the level is", 6);
+  world.keys = {0};
+  shot.items.push_back(world);
+  state_.film.shots.push_back(shot);
+  state_.shot = static_cast<int>(state_.film.shots.size()) - 1;
+  state_.selected = 0;
+  playhead_ = 0;
+  return state_.shot;
+}
+
+bool Document::DuplicateShot() {
+  BeginEdit("Duplicate shot", {});
+  Shot copy = shot();
+  copy.id = next_id_++;
+  copy.name += " copy";
+  for (Item& item : copy.items) item.id = next_id_++;
+  state_.film.shots.insert(state_.film.shots.begin() + state_.shot + 1, copy);
+  ++state_.shot;
+  state_.selected = 0;
+  ClampView();
+  return true;
+}
+
+bool Document::DeleteShot() {
+  if (state_.film.shots.size() <= 1) return false;
+  BeginEdit("Delete shot", {});
+  state_.film.shots.erase(state_.film.shots.begin() + state_.shot);
+  state_.shot = std::max(0, state_.shot - 1);
+  state_.selected = 0;
+  ClampView();
+  return true;
+}
+
+int Document::AddItem(ItemKind kind, std::string name) {
+  BeginEdit("Add " + std::string(kind == ItemKind::Actor     ? "actor"
+                                 : kind == ItemKind::Vehicle ? "vehicle"
+                                 : kind == ItemKind::Camera  ? "camera"
+                                                             : "world"),
+            {});
+  Shot& current = state_.film.shots[static_cast<size_t>(state_.shot)];
+  int tape = 0;
+  for (; tape < kTapeColours - 1; ++tape) {
+    const bool used = std::any_of(current.items.begin(), current.items.end(),
+                                  [tape](const Item& item) { return item.tape == tape; });
+    if (!used) break;
+  }
+  Item item = MakeItem(next_id_++, kind, std::move(name), {}, tape);
+  // New things go in before the world entry, which stays last.
+  auto where = std::find_if(current.items.begin(), current.items.end(),
+                            [](const Item& other) { return other.kind == ItemKind::World; });
+  if (kind == ItemKind::World) where = current.items.end();
+  const int id = item.id;
+  current.items.insert(where, std::move(item));
+  state_.selected = id;
+  return id;
+}
+
+bool Document::RemoveSelected() {
+  if (!FindItem(state_.selected)) return false;
+  BeginEdit("Remove " + FindItem(state_.selected)->name, {});
+  Shot& current = state_.film.shots[static_cast<size_t>(state_.shot)];
+  const int id = state_.selected;
+  current.items.erase(std::remove_if(current.items.begin(), current.items.end(),
+                                     [id](const Item& item) { return item.id == id; }),
+                      current.items.end());
+  state_.selected = 0;
+  return true;
+}
+
+bool Document::ToggleKey() {
+  const Item* current = FindItem(state_.selected);
+  if (!current) return false;
+  const bool present = std::binary_search(current->keys.begin(), current->keys.end(), playhead_);
+  BeginEdit(present ? "Remove key" : "Add key", {});
+  Item* item = FindItem(state_.selected);
+  if (present) {
+    item->keys.erase(std::remove(item->keys.begin(), item->keys.end(), playhead_), item->keys.end());
+  } else {
+    item->keys.insert(std::upper_bound(item->keys.begin(), item->keys.end(), playhead_), playhead_);
+  }
+  return true;
+}
+
+const std::string& Document::UndoLabel() const { return undo_.empty() ? kNoLabel : undo_.back().label; }
+const std::string& Document::RedoLabel() const { return redo_.empty() ? kNoLabel : redo_.back().label; }
+
+bool Document::Undo() {
+  if (undo_.empty()) return false;
+  Step step = std::move(undo_.back());
+  undo_.pop_back();
+  redo_.push_back({std::move(state_), step.label});
+  state_ = std::move(step.state);
+  gesture_.clear();
+  ClampView();
+  return true;
+}
+
+bool Document::Redo() {
+  if (redo_.empty()) return false;
+  Step step = std::move(redo_.back());
+  redo_.pop_back();
+  undo_.push_back({std::move(state_), step.label});
+  state_ = std::move(step.state);
+  gesture_.clear();
+  ClampView();
+  return true;
+}
+
+const Item* ViewCamera(const Shot& shot, int preferred_id) {
+  const Item* first = nullptr;
+  for (const Item& item : shot.items) {
+    if (item.kind != ItemKind::Camera || item.hidden) continue;
+    if (item.id == preferred_id) return &item;
+    if (!first) first = &item;
+  }
+  return first;
+}
+
+}  // namespace bf6d
