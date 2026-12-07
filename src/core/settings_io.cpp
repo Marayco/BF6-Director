@@ -1,0 +1,108 @@
+#include "core/settings_io.h"
+
+#include <algorithm>
+#include <cmath>
+#include <utility>
+#include <vector>
+
+#include "core/json.h"
+
+namespace bf6d {
+namespace {
+
+constexpr char kFormat[] = "bf6-director-settings";
+constexpr int kVersion = 1;
+
+// One binding as the file gives it, read and found good.
+struct Given {
+  std::string id;
+  Chord chords[2];
+};
+
+// The keys the file gives a binding; false when one of them cannot be read or given to it.
+bool ReadBinding(const KeyBinding& binding, const json::Value& value, Given* out) {
+  if (!value.is_array() || value.items().size() > 2) return false;
+  out->id = binding.id;
+  for (size_t slot = 0; slot < value.items().size(); ++slot) {
+    const json::Value& item = value.items()[slot];
+    if (!item.is_string()) return false;
+    if (item.as_string().empty()) continue;
+    Chord chord;
+    if (!ParseChord(item.as_string(), &chord) || !CanBind(binding, chord)) return false;
+    out->chords[slot] = chord;
+  }
+  return true;
+}
+
+}  // namespace
+
+std::string SettingsToText(const Settings& settings) {
+  json::Value root = json::Value::Object();
+  root.Set("format", json::Value::String(kFormat));
+  root.Set("version", json::Value::Number(kVersion));
+  root.Set("interface_size", json::Value::Number(settings.interface_size));
+  json::Value keys = json::Value::Object();
+  for (const KeyBinding& binding : settings.keys.bindings()) {
+    json::Value chords = json::Value::Array();
+    for (const Chord& chord : binding.chords) chords.Push(json::Value::String(ChordText(chord)));
+    keys.Set(binding.id, std::move(chords));
+  }
+  root.Set("keys", std::move(keys));
+  return json::Write(root);
+}
+
+bool SettingsFromText(std::string_view text, Settings* settings, std::string* error) {
+  json::Value root;
+  std::string reason;
+  if (!json::Parse(text, &root, &reason)) {
+    *error = "settings.json cannot be read: " + reason;
+    return false;
+  }
+  const json::Value* format = root.Find("format");
+  if (!root.is_object() || !format || format->as_string() != kFormat) {
+    *error = "not BF6 Director settings";
+    return false;
+  }
+  if (const json::Value* version = root.Find("version"); version && version->as_int(kVersion) > kVersion) {
+    *error = "made by a newer BF6 Director (format version " + std::to_string(version->as_int()) + ")";
+    return false;
+  }
+
+  Settings read = *settings;
+  if (const json::Value* size = root.Find("interface_size"); size && size->is_number() && std::isfinite(size->as_number())) {
+    read.interface_size = std::clamp(static_cast<float>(size->as_number()), kInterfaceSizeLeast, kInterfaceSizeMost);
+  }
+  if (const json::Value* keys = root.Find("keys"); keys && keys->is_object()) {
+    // Every binding the file gives good keys is emptied first and then given them, so that the
+    // file's keys meet only each other: a key it gives twice goes to the later binding.
+    std::vector<Given> given;
+    for (const auto& [id, value] : keys->members()) {
+      const KeyBinding* binding = read.keys.Find(id);
+      Given one;
+      if (binding && ReadBinding(*binding, value, &one)) given.push_back(one);
+    }
+    for (const Given& one : given) {
+      read.keys.Clear(one.id, 0);
+      read.keys.Clear(one.id, 1);
+    }
+    for (const Given& one : given) {
+      for (int slot = 0; slot < 2; ++slot) {
+        if (one.chords[slot].key != 0) read.keys.Set(one.id, slot, one.chords[slot]);
+      }
+    }
+  }
+  *settings = std::move(read);
+  return true;
+}
+
+float EditorScale(float automatic, float interface_size) {
+  constexpr float kStep = 0.05f;
+  constexpr float kLeast = 0.6f;
+  constexpr float kMost = 2.5f;
+  const float size = std::isfinite(interface_size) ? std::clamp(interface_size, kInterfaceSizeLeast, kInterfaceSizeMost) : 1.0f;
+  const float scale = std::round(automatic * size / kStep) * kStep;
+  if (!std::isfinite(scale)) return 1.0f;
+  return std::clamp(scale, kLeast, kMost);
+}
+
+}  // namespace bf6d

@@ -4,23 +4,38 @@ A filmmaking suite for the Battlefield 6 campaign, in the same family as MGSV Di
 stage actors, key cameras and motion on a timeline, set the look, and render frame by frame
 with the game's own engine.
 
-**Status: foothold.** The editor runs in the game, with cameras on a timeline; there are no
-actors yet. What exists:
+**Status: foothold.** The editor runs in the game, with cameras on a timeline; the level's
+soldiers can be listed, framed and hidden, and its animation clips browsed, but not yet
+played. What exists:
 
 - the test bench the rest is built on: a plugin that loads into the campaign executable and
   answers commands, the tool that puts it there and takes it out again, and an offline gate
   for both;
-- a free camera in the campaign. F8 switches to the engine's own free camera and the plugin
-  flies it with MGSV Director's keys while the soldier holds still: W A S D, Space and Ctrl,
-  the mouse, the wheel to zoom, Z and C to roll, minus and plus for the speed
-  ([details](docs/WORKFLOW.md#the-free-camera));
+- a free camera in the campaign. As soon as the game is in a level the plugin switches to
+  the engine's own free camera, freezes the soldier and brings up the editor; there is no
+  first person for now. As in MGSV Director, hold the right mouse button to fly
+  with W A S D, Space and Ctrl and the mouse, the wheel to zoom, Z and C to roll, minus and
+  plus for the speed ([details](docs/WORKFLOW.md#the-free-camera));
 - time control in the free camera: N freezes and unfreezes the world, Left and Right slow
   it down and speed it up;
-- the editor in the game: Tab while flying brings it up over the game's picture, with the
-  cameras and their keys, a timeline to scrub, retime and play, and pages for the camera,
-  the look (brightness, fade, exposure, depth of field, bloom, vignette, grain) and the
-  world's time ([details](docs/WORKFLOW.md#the-editor)). The middle mouse button keys the
-  camera at the playhead, F3 plays, F4 stops;
+- the editor in the game, over the game's picture, with the cameras and their keys, a
+  timeline to scrub, retime and play, and pages for the camera, the look (presets,
+  brightness, sharpness, tone curve, fade, exposure, depth of field, bloom, vignette, grain,
+  lens distortion, ambient occlusion, reflections) and the world (time, the game's
+  interface, ground, sky, particles, the other soldiers, a blank canvas)
+  ([details](docs/WORKFLOW.md#the-editor)). Exposure, depth of field, bloom and vignette
+  keep their settings in windows of their own. A middle click with the right mouse button
+  held keys the camera at the playhead, F3 plays, F4 stops. The editor's top bar is the
+  window's title bar: the Windows caption goes while it is up, the bar drags the window, and
+  its buttons minimise it, make the picture fill the screen (also F11) and close the game
+  (after asking). Its sides and corners size the game's picture, which follows live. The
+  soldier ignores the mouse and keyboard while the editor is up, and the cursor can leave the
+  window;
+- the level's soldiers in the editor's outliner and on its Actor page: framed, hidden one by
+  one, or all but the one the film is about; the person's own soldier is hidden by default.
+  The level's animation clips, read out of the running game, are in a browser window of
+  their own, searched by name and walked by folder
+  ([details](docs/WORKFLOW.md#actors-and-animations));
 - the same interface as a stand-alone lab (`tools/ui-lab`), for working on it without the
   game.
 

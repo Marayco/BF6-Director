@@ -1,0 +1,154 @@
+#include <string>
+
+#include "check.h"
+#include "core/keymap.h"
+#include "core/settings_io.h"
+
+using namespace bf6d;
+
+namespace {
+
+bool SameKeys(const Keymap& a, const Keymap& b) {
+  if (a.bindings().size() != b.bindings().size()) return false;
+  for (size_t i = 0; i < a.bindings().size(); ++i) {
+    const KeyBinding& x = a.bindings()[i];
+    const KeyBinding& y = b.bindings()[i];
+    if (x.id != y.id || x.chords[0] != y.chords[0] || x.chords[1] != y.chords[1]) return false;
+  }
+  return true;
+}
+
+Settings Read(const std::string& text, bool* ok = nullptr, std::string* error = nullptr) {
+  Settings settings;
+  std::string ignored;
+  const bool read = SettingsFromText(text, &settings, error ? error : &ignored);
+  if (ok) *ok = read;
+  return settings;
+}
+
+void TestTheDefaultsComeBack() {
+  const Settings settings;
+  bool ok = false;
+  const Settings back = Read(SettingsToText(settings), &ok);
+  CHECK(ok);
+  CHECK(SameKeys(back.keys, Keymap()));
+  CHECK(back.interface_size == 1.0f);
+}
+
+void TestChangedKeysComeBack() {
+  Settings settings;
+  CHECK(settings.keys.Set("freeze", 0, Chord{'P', false, false, false}));
+  CHECK(settings.keys.Set("save-film", 1, Chord{'W', true, true, false}));
+  settings.keys.Clear("free-camera", 1);
+  settings.interface_size = 1.25f;
+  bool ok = false;
+  const Settings back = Read(SettingsToText(settings), &ok);
+  CHECK(ok);
+  CHECK(SameKeys(back.keys, settings.keys));
+  CHECK(back.keys.Get("freeze") == (Chord{'P', false, false, false}));
+  CHECK(back.keys.Get("free-camera", 1).key == 0);
+  CHECK(back.interface_size == 1.25f);
+}
+
+void TestTheFileNamesTheKeys() {
+  const std::string text = SettingsToText(Settings());
+  CHECK(text.find("\"format\": \"bf6-director-settings\"") != std::string::npos);
+  CHECK(text.find("\"free-camera\"") != std::string::npos);
+  CHECK(text.find("\"F8\"") != std::string::npos);
+  CHECK(text.find("\"Ctrl+Shift+S\"") != std::string::npos);
+}
+
+// A file written by hand, or by an older or newer editor, keeps what it can.
+void TestWhatTheFileDoesNotSayStaysAsItWas() {
+  bool ok = false;
+  const Settings back = Read(R"({"format": "bf6-director-settings", "version": 1,
+                                "keys": {"freeze": ["P", ""], "no-such-action": ["Q", ""]}})",
+                             &ok);
+  CHECK(ok);
+  CHECK(back.keys.Get("freeze") == (Chord{'P', false, false, false}));
+  CHECK(back.keys.Get("cinematic") == Keymap().Get("cinematic"));
+  CHECK(back.keys.IsDefault("play"));
+  CHECK(back.interface_size == 1.0f);
+}
+
+void TestAKeyItCannotReadLeavesTheBindingAsItWas() {
+  bool ok = false;
+  const Settings back = Read(R"({"format": "bf6-director-settings", "version": 1,
+                                "keys": {"freeze": ["Hyper+N", "P"], "cinematic": ["Esc", ""], "stop": 4}})",
+                             &ok);
+  CHECK(ok);
+  CHECK(back.keys.IsDefault("freeze"));
+  CHECK(back.keys.IsDefault("cinematic"));
+  CHECK(back.keys.IsDefault("stop"));
+}
+
+void TestAKeyGivenTwiceGoesToTheLaterBinding() {
+  bool ok = false;
+  const Settings back = Read(R"({"format": "bf6-director-settings", "version": 1,
+                                "keys": {"freeze": ["P", ""], "cinematic": ["P", ""]}})",
+                             &ok);
+  CHECK(ok);
+  CHECK(back.keys.Get("cinematic") == (Chord{'P', false, false, false}));
+  CHECK(back.keys.Get("freeze").key == 0);
+}
+
+void TestTheInterfaceSizeStaysInItsRange() {
+  CHECK(Read(R"({"format": "bf6-director-settings", "interface_size": 9})").interface_size == kInterfaceSizeMost);
+  CHECK(Read(R"({"format": "bf6-director-settings", "interface_size": 0.1})").interface_size == kInterfaceSizeLeast);
+  CHECK(Read(R"({"format": "bf6-director-settings", "interface_size": "big"})").interface_size == 1.0f);
+}
+
+bool Near(float a, float b) { return a > b - 1e-4f && a < b + 1e-4f; }
+
+// The editor's size multiplies the scale it takes by itself, in steps of 0.05 so that fonts are
+// built for few scales, and never so small that its words cannot be read.
+void TestTheEditorSizeScalesTheEditor() {
+  CHECK(Near(EditorScale(1.0f, 1.0f), 1.0f));
+  CHECK(Near(EditorScale(0.7f, 1.0f), 0.7f));
+  CHECK(Near(EditorScale(1.0f, 1.15f), 1.15f));
+  CHECK(Near(EditorScale(1.0f, 0.75f), 0.75f));
+  CHECK(Near(EditorScale(2.0f, 1.3f), 2.5f));       // 2.6, the most there is
+  CHECK(Near(EditorScale(0.7f, 0.75f), 0.6f));      // 0.525, the least there is
+  CHECK(Near(EditorScale(0.85f, 1.15f), 1.0f));     // 0.9775 to the nearest step
+  CHECK(Near(EditorScale(1.0f, 0.0f), 0.75f));      // a size out of its range is brought into it
+  CHECK(Near(EditorScale(1.0f, 9.0f), 1.5f));
+  for (float automatic = 0.7f; automatic <= 2.5f; automatic += 0.05f) {
+    for (const float size : {0.75f, 0.9f, 1.0f, 1.15f, 1.3f, 1.5f}) {
+      const float scale = EditorScale(automatic, size);
+      const float steps = scale / 0.05f;
+      CHECK(Near(steps, static_cast<float>(static_cast<int>(steps + 0.5f))));
+      CHECK(scale >= 0.6f - 1e-4f && scale <= 2.5f + 1e-4f);
+    }
+  }
+}
+
+void TestWhatIsNotSettingsIsRefused() {
+  Settings settings;
+  CHECK(settings.keys.Set("freeze", 0, Chord{'P', false, false, false}));
+  const Settings before = settings;
+  std::string error;
+  CHECK(!SettingsFromText("{\"format\": \"bf6-director-film\"}", &settings, &error));
+  CHECK(error.find("not BF6 Director settings") != std::string::npos);
+  CHECK(!SettingsFromText("{\"format\": \"bf6-director-settings\", \"version\": 2}", &settings, &error));
+  CHECK(error.find("newer") != std::string::npos);
+  CHECK(!SettingsFromText("{\n  \"format\": \"bf6-director-settings\",\n}", &settings, &error));
+  CHECK(error.find("line 2") != std::string::npos);   // where the comma that has nothing after it is
+  CHECK(error.find("trailing comma") != std::string::npos);
+  CHECK(!SettingsFromText("[]", &settings, &error));
+  CHECK(SameKeys(settings.keys, before.keys));
+}
+
+}  // namespace
+
+int main() {
+  TestTheDefaultsComeBack();
+  TestChangedKeysComeBack();
+  TestTheFileNamesTheKeys();
+  TestWhatTheFileDoesNotSayStaysAsItWas();
+  TestAKeyItCannotReadLeavesTheBindingAsItWas();
+  TestAKeyGivenTwiceGoesToTheLaterBinding();
+  TestTheInterfaceSizeStaysInItsRange();
+  TestWhatIsNotSettingsIsRefused();
+  TestTheEditorSizeScalesTheEditor();
+  return test::Finish("settings_io_tests");
+}

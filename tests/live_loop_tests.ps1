@@ -379,6 +379,7 @@ try {
   Check 'fly: reports that it is flying, from where the transform was' ($r.json.ok -eq $true -and $r.json.flying -eq $true -and
     [math]::Abs($r.json.x - 1) -lt 0.001 -and [math]::Abs($r.json.y - 2) -lt 0.001 -and [math]::Abs($r.json.z - 3) -lt 0.001)
   Check 'fly: has taken the mouse and keyboard' ($r.json.input -eq $true)
+  Check 'input: holds the raw mouse and keyboard while flying' ((Tool cmd --pid $b.id input state).json.holds_raw_input -eq $true)
   $r = Tool cmd --pid $b.id fly on $b.camera
   Check 'fly: a second start is refused' ($r.code -ne 0 -and $r.json.ok -eq $false)
   $r = Tool cmd --pid $b.id fly speed 12.5
@@ -387,6 +388,7 @@ try {
   $r = Tool cmd --pid $b.id fly fov 40
   Check 'fly: no zoom without a field of view to change' ($r.code -ne 0 -and $r.json.ok -eq $false)
   $null = Tool cmd --pid $b.id fly off
+  Check 'input: lets the raw mouse and keyboard go after flying' ((Tool cmd --pid $b.id input state).json.holds_raw_input -eq $false)
   $r = Tool cmd --pid $b.id fly on $b.camera 0x10
   Check 'fly: a field of view that cannot be read is an error' ($r.code -ne 0 -and $r.json.ok -eq $false -and
     (Tool cmd --pid $b.id fly state).json.flying -eq $false)
@@ -482,20 +484,21 @@ try {
   Start-Sleep -Milliseconds 150
   $null = Tool cmd --pid $b.id fly to 0 0 0 0 0 0
   $r = Tool cmd --pid $b.id film key
-  Check 'film: a key goes at the playhead, and the playhead moves on three seconds' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0' -and
-    $r.json.playhead -eq 180)
+  Check 'film: a key goes on the playhead, and the playhead stays' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0' -and
+    $r.json.playhead -eq 0)
   $null = Tool cmd --pid $b.id fly fov 80
   Start-Sleep -Milliseconds 150
   $null = Tool cmd --pid $b.id fly to 10 0 0
   $r = Tool cmd --pid $b.id film key
-  Check 'film: a second key' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0 180' -and $r.json.playhead -eq 360)
-  $r = Tool cmd --pid $b.id film playhead 90
+  Check 'film: keyed on a key, the next goes a second after the last, the playhead with it' ($r.code -eq 0 -and
+    "$($r.json.keys)" -eq '0 60' -and $r.json.playhead -eq 60)
+  $r = Tool cmd --pid $b.id film playhead 30
   Start-Sleep -Milliseconds 150
   $s = (Tool cmd --pid $b.id fly state).json
   Check 'film: halfway between two keys the camera is halfway' ($r.code -eq 0 -and [math]::Abs($s.x - 5) -lt 0.01 -and
     [math]::Abs($s.y) -lt 0.01 -and [math]::Abs($s.fov - 60) -lt 0.5)
   Check 'film: the host''s transform follows the playhead' ([BitConverter]::ToSingle([byte[]]((Bytes $b.id (Offset $b.camera 0x30) 4) -split '(..)' -ne '' | ForEach-Object { [Convert]::ToByte($_, 16) }), 0) -gt 4.99)
-  $r = Tool cmd --pid $b.id film move 180 30
+  $r = Tool cmd --pid $b.id film move 60 30
   Check 'film: a key can be moved' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0 30')
   $r = Tool cmd --pid $b.id film move 5 6
   Check 'film: no key to move is an error' ($r.code -ne 0 -and $r.json.ok -eq $false)
@@ -503,8 +506,15 @@ try {
   Check 'film: cannot end before its last key' ($r.code -ne 0 -and $r.json.ok -eq $false)
   $r = Tool cmd --pid $b.id film length 40
   Check 'film: its length can be set' ($r.code -eq 0 -and $r.json.length -eq 40)
-  $r = Tool cmd --pid $b.id film play start
-  Check 'film: plays from the first key' ($r.code -eq 0 -and $r.json.playing -eq $true -and $r.json.playhead -eq 0)
+  $r = Tool cmd --pid $b.id film play cinematic
+  Check 'film: two keys are not a cinematic yet' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $null = Tool cmd --pid $b.id film playhead 15
+  Start-Sleep -Milliseconds 150
+  $r = Tool cmd --pid $b.id film key
+  Check 'film: on a frame without a key, the key goes there' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0 15 30' -and
+    $r.json.playhead -eq 15)
+  $r = Tool cmd --pid $b.id film play cinematic
+  Check 'film: the cinematic plays from the first key' ($r.code -eq 0 -and $r.json.playing -eq $true -and $r.json.playhead -eq 0)
   Start-Sleep -Milliseconds 200
   $s = (Tool cmd --pid $b.id fly state).json
   $p = (Tool cmd --pid $b.id film state).json
@@ -515,10 +525,11 @@ try {
     $p = (Tool cmd --pid $b.id film state).json
   } while ($p.playing -and (Get-Date) -lt $deadline)
   $s = (Tool cmd --pid $b.id fly state).json
-  Check 'film: playing ends at the end of the film, on the last key' ($p.playing -eq $false -and $p.playhead -eq 39 -and
+  Check 'film: the cinematic ends on the last key, before the end of the film' ($p.playing -eq $false -and $p.playhead -eq 30 -and
     (Near $s.x 10) -and (Near $s.y 0) -and [math]::Abs($s.fov - 80) -lt 0.01)
-  $r = Tool cmd --pid $b.id film unkey 30
-  Check 'film: a key can be taken away by its frame' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0')
+  $r = Tool cmd --pid $b.id film unkey 15
+  Check 'film: a key can be taken away by its frame' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0 30')
+  $r = Tool cmd --pid $b.id film unkey
   $r = Tool cmd --pid $b.id film unkey
   Check 'film: and the last one without' ($r.code -eq 0 -and "$($r.json.keys)" -eq '')
   $r = Tool cmd --pid $b.id film unkey
@@ -541,6 +552,72 @@ try {
   Check 'look: a setting the host does not have is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'reached')
   $r = Tool cmd --pid $b.id look set sparkle 1
   Check 'look: an unknown name is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'no such')
+  $r = Tool cmd --pid $b.id look set canvas 1
+  Check 'look: the blank canvas is out of reach outside the game' ($r.code -ne 0 -and "$($r.json.error)" -match 'reached')
+  # The tone curve, the lens, the sky, the other soldiers and the person's own soldier are the
+  # game's own: out of reach here, and listed as such.
+  $r = Tool cmd --pid $b.id look state
+  $new = @($r.json.knobs | Where-Object { $_.name -in @('tone', 'lens', 'sky', 'soldiers', 'own-soldier') })
+  Check 'look: lists the tone, lens, sky, soldiers and own soldier, out of reach here' ($r.code -eq 0 -and $new.Count -eq 5 -and
+    @($new | Where-Object { $_.reached -ne $false }).Count -eq 0)
+  $unreached = 0
+  foreach ($pair in @(@('tone', '3'), @('lens', '0'), @('sky', '0'), @('soldiers', '0'), @('own-soldier', '1'))) {
+    $r = Tool cmd --pid $b.id look set $pair[0] $pair[1]
+    if ($r.code -ne 0 -and "$($r.json.error)" -match 'reached') { $unreached++ }
+  }
+  Check 'look: the tone, lens, sky, soldiers and own soldier cannot be set outside the game' ($unreached -eq 5)
+
+  # The soldiers and the game's settings are only reached in the supported build. The film's
+  # actors are the ones the director added (+), none to begin with.
+  $r = Tool cmd --pid $b.id actor list
+  Check 'actor: the film has no actors to begin with' ($r.code -eq 0 -and $r.json.ok -eq $true -and @($r.json.actors).Count -eq 0)
+  $r = Tool cmd --pid $b.id actor soldiers
+  Check 'actor: no soldiers outside the game, none hidden' ($r.code -eq 0 -and $r.json.ok -eq $true -and
+    @($r.json.soldiers).Count -eq 0 -and $r.json.hidden -eq 0)
+  $r = Tool cmd --pid $b.id actor frame 0x1234
+  Check 'actor: framing a soldier that is not there is an error' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $r = Tool cmd --pid $b.id actor hide 4660
+  Check 'actor: hiding an actor the film does not have is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor 4660')
+  $r = Tool cmd --pid $b.id actor show 4660
+  Check 'actor: showing one is an error too' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor 4660')
+  $r = Tool cmd --pid $b.id actor lead 0
+  Check 'actor: there is no lead actor any more' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
+  $r = Tool cmd --pid $b.id actor hide
+  Check 'actor: hide without an actor is a usage error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
+
+  # The system's cursor is taken over only in the game's own window (plugin/native_cursor.h).
+  $r = Tool cmd --pid $b.id cursor state
+  Check 'cursor: answers outside the game, with nothing taken over' ($r.code -eq 0 -and $r.json.ok -eq $true -and
+    $r.json.installed -eq $false -and $r.json.active -eq $false -and $r.json.hooks -eq $false -and
+    $null -eq $r.json.window -and $null -eq $r.json.game_shape_mode)
+
+  # The person's keys (Settings > Keys): answered, and refused when unknown.
+  $r = Tool cmd --pid $b.id keys state
+  Check 'keys: lists the bindings with their keys' ($r.code -eq 0 -and $r.json.ok -eq $true -and
+    @($r.json.bindings | Where-Object { $_.id -eq 'freeze' }).Count -eq 1)
+  $r = Tool cmd --pid $b.id keys set sideways 1 P
+  Check 'keys: an unknown binding is an error' ($r.code -ne 0 -and $r.json.ok -eq $false)
+
+  # The level's animation clips: read only in the supported build; the list is empty here.
+  $r = Tool cmd --pid $b.id anim state
+  Check 'anim: state says the clips cannot be read here' ($r.code -eq 0 -and $r.json.supported -eq $false -and
+    $r.json.scanning -eq $false -and $r.json.clips -eq 0)
+  $r = Tool cmd --pid $b.id anim scan
+  Check 'anim: reading the clips only in the supported build' ($r.code -ne 0 -and "$($r.json.error)" -match 'supported build')
+  $r = Tool cmd --pid $b.id anim list 5 reload
+  Check 'anim: an empty list outside the game' ($r.code -eq 0 -and $r.json.matching -eq 0 -and @($r.json.clips).Count -eq 0)
+  $r = Tool cmd --pid $b.id anim list 0
+  Check 'anim: a list of none is an error' ($r.code -ne 0 -and "$($r.json.error)" -match '1\.\.5000')
+  $r = Tool cmd --pid $b.id anim sideways
+  Check 'anim: an unknown word is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
+  $r = Tool cmd --pid $b.id setting get Render 0x1D7 bool
+  Check 'setting: only in the supported build' ($r.code -ne 0 -and "$($r.json.error)" -match 'supported build')
+  $r = Tool cmd --pid $b.id setting set Render 0x1D7 bool 0
+  Check 'setting: nothing is written outside it' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $r = Tool cmd --pid $b.id setting list
+  Check 'setting: nothing changed to list' ($r.code -eq 0 -and @($r.json.changed).Count -eq 0)
+  $r = Tool cmd --pid $b.id setting set Render 0x1D7 sparkle 0
+  Check 'setting: an unknown type is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
 
   # Held, the hands on the mouse and keys do not steer (the editor has them); a move by
   # command still lands. A new flight starts with the hands on.
@@ -710,6 +787,85 @@ try {
     Check 'frame stats: a flat picture has no detail' ($r.json.detail -lt 0.0001)
     $r = Tool cmd --pid $g.id frame stats
     Check 'frame stats: an unchanged picture has not changed since the last' ($r.code -eq 0 -and $r.json.change -ge 0 -and $r.json.change -lt 0.0001)
+
+    # frame save: the host's frame as a PNG in a folder next to the plugin; with "editor",
+    # the frame with the editor drawn over it. Only the host's frame is read.
+    $r = Tool cmd --pid $g.id frame save loop-frame
+    $png = "$($r.json.path)"
+    Check 'frame save: writes the host''s frame' ($r.code -eq 0 -and $r.json.width -eq 1280 -and $r.json.height -eq 720 -and
+      $png -ne '' -and (Test-Path -LiteralPath $png) -and [math]::Abs($r.json.g - 0.4) -lt 0.01)
+    if ($png -ne '' -and (Test-Path -LiteralPath $png)) {
+      $bytes = [IO.File]::ReadAllBytes($png)
+      Check 'frame save: the file is a PNG as large as the frame' ($bytes.Length -gt 1280 * 720 * 3 -and $bytes[0] -eq 0x89 -and
+        $bytes[1] -eq 0x50 -and $bytes[2] -eq 0x4E -and $bytes[3] -eq 0x47)
+      Remove-Item -LiteralPath $png
+    }
+    $r = Tool cmd --pid $g.id frame save loop-editor editor
+    $png = "$($r.json.path)"
+    Check 'frame save: with the editor drawn over the frame' ($r.code -eq 0 -and $png -ne '' -and (Test-Path -LiteralPath $png) -and
+      [math]::Abs($r.json.g - 0.4) -gt 0.02)
+    if ($png -ne '' -and (Test-Path -LiteralPath $png)) { Remove-Item -LiteralPath $png }
+
+    # ui page: the editor's Properties panel turns to a page in its next frame.
+    $r = Tool cmd --pid $g.id ui state
+    Check 'ui page: the editor starts on the Camera page' ($r.code -eq 0 -and $r.json.page -eq 'camera')
+    $r = Tool cmd --pid $g.id ui page actor
+    Check 'ui page: asks for the Actor page' ($r.code -eq 0 -and $r.json.ok -eq $true -and $r.json.page -eq 'actor')
+    Start-Sleep -Milliseconds 300
+    $r = Tool cmd --pid $g.id ui state
+    Check 'ui page: the editor shows it' ($r.code -eq 0 -and $r.json.page -eq 'actor')
+    $r = Tool cmd --pid $g.id ui page sideways
+    Check 'ui page: an unknown page is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'camera, look, world or actor')
+    $r = Tool cmd --pid $g.id ui page camera
+    Start-Sleep -Milliseconds 300
+    Check 'ui page: back to the Camera page' ($r.code -eq 0 -and (Tool cmd --pid $g.id ui state).json.page -eq 'camera')
+
+    # ui run: an action of the editor's, as its button or the palette would run it, in the
+    # editor's next frame. The animation browser opens over the editor and closes again.
+    $r = Tool cmd --pid $g.id ui state
+    Check 'ui run: the animation browser starts closed' ($r.code -eq 0 -and $r.json.browser -eq $false)
+    $r = Tool cmd --pid $g.id ui run animations
+    Check 'ui run: runs an action' ($r.code -eq 0 -and $r.json.ok -eq $true -and $r.json.action -eq 'animations')
+    Start-Sleep -Milliseconds 300
+    $r = Tool cmd --pid $g.id ui state
+    Check 'ui run: the animation browser is open' ($r.code -eq 0 -and $r.json.browser -eq $true)
+    Check 'ui state: the browser is listed among the windows of their own' ((@($r.json.popouts) -join ',') -eq 'animations')
+    # Effects' settings windows: the stand-in has no game settings, so depth of field has no
+    # settings to show and its window stays shut.
+    $r = Tool cmd --pid $g.id ui run dof-settings
+    Check 'ui run: the depth of field settings action exists' ($r.code -eq 0 -and $r.json.action -eq 'dof-settings')
+    Start-Sleep -Milliseconds 300
+    $r = Tool cmd --pid $g.id ui state
+    Check 'ui run: no settings window for an effect the host cannot reach' ((@($r.json.popouts) -join ',') -eq 'animations')
+    $r = Tool cmd --pid $g.id frame save loop-browser editor
+    $png = "$($r.json.path)"
+    Check 'ui run: the browser is drawn with the editor' ($r.code -eq 0 -and $png -ne '' -and (Test-Path -LiteralPath $png))
+    if ($png -ne '' -and (Test-Path -LiteralPath $png)) { Remove-Item -LiteralPath $png }
+    $null = Tool cmd --pid $g.id ui run animations
+    Start-Sleep -Milliseconds 300
+    $r = Tool cmd --pid $g.id ui state
+    Check 'ui run: the same action closes it' ($r.code -eq 0 -and $r.json.browser -eq $false)
+    Check 'ui state: no window of its own is left open' (@($r.json.popouts).Count -eq 0)
+    $r = Tool cmd --pid $g.id ui run sideways
+    Check 'ui run: an unknown action is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'no such action')
+    $r = Tool cmd --pid $g.id frame save ..\escape
+    Check 'frame save: a name that would leave its folder is refused' ($r.code -ne 0 -and $r.json.ok -eq $false)
+
+    # sltap: the tap on the game's calls into Streamline knows the supported build only. The
+    # stand-in is not it, so the tap stays off, and with no depth tagged there is none to save.
+    $r = Tool cmd --pid $g.id sltap state
+    Check 'sltap state: off and not supported in another program' ($r.code -eq 0 -and $r.json.supported -eq $false -and
+      $r.json.on -eq $false -and $r.json.tag_calls -eq 0 -and $null -eq $r.json.depth)
+    $r = Tool cmd --pid $g.id sltap on
+    Check 'sltap on: refused outside the supported build' ($r.code -ne 0 -and "$($r.json.error)" -match '1\.0\.387\.51411')
+    $r = Tool cmd --pid $g.id sltap sideways
+    Check 'sltap: an unknown word is a usage error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage: sltap')
+    $r = Tool cmd --pid $g.id frame save loop-depth depth
+    Check 'frame save depth: an error while nothing tags a depth' ($r.code -ne 0 -and "$($r.json.error)" -match 'no depth was tagged')
+    $shots = if ($png -ne '') { Split-Path $png } else { '' }
+    Check 'frame save depth: no file is left behind' ($shots -ne '' -and -not (Test-Path -LiteralPath (Join-Path $shots 'loop-depth.png')))
+    $r = Tool cmd --pid $g.id sltap off
+    Check 'sltap off: off while it was never on is fine' ($r.code -eq 0 -and $r.json.on -eq $false)
     $r = Tool cmd --pid $g.id ui on
     Check 'ui: on twice is still on' ($r.code -eq 0 -and $r.json.visible -eq $true)
     $r = Tool cmd --pid $g.id ui off

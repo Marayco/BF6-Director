@@ -136,4 +136,12 @@ float FlyLookScale(float degrees) {
   return std::max(kLongestLens / kUsualFov, std::min(1.0f, degrees / kUsualFov));
 }
 
+FlyRoute RouteFlyInput(bool in_front, bool right_held, bool editor) {
+  FlyRoute route;
+  if (!in_front) return route;
+  route.steer = right_held;
+  route.lens = right_held || !editor;
+  return route;
+}
+
 }  // namespace bf6d

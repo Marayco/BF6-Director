@@ -42,6 +42,8 @@ bool SetScale(float scale, std::string* error);
 bool Step(int steps, std::string* error);
 // Back to the host's own value. True when there was nothing to put back, too.
 bool Restore(std::string* error);
+// How it stands. Cheap enough for every frame of the editor: the time scale is read where it
+// was found last, for up to a second and while it reads as one, rather than looked up again.
 State Get();
 
 }  // namespace bf6d::world_time

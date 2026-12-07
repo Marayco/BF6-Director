@@ -7,10 +7,13 @@
 #include <atomic>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #include "core/director_keys.h"
 #include "plugin/director.h"
 #include "plugin/fly.h"
+#include "plugin/game_input.h"
+#include "plugin/keys.h"
 #include "plugin/log.h"
 #include "plugin/overlay.h"
 #include "plugin/safe_point.h"
@@ -58,7 +61,13 @@ HANDLE g_stop = nullptr;
 // camera active the game would take it for them: characters look at it, and whatever
 // else follows the player follows the camera. So the view's "active camera" answers with
 // the player's own camera instead; the picture comes from the free camera all the same.
-std::atomic<bool> g_eyes_with_player{true};
+// Off: answering the game with the player's camera kept the game's picture on the player
+// (measured live 2026-12-06: looking straight up and straight down gave the same picture).
+std::atomic<bool> g_eyes_with_player{false};
+// The free camera comes on by itself whenever the game is in a level (user, 2026-12-06:
+// "when the player loads the client It puts them in free cam + director menu"). `freecam
+// off` stops that until `freecam on` or F8.
+std::atomic<bool> g_auto{true};
 std::atomic<uintptr_t> g_player_camera{0};   // what the view answered before the free camera took over
 std::atomic<uintptr_t> g_free_camera{0};
 std::atomic<uintptr_t> g_stand_in{0};        // not 0: answer with this camera instead of the free camera
@@ -239,39 +248,27 @@ bool InFront() {
   return pid == GetCurrentProcessId();
 }
 
-// While the editor is up, the mouse and most keys are its own: only these still act.
-bool ActsOverEditor(DirectorAction action) {
-  switch (action) {
-    case DirectorAction::ToggleFreeCamera:
-    case DirectorAction::TogglePause:
-    case DirectorAction::PlayPath:
-    case DirectorAction::StopPath:
-    case DirectorAction::ToggleEyes:
-    case DirectorAction::ToggleEditor:
-      return true;
-    default:
-      return false;
-  }
-}
-
 // One press of a director key. Everything but the free camera's own toggle belongs to the
 // free camera and does nothing while it is off: the game has those keys then.
 void Act(DirectorAction action) {
   std::string error;
   if (action == DirectorAction::ToggleFreeCamera) {
-    const bool entering = !g_on.load();
-    const bool done = entering ? Enter(&error) : Leave(&error);
-    log::Line("key: free camera %s%s%s", entering ? "on" : "off", done ? "" : " failed: ", done ? "" : error.c_str());
+    // There is no going back to first person for now: the key only starts the free camera.
+    if (g_on.load()) return;
+    g_auto.store(true);
+    const bool done = Enter(&error);
+    log::Line("key: free camera on%s%s", done ? "" : " failed: ", done ? "" : error.c_str());
     return;
   }
   if (!g_on.load()) return;
+  // Over the editor, the keys it uses itself are its own, and a key is placed only with the
+  // right mouse button held (core/director_keys.h).
   const bool editor = overlay::Get().visible;
-  if (editor && !ActsOverEditor(action)) return;
+  const bool right = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+  if (!DirectorKeyActs(action, editor, editor && director::Typing(), right)) return;
   bool done = true;
   switch (action) {
     case DirectorAction::TogglePause:
-      // N types an n while a text field of the editor has the keyboard.
-      if (editor && director::Typing()) return;
       // The world and a film being played stop and go together. (A film started in a
       // frozen world plays through it: starting one always lets it run.)
       done = world_time::Toggle(&error);
@@ -288,7 +285,7 @@ void Act(DirectorAction action) {
       done = world_time::Step(1, &error);
       break;
     case DirectorAction::PlaceKey:
-      // The camera's key at the playhead, and the playhead moves on (core/film.h).
+      // The camera's key on the playhead, or after its last key (director.h KeyHere).
       done = director::KeyHere(&error);
       if (done) log::Line("key: keyed the camera; %zu keys", director::Get().keys.size());
       break;
@@ -297,8 +294,8 @@ void Act(DirectorAction action) {
       if (done) log::Line("key: took the camera's last key away; %zu left", director::Get().keys.size());
       break;
     case DirectorAction::PlayPath:
-      done = director::PlayFromStart(&error);
-      if (done) log::Line("key: playing the film from the camera's first key");
+      done = director::PlayCinematic(&error);
+      if (done) log::Line("key: playing the cinematic, first key to last");
       break;
     case DirectorAction::StopPath:
       fly::PathStop();
@@ -306,12 +303,12 @@ void Act(DirectorAction action) {
       log::Line("key: film stopped");
       break;
     case DirectorAction::ToggleEditor: {
-      // The editor and the pointer come up and the camera holds still; Tab again, and the
-      // hands are back on the camera.
+      // The tools and the pointer go away, and come back; either way the right mouse button
+      // flies the camera.
       const bool show = !overlay::Get().visible;
       done = overlay::Show(show, &error);
       if (done) fly::Hold(show);
-      if (done) log::Line("key: editor %s", show ? "up, camera held" : "down, camera flown again");
+      if (done) log::Line("key: tools %s", show ? "shown" : "hidden");
       break;
     }
     case DirectorAction::ToggleEyes: {
@@ -326,9 +323,44 @@ void Act(DirectorAction action) {
   if (!done) log::Line("key: not done: %s", error.c_str());
 }
 
+bool Down(int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; }
+
+// One press of a key some binding of the keymap may have: the binding it is where it was
+// pressed (core/director_keys.h BindingForPress), with the modifiers held at that moment.
+void Press(const Keymap& keymap, int key) {
+  Chord chord;
+  chord.key = key;
+  chord.ctrl = Down(VK_CONTROL);
+  chord.shift = Down(VK_SHIFT);
+  chord.alt = Down(VK_MENU);
+  const bool editor = overlay::Get().visible;
+  // A key that types into the editor's text field is the field's while one has the keyboard.
+  if (editor && TextFieldKey(key) && director::Typing()) return;
+  const bool flying = Down(VK_RBUTTON) || fly::Steering();
+  Act(DirectorActionForChord(keymap, chord, flying, editor));
+}
+
 void Watch() {
-  bool was_down[kDirectorKeyCount] = {};
+  // The keys the person chose (Settings > Keys), taken again whenever they change.
+  Keymap keymap = keys::Get().keys;
+  uint64_t revision = keys::Revision();
+  std::vector<int> watched = keymap.PressedKeys();
+  bool was_down[256] = {};
+  ULONGLONG next_try = 0;
+  std::string last_wait;
   while (WaitForSingleObject(g_stop, 10) == WAIT_TIMEOUT) {
+    // Into the free camera by itself, as soon as there is a level to fly in.
+    if (!g_on.load() && g_auto.load() && GetTickCount64() >= next_try) {
+      next_try = GetTickCount64() + 2000;
+      std::string error;
+      if (Enter(&error)) {
+        log::Line("free camera on by itself");
+        last_wait.clear();
+      } else if (error != last_wait) {
+        log::Line("free camera: waiting (%s)", error.c_str());
+        last_wait = error;
+      }
+    }
     // A flight that ended by itself (the camera went away with its level) ends the mode,
     // and a world left slowed or frozen gets its speed back.
     if (g_on.load() && !fly::Get().flying) {
@@ -336,6 +368,7 @@ void Watch() {
       std::lock_guard<std::mutex> lock(g_mutex);
       if (g_on.load() && !fly::Get().flying) {
         g_on.store(false);
+        game_input::Block(false);
         ApplyEyes();
         std::string ignored;
         overlay::Show(false, &ignored);
@@ -347,11 +380,19 @@ void Watch() {
     // The editor's Fly button: the same as Tab, done here and not in the drawing call that
     // asked for it.
     if (director::TakeFlyRequest() && g_on.load() && overlay::Get().visible) Act(DirectorAction::ToggleEditor);
+    if (keys::Revision() != revision) {
+      revision = keys::Revision();
+      keymap = keys::Get().keys;
+      watched = keymap.PressedKeys();
+    }
     const bool front = InFront();
-    for (int i = 0; i < kDirectorKeyCount; ++i) {
-      const bool down = front && (GetAsyncKeyState(kDirectorKeys[i]) & 0x8000) != 0;
-      if (down && !was_down[i]) Act(DirectorActionForKey(kDirectorKeys[i]));
-      was_down[i] = down;
+    // While Settings > Keys waits for a new key, the press is that wait's.
+    const bool resting = keys::Capturing();
+    for (const int key : watched) {
+      if (key <= 0 || key > 255) continue;
+      const bool down = front && Down(key);
+      if (down && !was_down[key] && !resting) Press(keymap, key);
+      was_down[key] = down;
     }
   }
 }
@@ -375,6 +416,8 @@ void Shutdown() {
     if (!Leave(&error)) log::Line("leaving the free camera on unload failed: %s", error.c_str());
   }
   fly::Stop();
+  // Whatever happened above, the game has its input and its cursor back.
+  game_input::Block(false);
 }
 
 bool Enter(std::string* error) {
@@ -411,12 +454,21 @@ bool Enter(std::string* error) {
     SetMode(objects, kModeGame, &ignored);
     return false;
   }
+  // The flight has the raw input; the game's other ways to the mouse and the keys close now,
+  // and its hold on the cursor is let go of.
+  game_input::Block(true);
   g_on.store(true);
   g_free_camera.store(objects.camera);
   director::FlightStarted();
   log::Line("free camera on: game view %s, camera %s", xhook::HexAddress(objects.game_view).c_str(),
             xhook::HexAddress(objects.camera).c_str());
   ApplyEyes();
+  // As in MGSV Director, the editor and its pointer come up with the free camera, and the
+  // right mouse button flies.
+  std::string editor_error;
+  const bool shown = overlay::Show(true, &editor_error);
+  fly::Hold(shown);
+  if (!shown) log::Line("free camera on without the editor: %s", editor_error.c_str());
   return true;
 }
 
@@ -427,6 +479,7 @@ bool Leave(std::string* error) {
     return false;
   }
   fly::Stop();
+  game_input::Block(false);
   g_on.store(false);
   ApplyEyes();
   // The editor goes down with the free camera: outside it the keys are the game's.
@@ -443,6 +496,8 @@ bool Leave(std::string* error) {
   log::Line("free camera off");
   return true;
 }
+
+void SetAuto(bool on) { g_auto.store(on); }
 
 void SetEyesWithPlayer(bool with_player) {
   std::lock_guard<std::mutex> lock(g_mutex);

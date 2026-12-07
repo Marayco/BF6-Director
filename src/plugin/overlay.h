@@ -14,8 +14,17 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace bf6d::overlay {
+
+// How long a part of the editor's work takes (Cost, below), in milliseconds.
+struct Timing {
+  double average_ms = 0;     // over about the last second; 0 when it did not run in that time
+  double worst_ms = 0;       // the longest in about the last second
+  double last_ms = 0;        // the last time it ran, however long ago
+  uint64_t runs = 0;         // since the plugin came
+};
 
 struct State {
   bool hooked = false;       // the host's present calls pass through the plugin
@@ -32,7 +41,19 @@ struct State {
   uint32_t format = 0;       // DXGI_FORMAT of the picture
   uint32_t thread = 0;       // the thread that presented last
   float monitor[4] = {};     // where the editor showed the game's picture: x, y, width, height
+  // The editor's pointer in the last frame drawn: "mouse" (moved by the mouse's own
+  // movement, while the free camera is on), "cursor" (the system cursor), "flying" (none:
+  // the right mouse button flies the camera), "away" (none: the game is not in front).
+  std::string pointer = "away";
+  float pointer_at[2] = {};  // pixels of the picture
   std::string problem;       // why nothing is drawn, when something is in the way
+  // What the editor's work costs on the game's threads, part by part (Cost, below).
+  Timing frame;              // director::Frame: one frame of the editor
+  Timing reads;              // of that, reading the game's values for the frame
+  Timing render;             // ImGui::Render and the backend's RenderDrawData
+  Timing tick_wait;          // the flight's tick taking the director's lock (it never waits)
+  Timing scale;              // a new scale: the fonts and the device objects made again
+  uint64_t ticks_skipped = 0;   // ticks that found that lock taken and left their time to the next
 };
 
 // The game's frame as presented, before the interface is drawn over it.
@@ -55,9 +76,55 @@ struct Stats {
 bool Show(bool visible, std::string* error);
 State Get();
 
+// The parts of the editor's work that are timed, for `ui state`.
+enum class Cost {
+  Frame,      // director::Frame, the reading of the game's values in it included
+  Reads,      // the game's values read once for a frame: the settings, the flight, the world's time
+  Render,     // ImGui::Render and the Direct3D 12 backend's RenderDrawData
+  TickWait,   // the flight's tick taking the director's lock: it tries, and never waits
+  Scale,      // a new scale of the interface: the fonts and the renderer's device objects made again
+  Count,
+};
+// A moment to time from: QueryPerformanceCounter's count.
+int64_t Now();
+// `cost` ran from `since` (a Now) until now. From any thread, under any lock: it takes only a
+// lock of its own.
+void Took(Cost cost, int64_t since);
+// The flight's tick found the director's lock taken and left its time to the next tick.
+void TickSkipped();
+
 // Measures the next frame the host presents. Puts the detour in if it is not yet; waits up
-// to 3 s for a frame. Not to be called on the presenting thread.
-bool Measure(Stats* out, std::string* error);
+// to 3 s for a frame. Not to be called on the presenting thread. With `pixels`, the frame's
+// pixels come back too (8 bits a channel: red, green, blue, rows top to bottom); with
+// `with_editor`, the frame is taken after the editor has been drawn into it (when it is up).
+bool Measure(Stats* out, std::string* error, std::vector<uint8_t>* pixels = nullptr, bool with_editor = false);
+
+// The depth of the frame, as the game tagged it for DLSS (plugin/sl_tap.h, which must be on),
+// copied out on the presenting thread before the frame is presented.
+struct DepthStats {
+  uint32_t width = 0;          // of the part in use (the tag's extent)
+  uint32_t height = 0;
+  uint64_t resource_width = 0;
+  uint32_t resource_height = 0;
+  uint32_t format = 0;         // DXGI_FORMAT of the resource
+  uint32_t state = 0;          // D3D12_RESOURCE_STATES, as tagged
+  uint32_t lifecycle = 0;
+  uint32_t frame = 0;
+  float min = 0;               // raw values over the part in use
+  float max = 0;
+  float centre = 0;            // raw value of the middle pixel
+  float zero_share = 0;        // of the pixels, the share exactly 0 and exactly 1: where nothing
+  float one_share = 0;         // was drawn, depending on which way the depth runs
+  float near_plane = 0;        // the camera, as the game gave it to Streamline
+  float far_plane = 0;
+  int inverted = 2;            // 0 no, 1 yes, 2 not said
+  float centre_metres = -1;    // the middle pixel's distance along the view; -1 unknown
+};
+
+// Copies the depth of the next frame presented and measures it. With `pixels`, a picture of
+// it (8 bits a channel, grey: near is light, far is dark, nothing drawn is black). Waits up
+// to 3 s. Not to be called on the presenting thread.
+bool MeasureDepth(DepthStats* out, std::string* error, std::vector<uint8_t>* pixels = nullptr);
 
 // Takes the detour out and lets go of everything. False when it could not be taken out
 // cleanly: the plugin must then stay mapped.

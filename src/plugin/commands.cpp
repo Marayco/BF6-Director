@@ -2,21 +2,31 @@
 
 #include <tlhelp32.h>
 
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
 
+#include "core/png_writer.h"
 #include "core/pointer_census.h"
 #include "core/protocol.h"
+#include "plugin/actors.h"
+#include "plugin/anim_library.h"
 #include "plugin/director.h"
 #include "plugin/log.h"
 #include "plugin/fly.h"
+#include "plugin/game_input.h"
 #include "plugin/world_time.h"
 #include "plugin/free_camera.h"
+#include "plugin/game_window.h"
+#include "plugin/keys.h"
+#include "plugin/native_cursor.h"
 #include "plugin/overlay.h"
 #include "plugin/safe_point.h"
+#include "plugin/sl_tap.h"
+#include "plugin/tweaks.h"
 #include "plugin/vtable_probe.h"
 #include "xhook/core/memory.hpp"
 
@@ -735,12 +745,54 @@ bool ParseNumber(const std::string& text, float* out) {
   return true;
 }
 
+// The process's raw mouse registration as it is now: its flags and the window it points at.
+bool MouseRegistration(DWORD* flags, uintptr_t* window) {
+  UINT count = 0;
+  GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE));
+  std::vector<RAWINPUTDEVICE> all(count);
+  if (count && GetRegisteredRawInputDevices(all.data(), &count, sizeof(RAWINPUTDEVICE)) == static_cast<UINT>(-1)) {
+    return false;
+  }
+  for (const RAWINPUTDEVICE& device : all) {
+    if (device.usUsagePage == 1 && device.usUsage == 2) {
+      *flags = device.dwFlags;
+      *window = reinterpret_cast<uintptr_t>(device.hwndTarget);
+      return true;
+    }
+  }
+  return false;
+}
+
+// fly legacy on|off|state: whether the game's windows get legacy mouse messages while the
+// camera is flown.
+std::string FlyLegacy(const Tokens& t) {
+  bool applied = false;
+  if (t[2] != "state") applied = fly::SetLegacy(t[2] == "on");
+  const fly::State state = fly::Get();
+  DWORD flags = 0;
+  uintptr_t window = 0;
+  Reply reply;
+  reply.Bool("ok", true).Bool("legacy", fly::Legacy()).Bool("flying", state.flying).Bool("input", state.input);
+  if (t[2] != "state") reply.Bool("applied", applied);
+  if (MouseRegistration(&flags, &window)) {
+    reply.Bool("mouse_registered", true)
+        .Addr("mouse_flags", flags)
+        .Bool("mouse_no_legacy", (flags & RIDEV_NOLEGACY) != 0)
+        .Addr("mouse_window", window);
+  } else {
+    reply.Bool("mouse_registered", false);
+  }
+  return reply.Done();
+}
+
 // fly on <transform address> [field of view address] | fly off | fly state |
-// fly speed <metres a second> | fly fov <degrees> | fly to <x> <y> <z> [<yaw> <pitch> <roll>]
+// fly speed <metres a second> | fly fov <degrees> | fly hold on|off | fly legacy on|off|state |
+// fly to <x> <y> <z> [<yaw> <pitch> <roll>]
 std::string Fly(const Context& context, const Tokens& t) {
   const std::string usage = "usage: fly on <transform address> [field of view address] | fly off | fly state | "
                             "fly speed <metres a second> | fly fov <degrees> | fly hold on|off | "
-                            "fly to <x> <y> <z> [<yaw> <pitch> <roll>, in radians]";
+                            "fly legacy on|off|state | fly to <x> <y> <z> [<yaw> <pitch> <roll>, in radians]";
+  if (t.size() == 3 && t[1] == "legacy" && (t[2] == "on" || t[2] == "off" || t[2] == "state")) return FlyLegacy(t);
   if ((t.size() == 5 || t.size() == 8) && t[1] == "to") {
     float numbers[6] = {};
     for (size_t i = 2; i < t.size(); ++i) {
@@ -762,6 +814,7 @@ std::string Fly(const Context& context, const Tokens& t) {
         .Bool("flying", state.flying)
         .Bool("input", state.input)
         .Bool("held", state.held)
+        .Bool("steering", state.steering)
         .Addr("transform", state.matrix)
         .Raw("x", Number(state.position[0]))
         .Raw("y", Number(state.position[1]))
@@ -774,6 +827,9 @@ std::string Fly(const Context& context, const Tokens& t) {
         .U64("mouse_events", state.mouse_events)
         .U64("key_events", state.key_events)
         .U64("host_registrations", state.restored)
+        .U64("buttons", state.buttons)
+        .U64("async_buttons", fly::AsyncButtons())
+        .U64("retakes", state.retakes)
         .Done();
   }
   if (t.size() == 2 && t[1] == "off") {
@@ -897,10 +953,110 @@ std::string Time(const Context& context, const Tokens& t) {
       .Done();
 }
 
+// window state | window borderless on | window borderless off: the game's window, which has
+// no frame of its own while the editor is up (plugin/game_window.h). "borderless off" keeps
+// the game's frame on, whatever the editor does, until "borderless on".
+// window size <width> <height>: gives the game's picture that size, around its middle.
+// window full: the picture fills its screen, or goes back from that (as F11 in the editor).
+std::string WindowCommand(const Tokens& t) {
+  const bool state_only = t.size() == 2 && t[1] == "state";
+  const bool switch_frame = t.size() == 3 && t[1] == "borderless" && (t[2] == "on" || t[2] == "off");
+  const bool resize = t.size() == 4 && t[1] == "size";
+  const bool full = t.size() == 2 && t[1] == "full";
+  if (!state_only && !switch_frame && !resize && !full) {
+    return protocol::Error(
+        "usage: window state | window borderless on | window borderless off | window size <width> <height> | window full");
+  }
+  if (switch_frame) game_window::Allow(t[2] == "on");
+  if (full) game_window::ToggleFullScreen();
+  if (resize) {
+    uint64_t width = 0;
+    uint64_t height = 0;
+    if (!protocol::ParseU64(t[2], &width) || !protocol::ParseU64(t[3], &height) || width < 640 || width > 7680 || height < 360 ||
+        height > 4320) {
+      return protocol::Error("window size: a width of 640 to 7680 and a height of 360 to 4320 pixels");
+    }
+    // The window's own thread does it, a moment later: `window state` and `ui state` tell.
+    game_window::Resize(static_cast<int>(width), static_cast<int>(height));
+  }
+  const game_window::State s = game_window::Get();
+  // x, y, width, height: the same order as `ui state`'s monitor.
+  const auto rect = [](const PixelRect& r) {
+    return "[" + std::to_string(r.left) + "," + std::to_string(r.top) + "," + std::to_string(r.width()) + "," +
+           std::to_string(r.height()) + "]";
+  };
+  const std::string insets = "[" + std::to_string(s.insets.left) + "," + std::to_string(s.insets.top) + "," +
+                             std::to_string(s.insets.right) + "," + std::to_string(s.insets.bottom) + "]";
+  std::string sizes = "[";
+  for (const PixelSize& size : PictureSizes(s.monitor)) {
+    if (sizes.size() > 1) sizes += ",";
+    sizes += "[" + std::to_string(size.width) + "," + std::to_string(size.height) + "]";
+  }
+  sizes += "]";
+  return Reply()
+      .Bool("ok", true)
+      .Bool("running", s.running)
+      .Bool("found", s.found)
+      .Addr("window", s.window)
+      .U64("window_thread", s.window_thread)
+      .Bool("wanted", s.wanted)
+      .Bool("drawn", s.drawn)
+      .Bool("allowed", s.allowed)
+      .Bool("borderless", s.borderless)
+      .Bool("taken", s.taken)
+      .Bool("minimised", s.minimised)
+      .Bool("maximised", s.maximised)
+      .Bool("dragging", s.dragging)
+      .Raw("press", "[" + std::to_string(s.press.x) + "," + std::to_string(s.press.y) + "]")
+      .U64("drags", s.drags)
+      .U64("drags_refused", s.drags_refused)
+      .U64("drags_let_go", s.drags_let_go)
+      .U64("drags_quiet", s.drags_quiet)
+      .U64("drags_cut", s.drags_cut)
+      .Str("drag_end", s.drag_end)
+      .Addr("style", s.style)
+      .Addr("ex", s.ex)
+      .Addr("game_style", s.game_style)
+      .Addr("game_ex", s.game_ex)
+      .Raw("window_rect", rect(s.window_rect))
+      .Raw("client", rect(s.client))
+      .Raw("client_at_take", rect(s.client_at_take))
+      .Raw("insets", insets)
+      .Raw("monitor", rect(s.monitor))
+      .Raw("work", rect(s.work))
+      .Raw("sizes", sizes)
+      .Raw("asked", "[" + std::to_string(s.asked.width) + "," + std::to_string(s.asked.height) + "]")
+      .U64("resizes", s.resizes)
+      .Bool("full_screen", s.full_screen)
+      .Bool("resizing", s.resizing)
+      .Raw("resize_to", "[" + std::to_string(s.resize_to.width) + "," + std::to_string(s.resize_to.height) + "]")
+      .U64("takes", s.takes)
+      .U64("retakes", s.retakes)
+      .U64("gives", s.gives)
+      .U64("moves", s.moves)
+      .U64("corrections", s.corrections)
+      .U64("age_ms", s.age_ms)
+      .Str("problem", s.problem)
+      .Done();
+}
+
 // ui on | ui off | ui state: the editor's interface, drawn into the frames the host presents.
+// ui page <camera|look|world|actor>: the page its Properties panel shows.
+// ui run <action>: one of the editor's actions, by the id its palette knows it by, in its next
+// frame ("animations" opens and closes the animation browser).
 std::string Ui(const Tokens& t) {
+  if (t.size() == 3 && t[1] == "page") {
+    std::string error;
+    if (!director::ShowPage(t[2], &error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Str("page", t[2]).Done();
+  }
+  if (t.size() == 3 && t[1] == "run") {
+    std::string error;
+    if (!director::RunAction(t[2], &error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Str("action", t[2]).Done();
+  }
   if (t.size() != 2 || (t[1] != "on" && t[1] != "off" && t[1] != "state")) {
-    return protocol::Error("usage: ui on | ui off | ui state");
+    return protocol::Error("usage: ui on | ui off | ui state | ui page <camera|look|world|actor> | ui run <action>");
   }
   if (t[1] != "state") {
     std::string error;
@@ -924,6 +1080,33 @@ std::string Ui(const Tokens& t) {
       .U64("thread", state.thread)
       .Raw("monitor", "[" + Number(state.monitor[0]) + "," + Number(state.monitor[1]) + "," + Number(state.monitor[2]) +
                           "," + Number(state.monitor[3]) + "]")
+      .Str("pointer", state.pointer)
+      .Raw("pointer_at", "[" + Number(state.pointer_at[0]) + "," + Number(state.pointer_at[1]) + "]")
+      .Str("page", director::PageName())
+      .Bool("browser", director::BrowserOpen())
+      .Raw("popouts", [] {
+        std::string json = "[";
+        for (const std::string& name : director::PopOuts()) {
+          if (json.size() > 1) json += ",";
+          json += "\"" + protocol::Escape(name) + "\"";
+        }
+        return json + "]";
+      }())
+      // What the editor's work costs, in milliseconds: the average and the longest over about
+      // the last second (overlay::Timing). A new scale is rare, so its last time is kept too.
+      .Raw("frame_avg_ms", Number(state.frame.average_ms))
+      .Raw("frame_worst_ms", Number(state.frame.worst_ms))
+      .Raw("reads_avg_ms", Number(state.reads.average_ms))
+      .Raw("reads_worst_ms", Number(state.reads.worst_ms))
+      .Raw("render_avg_ms", Number(state.render.average_ms))
+      .Raw("render_worst_ms", Number(state.render.worst_ms))
+      .Raw("tick_wait_avg_ms", Number(state.tick_wait.average_ms))
+      .Raw("tick_wait_worst_ms", Number(state.tick_wait.worst_ms))
+      .U64("ticks_skipped", state.ticks_skipped)
+      .Raw("scale_avg_ms", Number(state.scale.average_ms))
+      .Raw("scale_worst_ms", Number(state.scale.worst_ms))
+      .Raw("scale_last_ms", Number(state.scale.last_ms))
+      .U64("scale_changes", state.scale.runs)
       .Str("problem", state.problem);
   return reply.Done();
 }
@@ -960,11 +1143,12 @@ std::string FilmReply() {
       .Done();
 }
 
-// film state | key | unkey [frame] | playhead <frame> | play [start] | stop | clear |
+// film state | key | unkey [frame] | playhead <frame> | play [cinematic] | stop | clear |
 // length <frames> | move <from> <to>: the film the editor shows, for the camera in use.
+// `play cinematic` (or `play start`, its older name) is F3's: a camera's path once.
 std::string FilmCommand(const Tokens& t) {
   const std::string usage = "usage: film state | film key | film unkey [frame] | film playhead <frame> | "
-                            "film play [start] | film stop | film clear | film length <frames> | film move <from> <to>";
+                            "film play [cinematic] | film stop | film clear | film length <frames> | film move <from> <to>";
   if (t.size() < 2) return protocol::Error(usage);
   std::string error;
   bool done = true;
@@ -984,8 +1168,8 @@ std::string FilmCommand(const Tokens& t) {
     done = director::SetPlayhead(a, &error);
   } else if (verb == "play" && t.size() == 2) {
     done = director::Play(&error);
-  } else if (verb == "play" && t.size() == 3 && t[2] == "start") {
-    done = director::PlayFromStart(&error);
+  } else if (verb == "play" && t.size() == 3 && (t[2] == "cinematic" || t[2] == "start")) {
+    done = director::PlayCinematic(&error);
   } else if (verb == "stop" && t.size() == 2) {
     director::Stop();
   } else if (verb == "clear" && t.size() == 2) {
@@ -1030,10 +1214,287 @@ std::string Look(const Tokens& t) {
   return Reply().Bool("ok", true).Raw("knobs", list).Done();
 }
 
+// keys state | keys set <id> <1|2> <key|none> | keys reset <id|all> | keys size <share>: the
+// person's keys and editor size (plugin/keys.h), as Settings shows and changes them. A change is
+// written to the settings file, as one made in Settings is.
+std::string KeysCommand(const Tokens& t) {
+  const std::string usage =
+      "usage: keys state | keys set <id> <1|2> <key, e.g. Ctrl+Shift+S, or none> | keys reset <id|all> | "
+      "keys size <0.75 to 1.5>";
+  Settings settings = keys::Get();
+  bool change = true;
+  if (t.size() == 5 && t[1] == "set" && (t[3] == "1" || t[3] == "2")) {
+    const int slot = t[3] == "1" ? 0 : 1;
+    const KeyBinding* binding = settings.keys.Find(t[2]);
+    if (!binding) return protocol::Error("no binding " + t[2]);
+    if (t[4] == "none") {
+      settings.keys.Clear(t[2], slot);
+    } else {
+      Chord chord;
+      if (!ParseChord(t[4], &chord)) return protocol::Error("not a key: " + t[4]);
+      if (!CanBind(*binding, chord)) return protocol::Error(t[4] + " cannot be given to " + t[2]);
+      settings.keys.Set(t[2], slot, chord);
+    }
+  } else if (t.size() == 3 && t[1] == "reset") {
+    if (t[2] == "all") {
+      settings.keys.ResetAll();
+    } else {
+      if (!settings.keys.Find(t[2])) return protocol::Error("no binding " + t[2]);
+      settings.keys.Reset(t[2]);
+    }
+  } else if (t.size() == 3 && t[1] == "size") {
+    float share = 0;
+    if (!ParseNumber(t[2], &share) || share < kInterfaceSizeLeast || share > kInterfaceSizeMost) return protocol::Error(usage);
+    settings.interface_size = share;
+  } else if (t.size() == 2 && t[1] == "state") {
+    change = false;
+  } else {
+    return protocol::Error(usage);
+  }
+  std::string written_error;
+  const bool written = !change || keys::Set(settings, &written_error);
+  std::string list = "[";
+  for (const KeyBinding& binding : settings.keys.bindings()) {
+    if (list.size() > 1) list.push_back(',');
+    std::string chords = "[";
+    for (const Chord& chord : binding.chords) {
+      if (chords.size() > 1) chords.push_back(',');
+      chords += "\"" + protocol::Escape(chord.key != 0 ? ChordText(chord) : std::string()) + "\"";
+    }
+    chords.push_back(']');
+    const char* scope = binding.scope == KeyScope::Director ? "anywhere" : binding.scope == KeyScope::Flight ? "flying" : "editor";
+    list += Reply()
+                .Str("id", binding.id)
+                .Str("scope", scope)
+                .Bool("held", binding.held)
+                .Raw("keys", chords)
+                .Bool("default", settings.keys.IsDefault(binding.id))
+                .Done();
+  }
+  list.push_back(']');
+  Reply reply;
+  reply.Bool("ok", true)
+      .Str("file", keys::Path())
+      .Str("load_problem", keys::LoadProblem())
+      .U64("revision", keys::Revision())
+      .Bool("capturing", keys::Capturing())
+      .Raw("interface_size", Number(settings.interface_size));
+  if (!written) reply.Str("not_written", written_error);
+  return reply.Raw("bindings", list).Done();
+}
+
+// actor list: the film's actors whose soldiers are in the level, as the editor's outliner shows
+// them. actor soldiers: every soldier of the level and what the director makes of it. actor
+// frame <soldier id>: the camera brought to it (as a double click on the actor's row does).
+// actor show|hide <actor item>: as the Visible switch on the actor's page. Actors are added
+// with `ui run add-actor`.
+std::string Actor(const Tokens& t) {
+  const std::string usage =
+      "usage: actor list | actor soldiers | actor frame <soldier id> | actor show <actor> | actor hide <actor>";
+  std::string error;
+  if (t.size() == 3 && t[1] == "frame") {
+    uint64_t id = 0;
+    if (!protocol::ParseU64(t[2], &id)) return protocol::Error(usage);
+    if (!director::FrameActor(id, &error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Done();
+  }
+  if (t.size() == 3 && (t[1] == "show" || t[1] == "hide")) {
+    uint64_t item = 0;
+    if (!protocol::ParseU64(t[2], &item) || item > 0x7FFFFFFF) return protocol::Error(usage);
+    if (!director::ShowActor(static_cast<int>(item), t[1] == "show", &error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Done();
+  }
+  if (t.size() == 2 && t[1] == "soldiers") {
+    std::string list = "[";
+    for (const director::Soldier& soldier : director::Soldiers()) {
+      if (list.size() > 1) list.push_back(',');
+      list += Reply()
+                  .Addr("id", static_cast<uintptr_t>(soldier.id))
+                  .U64("number", static_cast<uint64_t>(soldier.number))
+                  .Bool("player", soldier.player)
+                  .Bool("visible", soldier.visible)
+                  .Bool("hid", soldier.hid)
+                  .U64("actor", static_cast<uint64_t>(soldier.actor))
+                  .Raw("x", Number(soldier.position[0]))
+                  .Raw("y", Number(soldier.position[1]))
+                  .Raw("z", Number(soldier.position[2]))
+                  .Done();
+    }
+    list.push_back(']');
+    return Reply().Bool("ok", true).U64("hidden", actors::HiddenCount()).Raw("soldiers", list).Done();
+  }
+  if (t.size() != 2 || t[1] != "list") return protocol::Error(usage);
+  std::string list = "[";
+  for (const ui::ActorInfo& actor : director::Actors()) {
+    if (list.size() > 1) list.push_back(',');
+    list += Reply()
+                .U64("item", static_cast<uint64_t>(actor.item))
+                .Addr("id", static_cast<uintptr_t>(actor.id))
+                .Str("name", actor.name)
+                .Bool("visible", actor.visible)
+                .Raw("x", Number(actor.position[0]))
+                .Raw("y", Number(actor.position[1]))
+                .Raw("z", Number(actor.position[2]))
+                .Raw("heading", Number(actor.heading))
+                .Raw("distance", Number(actor.distance))
+                .Done();
+  }
+  list.push_back(']');
+  return Reply().Bool("ok", true).U64("hidden", actors::HiddenCount()).Raw("actors", list).Done();
+}
+
+// anim scan | anim state | anim list [filter words...] : the level's animation clips.
+std::string Anim(const Tokens& t) {
+  const std::string usage = "usage: anim scan | anim state | anim list [max] [words to find...]";
+  std::string error;
+  if (t.size() == 2 && t[1] == "scan") {
+    if (!anim_library::Scan(&error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Done();
+  }
+  if (t.size() == 2 && t[1] == "state") {
+    const anim_library::Status status = anim_library::Get();
+    return Reply()
+        .Bool("ok", true)
+        .Bool("supported", status.supported)
+        .Bool("scanning", status.scanning)
+        .Bool("done", status.done)
+        .Raw("progress", Number(status.progress))
+        .U64("clips", status.clips)
+        .U64("read_bytes", status.read_bytes)
+        .Raw("seconds", Number(static_cast<float>(status.seconds)))
+        .Done();
+  }
+  if (t.size() < 2 || t[1] != "list") return protocol::Error(usage);
+  uint64_t most = 20;
+  size_t first_word = 2;
+  if (t.size() > 2 && protocol::ParseU64(t[2], &most)) first_word = 3;
+  if (most == 0 || most > 5000) return protocol::Error("max must be 1..5000");
+  std::string filter;
+  for (size_t i = first_word; i < t.size(); ++i) filter += (filter.empty() ? "" : " ") + t[i];
+  size_t matching = 0;
+  std::string list = "[";
+  for (const anim_library::Clip& clip : anim_library::Find(filter, static_cast<size_t>(most), &matching)) {
+    if (list.size() > 1) list.push_back(',');
+    list += Reply()
+                .Addr("id", clip.asset)
+                .Str("name", clip.name)
+                .Raw("frames", Number(clip.frames))
+                .Raw("fps", Number(clip.fps))
+                .Done();
+  }
+  list.push_back(']');
+  return Reply().Bool("ok", true).U64("matching", matching).Raw("clips", list).Done();
+}
+
+// The folder this copy of the plugin was loaded from, with a trailing backslash.
+std::wstring PluginFolder(const Context& context) {
+  wchar_t self[MAX_PATH * 2]{};
+  const DWORD length = GetModuleFileNameW(context.self, self, static_cast<DWORD>(std::size(self)));
+  if (!length || length >= std::size(self)) return {};
+  std::wstring path(self, length);
+  const size_t slash = path.find_last_of(L"\\/");
+  return slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1);
+}
+
+// A name for a file the plugin writes: letters, digits, '-' and '_' only, so it cannot leave
+// the folder it is written to.
+bool SafeName(const std::string& name) {
+  if (name.empty() || name.size() > 64) return false;
+  for (const char c : name) {
+    if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_') return false;
+  }
+  return true;
+}
+
+bool WritePng(const std::wstring& path, uint32_t width, uint32_t height, const std::vector<uint8_t>& pixels,
+              std::string* error) {
+  const std::vector<uint8_t> png = EncodePng(width, height, pixels);
+  if (png.empty()) {
+    *error = "the frame came back without its pixels";
+    return false;
+  }
+  const HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    *error = "cannot write " + Narrow(path);
+    return false;
+  }
+  DWORD written = 0;
+  const BOOL ok = WriteFile(file, png.data(), static_cast<DWORD>(png.size()), &written, nullptr);
+  CloseHandle(file);
+  if (!ok || written != png.size()) {
+    *error = "cannot write " + Narrow(path);
+    return false;
+  }
+  return true;
+}
+
+// frame save <name> depth: the depth of the next frame, as the game tagged it for DLSS, as a
+// grey picture (near light, far dark, nothing drawn black). Needs `sltap on`.
+std::string FrameSaveDepth(const std::wstring& path) {
+  overlay::DepthStats stats;
+  std::string error;
+  std::vector<uint8_t> pixels;
+  if (!overlay::MeasureDepth(&stats, &error, &pixels)) return protocol::Error(error);
+  if (!WritePng(path, stats.width, stats.height, pixels, &error)) return protocol::Error(error);
+  return Reply()
+      .Bool("ok", true)
+      .Str("path", Narrow(path))
+      .U64("width", stats.width)
+      .U64("height", stats.height)
+      .U64("resource_width", stats.resource_width)
+      .U64("resource_height", stats.resource_height)
+      .U64("format", stats.format)
+      .Addr("state", stats.state)
+      .U64("lifecycle", stats.lifecycle)
+      .U64("frame", stats.frame)
+      .Raw("min", Number(stats.min))
+      .Raw("max", Number(stats.max))
+      .Raw("centre", Number(stats.centre))
+      .Raw("zero_share", Number(stats.zero_share))
+      .Raw("one_share", Number(stats.one_share))
+      .Raw("near", Number(stats.near_plane))
+      .Raw("far", Number(stats.far_plane))
+      .Raw("inverted", std::to_string(stats.inverted))
+      .Raw("centre_metres", Number(stats.centre_metres))
+      .Done();
+}
+
+// frame save <name> [editor|depth]: the next frame the host presents, as a PNG in the "shots"
+// folder next to the plugin: the game's own picture, with "editor" the picture with the
+// editor drawn over it, with "depth" its depth. Only the game's frame is read: never the screen.
+std::string FrameSave(const Context& context, const Tokens& t) {
+  if ((t.size() != 3 && t.size() != 4) || (t.size() == 4 && t[3] != "editor" && t[3] != "depth") || !SafeName(t[2])) {
+    return protocol::Error("usage: frame save <name: letters, digits, - and _> [editor|depth]");
+  }
+  const std::wstring folder = PluginFolder(context);
+  if (folder.empty()) return protocol::Error("the plugin's folder is not known");
+  const std::wstring shots = folder + L"shots";
+  CreateDirectoryW(shots.c_str(), nullptr);
+  const std::wstring path = shots + L"\\" + Widen(t[2]) + L".png";
+  if (t.size() == 4 && t[3] == "depth") return FrameSaveDepth(path);
+  overlay::Stats stats;
+  std::string error;
+  std::vector<uint8_t> pixels;
+  if (!overlay::Measure(&stats, &error, &pixels, t.size() == 4)) return protocol::Error(error);
+  if (!WritePng(path, stats.width, stats.height, pixels, &error)) return protocol::Error(error);
+  return Reply()
+      .Bool("ok", true)
+      .Str("path", Narrow(path))
+      .U64("width", stats.width)
+      .U64("height", stats.height)
+      .Raw("r", Number(stats.mean[0]))
+      .Raw("g", Number(stats.mean[1]))
+      .Raw("b", Number(stats.mean[2]))
+      .Raw("detail", Number(stats.detail))
+      .Raw("change", Number(stats.change))
+      .Done();
+}
+
 // frame stats: the mean colour of the next frame the host presents, before the editor is
-// drawn over it.
-std::string Frame(const Tokens& t) {
-  if (t.size() != 2 || t[1] != "stats") return protocol::Error("usage: frame stats");
+// drawn over it. frame save: see FrameSave.
+std::string Frame(const Context& context, const Tokens& t) {
+  if (t.size() >= 2 && t[1] == "save") return FrameSave(context, t);
+  if (t.size() != 2 || t[1] != "stats") return protocol::Error("usage: frame stats | frame save <name> [editor|depth]");
   overlay::Stats stats;
   std::string error;
   if (!overlay::Measure(&stats, &error)) return protocol::Error(error);
@@ -1049,6 +1510,373 @@ std::string Frame(const Tokens& t) {
       .Raw("change", Number(stats.change))
       .U64("samples", stats.samples)
       .Done();
+}
+
+std::string Floats(const float* values, size_t count) {
+  std::string json = "[";
+  for (size_t i = 0; i < count; ++i) json += (i ? "," : "") + Number(values[i]);
+  return json + "]";
+}
+
+// sltap on | off | state: the game's calls into Streamline (DLSS) pass through the plugin on
+// their way, which notes the depth and the camera the game hands over (plugin/sl_tap.h).
+std::string SlTap(const Tokens& t) {
+  if (t.size() != 2 || (t[1] != "on" && t[1] != "off" && t[1] != "state")) {
+    return protocol::Error("usage: sltap on | sltap off | sltap state");
+  }
+  std::string error;
+  if (t[1] == "on" && !sl_tap::Start(&error)) return protocol::Error(error);
+  if (t[1] == "off" && !sl_tap::Stop()) return protocol::Error("a call may still lead into the plugin, so it stays mapped");
+  const sl_tap::State s = sl_tap::Get();
+  std::string types = "{";
+  for (size_t i = 0; i < std::size(s.by_type); ++i) {
+    if (!s.by_type[i]) continue;
+    if (types.size() > 1) types += ",";
+    types += "\"" + std::to_string(i) + "\":" + std::to_string(s.by_type[i]);
+  }
+  types += "}";
+  std::string features = "{";
+  for (size_t i = 0; i < std::size(s.evaluated); ++i) {
+    if (!s.evaluated[i]) continue;
+    if (features.size() > 1) features += ",";
+    features += "\"" + std::to_string(i) + "\":" + std::to_string(s.evaluated[i]);
+  }
+  features += "}";
+  const sl_tap::Tag& d = s.depth;
+  const std::string depth =
+      d.tagged_at == 0
+          ? std::string("null")
+          : Reply()
+                .U64("frame", d.frame)
+                .Addr("state", d.state)
+                .U64("lifecycle", d.lifecycle)
+                .Raw("extent", "[" + std::to_string(d.extent[0]) + "," + std::to_string(d.extent[1]) + "," +
+                                   std::to_string(d.extent[2]) + "," + std::to_string(d.extent[3]) + "]")
+                .Bool("with_list", d.with_list)
+                .U64("width", d.width)
+                .U64("height", d.height)
+                .U64("format", d.format)
+                .U64("age_ms", GetTickCount64() - d.tagged_at)
+                .Done();
+  const sl_tap::Camera& c = s.camera;
+  const std::string camera = !c.valid ? std::string("null")
+                                      : Reply()
+                                            .U64("frame", c.frame)
+                                            .Raw("near", Number(c.near_plane))
+                                            .Raw("far", Number(c.far_plane))
+                                            .Raw("fov", Number(c.fov))
+                                            .Raw("aspect", Number(c.aspect))
+                                            .Raw("inverted", std::to_string(c.depth_inverted))
+                                            .Raw("position", Floats(c.position, 3))
+                                            .Raw("forward", Floats(c.forward, 3))
+                                            .Raw("view_to_clip", Floats(c.view_to_clip, 16))
+                                            .Done();
+  return Reply()
+      .Bool("ok", true)
+      .Bool("supported", s.supported)
+      .Bool("on", s.on)
+      .Raw("seconds", Number(s.seconds))
+      .U64("tag_calls", s.tag_calls)
+      .U64("tags", s.tags)
+      .Raw("types", types)
+      .U64("constants", s.constants)
+      .U64("evaluations", s.evaluations)
+      .Raw("features", features)
+      .Raw("depth", depth)
+      .Raw("camera", camera)
+      .Str("problem", s.problem)
+      .Done();
+}
+
+// setting get <group> <offset> <type> | setting set <group> <offset> <type> <value> |
+// setting restore <group> <offset> | setting restore all | setting list: any field of the
+// game's settings groups, by the group's name and the field's offset in its instance (see
+// build/live/settings-level-full.txt). Types: bool, u8, int, uint, float. The game's own
+// value is kept at the first write and put back by restore and when the plugin unloads.
+std::string Setting(const Tokens& t) {
+  const std::string usage =
+      "usage: setting get <group> <offset> <type> | setting set <group> <offset> <type> <value> | "
+      "setting restore <group> <offset> | setting restore all | setting list (types: bool u8 int uint float)";
+  std::string error;
+  const auto offset_of = [](const std::string& text, uint32_t* out) {
+    uint64_t value = 0;
+    if (!protocol::ParseU64(text, &value) || value > 0xFFFF) return false;
+    *out = static_cast<uint32_t>(value);
+    return true;
+  };
+  if (t.size() == 2 && t[1] == "list") {
+    std::string list = "[";
+    for (const tweaks::Entry& entry : tweaks::List()) {
+      if (list.size() > 1) list.push_back(',');
+      char offset[16];
+      std::snprintf(offset, sizeof(offset), "0x%X", entry.offset);
+      list += Reply()
+                  .Str("group", entry.group)
+                  .Str("offset", offset)
+                  .Str("type", tweaks::TypeName(entry.type))
+                  .Raw("original", Number(entry.original))
+                  .Raw("now", std::isfinite(entry.now) ? Number(entry.now) : std::string("null"))
+                  .Done();
+    }
+    list.push_back(']');
+    return Reply().Bool("ok", true).Raw("changed", list).Done();
+  }
+  if (t.size() == 3 && t[1] == "restore" && t[2] == "all") {
+    return Reply().Bool("ok", true).U64("restored", tweaks::RestoreAll()).Done();
+  }
+  uint32_t offset = 0;
+  if (t.size() == 4 && t[1] == "restore") {
+    if (!offset_of(t[3], &offset)) return protocol::Error(usage);
+    if (!tweaks::Restore(t[2], offset, &error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Done();
+  }
+  tweaks::Type type = tweaks::Type::Float;
+  if (t.size() < 5 || !offset_of(t[3], &offset) || !tweaks::ParseType(t[4], &type)) return protocol::Error(usage);
+  if (t[1] == "set" && t.size() == 6) {
+    char* end = nullptr;
+    const double value = std::strtod(t[5].c_str(), &end);
+    if (end == t[5].c_str() || *end != 0) return protocol::Error("not a number: " + t[5]);
+    if (!tweaks::Set(t[2], offset, type, value, &error)) return protocol::Error(error);
+  } else if (t[1] != "get" || t.size() != 5) {
+    return protocol::Error(usage);
+  }
+  double value = 0;
+  uintptr_t address = 0;
+  if (!tweaks::Get(t[2], offset, type, &value, &address, &error)) return protocol::Error(error);
+  return Reply().Bool("ok", true).Addr("address", address).Raw("value", Number(value)).Done();
+}
+
+std::string InputReply() {
+  const game_input::State state = game_input::Get();
+  const fly::State flight = fly::Get();
+  return Reply()
+      .Bool("ok", true)
+      .Bool("supported", state.supported)
+      .Bool("installed", state.installed)
+      .Bool("blocked", state.blocked)
+      .Bool("locked", state.locked)
+      .Bool("legacy", fly::Legacy())
+      .Bool("flying", flight.flying)
+      .Bool("raw_input", flight.input)
+      .Bool("steering", flight.steering)
+      .U64("mouse_reads", state.mouse_reads)
+      .U64("keyboard_reads", state.keyboard_reads)
+      .U64("other_reads", state.other_reads)
+      .U64("emptied", state.emptied)
+      .U64("key_reads", state.key_reads)
+      .U64("key_reads_kept", state.key_reads_kept)
+      .U64("cursor_reads", state.cursor_reads)
+      .U64("cursor_reads_kept", state.cursor_reads_kept)
+      .U64("clips", state.clips)
+      .U64("clips_kept", state.clips_kept)
+      .U64("moves", state.moves)
+      .U64("moves_kept", state.moves_kept)
+      .Bool("holds_raw_input", fly::HoldsInput())
+      .U64("registrations", state.registrations)
+      .U64("registrations_kept", state.registrations_kept)
+      .Str("problem", state.problem)
+      .Done();
+}
+
+// Where the game keeps the state of its mouse's cursor (read in its code, 2026-12-06): a byte
+// that is 1 while it gives the cursor a blank shape rather than lowering the display count,
+// and that blank shape.
+constexpr uintptr_t kCursorShapeMode = 0x1498413EF;
+constexpr uintptr_t kBlankCursor = 0x149F60228;
+
+// cursor state: the system's cursor over the game's window, the game's own idea of it, and
+// the plugin's part in it (plugin/native_cursor.h).
+std::string CursorCommand(const Context& context, const Tokens& t) {
+  if (t.size() != 2 || t[1] != "state") return protocol::Error("usage: cursor state");
+  Reply reply;
+  reply.Bool("ok", true);
+  CURSORINFO info{};
+  info.cbSize = sizeof(info);
+  if (GetCursorInfo(&info)) {
+    reply.Bool("showing", (info.flags & CURSOR_SHOWING) != 0)
+        .Addr("handle", reinterpret_cast<uintptr_t>(info.hCursor))
+        .Raw("at", "[" + std::to_string(info.ptScreenPos.x) + "," + std::to_string(info.ptScreenPos.y) + "]");
+  } else {
+    reply.Raw("showing", "null").Raw("handle", "null").Raw("at", "null");
+  }
+  reply.Addr("arrow", reinterpret_cast<uintptr_t>(LoadCursorW(nullptr, IDC_ARROW)));
+  // The game's own state: only in the build these addresses belong to, and only by guarded reads.
+  uint8_t shape_mode = 0;
+  uintptr_t blank = 0;
+  if (context.build && xhook::memory::ReadValue(kCursorShapeMode, &shape_mode)) {
+    reply.U64("game_shape_mode", shape_mode);
+  } else {
+    reply.Raw("game_shape_mode", "null");
+  }
+  if (context.build && xhook::memory::ReadValue(kBlankCursor, &blank)) {
+    reply.Addr("game_blank_cursor", blank);
+  } else {
+    reply.Raw("game_blank_cursor", "null");
+  }
+  const HWND window = reinterpret_cast<HWND>(game_window::Get().window);
+  if (window && IsWindow(window)) {
+    reply.Addr("window", reinterpret_cast<uintptr_t>(window))
+        .U64("window_thread", GetWindowThreadProcessId(window, nullptr))
+        .Addr("class_cursor", static_cast<uintptr_t>(GetClassLongPtrW(window, GCLP_HCURSOR)))
+        .Addr("window_proc", static_cast<uintptr_t>(static_cast<ULONG_PTR>(GetWindowLongPtrW(window, GWLP_WNDPROC))));
+  } else {
+    reply.Raw("window", "null").Raw("window_thread", "null").Raw("class_cursor", "null").Raw("window_proc", "null");
+  }
+  const native_cursor::State s = native_cursor::Get();
+  return reply.Bool("hooks", s.hooks)
+      .Bool("installed", s.installed)
+      .Bool("on_top", s.on_top)
+      .Bool("active", s.active)
+      .Addr("procedure", s.procedure)
+      .Addr("previous", s.previous)
+      .U64("begun_on_thread", s.window_thread)
+      .Raw("virtual_count", std::to_string(s.virtual_count))
+      .Bool("game_wished", s.game_wished)
+      .Addr("game_wish", s.game_wish)
+      .Addr("found", s.found)
+      .Raw("wanted", std::to_string(s.wanted))
+      .Str("wanted_name", s.wanted_name)
+      .Addr("applied", s.applied)
+      .Bool("ours", native_cursor::Showing())
+      .U64("begins", s.begins)
+      .U64("ends", s.ends)
+      .U64("applies", s.applies)
+      .U64("posts", s.posts)
+      .U64("timeouts", s.timeouts)
+      .U64("shows", s.shows)
+      .U64("shows_kept", s.shows_kept)
+      .U64("sets", s.sets)
+      .U64("sets_kept", s.sets_kept)
+      .U64("show_thread", s.show_thread)
+      .U64("set_thread", s.set_thread)
+      .Str("problem", s.problem)
+      .Done();
+}
+
+// A whole number in [low, high], the whole of the text.
+bool ParseWhole(const std::string& text, long low, long high, long* out) {
+  char* end = nullptr;
+  const long value = std::strtol(text.c_str(), &end, 10);
+  if (end == text.c_str() || *end != 0 || value < low || value > high) return false;
+  *out = value;
+  return true;
+}
+
+// left, right or middle, as the mouse event flags for pressing and letting go of it.
+bool ParseButton(const std::string& text, DWORD* down, DWORD* up) {
+  if (text == "left") {
+    *down = MOUSEEVENTF_LEFTDOWN;
+    *up = MOUSEEVENTF_LEFTUP;
+  } else if (text == "right") {
+    *down = MOUSEEVENTF_RIGHTDOWN;
+    *up = MOUSEEVENTF_RIGHTUP;
+  } else if (text == "middle") {
+    *down = MOUSEEVENTF_MIDDLEDOWN;
+    *up = MOUSEEVENTF_MIDDLEUP;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+// A virtual key: a number (0x41 or 65), or a letter or digit standing for its own key.
+bool ParseVirtualKey(const std::string& text, WORD* out) {
+  if (text.size() == 1 && std::isalnum(static_cast<unsigned char>(text[0]))) {
+    *out = static_cast<WORD>(std::toupper(static_cast<unsigned char>(text[0])));
+    return true;
+  }
+  uint64_t value = 0;
+  if (!protocol::ParseU64(text, &value) || value == 0 || value > 0xFE) return false;
+  *out = static_cast<WORD>(value);
+  return true;
+}
+
+INPUT MouseEvent(DWORD flags) {
+  INPUT input{};
+  input.type = INPUT_MOUSE;
+  input.mi.dwFlags = flags;
+  return input;
+}
+
+// Real input, as if from the hands on the mouse and keys: it goes through the system to the
+// window in front, through every way the game reads it. Only ever into this game: refused
+// unless one of its windows is in front.
+std::string SendToGame(INPUT* inputs, UINT count) {
+  const HWND front = GetForegroundWindow();
+  DWORD pid = 0;
+  if (front) GetWindowThreadProcessId(front, &pid);
+  if (!front || pid != GetCurrentProcessId()) {
+    return protocol::Error("the game is not in front: input is only sent to the game's own window");
+  }
+  const UINT sent = SendInput(count, inputs, sizeof(INPUT));
+  if (sent != count) {
+    return protocol::Error("SendInput took " + std::to_string(sent) + " of " + std::to_string(count) + " events (" +
+                           std::to_string(GetLastError()) + ")");
+  }
+  return Reply().Bool("ok", true).U64("sent", sent).Done();
+}
+
+// input state | block on|off | move <dx> <dy> | button left|right|middle down|up |
+// click left|right|middle | wheel <notches> | key <vk> down|up: what the game reads from the
+// mouse and keys, and real input to test it with.
+std::string Input(const Tokens& t) {
+  const std::string usage = "usage: input state | input block on|off | input move <dx> <dy> | "
+                            "input button left|right|middle down|up | input click left|right|middle | "
+                            "input wheel <notches> | input key <vk> down|up";
+  if (t.size() == 2 && t[1] == "state") return InputReply();
+  if (t.size() == 3 && t[1] == "block" && (t[2] == "on" || t[2] == "off")) {
+    game_input::Block(t[2] == "on");
+    return InputReply();
+  }
+  if (t.size() == 4 && t[1] == "move") {
+    long dx = 0;
+    long dy = 0;
+    if (!ParseWhole(t[2], -10000, 10000, &dx) || !ParseWhole(t[3], -10000, 10000, &dy)) {
+      return protocol::Error("the movement is two whole numbers of mouse counts, -10000 to 10000");
+    }
+    INPUT input = MouseEvent(MOUSEEVENTF_MOVE);
+    input.mi.dx = dx;
+    input.mi.dy = dy;
+    return SendToGame(&input, 1);
+  }
+  if (t.size() == 4 && t[1] == "button" && (t[3] == "down" || t[3] == "up")) {
+    DWORD down = 0;
+    DWORD up = 0;
+    if (!ParseButton(t[2], &down, &up)) return protocol::Error("the button is left, right or middle");
+    INPUT input = MouseEvent(t[3] == "down" ? down : up);
+    return SendToGame(&input, 1);
+  }
+  if (t.size() == 3 && t[1] == "click") {
+    DWORD down = 0;
+    DWORD up = 0;
+    if (!ParseButton(t[2], &down, &up)) return protocol::Error("the button is left, right or middle");
+    INPUT inputs[2] = {MouseEvent(down), MouseEvent(up)};
+    return SendToGame(inputs, 2);
+  }
+  if (t.size() == 3 && t[1] == "wheel") {
+    float notches = 0;
+    if (!ParseNumber(t[2], &notches) || std::fabs(notches) > 100.0f) {
+      return protocol::Error("the wheel turns by a number of notches, -100 to 100 (positive is away from the user)");
+    }
+    INPUT input = MouseEvent(MOUSEEVENTF_WHEEL);
+    input.mi.mouseData = static_cast<DWORD>(std::lround(notches * WHEEL_DELTA));
+    return SendToGame(&input, 1);
+  }
+  if (t.size() == 4 && t[1] == "key" && (t[3] == "down" || t[3] == "up")) {
+    WORD key = 0;
+    if (!ParseVirtualKey(t[2], &key)) {
+      return protocol::Error("the key is a virtual key number (1 to 0xFE), a letter or a digit");
+    }
+    // The scan code goes too: DirectInput and raw input report keys by it.
+    const UINT scan = MapVirtualKeyW(key, MAPVK_VK_TO_VSC_EX);
+    INPUT input{};
+    input.type = INPUT_KEYBOARD;
+    input.ki.wVk = key;
+    input.ki.wScan = static_cast<WORD>(scan & 0xFF);
+    input.ki.dwFlags = (t[3] == "up" ? KEYEVENTF_KEYUP : 0) | ((scan & 0xFF00) != 0 ? KEYEVENTF_EXTENDEDKEY : 0);
+    return SendToGame(&input, 1);
+  }
+  return protocol::Error(usage);
 }
 
 // freecam on | freecam off | freecam state: the engine's free camera, flown by the plugin.
@@ -1087,7 +1915,9 @@ std::string FreeCam(const Context& context, const Tokens& t) {
     }
     free_camera::SetEyesWithPlayer(t[2] != "camera");
   }
-  if (t[1] == "on" && !free_camera::Enter(&error)) return protocol::Error(error);
+  if (t[1] == "on") free_camera::SetAuto(true);
+  if (t[1] == "off") free_camera::SetAuto(false);
+  if (t[1] == "on" && !free_camera::Get().on && !free_camera::Enter(&error)) return protocol::Error(error);
   if (t[1] == "off" && !free_camera::Leave(&error)) return protocol::Error(error);
   const free_camera::State state = free_camera::Get();
   if (t[1] != "on" && t[1] != "off" && !state.supported) {
@@ -1162,9 +1992,17 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "path") return Path(t);
   if (name == "time") return Time(context, t);
   if (name == "ui") return Ui(t);
+  if (name == "window") return WindowCommand(t);
   if (name == "film") return FilmCommand(t);
   if (name == "look") return Look(t);
-  if (name == "frame") return Frame(t);
+  if (name == "keys") return KeysCommand(t);
+  if (name == "actor") return Actor(t);
+  if (name == "anim") return Anim(t);
+  if (name == "frame") return Frame(context, t);
+  if (name == "setting") return Setting(t);
+  if (name == "sltap") return SlTap(t);
+  if (name == "input") return Input(t);
+  if (name == "cursor") return CursorCommand(context, t);
   if (name == "load") return Load(context, t);
   if (name == "log") {
     if (t.size() != 2) return protocol::Error("usage: log <text>");

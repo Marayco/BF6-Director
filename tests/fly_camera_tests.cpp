@@ -1,4 +1,5 @@
 #include <cmath>
+#include <initializer_list>
 
 #include "check.h"
 #include "core/fly_camera.h"
@@ -253,6 +254,38 @@ void TestLookingSlowsDownWithTheZoom() {
   CHECK(Near(FlyLookScale(110.0f), 1.0f));       // a wide lens does not speed it up
 }
 
+// As in MGSV Director: the camera flies while the right mouse button is held; otherwise the
+// mouse is the editor's while the editor is up (its pointer is the system cursor), and the
+// wheel and the speed keys go to the camera only while it is down.
+void TestNothingIsReadWhileTheGameIsNotInFront() {
+  for (const bool right : {false, true}) {
+    for (const bool editor : {false, true}) {
+      const FlyRoute route = RouteFlyInput(false, right, editor);
+      CHECK(!route.steer && !route.lens);
+    }
+  }
+}
+
+void TestTheRightMouseButtonFliesTheCamera() {
+  for (const bool editor : {false, true}) {
+    const FlyRoute route = RouteFlyInput(true, true, editor);
+    CHECK(route.steer);
+    CHECK(route.lens);
+  }
+}
+
+void TestWithoutItTheEditorHasTheMouseAndTheWheel() {
+  const FlyRoute route = RouteFlyInput(true, false, true);
+  CHECK(!route.steer);
+  CHECK(!route.lens);
+}
+
+void TestWithTheEditorDownTheWheelStillZooms() {
+  const FlyRoute route = RouteFlyInput(true, false, false);
+  CHECK(!route.steer);
+  CHECK(route.lens);
+}
+
 }  // namespace
 
 int main() {
@@ -274,5 +307,9 @@ int main() {
   TestTheSpeedKeysStepTheSpeed();
   TestTheWheelZooms();
   TestLookingSlowsDownWithTheZoom();
+  TestNothingIsReadWhileTheGameIsNotInFront();
+  TestTheRightMouseButtonFliesTheCamera();
+  TestWithoutItTheEditorHasTheMouseAndTheWheel();
+  TestWithTheEditorDownTheWheelStillZooms();
   return test::Finish("fly_camera_tests");
 }

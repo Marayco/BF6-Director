@@ -395,6 +395,85 @@ void TestTransport() {
   CHECK(!doc.dirty() && !doc.CanUndo());              // playing is not an edit
 }
 
+void TestAKeyPastTheEndIsOneStep() {
+  // The shot made longer for a key, and the key, undo together.
+  Document doc(TwoShots());                           // 100 frames; the camera, id 3, has keys at 0 and 60
+  doc.EditShot("Add key", "flight-key")->length = 151;
+  doc.SetPlayhead(150);
+  CHECK(doc.KeyCamera(3, Seen(5), "flight-key"));
+  doc.EndGesture();
+  CHECK(doc.UndoLabel() == "Add key");
+  CHECK(doc.Undo());
+  CHECK(doc.shot().length == 100 && !doc.CanUndo());
+  doc.Select(3);
+  CHECK(doc.selected()->keys == std::vector<int>({0, 60}));
+}
+
+void TestPlayingAStretch() {
+  Document doc(TwoShots());                           // 24 frames a second, 100 frames
+  doc.PlayRange(12, 36);
+  CHECK(doc.playing() && doc.playhead() == 12);
+  doc.Advance(0.5f);                                  // twelve frames
+  CHECK(doc.playing() && doc.playhead() == 24);
+  doc.Advance(5.0f);                                  // past the end of the stretch: stops on it
+  CHECK(!doc.playing() && doc.playhead() == 36 && Close(doc.time(), 36.0));
+  doc.Play();                                         // plain play goes on to the end of the shot
+  doc.Advance(1.0f);
+  CHECK(doc.playing() && doc.playhead() == 60);
+  doc.PlayRange(80, 500);                             // a stretch past the shot ends with the shot
+  doc.Advance(5.0f);
+  CHECK(!doc.playing() && doc.playhead() == 99);
+  doc.PlayRange(30, 50);
+  doc.SetPlayhead(70);                                // moved past its end while it plays: the stretch is off
+  doc.Advance(0.5f);
+  CHECK(doc.playing() && doc.playhead() == 82);
+  CHECK(!doc.dirty() && !doc.CanUndo());              // playing is not an edit
+}
+
+void TestTheCinematicCamera() {
+  // A camera with a path to play, three keys or more, that is not hidden: the selection
+  // first, then the camera the picture is seen through, then the first in the shot.
+  Shot shot = TwoShots().shots[0];
+  shot.items[1].keys = {0, 30, 60};                   // A cam, id 3
+  Item second;
+  second.id = 9;
+  second.kind = ItemKind::Camera;
+  second.name = "B cam";
+  second.keys = {10, 20, 30};
+  shot.items.push_back(second);
+  const Item* camera = CinematicCamera(shot, 9);
+  CHECK(camera && camera->id == 9);
+  camera = CinematicCamera(shot, 2);                  // an actor selected: the camera seen through
+  CHECK(camera && camera->id == 3);
+  shot.items[1].keys = {0, 60};                       // A cam has two keys: not enough to play
+  camera = CinematicCamera(shot, 3);
+  CHECK(camera && camera->id == 9);
+  shot.items[2].hidden = true;
+  CHECK(CinematicCamera(shot, 9) == nullptr);         // and B cam is hidden: none
+  CHECK(CinematicCamera(TwoShots().shots[1], 0) == nullptr);
+}
+
+void TestPlayingTheCinematic() {
+  Document doc(TwoShots());                           // A cam, id 3, has keys at 0 and 60
+  CHECK(!doc.PlayCinematic() && !doc.playing());      // two keys: nothing to play yet
+  doc.SetPlayhead(30);
+  CHECK(doc.KeyCamera(3, Seen(2)));                   // a third
+  doc.Select(2);                                      // the actor
+  doc.SetPlayhead(80);
+  doc.MarkSaved();
+  CHECK(doc.PlayCinematic());
+  // A cam is looked through, from its first key, and the film stops on its last.
+  CHECK(doc.selected_id() == 3 && doc.playing() && doc.playhead() == 0);
+  doc.Advance(10.0f);
+  CHECK(!doc.playing() && doc.playhead() == 60);
+  CHECK(!doc.dirty() && doc.UndoLabel() == "Add key");   // playing is not an edit
+  Document none(TwoShots());
+  none.SelectShot(1);                                 // a shot without cameras
+  none.SetPlayhead(7);
+  CHECK(!none.PlayCinematic());
+  CHECK(!none.playing() && none.playhead() == 7);     // nothing changed
+}
+
 void TestGameFilm() {
   const Film film = GameFilm();
   CHECK(film.fps == 60 && film.shots.size() == 1);
@@ -404,6 +483,23 @@ void TestGameFilm() {
   CHECK(shot.items[0].keys.empty() && shot.items[0].views.empty() && shot.items[0].id != 0);
   Document doc(film);
   CHECK(ViewCamera(doc.shot(), 0) != nullptr);
+}
+
+// Each document is told apart from the one it replaces, even when it takes its place in the
+// same object (a new film, or a film opened from a file): what a host keeps for the items of one
+// film (the soldiers of its actors) is not taken for another film's items with the same ids.
+void TestADocumentIsToldApartFromTheOneItReplaces() {
+  Document doc(GameFilm());
+  const uint64_t first = doc.serial();
+  doc.AddItem(ItemKind::Actor, "Actor 1");
+  CHECK(doc.serial() == first);        // edits keep it
+  doc.Undo();
+  CHECK(doc.serial() == first);
+  doc = Document(GameFilm());
+  CHECK(doc.serial() != first);
+  const Document other(GameFilm());
+  CHECK(other.serial() != doc.serial());
+  CHECK(first != 0 && doc.serial() != 0);
 }
 
 }  // namespace
@@ -424,6 +520,11 @@ int main() {
   TestMovingAKey();
   TestMovingAKeyOfSomethingElse();
   TestTransport();
+  TestAKeyPastTheEndIsOneStep();
+  TestPlayingAStretch();
+  TestTheCinematicCamera();
+  TestPlayingTheCinematic();
   TestGameFilm();
+  TestADocumentIsToldApartFromTheOneItReplaces();
   return test::Finish("film_tests");
 }

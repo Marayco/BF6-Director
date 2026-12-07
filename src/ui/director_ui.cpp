@@ -7,39 +7,34 @@
 
 #include "core/command_palette.h"
 #include "core/timecode.h"
+#include "core/window_frame.h"
 #include "imgui_internal.h"
+#include "ui/key_codes.h"
 
 namespace bf6d::ui {
 namespace {
 
 struct Aspect {
-  float ratio;
+  float ratio;          // width over height; 0 for no gate
   const char* label;
 };
-// The game renders 16:9, so that comes first: the whole frame, as large as it fits.
-const Aspect kAspects[] = {{16.0f / 9.0f, "16:9"}, {1.85f, "1.85:1"}, {2.39f, "2.39:1"}};
+// The aspect gates drawn over the picture, none first. The monitor always shows the whole
+// frame at its own shape; a gate darkens what lies outside it and moves nothing.
+const Aspect kAspects[] = {{0.0f, "Full frame"}, {16.0f / 9.0f, "16:9"}, {1.85f, "1.85:1"}, {2.39f, "2.39:1"}};
 constexpr int kAspectCount = static_cast<int>(sizeof(kAspects) / sizeof(kAspects[0]));
 
 ImVec2 Min(const Rect& r) { return ImVec2(r.x, r.y); }
 ImVec2 Max(const Rect& r) { return ImVec2(r.right(), r.bottom()); }
 
-std::string KeyName(ImGuiKey key) {
-  if (key >= ImGuiKey_A && key <= ImGuiKey_Z) return std::string(1, static_cast<char>('A' + (key - ImGuiKey_A)));
-  if (key >= ImGuiKey_0 && key <= ImGuiKey_9) return std::string(1, static_cast<char>('0' + (key - ImGuiKey_0)));
-  switch (key) {
-    case ImGuiKey_Space: return "Space";
-    case ImGuiKey_LeftArrow: return "Left";
-    case ImGuiKey_RightArrow: return "Right";
-    case ImGuiKey_Home: return "Home";
-    case ImGuiKey_End: return "End";
-    case ImGuiKey_Delete: return "Del";
-    case ImGuiKey_Tab: return "Tab";
-    case ImGuiKey_F1: return "F1";
-    case ImGuiKey_LeftBracket: return "[";
-    case ImGuiKey_RightBracket: return "]";
-    case ImGuiKey_Escape: return "Esc";
-    default: return "?";
-  }
+// Whether a chord was pressed in this frame: its key went down with exactly its modifiers held.
+bool ChordPressed(const Chord& chord, bool repeat) {
+  if (chord.key == 0) return false;
+  const ImGuiIO& io = ImGui::GetIO();
+  if (io.KeyCtrl != chord.ctrl || io.KeyShift != chord.shift || io.KeyAlt != chord.alt) return false;
+  const int button = ImGuiMouseButtonOfVk(chord.key);
+  if (button >= 0) return ImGui::IsMouseClicked(button, repeat);
+  const ImGuiKey key = ImGuiKeyOfVk(chord.key);
+  return key != ImGuiKey_None && ImGui::IsKeyPressed(key, repeat);
 }
 
 }  // namespace
@@ -51,14 +46,18 @@ float DirectorUi::px(float units) const { return std::round(units * s_); }
 // --- actions ---------------------------------------------------------------------------------
 
 void DirectorUi::BuildActions() {
+  // An action's keys are the person's (Settings > Keys): ApplyKeys gives each action the keys of
+  // the keymap's binding of the same id. `key` and `mods` (1 Ctrl, 2 Shift) are its keys only if
+  // the keymap has no such binding.
   const auto add = [this](const char* id, const char* title, const char* group, ImGuiKey key, int mods,
                           bool repeat, std::function<void()> run) {
     Action action;
     action.id = id;
     action.title = title;
     action.group = group;
-    action.key = key;
-    action.mods = mods;
+    action.chords[0].key = VkOfImGuiKey(key);
+    action.chords[0].ctrl = (mods & 1) != 0;
+    action.chords[0].shift = (mods & 2) != 0;
     action.repeat = repeat;
     action.run = std::move(run);
     actions_.push_back(std::move(action));
@@ -73,6 +72,15 @@ void DirectorUi::BuildActions() {
       StopPlayback();
     } else {
       doc_->Play();
+    }
+  });
+  // In the game the director's keys (F3 here, N for freeze) are the free camera watcher's: the
+  // overlay never gives them to the editor, so a key shown beside an action does one thing.
+  add("cinematic", "Play cinematic", "Playback", ImGuiKey_F3, 0, false, [this] {
+    if (doc_->playing()) {
+      StopPlayback();
+    } else if (!doc_->PlayCinematic()) {
+      Notify("Place three keys or more on a camera, then play it as a cinematic.", 2);
     }
   });
   add("step-back", "Step back one frame", "Playback", ImGuiKey_LeftArrow, 0, true, [step] { step(-1); });
@@ -116,14 +124,8 @@ void DirectorUi::BuildActions() {
   add("remove-camera", "Remove this camera", "Camera", ImGuiKey_None, 0, false, [this] {
     if (const Item* camera = Camera()) RemoveCamera(camera->id);
   });
-  add("fly", "Fly the camera", "Camera", ImGuiKey_Tab, 0, false, [this] {
-    if (!host_->CanFly()) {
-      Notify("Turn the free camera on first: F8.", 2);
-      return;
-    }
-    StopPlayback();
-    host_->Fly();
-  });
+  add("add-actor", "Add the soldier in the middle of the picture as an actor", "Actor", ImGuiKey_None, 0, false,
+      [this] { AddActor(); });
 
   add("freeze", "Freeze or unfreeze the world", "World", ImGuiKey_N, 0, false, [this] {
     if (!host_->Has(Knob::WorldFrozen)) {
@@ -163,6 +165,51 @@ void DirectorUi::BuildActions() {
     page_ = Page::World;
     panels_.right = true;
   });
+  add("page-actor", "Show the actor page", "View", ImGuiKey_None, 0, false, [this] {
+    page_ = Page::Actor;
+    panels_.right = true;
+  });
+  add("look-game", "Look: the game's own", "Look", ImGuiKey_None, 0, false, [this] { ApplyPreset(LookPreset::Game); });
+  add("look-natural", "Look: natural", "Look", ImGuiKey_None, 0, false, [this] { ApplyPreset(LookPreset::Natural); });
+  add("look-film", "Look: film", "Look", ImGuiKey_None, 0, false, [this] { ApplyPreset(LookPreset::Film); });
+  add("canvas", "Blank canvas on or off", "World", ImGuiKey_None, 0, false, [this] {
+    if (!host_->Has(Knob::WorldCanvas)) {
+      Notify("The blank canvas cannot be reached here.", 2);
+      return;
+    }
+    host_->Set(Knob::WorldCanvas, host_->Get(Knob::WorldCanvas) > 0.5f ? 0.0f : 1.0f);
+  });
+  add("animations", "Open or close the animation browser", "Actor", ImGuiKey_None, 0, false, [this] {
+    browser_open_ = !browser_open_;
+    if (!browser_open_) return;
+    browser_focus_ = true;
+    anims_at_ = -1;   // every clip, asked for in the browser's first frame
+  });
+  // The effects whose settings have a window of their own.
+  struct EffectWindow {
+    const char* id;
+    const char* title;
+    Knob knob;
+  };
+  static const EffectWindow kEffectWindows[] = {
+      {"exposure-settings", "Fixed exposure settings", Knob::LookExposureFixed},
+      {"dof-settings", "Depth of field settings", Knob::LookDof},
+      {"bloom-settings", "Bloom settings", Knob::LookBloom},
+      {"vignette-settings", "Vignette settings", Knob::LookVignette},
+  };
+  for (const EffectWindow& window : kEffectWindows) {
+    const Knob knob = window.knob;
+    add(window.id, window.title, "Look", ImGuiKey_None, 0, false, [this, knob] {
+      if (HasSettings(knob)) ToggleSettings(knob, ImVec2(0, 0));
+    });
+  }
+  add("interface", "Show or hide the game's interface", "World", ImGuiKey_None, 0, false, [this] {
+    if (!host_->Has(Knob::WorldInterface)) {
+      Notify("The game's interface cannot be reached here.", 2);
+      return;
+    }
+    host_->Set(Knob::WorldInterface, host_->Get(Knob::WorldInterface) > 0.5f ? 0.0f : 1.0f);
+  });
   add("toggle-left", "Show or hide the outliner", "View", ImGuiKey_1, 1, false,
       [this] { panels_.left = !panels_.left; });
   add("toggle-timeline", "Show or hide the timeline", "View", ImGuiKey_2, 1, false,
@@ -170,13 +217,47 @@ void DirectorUi::BuildActions() {
   add("toggle-right", "Show or hide the properties", "View", ImGuiKey_3, 1, false,
       [this] { panels_.right = !panels_.right; });
   add("guides", "Show or hide framing guides", "View", ImGuiKey_G, 0, false, [this] { guides_ = !guides_; });
-  add("aspect", "Next picture aspect", "View", ImGuiKey_G, 2, false, [this] {
+  add("aspect", "Next aspect gate", "View", ImGuiKey_G, 2, false, [this] {
     aspect_ = (aspect_ + 1) % kAspectCount;
-    Notify(std::string("Picture aspect ") + kAspects[aspect_].label);
+    Notify(kAspects[aspect_].ratio > 0 ? std::string("Aspect gate ") + kAspects[aspect_].label
+                                       : std::string("No aspect gate: the whole frame"));
   });
   add("palette", "Search actions", "View", ImGuiKey_K, 1, false, [this] { OpenPalette(); });
   add("shortcuts", "Show keyboard shortcuts", "View", ImGuiKey_F1, 0, false,
       [this] { shortcuts_open_ = !shortcuts_open_; });
+
+  add("new-film", "New film", "File", ImGuiKey_N, 1, false, [this] { NewFilm(); });
+  add("open-film", "Open a film", "File", ImGuiKey_O, 1, false, [this] { OpenFilm(); });
+  add("save-film", "Save the film", "File", ImGuiKey_S, 1, false, [this] { SaveFilm(); });
+  add("save-film-as", "Save the film as", "File", ImGuiKey_S, 3, false, [this] { SaveFilmAs(AfterSave::Nothing); });
+  add("show-films", "Show the films folder", "File", ImGuiKey_None, 0, false, [this] { ShowFilmsFolder(); });
+  add("settings", "Settings", "Settings", ImGuiKey_Comma, 1, false, [this] { OpenSettingsWindow(SettingsPage::Editor); });
+  add("settings-keys", "Keys", "Settings", ImGuiKey_None, 0, false, [this] { OpenSettingsWindow(SettingsPage::Keys); });
+
+  add("minimise", "Minimise the game's window", "Window", ImGuiKey_None, 0, false, [this] {
+    if (!host_->HasWindow()) {
+      Notify("There is no window to minimise here.");
+      return;
+    }
+    host_->Window(WindowAct::Minimise);
+  });
+  add("full-screen", "Full screen on or off", "Window", ImGuiKey_F11, 0, false, [this] {
+    if (!host_->HasWindow()) {
+      Notify("There is no window to fill the screen with here.");
+      return;
+    }
+    host_->Window(WindowAct::FullScreen);
+  });
+  add("close-game", "Close Battlefield 6", "Window", ImGuiKey_None, 0, false, [this] {
+    if (!host_->HasWindow()) {
+      Notify("There is no game to close here.");
+      return;
+    }
+    // The game goes, and the film with it: asked first.
+    palette_open_ = false;
+    shortcuts_open_ = false;
+    close_question_ = true;
+  });
 }
 
 const DirectorUi::Action* DirectorUi::FindAction(const std::string& id) const {
@@ -187,11 +268,11 @@ const DirectorUi::Action* DirectorUi::FindAction(const std::string& id) const {
 }
 
 std::string DirectorUi::ShortcutText(const Action& action) const {
-  if (action.key == ImGuiKey_None) return {};
-  std::string text;
-  if (action.mods & 1) text += "Ctrl+";
-  if (action.mods & 2) text += "Shift+";
-  return text + KeyName(action.key);
+  // The first of its keys; the Keys page of Settings shows both.
+  for (const Chord& chord : action.chords) {
+    if (chord.key != 0) return ChordText(chord);
+  }
+  return {};
 }
 
 bool DirectorUi::RunAction(const std::string& id) {
@@ -276,6 +357,77 @@ void DirectorUi::RemoveCamera(int item_id) {
   Notify("Removed " + name + ". Ctrl+Z brings it back.", 1);
 }
 
+// The soldier is chosen before the actor is made, so that an actor is only ever added with one
+// and the undo step it makes is a whole one. The selection stays on the camera it was on.
+void DirectorUi::AddActor() {
+  std::string soldier_name;
+  std::string error;
+  const uint64_t soldier = host_->SoldierInView(0, &soldier_name, &error);
+  if (soldier == 0) {
+    Notify(error + ".", 2);
+    return;
+  }
+  const auto used = [this](const std::string& name) {
+    for (const Item& item : doc_->shot().items) {
+      if (item.kind == ItemKind::Actor && item.name == name) return true;
+    }
+    return false;
+  };
+  int number = 1;
+  while (used("Actor " + std::to_string(number))) ++number;
+  const std::string name = "Actor " + std::to_string(number);
+  const int before = doc_->selected_id();
+  const int id = doc_->AddItem(ItemKind::Actor, name);
+  doc_->Select(before);
+  host_->GiveSoldier(id, soldier);
+  actors_ = host_->Actors();   // this frame's rows have it already
+  actor_ = id;
+  page_ = Page::Actor;
+  panels_.right = true;
+  Notify(name + " is " + soldier_name + ".");
+}
+
+void DirectorUi::TakeSoldier(int item_id) {
+  const Item* item = nullptr;
+  for (const Item& one : doc_->shot().items) {
+    if (one.id == item_id && one.kind == ItemKind::Actor) item = &one;
+  }
+  if (!item) return;
+  std::string soldier_name;
+  std::string error;
+  const uint64_t soldier = host_->SoldierInView(item_id, &soldier_name, &error);
+  if (soldier == 0) {
+    Notify(error + ".", 2);
+    return;
+  }
+  host_->GiveSoldier(item_id, soldier);
+  actors_ = host_->Actors();
+  Notify(item->name + " is " + soldier_name + " now.");
+}
+
+void DirectorUi::RemoveActor(int item_id) {
+  const int before = doc_->selected_id();
+  doc_->Select(item_id);
+  const Item* item = doc_->selected();
+  if (!item || item->kind != ItemKind::Actor) {
+    doc_->Select(before);
+    return;
+  }
+  const std::string name = item->name;
+  doc_->RemoveSelected();
+  if (before != item_id) doc_->Select(before);
+  host_->Recast();
+  actors_ = host_->Actors();
+  Notify("Removed " + name + ". Ctrl+Z brings it back.", 1);
+}
+
+const ActorInfo* DirectorUi::ActorInfoOf(int item_id) const {
+  for (const ActorInfo& info : actors_) {
+    if (info.item == item_id) return &info;
+  }
+  return nullptr;
+}
+
 void DirectorUi::Advance(float dt) {
   if (in_->own_clock && !in_->held) doc_->Advance(dt);
   for (Toast& toast : toasts_) toast.age += dt;
@@ -286,26 +438,60 @@ void DirectorUi::Advance(float dt) {
 void DirectorUi::HandleShortcuts() {
   ImGuiIO& io = ImGui::GetIO();
   if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-    if (palette_open_) {
+    if (close_question_) {
+      close_question_ = false;
+    } else if (unsaved_question_) {
+      unsaved_question_ = false;
+      open_path_.clear();
+    } else if (film_dialog_ != FilmDialog::None) {
+      after_save_ = AfterSave::Nothing;
+      open_path_.clear();
+      CloseFilmDialog();
+    } else if (!capturing_key_.empty()) {
+      // Esc can never be a key of its own: it gives up waiting for one.
+      StopCapture();
+    } else if (settings_window_open_) {
+      settings_window_open_ = false;
+    } else if (palette_open_) {
       palette_open_ = false;
     } else if (shortcuts_open_) {
       shortcuts_open_ = false;
+    } else if (!popouts_.empty() && !io.WantTextInput) {
+      // The window of its own opened last closes. While the browser's search has the keyboard,
+      // Esc only lets go of it.
+      const Knob front = popouts_.back();
+      if (front == Knob::Count) {
+        browser_open_ = false;
+      } else {
+        settings_open_[static_cast<size_t>(front)] = false;
+      }
+      NotePopOut(front, false);
     } else if (panels_.clean) {
       panels_.clean = false;
     }
     return;
   }
-  if (palette_open_) return;   // the palette owns the keyboard while it is open
+  // The palette, the questions, the film's dialogs and a key being read for Settings own the
+  // keyboard while they are up.
+  if (palette_open_ || close_question_ || unsaved_question_ || film_dialog_ != FilmDialog::None ||
+      !capturing_key_.empty()) {
+    return;
+  }
+  // A key just given to a binding does nothing more until it has been let go of.
+  if (captured_vk_ != 0) {
+    const int button = ImGuiMouseButtonOfVk(captured_vk_);
+    const ImGuiKey key = ImGuiKeyOfVk(captured_vk_);
+    if (button >= 0 ? ImGui::IsMouseDown(button) : key != ImGuiKey_None && ImGui::IsKeyDown(key)) return;
+    captured_vk_ = 0;
+  }
   for (const Action& action : actions_) {
-    if (action.key == ImGuiKey_None) continue;
-    const bool ctrl = (action.mods & 1) != 0;
-    const bool shift = (action.mods & 2) != 0;
-    if (io.KeyCtrl != ctrl || io.KeyShift != shift || io.KeyAlt) continue;
-    if (io.WantTextInput && !ctrl) continue;   // typing in a field: letters are letters
     if (shortcuts_open_ && action.id != "shortcuts") continue;
-    if (ImGui::IsKeyPressed(action.key, action.repeat)) {
-      action.run();
-      return;
+    for (const Chord& chord : action.chords) {
+      if (io.WantTextInput && !chord.ctrl && !chord.alt) continue;   // typing in a field: letters are letters
+      if (ChordPressed(chord, action.repeat)) {
+        action.run();
+        return;
+      }
     }
   }
 }
@@ -394,17 +580,11 @@ float DirectorUi::ButtonGroup(ImVec2 pos, float cell, float height, const GroupB
                                 : i == 0     ? ImDrawFlags_RoundCornersLeft
                                 : i == count - 1 ? ImDrawFlags_RoundCornersRight
                                                  : ImDrawFlags_RoundCornersNone;
-    const bool latched = button.on && button.lamp == 0;
+    const bool latched = button.on;
     ButtonFace(list, min, max, px(6), held ? Face::Held : latched ? Face::On : hovered ? Face::Hover : Face::Rest,
                corners);
     const ImVec2 center(min.x + cell * 0.5f, min.y + height * 0.5f + (held ? seam : 0.0f));
-    ImU32 colour = !button.enabled ? color::kLineStrong : latched || hovered ? color::kText : Hex(0xC6C6C6);
-    if (button.on && button.lamp) {
-      // Lit from inside, in its own colour.
-      colour = button.lamp;
-      const float r = height * 0.2f;
-      Glow(list, ImVec2(center.x - r, center.y - r), ImVec2(center.x + r, center.y + r), r, px(7), button.lamp, 80);
-    }
+    const ImU32 colour = !button.enabled ? color::kLineStrong : latched || hovered ? color::kText : Hex(0xC6C6C6);
     DrawIcon(list, button.icon, center, std::round(height * 0.6f), colour);
     if (hovered) Tooltip(action->title, ShortcutText(*action));
     if (clicked && button.enabled) action->run();
@@ -429,9 +609,18 @@ void DirectorUi::Frame(const FrameInput& input) {
   s_ = input.scale;
   SetPixel(input.scale);
   typing_ = ImGui::GetIO().WantTextInput;
+  actors_ = host_->Actors();
+  window_ = host_->HasWindow() ? host_->WindowState() : WindowNow{};
+  FollowSettings();
   Advance(input.dt);
   HandleShortcuts();
-  layout_ = ComputeLayout(input.width, input.height, input.scale, panels_);
+  // After the shortcuts, which rest while a key is awaited: the key read here is not also run.
+  ReadCapturedKey();
+  // The picture's region is cut to the shape of the game's frame, so the monitor shows all of
+  // it with no bars (user, 2026-12-06: "theres like black bars around the top and botom of the
+  // camera viewer"). The aspect gate is drawn over the frame and moves nothing.
+  const float frame_aspect = input.picture_aspect > 0 ? input.picture_aspect : 16.0f / 9.0f;
+  layout_ = ComputeLayout(input.width, input.height, input.scale, panels_, frame_aspect, kWellPad);
 
   ImGui::SetNextWindowPos(ImVec2(0, 0));
   ImGui::SetNextWindowSize(ImVec2(input.width, input.height));
@@ -449,9 +638,22 @@ void DirectorUi::Frame(const FrameInput& input) {
   }
   ImGui::End();
 
+  // The browser is opened and closed from several places; it takes its place among the
+  // windows of their own here.
+  const bool browser_listed = std::find(popouts_.begin(), popouts_.end(), Knob::Count) != popouts_.end();
+  if (browser_open_ != browser_listed) NotePopOut(Knob::Count, browser_open_);
+  if (!panels_.clean) {
+    DrawSettings();
+    DrawAnimBrowser();
+  }
+  DrawSettingsWindow();
   DrawToasts();
   DrawPalette();
   DrawShortcutSheet();
+  DrawFilmDialog();
+  DrawUnsavedQuestion();
+  DrawCloseQuestion();
+  DrawWindowEdges();   // last: the sides are in front of everything else
 }
 
 // --- picture ---------------------------------------------------------------------------------
@@ -460,40 +662,29 @@ void DirectorUi::DrawPicture() {
   ImDrawList* list = ImGui::GetWindowDrawList();
   const Rect& area = layout_.picture;
   list->AddRectFilled(Min(area), Max(area), panels_.clean ? IM_COL32_BLACK : color::kWell);
-  const float pad = panels_.clean ? 0.0f : px(14);
-  const Rect inner{area.x + pad, area.y + pad, area.w - pad * 2, area.h - pad * 2};
-  const float aspect = kAspects[aspect_].ratio;
-  monitor_ = FitAspect(inner, aspect);
+  // The whole frame at its own shape, where the layout put it: the monitor never crops it.
+  monitor_ = layout_.monitor;
   if (monitor_.w <= 0 || monitor_.h <= 0) return;
 
   if (!panels_.clean) {
     // The picture stands on the floor of a well. The panels around it are higher and shade
     // the floor along its sides, most of all under the top bar; the picture, standing on
-    // the floor, throws a shadow of its own.
+    // the floor, throws a shadow of its own, and a black rim a hairline wide edges it.
     const float reach = px(18);
     EdgeShadow(list, Min(area), ImVec2(area.right(), area.y + reach), Side::Top, 235);
     EdgeShadow(list, ImVec2(area.x, area.bottom() - reach), Max(area), Side::Bottom, 110);
     if (layout_.left.w > 0) EdgeShadow(list, Min(area), ImVec2(area.x + reach, area.bottom()), Side::Left, 200);
     if (layout_.right.w > 0) EdgeShadow(list, ImVec2(area.right() - reach, area.y), Max(area), Side::Right, 200);
-    SoftShadow(list, Min(monitor_), Max(monitor_), 0, px(11), 210);
-    list->AddRectFilled(ImVec2(monitor_.x - Pixel(), monitor_.y - Pixel()),
-                        ImVec2(monitor_.right() + Pixel(), monitor_.bottom() + Pixel()), IM_COL32_BLACK);
+    SoftShadowOutside(list, Min(monitor_), Max(monitor_), 0, px(11), 210);
+    const float rim = Pixel();
+    HLine(list, monitor_.x - rim, monitor_.right() + rim, monitor_.y - rim, IM_COL32_BLACK);
+    HLine(list, monitor_.x - rim, monitor_.right() + rim, monitor_.bottom(), IM_COL32_BLACK);
+    VLine(list, monitor_.x - rim, monitor_.y, monitor_.bottom(), IM_COL32_BLACK);
+    VLine(list, monitor_.right(), monitor_.y, monitor_.bottom(), IM_COL32_BLACK);
   }
 
   if (in_->picture) {
-    // Fill the monitor: crop the frame to the chosen aspect, never stretch it.
-    ImVec2 uv0(0, 0);
-    ImVec2 uv1(1, 1);
-    if (in_->picture_aspect > aspect) {
-      const float keep = aspect / in_->picture_aspect;
-      uv0.x = (1.0f - keep) * 0.5f;
-      uv1.x = 1.0f - uv0.x;
-    } else {
-      const float keep = in_->picture_aspect / aspect;
-      uv0.y = (1.0f - keep) * 0.5f;
-      uv1.y = 1.0f - uv0.y;
-    }
-    list->AddImage(in_->picture, Min(monitor_), Max(monitor_), uv0, uv1);
+    list->AddImage(in_->picture, Min(monitor_), Max(monitor_), in_->picture_uv0, in_->picture_uv1);
   } else {
     FillV(list, Min(monitor_), Max(monitor_), Hex(0x1C1C1C), Hex(0x161616));
     const std::string text = "No picture from the game yet.";
@@ -502,15 +693,46 @@ void DirectorUi::DrawPicture() {
                          monitor_.y + monitor_.h * 0.5f - fonts_.body->FontSize * 0.5f),
                   color::kTextFaint, text.c_str());
   }
+
+  // The aspect gate: what lies outside it is darkened, never cut away, so the monitor and the
+  // panels stay where they are when the gate changes. In clean view the outside is black.
+  const float ratio = kAspects[aspect_].ratio;
+  Rect gate = monitor_;
+  if (ratio > 0) {
+    const Rect fit = FitAspect(monitor_, ratio);
+    if (fit.w > 0 && fit.h > 0 && (monitor_.w - fit.w > 1 || monitor_.h - fit.h > 1)) gate = fit;
+  }
+  const bool above = gate.y > monitor_.y;
+  const bool below = gate.bottom() < monitor_.bottom();
+  const bool left = gate.x > monitor_.x;
+  const bool right = gate.right() < monitor_.right();
+  if (above || below || left || right) {
+    // Four bands that do not overlap, so the shade is even.
+    const ImU32 shade = panels_.clean ? IM_COL32_BLACK : IM_COL32(0, 0, 0, 166);
+    if (above) list->AddRectFilled(Min(monitor_), ImVec2(monitor_.right(), gate.y), shade);
+    if (below) list->AddRectFilled(ImVec2(monitor_.x, gate.bottom()), Max(monitor_), shade);
+    if (left) list->AddRectFilled(ImVec2(monitor_.x, gate.y), ImVec2(gate.x, gate.bottom()), shade);
+    if (right) list->AddRectFilled(ImVec2(gate.right(), gate.y), ImVec2(monitor_.right(), gate.bottom()), shade);
+    if (!panels_.clean) {
+      // The gate's edge: a hairline just outside it.
+      const float line = Pixel();
+      const ImU32 edge = IM_COL32(255, 255, 255, 80);
+      if (above) HLine(list, gate.x, gate.right(), gate.y - line, edge);
+      if (below) HLine(list, gate.x, gate.right(), gate.bottom(), edge);
+      if (left) VLine(list, gate.x - line, gate.y, gate.bottom(), edge);
+      if (right) VLine(list, gate.right(), gate.y, gate.bottom(), edge);
+    }
+  }
   if (panels_.clean) return;   // clean view is the picture and nothing else
 
   if (guides_) {
+    // The thirds of what the gate keeps: the whole frame when there is none.
     const ImU32 guide = IM_COL32(255, 255, 255, 46);
     for (int i = 1; i <= 2; ++i) {
-      const float x = std::round(monitor_.x + monitor_.w * static_cast<float>(i) / 3.0f);
-      const float y = std::round(monitor_.y + monitor_.h * static_cast<float>(i) / 3.0f);
-      list->AddLine(ImVec2(x, monitor_.y), ImVec2(x, monitor_.bottom()), guide);
-      list->AddLine(ImVec2(monitor_.x, y), ImVec2(monitor_.right(), y), guide);
+      const float x = std::round(gate.x + gate.w * static_cast<float>(i) / 3.0f);
+      const float y = std::round(gate.y + gate.h * static_cast<float>(i) / 3.0f);
+      VLine(list, x, gate.y, gate.bottom(), guide);
+      HLine(list, gate.x, gate.right(), y, guide);
     }
   }
 
@@ -548,8 +770,20 @@ void DirectorUi::DrawPicture() {
                   color::kText, label.c_str());
   }
 
-  // Picture aspect, top right. Click for the next one.
-  {
+  // While a side of the window is dragged: the size the picture is being given, in the middle.
+  if (window_.resizing && window_.resize_width > 0) {
+    char size[48];
+    std::snprintf(size, sizeof(size), "%d \xC3\x97 %d", window_.resize_width, window_.resize_height);
+    const float width = TextWidth(fonts_.title, size) + px(36);
+    const float height = fonts_.title->FontSize + px(18);
+    const ImVec2 box_min(std::round(monitor_.x + (monitor_.w - width) * 0.5f), std::round(monitor_.y + (monitor_.h - height) * 0.5f));
+    const ImVec2 box_max(box_min.x + width, box_min.y + height);
+    Glass(list, box_min, box_max, px(7), 225);
+    list->AddText(fonts_.title, fonts_.title->FontSize, ImVec2(box_min.x + px(18), box_min.y + px(9)), color::kText, size);
+  }
+
+  // The aspect gate's name, top right, while one is drawn. Click for the next one.
+  if (ratio > 0) {
     const std::string label = kAspects[aspect_].label;
     const float width = TextWidth(fonts_.caption, label) + px(18);
     const ImVec2 chip_min(monitor_.right() - px(10) - width, monitor_.y + px(10));
@@ -583,26 +817,25 @@ void DirectorUi::DrawTopBar() {
 
   const float button = px(28);
   const float y = bar.y + std::round((bar.h - button) * 0.5f);
-  float x = bar.x + px(8);
-  const GroupButton views[] = {{"toggle-left", Icon::PanelLeft, panels_.left},
-                               {"toggle-timeline", Icon::PanelBottom, panels_.timeline},
-                               {"toggle-right", Icon::PanelRight, panels_.right}};
-  x += ButtonGroup(ImVec2(x, y), px(31), button, views, 3) + px(14);
+  // The menus first, at the left, as in any program's title bar.
+  float x = DrawMenuBar(ImVec2(bar.x + px(6), y), button) + px(12);
 
-  // The film's name.
+  // The film's name, with an asterisk while it has changes that are not saved.
   const Film& film = doc_->film();
   const float text_y = bar.y + std::round((bar.h - fonts_.body->FontSize) * 0.5f);
   const float search_width = std::min(px(340), bar.w * 0.28f);
   const float search_x = std::round(bar.x + (bar.w - search_width) * 0.5f);
   const float title_room = search_x - px(16) - x;
-  const std::string title = film.title.empty() ? "Untitled film" : film.title;
-  DrawTextFit(list, fonts_.body, ImVec2(x, text_y), title_room, color::kText, title);
-  if (doc_->dirty() && title_room > TextWidth(fonts_.body, title) + px(20)) {
-    const float after = x + TextWidth(fonts_.body, title);
-    Lamp(list, ImVec2(after + px(10), bar.y + bar.h * 0.5f), px(3.2f), color::kAccent, true);
-    ImGui::SetCursorScreenPos(ImVec2(after + px(3), bar.y + bar.h * 0.5f - px(7)));
-    ImGui::Dummy(ImVec2(px(14), px(14)));
-    if (ImGui::IsItemHovered()) Tooltip("Changes since the last save", {});
+  const std::string title = (film.title.empty() ? std::string("Untitled film") : film.title) + (doc_->dirty() ? " *" : "");
+  if (title_room > px(24)) {
+    EtchV(list, x - px(6), bar.y + px(11), bar.bottom() - px(11));
+    DrawTextFit(list, fonts_.body, ImVec2(x + px(6), text_y), title_room - px(6), color::kTextDim, title);
+    ImGui::SetCursorScreenPos(ImVec2(x + px(6), bar.y + px(8)));
+    ImGui::Dummy(ImVec2(std::min(TextWidth(fonts_.body, title), title_room - px(6)), bar.h - px(16)));
+    if (ImGui::IsItemHovered()) {
+      Tooltip(doc_->dirty() ? "This film has changes that are not saved" : film_path_.empty() ? "Not saved yet" : "Saved",
+              {});
+    }
   }
 
   // Search: the way to every action.
@@ -623,45 +856,155 @@ void DirectorUi::DrawTopBar() {
     if (clicked) OpenPalette();
   }
 
-  // Right: undo and redo, then the way back to flying the camera.
+  // Right: undo and redo. In the game the bar is the window's title bar, and the window's own
+  // buttons come last, at the far right. Full screen takes the place of maximise: the picture
+  // is as large as the window, so it fills the whole screen, taskbar and all.
   float right = bar.right() - px(8);
-  {
-    const Action* action = FindAction("fly");
-    const std::string label = "Fly";
-    const std::string shortcut = action ? ShortcutText(*action) : std::string();
-    const float cap = KeyCap(list, ImVec2(0, 0), shortcut, false);
-    const float width = TextWidth(fonts_.body, label) + cap + px(46);
-    const ImVec2 fly_min(right - width, y);
-    const ImVec2 fly_max(right, y + button);
-    ImGui::SetCursorScreenPos(fly_min);
-    const bool clicked = ImGui::InvisibleButton("##fly", ImVec2(width, button));
-    const bool hovered = ImGui::IsItemHovered();
-    const bool held = ImGui::IsItemActive();
-    const bool can = host_->CanFly();
-    const float sink = held ? Pixel() : 0.0f;
-    const int first = list->VtxBuffer.Size;
-    SoftShadow(list, fly_min, fly_max, px(6), px(3), 120);
-    ButtonFace(list, fly_min, fly_max, px(6), held ? Face::Held : hovered && can ? Face::Hover : Face::Rest);
-    DrawIcon(list, Icon::Camera, ImVec2(fly_min.x + px(16), fly_min.y + button * 0.5f + sink), px(15), color::kText);
-    list->AddText(fonts_.body, fonts_.body->FontSize,
-                  ImVec2(fly_min.x + px(30), fly_min.y + std::round((button - fonts_.body->FontSize) * 0.5f) + sink),
-                  color::kText, label.c_str());
-    KeyCap(list, ImVec2(fly_max.x - cap - px(6), fly_min.y + std::round((button - fonts_.caption->FontSize - px(4)) * 0.5f) + sink),
-           shortcut);
-    if (!can) Fade(list, first, 0.55f);
-    if (hovered && action) {
-      Tooltip(can ? "Hide the editor and fly the camera" : "Turn the free camera on first (F8)", shortcut);
-    }
-    if (clicked && action) action->run();
-    right -= width + px(10);
+  if (host_->HasWindow()) {
+    const ImVec2 cell(px(34), button);
+    right = bar.right() - px(6) - cell.x;
+    WindowButton("close-game", Icon::Close, ImVec2(right, y), cell, true);
+    right -= cell.x + px(2);
+    WindowButton("full-screen", window_.full_screen ? Icon::LeaveFullScreen : Icon::FullScreen, ImVec2(right, y), cell,
+                 false);
+    right -= cell.x + px(2);
+    WindowButton("minimise", Icon::Minimise, ImVec2(right, y), cell, false);
+    right -= px(9);
   }
   right -= px(1);
   EtchV(list, right, bar.y + px(11), bar.bottom() - px(11));
-  const GroupButton history[] = {{"undo", Icon::Undo, false, 0, doc_->CanUndo()},
-                                 {"redo", Icon::Redo, false, 0, doc_->CanRedo()}};
+  const GroupButton history[] = {{"undo", Icon::Undo, false, doc_->CanUndo()},
+                                 {"redo", Icon::Redo, false, doc_->CanRedo()}};
   const float history_width = px(31) * 2 - Pixel();
   right -= px(10) + history_width;
   ButtonGroup(ImVec2(right, y), px(31), button, history, 2);
+  // The panels, shown or hidden, beside them: the room the bar has left over is at the right.
+  const GroupButton views[] = {{"toggle-left", Icon::PanelLeft, panels_.left},
+                               {"toggle-timeline", Icon::PanelBottom, panels_.timeline},
+                               {"toggle-right", Icon::PanelRight, panels_.right}};
+  const float views_width = px(31) * 3 - Pixel() * 2;
+  if (right - px(10) - views_width > search_x + search_width + px(10)) {
+    right -= px(10) + views_width;
+    ButtonGroup(ImVec2(right, y), px(31), button, views, 3);
+  }
+
+  // The rest of the bar holds the window: pressed and dragged, it moves it. It comes after
+  // every control, so that a control under the pointer always has it first.
+  if (host_->HasWindow() && bar.w > 0 && bar.h > 0) {
+    ImGui::SetCursorScreenPos(Min(bar));
+    ImGui::InvisibleButton("##window-drag", ImVec2(bar.w, bar.h));
+    if (ImGui::IsItemActivated()) {
+      host_->Window(WindowAct::Grab);
+    } else if (ImGui::IsItemActive()) {
+      host_->Window(WindowAct::Drag);
+    }
+    if (ImGui::IsItemDeactivated()) host_->Window(WindowAct::Release);
+    // A double click on a title bar fills the screen, as it maximises any window.
+    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+      host_->Window(WindowAct::FullScreen);
+    }
+  }
+}
+
+// --- the window's sides ----------------------------------------------------------------------
+
+// Each side of the window is a thin window of its own, kept in front of every other, so that
+// no panel or scroll bar that reaches the edge has the pointer first. A press takes hold of
+// the side, or of both sides at a corner; the host's window follows the pointer until the
+// button comes up, and the game's picture takes the new size.
+void DirectorUi::DrawWindowEdges() {
+  if (!host_->HasWindow()) {
+    edge_held_ = 0;
+    return;
+  }
+  const float w = in_->width;
+  const float h = in_->height;
+  const float band = std::max(4.0f, px(5));
+  const float corner = std::max(band * 3.0f, px(18));
+  const ImVec2 mouse = ImGui::GetIO().MousePos;
+  struct Side {
+    const char* id;
+    ImVec2 pos;
+    ImVec2 size;
+  };
+  const Side sides[] = {{"##edge-top", ImVec2(0, 0), ImVec2(w, band)},
+                        {"##edge-bottom", ImVec2(0, h - band), ImVec2(w, band)},
+                        {"##edge-left", ImVec2(0, band), ImVec2(band, h - band * 2.0f)},
+                        {"##edge-right", ImVec2(w - band, band), ImVec2(band, h - band * 2.0f)}};
+  int hovered = 0;
+  for (const Side& side : sides) {
+    if (side.size.x <= 0 || side.size.y <= 0) continue;
+    ImGui::SetNextWindowPos(side.pos);
+    ImGui::SetNextWindowSize(side.size);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1, 1));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::Begin(side.id, nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove |
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
+                     ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleVar(3);
+    ImGui::SetCursorScreenPos(side.pos);
+    ImGui::InvisibleButton("##side", side.size);
+    const int edges = EdgesAt(mouse.x, mouse.y, w, h, band, corner);
+    if (ImGui::IsItemActivated() && edges != 0) {
+      edge_held_ = edges;
+      host_->ResizeWindow(edges);
+    }
+    if (ImGui::IsItemHovered()) hovered = edges;
+    ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+    ImGui::End();
+  }
+  if (edge_held_ != 0) {
+    if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+      host_->Window(WindowAct::Drag);
+    } else {
+      host_->Window(WindowAct::Release);
+      edge_held_ = 0;
+    }
+  }
+  const int shown = edge_held_ != 0 ? edge_held_ : hovered;
+  if (shown != 0) {
+    using namespace window_edge;
+    const bool across = (shown & (kLeft | kRight)) != 0;
+    const bool along = (shown & (kTop | kBottom)) != 0;
+    const bool falling = shown == (kLeft | kTop) || shown == (kRight | kBottom);
+    ImGui::SetMouseCursor(across && along ? (falling ? ImGuiMouseCursor_ResizeNWSE : ImGuiMouseCursor_ResizeNESW)
+                          : across        ? ImGuiMouseCursor_ResizeEW
+                                          : ImGuiMouseCursor_ResizeNS);
+  }
+}
+
+// One of the window's own buttons: nothing behind the icon until the pointer is over it,
+// like the editor's other icon buttons. Close turns red under the pointer, the colour of
+// removal, because it ends the game.
+bool DirectorUi::WindowButton(const char* action_id, Icon icon, ImVec2 pos, ImVec2 size, bool danger) {
+  const Action* action = FindAction(action_id);
+  if (!action) return false;
+  ImGui::SetCursorScreenPos(pos);
+  ImGui::PushID(action_id);
+  const bool clicked = ImGui::InvisibleButton("##window", size);
+  const bool hovered = ImGui::IsItemHovered();
+  const bool held = ImGui::IsItemActive();
+  ImGui::PopID();
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  const ImVec2 max(pos.x + size.x, pos.y + size.y);
+  if (danger && held) {
+    // Pushed in: the seam, and the red shaded darker from above.
+    list->AddRectFilled(pos, max, color::kSeam, px(5));
+    FillV(list, ImVec2(pos.x + Pixel(), pos.y + Pixel()), ImVec2(max.x - Pixel(), max.y - Pixel()),
+          Shade(color::kRecord, 0.55f), Shade(color::kRecord, 0.7f), std::max(0.0f, px(5) - Pixel()));
+  } else if (danger && hovered) {
+    Raised(list, pos, max, px(5), Blend(color::kRecord, IM_COL32_WHITE, 0.08f), Shade(color::kRecord, 0.78f));
+  } else if (hovered || held) {
+    ButtonFace(list, pos, max, px(5), held ? Face::Held : Face::Hover);
+  }
+  const ImU32 colour = hovered || held ? color::kText : color::kTextDim;
+  DrawIcon(list, icon, ImVec2(pos.x + size.x * 0.5f, pos.y + size.y * 0.5f + (held ? Pixel() : 0.0f)),
+           std::round(size.y * 0.58f), colour);
+  if (hovered) Tooltip(action->title, ShortcutText(*action));
+  if (clicked) action->run();
+  return clicked;
 }
 
 // --- status bar ------------------------------------------------------------------------------
@@ -687,10 +1030,17 @@ void DirectorUi::DrawStatus() {
   std::snprintf(text, sizeof(text), "%d fps", doc_->film().fps);
   right = readout(right - px(10), text, color::kTextFaint) - px(11);
   EtchV(list, right, bar.y + px(6), bar.bottom() - px(5));
+  // The picture's size, which is the window's: its sides and corners change it.
+  std::snprintf(text, sizeof(text), "%d \xC3\x97 %d", static_cast<int>(in_->width), static_cast<int>(in_->height));
+  right = readout(right - px(10), text, color::kTextFaint) - px(11);
+  ImGui::SetCursorScreenPos(ImVec2(right + px(11), bar.y));
+  ImGui::Dummy(ImVec2(TextWidth(fonts_.caption, text), bar.h));
+  if (ImGui::IsItemHovered() && host_->HasWindow()) {
+    Tooltip("The game's picture, as large as its window. Drag a side or a corner of the window to change it.", {});
+  }
+  EtchV(list, right, bar.y + px(6), bar.bottom() - px(5));
   const std::string link = in_->link.empty() ? (in_->connected ? "Connected to the game" : "Not connected") : in_->link;
-  right = readout(right - px(10), link, color::kTextDim);
-  Lamp(list, ImVec2(right - px(10), bar.y + Pixel() + (bar.h - Pixel()) * 0.5f), px(3.5f),
-       in_->connected ? color::kGo : Hex(0x9A9A9A), in_->connected);
+  right = readout(right - px(10), link, in_->connected ? color::kTextDim : color::kTextFaint);
 
   // Left: what the keys do right now.
   std::string hint;
@@ -707,11 +1057,11 @@ void DirectorUi::DrawStatus() {
   } else if (key == 3) {
     hint = "On a key of " + camera->name + ". Drag it on its track to retime it, Del removes it.";
   } else if (camera->keys.empty()) {
-    hint = "Tab flies the camera. Find a view, come back with Tab and press K to key it here.";
+    hint = "Hold the right mouse button to fly. Click the middle button, or press K, to key the view here.";
   } else {
     hint = "K keys " + camera->name + " here from the view. [ and ] jump between keys. Space plays.";
   }
-  DrawTextFit(list, fonts_.caption, ImVec2(bar.x + px(12), y), right - px(32) - bar.x, color::kTextDim, hint);
+  DrawTextFit(list, fonts_.caption, ImVec2(bar.x + px(12), y), right - px(24) - bar.x, color::kTextDim, hint);
 }
 
 // --- toasts ----------------------------------------------------------------------------------
@@ -735,7 +1085,6 @@ void DirectorUi::DrawToasts() {
     Raised(list, box_min, box_max, px(7), Hex(0x3A3A3A), Hex(0x2C2C2C));
     const ImVec2 bar_min(box_min.x + px(9), box_min.y + px(9));
     const ImVec2 bar_max(box_min.x + px(12), box_max.y - px(9));
-    Glow(list, bar_min, bar_max, px(1.5f), px(5), bar, 70);
     list->AddRectFilled(bar_min, bar_max, bar, px(1.5f));
     list->PushClipRect(box_min, ImVec2(box_max.x - px(10), box_max.y), true);
     list->AddText(fonts_.body, fonts_.body->FontSize, ImVec2(box_min.x + px(22), box_min.y + px(9)), color::kText,
@@ -772,7 +1121,7 @@ void DirectorUi::DrawPalette() {
                    ImGuiWindowFlags_NoSavedSettings);
   ImDrawList* list = ImGui::GetWindowDrawList();
   list->AddRectFilled(ImVec2(0, 0), ImVec2(in_->width, in_->height), IM_COL32(0, 0, 0, 125));
-  SoftShadow(list, panel_min, panel_max, px(11), px(34), 215);
+  SoftShadowOutside(list, panel_min, panel_max, px(11), px(34), 215);
   Raised(list, panel_min, panel_max, px(11), Hex(0x323232), Hex(0x252525));
 
   // Query, in a field of its own.
@@ -902,7 +1251,7 @@ void DirectorUi::DrawShortcutSheet() {
                    ImGuiWindowFlags_NoSavedSettings);
   ImDrawList* list = ImGui::GetWindowDrawList();
   list->AddRectFilled(ImVec2(0, 0), ImVec2(in_->width, in_->height), IM_COL32(0, 0, 0, 125));
-  SoftShadow(list, panel_min, panel_max, px(11), px(34), 215);
+  SoftShadowOutside(list, panel_min, panel_max, px(11), px(34), 215);
   Raised(list, panel_min, panel_max, px(11), Hex(0x323232), Hex(0x252525));
   list->AddText(fonts_.title, fonts_.title->FontSize, ImVec2(panel_min.x + px(20), panel_min.y + px(18)), color::kText,
                 "Keyboard shortcuts");
@@ -935,4 +1284,84 @@ void DirectorUi::DrawShortcutSheet() {
   if (outside) shortcuts_open_ = false;
 }
 
+// --- closing the game ------------------------------------------------------------------------
+
+// The close button ends the game, and nothing of the film is saved anywhere yet, so it asks
+// first. Esc, Cancel or a click outside keeps the game.
+void DirectorUi::DrawCloseQuestion() {
+  if (!close_question_) return;
+  const char* title = "Close Battlefield 6?";
+  const std::string text = doc_->dirty() ? "The game shuts down, and the changes to " + FilmName() +
+                                               " that are not saved go with it. File, Save the film keeps them."
+                                         : std::string("The game shuts down.");
+  const char* body = text.c_str();
+  const float width = std::min(px(440), in_->width - px(40));
+  const float pad = px(20);
+  const float text_width = width - pad * 2;
+  const float body_height = fonts_.body->CalcTextSizeA(fonts_.body->FontSize, FLT_MAX, text_width, body).y;
+  const float button_height = px(32);
+  const float height = pad + fonts_.title->FontSize + px(10) + body_height + px(22) + button_height + pad;
+  const ImVec2 panel_min(std::round((in_->width - width) * 0.5f),
+                         std::round(std::max(px(20), (in_->height - height) * 0.42f)));
+  const ImVec2 panel_max(panel_min.x + width, panel_min.y + height);
+
+  ImGui::SetNextWindowPos(ImVec2(0, 0));
+  ImGui::SetNextWindowSize(ImVec2(in_->width, in_->height));
+  ImGui::SetNextWindowFocus();
+  ImGui::Begin("##close-question", nullptr,
+               ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove |
+                   ImGuiWindowFlags_NoSavedSettings);
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  list->AddRectFilled(ImVec2(0, 0), ImVec2(in_->width, in_->height), IM_COL32(0, 0, 0, 125));
+  SoftShadowOutside(list, panel_min, panel_max, px(11), px(34), 215);
+  Raised(list, panel_min, panel_max, px(11), Hex(0x323232), Hex(0x252525));
+  float y = panel_min.y + pad;
+  list->AddText(fonts_.title, fonts_.title->FontSize, ImVec2(panel_min.x + pad, y), color::kText, title);
+  y += fonts_.title->FontSize + px(10);
+  list->AddText(fonts_.body, fonts_.body->FontSize, ImVec2(panel_min.x + pad, y), color::kTextDim, body, nullptr,
+                text_width);
+
+  // Cancel, then Close at the far right, in red as everything that removes something.
+  const auto button_width = [&](const char* label) { return std::max(px(92), TextWidth(fonts_.body, label) + px(32)); };
+  const auto text_button = [&](const char* label, ImVec2 min, float button_w, bool danger) {
+    ImGui::SetCursorScreenPos(min);
+    const bool clicked = ImGui::InvisibleButton(label, ImVec2(button_w, button_height));
+    const bool hovered = ImGui::IsItemHovered();
+    const bool held = ImGui::IsItemActive();
+    const ImVec2 max(min.x + button_w, min.y + button_height);
+    SoftShadow(list, min, max, px(6), px(3), 110);
+    if (danger) {
+      const ImU32 top = held ? Shade(color::kRecord, 0.62f)
+                        : hovered ? Blend(color::kRecord, IM_COL32_WHITE, 0.1f)
+                                  : color::kRecord;
+      Raised(list, min, max, px(6), top, Shade(top, 0.8f));
+    } else {
+      ButtonFace(list, min, max, px(6), held ? Face::Held : hovered ? Face::Hover : Face::Rest);
+    }
+    const float label_width = TextWidth(fonts_.body, label);
+    list->AddText(fonts_.body, fonts_.body->FontSize,
+                  ImVec2(std::round(min.x + (button_w - label_width) * 0.5f),
+                         std::round(min.y + (button_height - fonts_.body->FontSize) * 0.5f) + (held ? Pixel() : 0.0f)),
+                  danger ? IM_COL32_WHITE : color::kText, label);
+    return clicked;
+  };
+  const float close_width = button_width("Close");
+  const float cancel_width = button_width("Cancel");
+  const ImVec2 close_min(panel_max.x - pad - close_width, panel_max.y - pad - button_height);
+  const ImVec2 cancel_min(close_min.x - px(10) - cancel_width, close_min.y);
+  const bool cancel = text_button("Cancel", cancel_min, cancel_width, false);
+  const bool close = text_button("Close", close_min, close_width, true);
+  const bool outside = ImGui::IsMouseClicked(0) && !ImGui::IsMouseHoveringRect(panel_min, panel_max, false);
+  ImGui::End();
+
+  if (close) {
+    close_question_ = false;
+    host_->Window(WindowAct::Close);
+    Notify("Closing the game.");
+  } else if (cancel || outside) {
+    close_question_ = false;
+  }
+}
+
 }  // namespace bf6d::ui
+      

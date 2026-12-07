@@ -35,9 +35,9 @@ CameraPath PathOf(const Item& camera, int fps) {
   return path;
 }
 
-int PlayheadAfterKey(const Item& camera, int frame, int fps, float gap_seconds) {
-  if (fps <= 0 || camera.keys.empty() || camera.keys.back() != frame) return frame;
-  return frame + static_cast<int>(std::lround(gap_seconds * static_cast<float>(fps)));
+int FlightKeyFrame(const Item& camera, int playhead, int fps, float step_seconds) {
+  if (fps <= 0 || !std::binary_search(camera.keys.begin(), camera.keys.end(), playhead)) return playhead;
+  return camera.keys.back() + static_cast<int>(std::lround(step_seconds * static_cast<float>(fps)));
 }
 
 }  // namespace bf6d

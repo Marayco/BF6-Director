@@ -74,7 +74,6 @@ void ApplyStyle(float scale) {
   style.WindowRounding = 0;
   style.ChildBorderSize = 0;
   style.PopupRounding = 8;
-  style.PopupBorderSize = 1;
   style.FramePadding = ImVec2(8, 5);
   style.FrameRounding = 5;
   style.FrameBorderSize = 0;
@@ -86,6 +85,9 @@ void ApplyStyle(float scale) {
   style.GrabRounding = 3;
   style.DisabledAlpha = 1.0f;   // the editor dims locked controls itself, all of them alike
   style.ScaleAllSizes(scale);
+  // ScaleAllSizes leaves border widths alone. The rim of popups and tooltips is a seam like
+  // every other, so it is as wide as one.
+  style.PopupBorderSize = Pixel();
 
   ImVec4* c = style.Colors;
   const auto v = [](ImU32 colour) { return ImGui::ColorConvertU32ToFloat4(colour); };
@@ -234,6 +236,37 @@ void SoftShadow(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding, float 
   }
 }
 
+void SoftShadowOutside(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding, float size, uint32_t alpha) {
+  // The surface hides all of the shadow under it but the slivers its rounded corners leave,
+  // which reach rounding * (1 - 1 / sqrt(2)) in along the diagonal. A hole that far in from
+  // each side, in whole pixels, is never seen, so the shadow is drawn only in the four bands
+  // around it, each clipped to its band: outside the hole it is the same shadow, layer for
+  // layer, and the layers no longer fill the inside of the surface over and over.
+  const float corner = std::ceil(std::max(0.0f, rounding) * 0.2929f);
+  const ImVec2 hole_min(std::ceil(min.x + corner), std::ceil(min.y + corner));
+  const ImVec2 hole_max(std::floor(max.x - corner), std::floor(max.y - corner));
+  if (hole_max.x <= hole_min.x || hole_max.y <= hole_min.y) {
+    SoftShadow(list, min, max, rounding, size, alpha);
+    return;
+  }
+  // Past the reach of the largest layer, its drop and its smoothed edge.
+  const float drop = size * 0.3f;
+  const ImVec2 outer_min(std::floor(min.x - size - 2.0f), std::floor(min.y - size + drop - 2.0f));
+  const ImVec2 outer_max(std::ceil(max.x + size + 2.0f), std::ceil(max.y + size + drop + 2.0f));
+  const ImVec2 bands[4][2] = {
+      {outer_min, ImVec2(outer_max.x, hole_min.y)},                       // above
+      {ImVec2(outer_min.x, hole_max.y), outer_max},                       // below
+      {ImVec2(outer_min.x, hole_min.y), ImVec2(hole_min.x, hole_max.y)},  // left
+      {ImVec2(hole_max.x, hole_min.y), ImVec2(outer_max.x, hole_max.y)},  // right
+  };
+  for (const auto& band : bands) {
+    if (band[1].x <= band[0].x || band[1].y <= band[0].y) continue;
+    list->PushClipRect(band[0], band[1], true);
+    SoftShadow(list, min, max, rounding, size, alpha);
+    list->PopClipRect();
+  }
+}
+
 void Glow(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding, float size, ImU32 colour, uint32_t alpha) {
   const int layers = std::max(3, std::min(10, static_cast<int>(size / g_pixel / 1.5f)));
   const ImU32 layer = WithAlpha(colour, std::max(1u, alpha / static_cast<uint32_t>(layers)));
@@ -273,20 +306,6 @@ void EdgeShadow(ImDrawList* list, ImVec2 min, ImVec2 max, Side side, uint32_t al
   }
 }
 
-void Lamp(ImDrawList* list, ImVec2 center, float radius, ImU32 colour, bool lit) {
-  if (!lit) {
-    list->AddCircleFilled(center, radius, Shade(colour, 0.38f), 20);
-    list->AddCircle(center, radius, IM_COL32(0, 0, 0, 170), 20, g_pixel);
-    return;
-  }
-  for (int i = 3; i >= 1; --i) {
-    list->AddCircleFilled(center, radius * (1.0f + 0.6f * static_cast<float>(i)), WithAlpha(colour, 24), 24);
-  }
-  list->AddCircleFilled(center, radius, colour, 20);
-  list->AddCircleFilled(ImVec2(center.x - radius * 0.28f, center.y - radius * 0.32f), radius * 0.36f,
-                        IM_COL32(255, 255, 255, 130), 12);
-}
-
 void Glass(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding, uint32_t alpha) {
   SoftShadow(list, min, max, rounding, std::round(4.0f * g_scale), 90);
   list->AddRectFilled(min, max, IM_COL32(10, 10, 10, alpha), rounding);
@@ -309,22 +328,41 @@ float TextWidth(ImFont* font, const std::string& text) {
 void DrawTextFit(ImDrawList* list, ImFont* font, ImVec2 pos, float max_width, ImU32 colour,
                  const std::string& text) {
   if (max_width <= 0 || text.empty()) return;
-  if (TextWidth(font, text) <= max_width) {
-    list->AddText(font, font->FontSize, pos, colour, text.c_str(), text.c_str() + text.size());
-    return;
-  }
   static const char ellipsis[] = "\xE2\x80\xA6";
   const float room = max_width - TextWidth(font, ellipsis);
-  size_t keep = text.size();
-  while (keep > 0) {
-    // Step back over a whole UTF-8 sequence, never into the middle of one.
-    do {
-      --keep;
-    } while (keep > 0 && (static_cast<unsigned char>(text[keep]) & 0xC0) == 0x80);
-    if (TextWidth(font, text.substr(0, keep)) <= room) break;
+  // One pass over the characters, adding up their advances as Dear ImGui measures a line
+  // (ImFont::CalcTextSizeA): the width of the text, and where it must end to leave room for the
+  // ellipsis. The end only ever falls between whole UTF-8 sequences.
+  const char* const begin = text.c_str();
+  const char* const end = begin + text.size();
+  const char* keep = begin;   // the text before it fits with the ellipsis after it
+  bool past = false;          // the text has gone past that room: `keep` stays
+  float widest = 0;
+  float line = 0;
+  for (const char* at = begin; at < end;) {
+    unsigned int c = static_cast<unsigned char>(*at);
+    if (c < 0x80) {
+      at += 1;
+    } else {
+      at += ImTextCharFromUtf8(&c, at, end);
+      if (c == 0) break;
+    }
+    if (c == '\n') {
+      widest = std::max(widest, line);
+      line = 0;
+    } else if (c != '\r') {
+      line += static_cast<int>(c) < font->IndexAdvanceX.Size ? font->IndexAdvanceX.Data[c] : font->FallbackAdvanceX;
+    }
+    if (line > room) past = true;
+    if (!past) keep = at;
   }
-  while (keep > 0 && text[keep - 1] == ' ') --keep;
-  const std::string cut = text.substr(0, keep) + ellipsis;
+  widest = std::max(widest, line);
+  if (widest <= max_width) {
+    list->AddText(font, font->FontSize, pos, colour, begin, end);
+    return;
+  }
+  while (keep > begin && keep[-1] == ' ') --keep;
+  const std::string cut = std::string(begin, keep) + ellipsis;
   list->AddText(font, font->FontSize, pos, colour, cut.c_str(), cut.c_str() + cut.size());
 }
 
@@ -377,6 +415,10 @@ void DrawIcon(ImDrawList* list, Icon icon, ImVec2 center, float size, ImU32 colo
     case Icon::Close:
       list->AddLine(p(4, 4), p(12, 12), colour, stroke);
       list->AddLine(p(12, 4), p(4, 12), colour, stroke);
+      break;
+    case Icon::Minimise:
+      // A bar as wide as the close cross, on the middle line: the window goes down to a strip.
+      list->AddLine(p(4, 8.5f), p(12, 8.5f), colour, stroke);
       break;
     case Icon::Search:
       list->AddCircle(p(7, 7), 4.0f * u, colour, 24, stroke);
@@ -496,6 +538,31 @@ void DrawIcon(ImDrawList* list, Icon icon, ImVec2 center, float size, ImU32 colo
       list->PathArcTo(p(8, 8), 5.6f * u, -kPi * 0.5f, kPi * 0.5f, 14);
       list->PathFillConvex(colour);
       break;
+    case Icon::Sliders: {
+      // Three faders, each set somewhere else: the settings of something.
+      const float rows[3][2] = {{4.0f, 10.5f}, {8.0f, 5.0f}, {12.0f, 9.0f}};
+      for (const auto& row : rows) {
+        list->AddLine(p(2.5f, row[0]), p(13.5f, row[0]), colour, stroke);
+        list->AddCircleFilled(p(row[1], row[0]), 1.9f * u, colour, 12);
+      }
+      break;
+    }
+    case Icon::FullScreen:
+    case Icon::LeaveFullScreen: {
+      // Four corners of a frame, as wide as the close cross: pointing out, the picture takes
+      // the whole screen; pointing in, it goes back into its window.
+      const bool out = icon == Icon::FullScreen;
+      const float a = out ? 4.0f : 7.0f;    // the corner's point, on the near side
+      const float b = out ? 7.0f : 4.0f;    // its arms' ends
+      const float c = out ? 12.0f : 9.0f;   // the far side
+      const float d = out ? 9.0f : 12.0f;
+      const ImVec2 corners[4][3] = {{p(a, b), p(a, a), p(b, a)},
+                                    {p(d, a), p(c, a), p(c, b)},
+                                    {p(c, d), p(c, c), p(d, c)},
+                                    {p(b, c), p(a, c), p(a, d)}};
+      for (const auto& corner : corners) list->AddPolyline(corner, 3, colour, ImDrawFlags_None, stroke);
+      break;
+    }
   }
 }
 

@@ -11,6 +11,10 @@
 
 #include "core/camera_path.h"
 #include "core/fly_camera.h"
+#include "core/flight_keys.h"
+#include "core/keymap.h"
+#include "plugin/game_input.h"
+#include "plugin/keys.h"
 #include "plugin/log.h"
 #include "xhook/core/memory.hpp"
 #include "xhook/core/types.hpp"
@@ -53,6 +57,70 @@ float g_place_fov = 0;
 
 std::atomic<Tick> g_tick{nullptr};
 std::atomic<float> g_held_wheel{0.0f};
+std::atomic<bool> g_steering{false};
+// The mouse buttons as the raw input reports them: left, right, middle. Read from the raw
+// input rather than the system's key state, which legacy-free input may leave behind.
+std::atomic<bool> g_button[3] = {};
+// Whether the mouse is taken without legacy messages (`fly legacy off`). It is not by
+// default: without them a click on the game's window does not bring it to the front (seen
+// in the game, 2026-12-06: the editor stayed out of reach after clicking back into it), and
+// the game reads the mouse through raw input and its polling calls, which are held back
+// (plugin/game_input.h), not through the messages.
+std::atomic<bool> g_no_legacy{false};
+// Asks the flight to register its raw input again at once (the legacy switch changed), and
+// how many such asks it has carried out.
+std::atomic<uint64_t> g_retake_asked{0};
+std::atomic<uint64_t> g_retake_done{0};
+
+DWORD MouseFlags() { return RIDEV_INPUTSINK | (g_no_legacy.load() ? RIDEV_NOLEGACY : 0); }
+
+// The raw input registrations, one change at a time: the flight taking the mouse and the
+// keyboard and giving them back, and the host's own RegisterRawInputDevices calls, which
+// plugin/game_input.h carries out or keeps under this lock. Its holders call nothing that
+// waits for a window's thread, so a window's thread may wait for it.
+std::mutex g_registration;
+// Changed under g_registration: the flight's window is registered for the raw mouse and
+// keyboard, from the moment it took them to the moment it begins to give them back.
+std::atomic<bool> g_holds{false};
+// Under g_registration: what the host last asked for its raw mouse ([0]) and keyboard ([1]),
+// found registered when the flight took them or asked for since. Carried out when the flight
+// gives them back, then forgotten.
+struct HostWish {
+  bool registered = false;
+  RAWINPUTDEVICE device{};
+};
+HostWish g_host[2];
+std::atomic<uint32_t> g_host_count{0};   // of g_host, those registered: for the state and the log
+std::atomic<uint64_t> g_taken_back{0};   // times the flight had to take its raw input back from the host
+
+int HostIndex(USHORT usage) { return usage == kUsageKeyboard ? 1 : 0; }
+
+// Under g_registration.
+void CountHost() {
+  uint32_t count = 0;
+  for (const HostWish& wish : g_host) count += wish.registered ? 1u : 0u;
+  g_host_count.store(count);
+}
+
+// The host's wishes, in the log: copied under the lock, written outside it.
+void LogHostWish() {
+  HostWish copy[2];
+  {
+    std::lock_guard<std::mutex> lock(g_registration);
+    for (int i = 0; i < 2; ++i) copy[i] = g_host[i];
+  }
+  for (const HostWish& wish : copy) {
+    if (!wish.registered) continue;
+    log::Line("fly: the host's own registration: usage %u, flags 0x%lX, window %s", wish.device.usUsage,
+              wish.device.dwFlags, xhook::HexAddress(reinterpret_cast<uintptr_t>(wish.device.hwndTarget)).c_str());
+  }
+}
+
+void AddTo(std::atomic<float>& total, float amount) {
+  float now = total.load();
+  while (!total.compare_exchange_weak(now, now + amount)) {
+  }
+}
 
 // Owned by the flying thread.
 struct Session {
@@ -60,16 +128,50 @@ struct Session {
   uintptr_t fov_address = 0;           // 0: this flight cannot zoom
   float fov = 0;
   HWND window = nullptr;
-  std::vector<RAWINPUTDEVICE> saved;   // the host's own mouse and keyboard registrations
-  bool input = false;
+  bool input = false;                  // the raw mouse and keyboard were taken (the host's are in g_host)
   bool keys[256] = {};
   float mouse_x = 0;
   float mouse_y = 0;
   float wheel = 0;
-  int speed_steps = 0;                 // presses of plus, less presses of minus
+  // Keys pressed since the last step, with the modifiers held at the time, in order: the step
+  // asks the keymap what each one does (level, faster, slower).
+  static constexpr int kMaxPresses = 16;
+  Chord presses[kMaxPresses];
+  int press_count = 0;
+  // The person's keys (Settings > Keys, plugin/keys.h), taken again whenever they change.
+  Keymap keymap;
+  FlightHeldKeys held = HeldKeysOf(keymap);
+  uint64_t keys_revision = 0;
   uint64_t mouse_events = 0;
   uint64_t key_events = 0;
   FlyPose pose;
+};
+
+// A key or a mouse button went down: noted as held, and as a press (not the repeats of a key held
+// down) with the modifiers held at the time. Raw input names Shift, Ctrl and Alt by their generic
+// codes, as the keymap keeps them.
+void KeyDown(Session* session, int key) {
+  if (key <= 0 || key > 255) return;
+  if (!session->keys[key] && session->press_count < Session::kMaxPresses) {
+    Chord& chord = session->presses[session->press_count++];
+    chord.key = key;
+    chord.ctrl = session->keys[VK_CONTROL];
+    chord.shift = session->keys[VK_SHIFT];
+    chord.alt = session->keys[VK_MENU];
+  }
+  session->keys[key] = true;
+}
+
+// The middle and side buttons are keys too, for the flight's keys bound to them (Settings > Keys).
+struct ButtonKey {
+  USHORT down;
+  USHORT up;
+  int key;
+};
+constexpr ButtonKey kButtonKeys[] = {
+    {RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP, VK_MBUTTON},
+    {RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, VK_XBUTTON1},
+    {RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, VK_XBUTTON2},
 };
 
 bool InFront() {
@@ -94,6 +196,17 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
           session->mouse_x += static_cast<float>(mouse.lLastX);
           session->mouse_y += static_cast<float>(mouse.lLastY);
         }
+        const USHORT b = mouse.usButtonFlags;
+        if (b & RI_MOUSE_LEFT_BUTTON_DOWN) g_button[0].store(true);
+        if (b & RI_MOUSE_LEFT_BUTTON_UP) g_button[0].store(false);
+        if (b & RI_MOUSE_RIGHT_BUTTON_DOWN) g_button[1].store(true);
+        if (b & RI_MOUSE_RIGHT_BUTTON_UP) g_button[1].store(false);
+        if (b & RI_MOUSE_MIDDLE_BUTTON_DOWN) g_button[2].store(true);
+        if (b & RI_MOUSE_MIDDLE_BUTTON_UP) g_button[2].store(false);
+        for (const ButtonKey& button : kButtonKeys) {
+          if (b & button.down) KeyDown(session, button.key);
+          if (b & button.up) session->keys[button.key] = false;
+        }
         if (mouse.usButtonFlags & RI_MOUSE_WHEEL) {
           session->wheel += static_cast<float>(static_cast<SHORT>(mouse.usButtonData)) / static_cast<float>(WHEEL_DELTA);
         }
@@ -101,13 +214,11 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
       } else if (input.header.dwType == RIM_TYPEKEYBOARD) {
         const RAWKEYBOARD& key = input.data.keyboard;
         if (key.VKey < 256) {
-          const bool down = !(key.Flags & RI_KEY_BREAK);
-          // A press, not the repeats of a key held down.
-          if (down && !session->keys[key.VKey]) {
-            if (key.VKey == VK_OEM_PLUS || key.VKey == VK_ADD) ++session->speed_steps;
-            if (key.VKey == VK_OEM_MINUS || key.VKey == VK_SUBTRACT) --session->speed_steps;
+          if (key.Flags & RI_KEY_BREAK) {
+            session->keys[key.VKey] = false;
+          } else {
+            KeyDown(session, key.VKey);
           }
-          session->keys[key.VKey] = down;
         }
         ++session->key_events;
       }
@@ -136,55 +247,108 @@ bool Registered(std::vector<RAWINPUTDEVICE>* out) {
   return true;
 }
 
-// Points the process's raw mouse and keyboard at `session->window`, remembering where they
-// pointed before. Called again while flying, it takes them back from a host that has
-// registered itself anew (some do when their window is activated), and remembers that
-// newer registration as the one to restore.
+// Points the process's raw mouse and keyboard at `session->window`, keeping the host's
+// registrations found there as its wish (g_host). Called again while flying (every half second,
+// and when the legacy switch changes), it takes them back from a host that registered itself
+// anew past plugin/game_input.h (before its hook went in, or by another way), and keeps that
+// newer registration as the wish. A mouse taken back has its buttons forgotten: their releases
+// may have gone to the host, and a button left down here holds the editor's drag.
 bool TakeInput(Session* session) {
-  std::vector<RAWINPUTDEVICE> now;
-  if (!Registered(&now)) return false;
-  bool already = now.size() == 2;
-  for (const RAWINPUTDEVICE& device : now) already = already && device.hwndTarget == session->window;
-  if (already) return true;
-  for (const RAWINPUTDEVICE& device : now) {
-    if (device.hwndTarget == session->window) continue;
-    bool replaced = false;
-    for (RAWINPUTDEVICE& old : session->saved) {
-      if (old.usUsage == device.usUsage) {
-        old = device;
-        replaced = true;
-      }
+  bool ours[2] = {};    // registered to the flight's window: mouse, keyboard
+  bool right[2] = {};   // ... and with the flags the flight wants now
+  bool mouse_back = false;
+  bool keyboard_back = false;
+  bool done = false;
+  DWORD error = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_registration);
+    std::vector<RAWINPUTDEVICE> now;
+    if (!Registered(&now)) return false;
+    // A flight starts with no wish of the host's: what it has is found now.
+    if (!session->input) {
+      for (HostWish& wish : g_host) wish = HostWish{};
     }
-    if (!replaced) session->saved.push_back(device);
+    for (const RAWINPUTDEVICE& device : now) {
+      const int i = HostIndex(device.usUsage);
+      if (device.hwndTarget == session->window) {
+        const DWORD wanted = device.usUsage == kUsageMouse ? MouseFlags() : RIDEV_INPUTSINK;
+        ours[i] = true;
+        right[i] = device.dwFlags == wanted;
+        continue;
+      }
+      g_host[i].registered = true;
+      g_host[i].device = device;
+    }
+    CountHost();
+    if (right[0] && right[1]) return true;
+    mouse_back = session->input && !ours[0];
+    keyboard_back = session->input && !ours[1];
+    RAWINPUTDEVICE mine[2] = {};
+    mine[0].usUsagePage = kUsagePageGeneric;
+    mine[0].usUsage = kUsageMouse;
+    mine[0].dwFlags = MouseFlags();
+    mine[0].hwndTarget = session->window;
+    mine[1] = mine[0];
+    mine[1].usUsage = kUsageKeyboard;
+    mine[1].dwFlags = RIDEV_INPUTSINK;
+    done = RegisterRawInputDevices(mine, 2, sizeof(RAWINPUTDEVICE)) != FALSE;
+    if (done) {
+      session->input = true;
+      g_holds.store(true, std::memory_order_release);
+    } else {
+      error = GetLastError();
+    }
   }
-  RAWINPUTDEVICE mine[2] = {};
-  mine[0].usUsagePage = kUsagePageGeneric;
-  mine[0].usUsage = kUsageMouse;
-  mine[0].dwFlags = RIDEV_INPUTSINK;
-  mine[0].hwndTarget = session->window;
-  mine[1] = mine[0];
-  mine[1].usUsage = kUsageKeyboard;
-  if (!RegisterRawInputDevices(mine, 2, sizeof(RAWINPUTDEVICE))) return false;
-  session->input = true;
+  // On the flight's own thread, which also handles its raw input: no release lands in between.
+  if (mouse_back) {
+    for (std::atomic<bool>& button : g_button) button.store(false);
+  }
+  if (mouse_back || keyboard_back) {
+    g_taken_back.fetch_add(1);
+    log::Line("fly: the host had registered its raw %s anew; %s",
+              mouse_back ? (keyboard_back ? "mouse and keyboard" : "mouse") : "keyboard",
+              done ? (mouse_back ? "taken back, the mouse buttons forgotten" : "taken back") : "could not take it back");
+  }
+  if (!done) {
+    SetLastError(error);   // for the caller's message
+    return false;
+  }
   return true;
 }
 
-// Puts the registrations back the way TakeInput found them.
+// Gives the raw mouse and keyboard back: the flight's registrations come out, and the host's
+// wishes (what it had when the flight took them, or asked for since) are carried out.
 void ReturnInput(Session* session) {
   if (!session->input) return;
-  RAWINPUTDEVICE remove[2] = {};
-  remove[0].usUsagePage = kUsagePageGeneric;
-  remove[0].usUsage = kUsageMouse;
-  remove[0].dwFlags = RIDEV_REMOVE;
-  remove[1] = remove[0];
-  remove[1].usUsage = kUsageKeyboard;
-  RegisterRawInputDevices(remove, 2, sizeof(RAWINPUTDEVICE));
-  if (!session->saved.empty()) {
-    if (!RegisterRawInputDevices(session->saved.data(), static_cast<UINT>(session->saved.size()), sizeof(RAWINPUTDEVICE))) {
-      log::Line("fly: could not give the raw input back to the host (%lu)", GetLastError());
+  bool failed[2] = {};
+  DWORD errors[2] = {};
+  {
+    std::lock_guard<std::mutex> lock(g_registration);
+    g_holds.store(false, std::memory_order_release);
+    RAWINPUTDEVICE remove[2] = {};
+    remove[0].usUsagePage = kUsagePageGeneric;
+    remove[0].usUsage = kUsageMouse;
+    remove[0].dwFlags = RIDEV_REMOVE;
+    remove[1] = remove[0];
+    remove[1].usUsage = kUsageKeyboard;
+    RegisterRawInputDevices(remove, 2, sizeof(RAWINPUTDEVICE));
+    // One at a time, so that a wish the system refuses does not keep the other from it.
+    for (int i = 0; i < 2; ++i) {
+      if (!g_host[i].registered) continue;
+      if (!RegisterRawInputDevices(&g_host[i].device, 1, sizeof(RAWINPUTDEVICE))) {
+        failed[i] = true;
+        errors[i] = GetLastError();
+      }
     }
+    for (HostWish& wish : g_host) wish = HostWish{};
+    CountHost();
   }
   session->input = false;
+  for (int i = 0; i < 2; ++i) {
+    if (failed[i]) {
+      log::Line("fly: could not give the raw %s back to the host (%lu)", i == 0 ? "mouse" : "keyboard", errors[i]);
+    }
+  }
 }
 
 void Publish(const Session& session, bool flying) {
@@ -200,7 +364,7 @@ void Publish(const Session& session, bool flying) {
   g_state.speed = g_speed.load();
   g_state.mouse_events = session.mouse_events;
   g_state.key_events = session.key_events;
-  g_state.restored = static_cast<uint32_t>(session.saved.size());
+  g_state.restored = g_host_count.load();
 }
 
 // One step: turn what was pressed and moved since the last step into a new pose, and write
@@ -239,34 +403,61 @@ bool Step(Session* session, float seconds) {
     }
   }
 
+  if (keys::Revision() != session->keys_revision) {
+    session->keys_revision = keys::Revision();
+    session->keymap = keys::Get().keys;
+    session->held = HeldKeysOf(session->keymap);
+  }
   FlyInput input;
   float wheel = 0;
-  if (InFront() && !g_hold.load(std::memory_order_acquire)) {
-    const bool* k = session->keys;
-    input.forward = (k['W'] ? 1.0f : 0.0f) - (k['S'] ? 1.0f : 0.0f);
-    input.right = (k['D'] ? 1.0f : 0.0f) - (k['A'] ? 1.0f : 0.0f);
-    input.up = (k[VK_SPACE] || k['E'] ? 1.0f : 0.0f) - (k[VK_CONTROL] || k['Q'] ? 1.0f : 0.0f);
-    input.roll = (k['C'] ? 1.0f : 0.0f) - (k['Z'] ? 1.0f : 0.0f);
-    input.level = k['R'];
+  const bool front = InFront();
+  const bool right = front && g_button[1].load();
+  const bool editor = g_hold.load(std::memory_order_acquire);
+  const FlyRoute route = RouteFlyInput(front, right, editor);
+  g_steering.store(route.steer, std::memory_order_release);
+  // While the camera is flown the cursor stands still, so the editor's pointer is where it
+  // was when the button comes up. It is let go of the moment the game is not in front, so the
+  // cursor is never held for another window.
+  game_input::Lock(route.steer);
+  if (route.steer) {
+    ReadHeldKeys(session->held, session->keys, &input);
     input.turn = session->mouse_x;
     input.look_up = -session->mouse_y;   // raw mouse y grows towards the user
-    input.speed_scale = (k[VK_SHIFT] ? 4.0f : 1.0f) * (k[VK_MENU] ? 0.25f : 1.0f);
-    if (session->speed_steps != 0) g_speed.store(StepFlySpeed(g_speed.load(), session->speed_steps));
-    wheel = session->wheel;
-  } else {
-    // Not ours to read, or held: forget held keys, so nothing is stuck afterwards. A wheel
-    // turned while held belongs to whoever holds the camera.
-    std::fill(std::begin(session->keys), std::end(session->keys), false);
-    if (session->wheel != 0 && InFront()) {
-      float held = g_held_wheel.load();
-      while (!g_held_wheel.compare_exchange_weak(held, held + session->wheel)) {
+  }
+  // The flight's own presses since the last step (level the camera, fly faster or slower),
+  // where the keymap says they are the flight's. None while Settings > Keys waits for a key.
+  int speed_steps = 0;
+  if (front && !keys::Capturing()) {
+    for (int i = 0; i < session->press_count; ++i) {
+      switch (FlightPressOf(session->keymap, session->presses[i], route.steer, editor)) {
+        case FlightPress::Level:
+          input.level = true;
+          break;
+        case FlightPress::Faster:
+          ++speed_steps;
+          break;
+        case FlightPress::Slower:
+          --speed_steps;
+          break;
+        default:
+          break;
       }
     }
   }
+  session->press_count = 0;
+  if (route.lens) {
+    if (speed_steps != 0) g_speed.store(StepFlySpeed(g_speed.load(), speed_steps));
+    wheel = session->wheel;
+  } else if (front && session->wheel != 0) {
+    AddTo(g_held_wheel, session->wheel);   // the editor's
+  }
+  // Away from the game, forget the keys held: their releases go elsewhere and nothing must be
+  // stuck when it comes back. In front, the raw input keeps them right, so a key held before
+  // the right button is pressed flies at once.
+  if (!front) std::fill(std::begin(session->keys), std::end(session->keys), false);
   session->mouse_x = 0;
   session->mouse_y = 0;
   session->wheel = 0;
-  session->speed_steps = 0;
 
   // The field of view is the host's to keep: read it each step, so a change from anywhere
   // else is seen, and write it only when the wheel or a command changes it.
@@ -361,12 +552,14 @@ void Run(uintptr_t matrix_address, uintptr_t fov_address, HANDLE ready, bool* st
   log::Line("fly: flying the transform at %s from (%.2f, %.2f, %.2f), field of view %.1f; %u raw input "
             "registrations of the host set aside",
             xhook::HexAddress(matrix_address).c_str(), session.pose.position[0], session.pose.position[1],
-            session.pose.position[2], session.fov, static_cast<unsigned>(session.saved.size()));
+            session.pose.position[2], session.fov, static_cast<unsigned>(g_host_count.load()));
+  LogHostWish();
   LARGE_INTEGER frequency{}, last{};
   QueryPerformanceFrequency(&frequency);
   QueryPerformanceCounter(&last);
   bool lost = false;
   float since_check = 0;
+  uint64_t retakes = g_retake_asked.load();
   for (;;) {
     const DWORD woke = MsgWaitForMultipleObjects(1, &g_stop, FALSE, 4, QS_ALLINPUT);
     if (woke == WAIT_OBJECT_0) break;
@@ -378,9 +571,12 @@ void Run(uintptr_t matrix_address, uintptr_t fov_address, HANDLE ready, bool* st
         std::min(0.1f, static_cast<float>(now.QuadPart - last.QuadPart) / static_cast<float>(frequency.QuadPart));
     last = now;
     since_check += seconds;
-    if (since_check > 0.5f) {
+    const uint64_t asked = g_retake_asked.load();
+    if (since_check > 0.5f || asked != retakes) {
       since_check = 0;
       TakeInput(&session);
+      retakes = asked;
+      g_retake_done.store(asked);
     }
     if (const Tick tick = g_tick.load(std::memory_order_acquire)) tick(seconds);
     if (!Step(&session, seconds)) {
@@ -390,6 +586,8 @@ void Run(uintptr_t matrix_address, uintptr_t fov_address, HANDLE ready, bool* st
     Publish(session, true);
     g_steps.fetch_add(1);
   }
+  // The cursor first: whatever happens to the rest, it is never left held.
+  game_input::Lock(false);
   ReturnInput(&session);
   DestroyWindow(session.window);
   UnregisterClassW(class_name, cls.hInstance);
@@ -404,6 +602,8 @@ void Run(uintptr_t matrix_address, uintptr_t fov_address, HANDLE ready, bool* st
     g_place_pending = false;
   }
   g_held_wheel.store(0.0f);
+  g_steering.store(false);
+  for (std::atomic<bool>& button : g_button) button.store(false);
   Publish(session, false);
   log::Line(lost ? "fly: the transform went away; stopped and gave the input back"
                  : "fly: stopped and gave the input back");
@@ -448,8 +648,58 @@ State Get() {
   state.flying = g_flying.load();
   state.speed = g_speed.load();
   state.held = g_hold.load();
+  state.steering = g_steering.load();
+  uint32_t buttons = 0;
+  for (int i = 0; i < 3; ++i) {
+    if (g_button[i].load()) buttons |= 1u << i;
+  }
+  state.buttons = buttons;
+  state.retakes = g_taken_back.load();
   return state;
 }
+
+bool Steering() { return g_steering.load(std::memory_order_acquire); }
+
+bool ButtonDown(int button) { return button >= 0 && button < 3 && g_flying.load() && g_button[button].load(); }
+
+uint32_t AsyncButtons() {
+  constexpr int kButtonVirtualKeys[3] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON};
+  uint32_t buttons = 0;
+  for (int i = 0; i < 3; ++i) {
+    if (GetAsyncKeyState(kButtonVirtualKeys[i]) & 0x8000) buttons |= 1u << i;
+  }
+  return buttons;
+}
+
+std::mutex& RegistrationLock() { return g_registration; }
+
+bool HoldsInput() { return g_holds.load(std::memory_order_acquire); }
+
+void KeepHostWish(uint16_t usage, uint32_t flags, uintptr_t window) {
+  if (usage != kUsageMouse && usage != kUsageKeyboard) return;
+  HostWish& wish = g_host[HostIndex(usage)];
+  if (flags & RIDEV_REMOVE) {
+    wish = HostWish{};
+  } else {
+    wish.registered = true;
+    wish.device.usUsagePage = kUsagePageGeneric;
+    wish.device.usUsage = usage;
+    wish.device.dwFlags = flags;
+    wish.device.hwndTarget = reinterpret_cast<HWND>(window);
+  }
+  CountHost();
+}
+
+bool SetLegacy(bool legacy) {
+  g_no_legacy.store(!legacy);
+  if (!g_flying.load()) return false;
+  // The flight registers its raw input again on its next step; wait for that.
+  const uint64_t asked = g_retake_asked.fetch_add(1) + 1;
+  for (int i = 0; i < 250 && g_flying.load() && g_retake_done.load() < asked; ++i) Sleep(2);
+  return g_retake_done.load() >= asked;
+}
+
+bool Legacy() { return !g_no_legacy.load(); }
 
 void Hold(bool hold) { g_hold.store(hold, std::memory_order_release); }
 

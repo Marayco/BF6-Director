@@ -89,6 +89,15 @@ Film GameFilm();
 // and not hidden, else the first camera that is not hidden, else none (the game's own).
 const Item* ViewCamera(const Shot& shot, int preferred_id);
 
+// A camera's path is a cinematic to play from this many keys on (the user's word, 2026-12-06:
+// "when theres atleast 3 campaths placed", as MGSV Director's older studio asked for).
+constexpr size_t kCinematicKeys = 3;
+
+// The camera a cinematic plays: one with kCinematicKeys keys or more that is not hidden. The
+// selection when it is one, else the camera the picture is seen through, else the first in
+// the shot. None when no camera has that many.
+const Item* CinematicCamera(const Shot& shot, int selected_id);
+
 // A film being edited: current shot, selection, playhead, and undo.
 class Document {
  public:
@@ -123,7 +132,7 @@ class Document {
   bool RemoveSelected();
   bool ToggleKey();                                // on the selection, at the playhead
   // Keys a camera at the playhead with what it sees: a new key, or the key there seen anew.
-  bool KeyCamera(int item_id, const CameraView& view);
+  bool KeyCamera(int item_id, const CameraView& view, std::string_view gesture = {});
   // The view of a camera's key at `frame`, or null when there is no such key.
   const CameraView* KeyView(int item_id, int frame) const;
   bool RemoveKey(int item_id, int frame);
@@ -135,6 +144,12 @@ class Document {
   // and stops on its last frame; playing from there starts over.
   bool playing() const { return playing_; }
   void Play();
+  // Plays from `first` and stops on `last` (or on the shot's last frame, if sooner). Moving
+  // the playhead past `last` while it plays lets it run on to the end of the shot.
+  void PlayRange(int first, int last);
+  // The cinematic: looks through CinematicCamera and plays its path once, from its first key
+  // to its last. False, and nothing changes, when there is no such camera.
+  bool PlayCinematic();
   void Stop();
   void Advance(float seconds);
   // The playhead in frames, with the part of a frame played since.
@@ -149,6 +164,10 @@ class Document {
 
   bool dirty() const { return state_.revision != saved_revision_; }
   void MarkSaved() { saved_revision_ = state_.revision; }
+
+  // Different for every document made, and kept through its edits: a document that takes the
+  // place of another in the same object (a new film, an opened one) is told apart by it. Never 0.
+  uint64_t serial() const { return serial_; }
 
  private:
   struct State {
@@ -170,12 +189,14 @@ class Document {
   int playhead_ = 0;
   double fraction_ = 0;
   bool playing_ = false;
+  int stop_at_ = -1;         // PlayRange's last frame; -1: the shot's
   int next_id_ = 1;
   uint64_t next_revision_ = 0;
   uint64_t saved_revision_ = 0;
   std::vector<Step> undo_;
   std::vector<Step> redo_;
   std::string gesture_;
+  uint64_t serial_ = 0;
 };
 
 }  // namespace bf6d

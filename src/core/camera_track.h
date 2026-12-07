@@ -15,9 +15,9 @@ FlyPose PoseOf(const CameraView& view);
 // a view is left out.
 CameraPath PathOf(const Item& camera, int fps);
 
-// Where the playhead goes after a key was placed at `frame` from the flight: one gap further
-// when that key is the camera's last, so that the next key placed lands after it; else it
-// stays on the key.
-int PlayheadAfterKey(const Item& camera, int frame, int fps, float gap_seconds);
+// The frame a key placed from the flight goes on, as in MGSV Director: the playhead's, when
+// the camera has no key there; else one step after the camera's last key, so that keys placed
+// again and again make a path, `step_seconds` apart. The playhead goes with it.
+int FlightKeyFrame(const Item& camera, int playhead, int fps, float step_seconds);
 
 }  // namespace bf6d

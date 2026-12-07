@@ -1,0 +1,181 @@
+#include "plugin/actors.h"
+
+#include <cmath>
+#include <map>
+#include <mutex>
+#include <set>
+
+#include "xhook/core/memory.hpp"
+
+namespace bf6d::actors {
+namespace {
+
+// ClassInfo objects in the supported build (no ASLR: static addresses are run-time ones).
+constexpr uintptr_t kSoldierClasses[] = {
+    0x149AE3B00,   // ClientSoldierEntity: the person's own soldier
+    0x149964310,   // ClientBFSoldierEntity
+    0x149974080,   // ClientSPAICharacterEntity: the others
+};
+constexpr uintptr_t kListHead = 0x78;          // in the ClassInfo: the first instance's link
+constexpr uintptr_t kLink = 0x98;              // in the entity: its link in that list
+constexpr uintptr_t kTransform = 0x13F0;       // in the entity: rows right, up, forward, then the position
+constexpr uintptr_t kDrawn = 0x13C;            // in the entity: 1 drawn, 0 hidden
+constexpr uintptr_t kLocalPlayerRoot = 0x1498760E0;   // [it]+0x358: the person's player
+constexpr uintptr_t kPlayerSoldier = 0xC0;     // in a player: its soldier
+constexpr size_t kMostInAList = 1024;          // a list longer than this is not read as one
+
+std::mutex g_mutex;
+bool g_supported = false;
+std::map<uintptr_t, int> g_numbers;           // entity -> the number it was first given
+int g_next = 1;
+std::set<uintptr_t> g_hidden;                 // soldiers the plugin stopped drawing
+
+bool ReadWord(uintptr_t address, uintptr_t* out) { return xhook::memory::ReadValue(address, out); }
+
+bool Plausible(uintptr_t pointer) { return pointer >= 0x10000 && pointer < 0x7FFFFFFF0000ull && (pointer & 7) == 0; }
+
+uintptr_t LocalSoldier() {
+  uintptr_t root = 0;
+  uintptr_t player = 0;
+  uintptr_t soldier = 0;
+  if (!ReadWord(kLocalPlayerRoot, &root) || !Plausible(root)) return 0;
+  if (!ReadWord(root + 0x358, &player) || !Plausible(player)) return 0;
+  if (!ReadWord(player + kPlayerSoldier, &soldier) || !Plausible(soldier)) return 0;
+  return soldier;
+}
+
+// Reads a soldier's place. False when the numbers are not those of a place in a level.
+bool ReadPlace(uintptr_t entity, Actor* actor) {
+  float m[16] = {};
+  if (!xhook::memory::ReadSafe(entity + kTransform, m, sizeof(m))) return false;
+  for (const float v : m) {
+    if (!std::isfinite(v)) return false;
+  }
+  for (int i = 0; i < 3; ++i) {
+    if (std::fabs(m[12 + i]) > 1.0e6f) return false;
+    actor->position[i] = m[12 + i];
+  }
+  // The free camera looks along its negative third row and counts its heading so that it
+  // faces (-sin h, -cos h): a camera with this heading faces the way the soldier does.
+  actor->heading = std::atan2(-m[8], -m[10]);
+  return true;
+}
+
+// Every entity in one class's list. The walk stops at anything that does not link back.
+template <typename Visit>
+void Walk(uintptr_t class_info, Visit visit) {
+  uintptr_t back = class_info + kListHead;
+  uintptr_t link = 0;
+  if (!ReadWord(back, &link)) return;
+  for (size_t n = 0; link && n < kMostInAList; ++n) {
+    uintptr_t pair[2] = {};
+    if (!Plausible(link) || !xhook::memory::ReadSafe(link, pair, sizeof(pair))) return;
+    if (pair[1] != back) return;   // not this list's link: the list changed under the walk
+    visit(link - kLink);
+    back = link;
+    link = pair[0];
+  }
+}
+
+// Under the lock.
+std::vector<Actor> ListLocked() {
+  std::vector<Actor> out;
+  if (!g_supported) return out;
+  const uintptr_t mine = LocalSoldier();
+  if (g_numbers.size() > 4096) {   // a long session of levels: start counting again
+    g_numbers.clear();
+    g_next = 1;
+  }
+  for (const uintptr_t class_info : kSoldierClasses) {
+    Walk(class_info, [&](uintptr_t entity) {
+      Actor actor;
+      actor.entity = entity;
+      if (!ReadPlace(entity, &actor)) return;
+      uint8_t drawn = 1;
+      if (xhook::memory::ReadValue(entity + kDrawn, &drawn)) actor.visible = drawn != 0;
+      actor.hid = !actor.visible && g_hidden.count(entity) != 0;
+      actor.player = entity == mine;
+      if (actor.player) {
+        actor.number = 0;
+      } else {
+        auto found = g_numbers.find(entity);
+        if (found == g_numbers.end()) found = g_numbers.emplace(entity, g_next++).first;
+        actor.number = found->second;
+      }
+      out.push_back(actor);
+    });
+  }
+  return out;
+}
+
+bool InListLocked(uintptr_t entity) {
+  if (!g_supported || !Plausible(entity)) return false;
+  bool found = false;
+  for (const uintptr_t class_info : kSoldierClasses) {
+    Walk(class_info, [&](uintptr_t candidate) { found = found || candidate == entity; });
+    if (found) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+void Init(bool supported_build) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_supported = supported_build;
+}
+
+std::vector<Actor> List() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  return ListLocked();
+}
+
+bool Find(uintptr_t entity, Actor* out) {
+  for (const Actor& actor : List()) {
+    if (actor.entity == entity) {
+      *out = actor;
+      return true;
+    }
+  }
+  return false;
+}
+
+uintptr_t Mine() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  return g_supported ? LocalSoldier() : 0;
+}
+
+bool SetVisible(uintptr_t entity, bool visible) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  // A soldier that left the level may have left its memory to something else: only one in
+  // the game's lists now is written.
+  if (!InListLocked(entity)) {
+    g_hidden.erase(entity);
+    return false;
+  }
+  const uint8_t drawn = visible ? 1 : 0;
+  if (!xhook::memory::WriteSafe(entity + kDrawn, &drawn, sizeof(drawn))) return false;
+  if (visible) {
+    g_hidden.erase(entity);
+  } else {
+    g_hidden.insert(entity);
+  }
+  return true;
+}
+
+void ShowAll() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (g_hidden.empty()) return;
+  const uint8_t drawn = 1;
+  for (const Actor& actor : ListLocked()) {
+    if (g_hidden.count(actor.entity)) xhook::memory::WriteSafe(actor.entity + kDrawn, &drawn, sizeof(drawn));
+  }
+  g_hidden.clear();
+}
+
+size_t HiddenCount() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  return g_hidden.size();
+}
+
+}  // namespace bf6d::actors

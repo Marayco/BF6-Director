@@ -16,7 +16,8 @@ constexpr ImU32 Hex(uint32_t rgb, uint32_t alpha = 255) {
 
 // Neutral greys, as in a grading suite: the interface must not tint how the picture reads.
 // Colour is kept for meaning. Amber: where you are (selection, playhead, timecode). Red:
-// recording and removal, nothing else. Green: connected, kept, playing.
+// recording and removal, nothing else. Green: go and done: the play mark of Play Cine and the
+// bar of a note that something worked.
 //
 // The greys are levels of height, lowest first. Light comes from above, so a surface is
 // lighter the higher it sits.
@@ -63,7 +64,7 @@ void ApplyStyle(float scale);
 enum class Icon {
   Play, Pause, StepBack, StepForward, ToStart, ToEnd, Record, Stop, Key, Plus, Search, Undo, Redo,
   Eye, EyeOff, Lock, Unlock, PanelLeft, PanelRight, PanelBottom, Expand, Actor, Vehicle, Camera,
-  World, Close, Shot, Look,
+  World, Close, Shot, Look, Minimise, Sliders, FullScreen, LeaveFullScreen,
 };
 
 // Draws an icon centred on `center` inside a square of `size` pixels.
@@ -121,15 +122,17 @@ void ButtonFace(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding, Face f
 // A soft shadow around a rounded rectangle, heavier below it; `size` is how far it reaches.
 // Draw it before the thing that throws it.
 void SoftShadow(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding, float size, uint32_t alpha);
-// The same shape in a colour and without the drop: light spilling from something lit.
+// The same shadow for a surface drawn opaque over it, such as a window or the picture: only the
+// band outside the surface is drawn, which is all of the shadow that shows, so the layers do
+// not fill the whole surface again and again. The surface must cover its rectangle, all but
+// its rounded corners.
+void SoftShadowOutside(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding, float size, uint32_t alpha);
+// SoftShadow's shape in a colour and without the drop: light spilling from something lit.
 void Glow(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding, float size, ImU32 colour, uint32_t alpha);
 
 // A shadow lying inside a rectangle against one of its sides and fading towards the other.
 enum class Side { Top, Bottom, Left, Right };
 void EdgeShadow(ImDrawList* list, ImVec2 min, ImVec2 max, Side side, uint32_t alpha);
-
-// A lamp. Lit, it glows; dark, it is a dim bead of its colour.
-void Lamp(ImDrawList* list, ImVec2 center, float radius, ImU32 colour, bool lit);
 
 // Dark glass over the picture, for the few labels that sit on it.
 void Glass(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding, uint32_t alpha);

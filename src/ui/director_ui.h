@@ -5,12 +5,15 @@
 //
 // One workspace, docked to the window edges:
 //
-//   top bar     search for any action, undo, back to flying the camera
-//   left        the outliner: the cameras of the film and the keys of the one in use
+//   top bar     search for any action, undo; in the game also the window's title bar
+//   left        the outliner: the cameras of the film, the keys of the one in use, the actors
 //   picture     the game's frame as a monitor, never covered by a panel
-//   right       properties, one page at a time: Camera, Look, World
+//   right       properties, one page at a time: Camera, Look, World, Actor
 //   timeline    transport, timecode, one track per camera with its keys
 //   status      what the next key press does, and the link to the game
+//
+// The level's animation clips, hundreds of them, are browsed in a window of their own that
+// floats over the workspace: the animation browser, opened from the Actor page.
 //
 // The film is one timeline: there are no shots to choose between. What a page shows is
 // what the host can reach in the game (Host::Has): a control is there only when it works.
@@ -18,13 +21,19 @@
 // Every action lives in one registry. The command palette, the keyboard shortcuts, the
 // tooltips and the shortcut sheet are all generated from it, so they cannot disagree.
 
+#include <cstdint>
 #include <functional>
+#include <set>
 #include <string>
 #include <vector>
 
+#include "core/anim_names.h"
 #include "core/film.h"
+#include "core/keymap.h"
+#include "core/settings_io.h"
 #include "core/ui_layout.h"
 #include "imgui.h"
+#include "ui/files.h"
 #include "ui/ui_style.h"
 
 namespace bf6d::ui {
@@ -38,17 +47,91 @@ enum class Knob {
   FlySpeed,           // metres a second
   LookBrightness,     // 0 is the game's own; -1 darker to 1 brighter
   LookFade,           // 0 none to 1 black
+  LookSharpness,      // 1 is the game's own; 0 soft to 3 crisp
+  LookTone,           // the tone curve, as the game numbers them: 4 its own, 3 filmic, 0 flat
+  LookExposureShift,  // EV added to the game's own metering; 0 is none
   LookExposureFixed,  // switch: the exposure below instead of the game's metering
   LookExposure,       // EV
   LookBloom,          // switch
+  LookBloomAmount,    // how much the light glows; below 0: the level's own
   LookVignette,       // switch
+  LookVignetteAmount, // 1 is the game's own, 0 none, 2 twice as dark
   LookGrain,          // switch
+  LookLens,           // switch: the game's lens bends the picture and fringes its edges with colour
+  LookOcclusion,      // switch: ambient occlusion, the shade in corners and under things
+  LookReflections,    // switch: screen-space reflections
   LookDof,            // switch: depth of field as set below
   LookDofFocus,       // metres
   LookDofBlur,
   WorldFrozen,        // switch
   WorldSpeed,         // 1 is real time
+  WorldInterface,     // switch: the game's own interface: objectives, compass, markers, name tags
+  WorldCanvas,        // switch: a blank canvas: the interface, the ground, the particles and the
+                      // other soldiers go
+  WorldGround,        // switch: the terrain
+  WorldParticles,     // switch: smoke, dust, sparks and other particle effects
+  WorldSky,           // switch: the sky; without it the background is black
+  WorldSoldiers,      // switch: the level's soldiers that are not the film's actors are drawn
+  WorldOwnSoldier,    // switch: the person's own soldier is drawn; the director starts with it hidden, Reset hides it
   Count,
+};
+
+// A look made of several knobs at once. Game puts the game's own back.
+enum class LookPreset { Game, Natural, Film };
+
+// One of the values a knob that is a choice can take, as a button.
+struct Choice {
+  float value;
+  const char* label;
+  const char* tip;
+};
+
+// What the top bar does to the host's window when it is the window's title bar.
+enum class WindowAct {
+  Grab,       // the bar was pressed where there is no control
+  Drag,       // and is held: every frame until it is let go (a side being resized too)
+  Release,
+  Minimise,
+  Close,      // the game closes: asked only after the editor has asked the person
+  FullScreen, // the picture fills the screen, or goes back to its size before
+};
+
+// The host's window as the editor shows it.
+struct WindowNow {
+  bool full_screen = false;   // the picture covers the screen
+  bool resizing = false;      // a side or a corner is being dragged
+  int resize_width = 0;       // while it is: the size the picture is being given
+  int resize_height = 0;
+};
+
+// An actor of the film as the host has it: the soldier of the level the director gave it.
+struct ActorInfo {
+  int item = 0;               // the film's actor item
+  uint64_t id = 0;            // its soldier: the same for as long as the soldier is in the level
+  std::string name;           // the soldier's, such as "Soldier 7"
+  bool visible = true;        // drawn in the picture
+  float position[3] = {};     // metres, at the feet
+  float heading = 0;          // radians
+  float distance = -1;        // metres from the camera; below 0 when there is no camera to measure from
+};
+
+// An animation clip of the level, as the animation browser lists it.
+struct AnimInfo {
+  uint64_t id = 0;            // the same for as long as the level is loaded
+  std::string name;           // its path, such as "Animations/Soldier/Idle/Stand_01"
+  float frames = 0;           // 0 when not known
+  float fps = 0;              // 0 when not known
+};
+
+struct AnimListing {
+  bool can_read = false;      // the host can find the level's clips at all
+  bool reading = false;       // it is finding them now
+  float progress = 0;         // 0..1 while reading
+  bool read = false;          // it has found them (perhaps none)
+  size_t total = 0;           // clips found
+  size_t matching = 0;        // of those, how many match the filter
+  uint64_t generation = 0;    // goes up each time a reading's clips are kept
+  std::vector<AnimInfo> shown;   // the first of the matching ones, in name order
 };
 
 // What the editor is hosted by: the game through the plugin, or a stand-in.
@@ -62,6 +145,50 @@ class Host {
   virtual bool View(CameraView* view) const = 0;     // what the camera sees now; false with none to read
   virtual bool CanFly() const = 0;                   // there is a flight to hand the keys back to
   virtual void Fly() = 0;                            // the editor goes down and the camera is flown
+  // The editor fills a window the host can move, minimise and close: the top bar is then
+  // that window's title bar, with its buttons at the far right. A host without one has no
+  // such buttons. Only requests: the host must not wait on the window from here.
+  virtual bool HasWindow() const { return false; }
+  virtual void Window(WindowAct act) {}
+  // A side or a corner of the window was pressed (core/window_frame.h, window_edge bits): the
+  // window's sides follow the pointer, Drag and Release as for Grab. The game's picture takes
+  // the window's size, so this is how its resolution is chosen.
+  virtual void ResizeWindow(int edges) {}
+  virtual WindowNow WindowState() const { return {}; }
+  // The film's actors whose soldiers are in the level, as the host has them now (ActorInfo::item
+  // says which actor). An actor of the film that is not among them has no soldier here. The host
+  // draws each actor's soldier unless the actor is hidden, and the level's other soldiers as the
+  // World page says.
+  virtual std::vector<ActorInfo> Actors() const { return {}; }
+  // The soldier of the level nearest the middle of the picture that the actor `item` may take (0:
+  // an actor not added yet): not the person's own, nor another actor's. 0 when there is none,
+  // with the reason as a sentence in `error`; `name` is the soldier's.
+  virtual uint64_t SoldierInView(int item, std::string* name, std::string* error) const {
+    *error = "There are no soldiers here";
+    return 0;
+  }
+  // Gives the actor `item` that soldier, in place of the one it had.
+  virtual void GiveSoldier(int item, uint64_t soldier) {}
+  // The film changed whom it draws (an actor shown, hidden or taken away): the host draws them
+  // so now rather than on its next look.
+  virtual void Recast() {}
+  // Moves the camera, keeping the way it faces, until the soldier stands in the middle of the
+  // picture a few metres away. False when the soldier is gone or there is no camera to move.
+  virtual bool FrameActor(uint64_t id) { return false; }
+  // The level's animation clips whose names match `filter`, at most `most` of them.
+  virtual AnimListing Animations(const std::string& filter, size_t most) const { return {}; }
+  // Finds the level's clips again (it takes a few seconds, away from the drawing).
+  virtual void ReadAnimations() {}
+  // The person's settings (Settings: the keys, the editor's size). The host keeps them for the
+  // next time and acts on the keys that are its own (the director's and the flight's). A host
+  // that keeps none gives the defaults, and the editor keeps its changes until it closes.
+  virtual Settings GetSettings() const { return Settings(); }
+  virtual uint64_t SettingsRevision() const { return 0; }   // changes whenever GetSettings would
+  // False, with a reason, when they could not be kept for the next time; they are used anyway.
+  virtual bool SetSettings(const Settings& settings, std::string* error) { return true; }
+  // While Settings waits for a new key, polled every frame: the key pressed since the last
+  // call, with the modifiers held then (core/chord_reader.h). False while there is none.
+  virtual bool PressedChord(Chord* chord) { return false; }
 };
 
 struct FrameInput {
@@ -70,7 +197,11 @@ struct FrameInput {
   float scale = 1.0f;
   float dt = 0;                        // seconds since the previous frame
   ImTextureID picture = nullptr;       // the game's frame, or a stand-in
-  float picture_aspect = 16.0f / 9.0f;
+  float picture_aspect = 16.0f / 9.0f; // the frame's width over its height: the monitor's shape
+  // The part of `picture` that is the frame, in texture coordinates: all of it from the game;
+  // the lab crops its stand-in to the shape of its window.
+  ImVec2 picture_uv0 = ImVec2(0, 0);
+  ImVec2 picture_uv1 = ImVec2(1, 1);
   bool connected = false;              // true when the picture comes from the game
   std::string link;                    // one line for the status bar
   bool own_clock = true;               // the editor moves a playing film on; false: the host does
@@ -79,7 +210,7 @@ struct FrameInput {
 
 class DirectorUi {
  public:
-  enum class Page { Camera, Look, World };
+  enum class Page { Camera, Look, World, Actor };
 
   DirectorUi(Document* document, Host* host);
 
@@ -88,22 +219,45 @@ class DirectorUi {
 
   PanelState& panels() { return panels_; }
   void ShowPage(Page page) { page_ = page; }
+  Page page() const { return page_; }
   void OpenPalette(const std::string& query = {});
   void ShowShortcuts(bool show) { shortcuts_open_ = show; }
   void Notify(const std::string& text, int level = 0);   // 0 note, 1 done, 2 problem
   bool RunAction(const std::string& id);
+  bool HasAction(const std::string& id) const { return FindAction(id) != nullptr; }
+  // The animation browser: a window of its own over the workspace.
+  bool browser_open() const { return browser_open_; }
+  // Opens it at a folder ("" for every clip) with a clip chosen (0 for none), as a person
+  // would have left it: for the lab's pictures.
+  void OpenBrowser(const std::string& folder = {}, uint64_t clip = 0);
+  // The settings of an effect (depth of field, bloom...): a window of its own, opened from the
+  // button on the effect's row. The page keeps only the effect's switch.
+  bool HasSettings(Knob knob) const;
+  void OpenSettings(Knob knob);
+  // The windows of their own that are open, the one in front last; Knob::Count is the
+  // animation browser.
+  const std::vector<Knob>& popouts() const { return popouts_; }
   // Where the picture was drawn in the last frame.
   const Rect& monitor() const { return monitor_; }
   // True while a text field has the keyboard.
   bool typing() const { return typing_; }
+  // The Settings window, a window of its own: the keys, each one changeable, and the editor.
+  enum class SettingsPage { Keys, Editor };
+  void OpenSettingsWindow(SettingsPage page);
+  bool settings_window_open() const { return settings_window_open_; }
+  // The binding Settings is waiting for a new key for; empty while none.
+  const std::string& capturing_key() const { return capturing_key_; }
+  // Starts waiting for a new key for a binding's slot, as a click on it does: for the lab.
+  void CaptureKey(const std::string& id, int slot);
 
  private:
   struct Action {
     std::string id;
     std::string title;
     std::string group;
-    ImGuiKey key = ImGuiKey_None;
-    int mods = 0;                      // 1 Ctrl, 2 Shift
+    // Its keys, from the person's keymap (Settings > Keys) when it has a binding of the same
+    // id; key 0 is none.
+    Chord chords[2];
     bool repeat = false;
     std::function<void()> run;
   };
@@ -116,7 +270,6 @@ class DirectorUi {
     const char* action;
     Icon icon;
     bool on = false;                   // latched: the face stays lit
-    ImU32 lamp = 0;                    // with `on`: the icon shines in this colour instead
     bool enabled = true;
   };
 
@@ -132,6 +285,56 @@ class DirectorUi {
   void KeyCamera();
   void RemoveKeyAtPlayhead();
   void RemoveCamera(int item_id);
+  // The film's actors: + takes the soldier in the middle of the picture for a new one; an actor
+  // can take another soldier the same way, and goes with an undo step.
+  void AddActor();
+  void TakeSoldier(int item_id);
+  void RemoveActor(int item_id);
+  // What the host has of the actor `item_id` now: null when it has no soldier here.
+  const ActorInfo* ActorInfoOf(int item_id) const;
+
+  // menus.cpp: the menus at the left of the top bar. DrawMenuBar returns where they end.
+  float DrawMenuBar(ImVec2 pos, float height);
+  void DrawMenu(int menu);
+  // One action as a menu item: its title (or `label`) and its keys; runs it when chosen.
+  bool MenuAction(const char* id, const char* label = nullptr, bool checked = false, bool enabled = true);
+
+  // film_files.cpp: the film as a file.
+  enum class FilmDialog { None, Open, SaveAs };
+  enum class AfterSave { Nothing, NewFilm, OpenChosen };   // what a question about saving goes on to
+  std::string FilmName() const;        // the film's title, or "Untitled film"
+  void NewFilm();
+  void OpenFilm();
+  void SaveFilm();
+  void SaveFilmAs(AfterSave then);
+  void CloseFilmDialog();
+  // When the film has changes that are not saved, asks first: save, drop them, or cancel.
+  void AskToSave(AfterSave then);
+  void Then(AfterSave then);
+  bool WriteFilm(const std::string& path);
+  bool ReadFilm(const std::string& path);
+  void ShowFilmsFolder();
+  void DrawFilmDialog();
+  void DrawUnsavedQuestion();
+  Rect BeginDialog(const char* id, float width, float height);
+  bool DialogButton(const char* label, ImVec2 min, float width, int kind, bool enabled = true);
+  float DialogButtonWidth(const char* label) const;
+
+  // settings_window.cpp: the Settings window.
+  void DrawSettingsWindow();
+  void DrawKeysPage(const Rect& area);
+  void DrawEditorPage(const Rect& area);
+  // One binding's row on the Keys page: its title and its two keys, each a button. True when
+  // one of its keys was clicked.
+  bool DrawKeyRow(const KeyBinding& binding, float width);
+  // Takes the settings from the host when they changed there, and gives the actions their keys.
+  void FollowSettings();
+  void ApplyKeys();
+  // Keeps a change: in the editor's copy, with the host, and in the actions' keys.
+  void ChangeSettings(const Settings& settings);
+  // While a binding waits for a new key: reads it, and gives it to the binding.
+  void ReadCapturedKey();
+  void StopCapture();
 
   // director_ui.cpp
   void DrawPicture();
@@ -140,9 +343,17 @@ class DirectorUi {
   void DrawToasts();
   void DrawPalette();
   void DrawShortcutSheet();
+  void DrawCloseQuestion();
+  bool WindowButton(const char* action_id, Icon icon, ImVec2 pos, ImVec2 size, bool danger);
+  // In the game the editor is the whole window: its sides and corners resize it.
+  void DrawWindowEdges();
 
   // director_panels.cpp
   void DrawOutliner();
+  void DrawKeyList(ImDrawList* list, float width, int fps, const Item& camera);
+  void DrawActorList(ImDrawList* list, float width);
+  void DrawActorPage();
+  void DrawAnimations();   // the Actor page's part: how many clips, and the way to the browser
   void DrawProperties();
   void DrawTimeline();
   void DrawPage(Page page);
@@ -163,6 +374,47 @@ class DirectorUi {
   void RowLabel(const char* label);
   bool SliderField(const char* label, float* value, float low, float high, const std::string& text);
   bool ToggleField(const char* label, bool* value);
+  // A row of buttons, one lit: the choice whose value `value` is. The choice clicked, or -1.
+  int ChoiceField(const char* label, const Choice* choices, int count, float value);
+  void ApplyPreset(LookPreset preset);
+  void PresetRow();
+  bool TextButton(const char* id, const char* label, ImVec2 min, ImVec2 max, const std::string& tip);
+  void InfoRow(const char* label, const std::string& text);
+  // A word in caption type that is a button, lit under the pointer; `right` is where it ends.
+  bool CaptionButton(const char* id, const char* label, ImVec2 right_top, const std::string& tip);
+
+  // popout.cpp: a window of its own over the workspace, like the controls of an effect in a
+  // compositor: a raised panel with a title, a close button (which clears `open`) and a grip to
+  // size it by, moved by dragging any empty part of it. `focus` brings it to the front. Draw
+  // what it holds into `content` when Begin returns true; call End either way. With `anchor`,
+  // it opens with its top right corner there; without, over the middle of the picture. Its
+  // title strip is px(46) high; its close button takes the px(46) at the strip's right end.
+  bool BeginPopOut(const char* id, const char* title, ImVec2 first_size, ImVec2 smallest, bool* open, bool focus,
+                   Rect* content, const ImVec2* anchor = nullptr);
+  void EndPopOut();
+  // Keeps `popouts_` in the order the windows were opened, without those that closed.
+  void NotePopOut(Knob which, bool open);
+
+  // director_panels.cpp: the settings windows of effects.
+  // One row of a page, by its place in the table of rows; with `settings_button`, an effect's
+  // row has the button that opens its settings at its right end.
+  void DrawKnobRow(size_t row, bool settings_button);
+  // Opens or closes an effect's settings, beside the point `anchor` (its top right corner);
+  // (0, 0): beside the properties panel.
+  void ToggleSettings(Knob knob, ImVec2 anchor);
+  void DrawSettings();
+  void DrawSettingsOf(Knob knob);
+
+  // anim_browser.cpp
+  void RefreshClips();                 // asks the host again when what it said is old
+  std::string ClipStatus() const;      // "756 clips in this level", or how far the reading is
+  void ReadClipsAgain();
+  void DrawAnimBrowser();
+  void PrepareBrowser();               // its tree and its rows, made again when what they show changed
+  void DrawFolderTree(float width);
+  void DrawClipRows(float width);
+  void DrawChosenClip(ImVec2 min, ImVec2 max);
+  void ChooseClip(const AnimInfo& clip);
 
   Document* doc_;
   Host* host_;
@@ -185,12 +437,73 @@ class DirectorUi {
   char palette_query_[96] = {};
   int palette_index_ = 0;
   bool shortcuts_open_ = false;
+  bool close_question_ = false;        // "Close Battlefield 6?" is up
+  int menu_open_ = -1;                 // the menu of the top bar that is open, -1 none
+  int menu_closing_ = -1;              // the menu a press on its own name closed
+
+  std::string film_path_;              // the film's file; empty until it is saved
+  FilmDialog film_dialog_ = FilmDialog::None;
+  bool film_dialog_focus_ = false;     // the dialog takes the keyboard in its next frame
+  std::vector<SavedFilm> saved_films_; // as the Open dialog lists them
+  int saved_chosen_ = -1;
+  char save_name_[128] = {};
+  bool replace_armed_ = false;         // Save as: the name is taken, and the next press replaces it
+  AfterSave after_save_ = AfterSave::Nothing;
+  bool unsaved_question_ = false;      // "Save the changes to ...?" is up
+  AfterSave unsaved_then_ = AfterSave::Nothing;
+  std::string open_path_;              // the film to open once the question is answered
+
+  Settings settings_;                  // the person's, as the host last gave them
+  uint64_t settings_revision_ = ~0ull; // the host's revision of them; ~0 before the first frame
+  bool settings_window_open_ = false;
+  bool settings_window_focus_ = false; // it comes to the front in its next frame
+  SettingsPage settings_page_ = SettingsPage::Keys;
+  std::string capturing_key_;          // the binding waiting for a new key; empty while none
+  int capturing_slot_ = 0;
+  int captured_vk_ = 0;                // the key just given to a binding, until it is let go of
+  char keys_filter_[64] = {};          // the Keys page's search
+  std::string keys_note_;              // what the last change of a key did, under the list
+  int keys_note_level_ = 0;            // 0 note, 1 done, 2 problem
+  bool reset_keys_armed_ = false;      // "Reset every key" was pressed once; the next press does it
+  int edge_held_ = 0;                  // the window's sides being dragged (window_edge bits)
+  WindowNow window_;                   // as the host gave it for this frame
 
   char length_text_[32] = {};
   bool length_active_ = false;
   int drag_item_ = 0;                  // the track whose key is being dragged, if any
   int drag_key_ = 0;                   // the frame that key is at now
   float row_width_ = 0;                // properties content width for the current frame
+  float label_share_ = 0.42f;          // of a row's width, what its label takes
+
+  std::vector<ActorInfo> actors_;      // as the host gave them for this frame
+  int actor_ = 0;                      // the film's actor (an item) the actor page shows
+  bool actors_open_ = true;            // the outliner lists them
+
+  AnimListing anims_;                  // as the host last gave it: every clip while the browser is open
+  bool anims_all_ = false;             // `anims_` holds every clip, not only how many there are
+  double anims_at_ = -1;               // ImGui time `anims_` was asked for
+  unsigned anims_version_ = 0;         // counts the times `anims_` was asked for
+  bool anims_asked_ = false;           // the editor asked the host to read the clips once
+
+  bool browser_open_ = false;
+  bool browser_focus_ = false;         // the browser and its search take the keyboard in its next frame
+  std::string anim_filter_;            // what the browser searches for
+  std::string browser_folder_;         // the folder it shows; "" every clip
+  std::set<std::string> browser_unfolded_;   // folders of the tree that show the folders in them
+  AnimInfo browser_chosen_;            // the clip chosen in it; id 0 while none is
+  std::vector<ClipFolderNode> browser_tree_;
+  unsigned browser_tree_for_ = ~0u;    // the version of `anims_` the tree was made from
+  std::vector<size_t> browser_matches_;   // by folder of the tree: clips that match the search
+  size_t browser_matching_ = 0;        // of every clip, how many match the search
+  std::vector<size_t> browser_rows_;   // of anims_.shown: the clips the list shows
+  std::string browser_rows_for_;       // the search and folder those rows were found for
+  unsigned browser_rows_version_ = ~0u;
+  uint64_t browser_pending_clip_ = 0;  // OpenBrowser's clip, chosen once the clips are there
+
+  std::vector<Knob> popouts_;          // open windows of their own, the front one last; Count: the browser
+  bool settings_open_[static_cast<size_t>(Knob::Count)] = {};
+  ImVec2 settings_anchor_[static_cast<size_t>(Knob::Count)] = {};
+  Knob settings_focus_ = Knob::Count;  // the settings window to bring to the front next frame
 };
 
 }  // namespace bf6d::ui
