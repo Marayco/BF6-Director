@@ -197,6 +197,7 @@ void DirectorUi::BuildActions() {
       {"dof-settings", "Depth of field settings", Knob::LookDof},
       {"bloom-settings", "Bloom settings", Knob::LookBloom},
       {"vignette-settings", "Vignette settings", Knob::LookVignette},
+      {"grain-settings", "Film grain settings", Knob::LookGrain},
   };
   for (const EffectWindow& window : kEffectWindows) {
     const Knob knob = window.knob;
@@ -284,6 +285,10 @@ std::string DirectorUi::ShortcutText(const Action& action) const {
 bool DirectorUi::RunAction(const std::string& id) {
   const Action* action = FindAction(id);
   if (!action) return false;
+  // An action asked for by command runs before the editor's next frame has read the settings
+  // again: one that changes them starts from the host's latest, not from the editor's older copy,
+  // which would put back what was changed since.
+  FollowSettings();
   action->run();
   return true;
 }
@@ -504,19 +509,27 @@ void DirectorUi::HandleShortcuts() {
 
 // --- building blocks -------------------------------------------------------------------------
 
-float DirectorUi::KeyCap(ImDrawList* list, ImVec2 pos, const std::string& text, bool draw) {
+float DirectorUi::KeyCap(ImDrawList* list, ImVec2 pos, const std::string& text, bool draw, bool low) {
   const float pad = px(6);
-  const float height = fonts_.caption->FontSize + px(4);
+  // A low key gives its letters about as much room as a full one, on a shallower skirt.
+  const float face = fonts_.caption->FontSize + (low ? px(3) : px(4));
+  const float skirt = low ? px(1) : px(2);   // how far the skirt shows under the face
+  // How far the letters sit below the face's top edge: a low key centres them.
+  const float drop = low ? std::round((face - fonts_.caption->FontSize) * 0.5f) : px(2);
   const float width = TextWidth(fonts_.caption, text) + pad * 2;
   if (draw) {
-    const ImVec2 max(pos.x + width, pos.y + height);
+    const ImVec2 max(pos.x + width, pos.y + face);
     // A key seen from the front: its skirt shows under the cap.
-    list->AddRectFilled(ImVec2(pos.x, pos.y + px(2)), ImVec2(max.x, max.y + px(2)), color::kSeam, px(4));
+    list->AddRectFilled(ImVec2(pos.x, pos.y + skirt), ImVec2(max.x, max.y + skirt), color::kSeam, px(4));
     Raised(list, pos, max, px(4), Hex(0x4C4C4C), Hex(0x393939));
-    list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(pos.x + pad, pos.y + px(2)), color::kText,
+    list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(pos.x + pad, pos.y + drop), color::kText,
                   text.c_str());
   }
   return width;
+}
+
+float DirectorUi::KeyCapHeight(bool low) const {
+  return fonts_.caption->FontSize + (low ? px(3) + px(1) : px(4) + px(2));
 }
 
 float DirectorUi::Eased(ImGuiID id, float target, float seconds) {
@@ -594,11 +607,16 @@ bool DirectorUi::ActionButton(const char* action_id, Icon icon, ImVec2 pos, floa
 }
 
 // Buttons that belong together share one raised face, split by seams. Returns its width.
-float DirectorUi::ButtonGroup(ImVec2 pos, float cell, float height, const GroupButton* buttons, int count) {
+float DirectorUi::ButtonGroup(ImVec2 pos, float cell, float height, const GroupButton* buttons, int count,
+                              bool shallow) {
   ImDrawList* list = ImGui::GetWindowDrawList();
   const float seam = Pixel();
   const float width = cell * static_cast<float>(count) - seam * static_cast<float>(count - 1);
-  SoftShadow(list, pos, ImVec2(pos.x + width, pos.y + height), px(6), px(3), 120);
+  if (shallow) {
+    SoftShadow(list, pos, ImVec2(pos.x + width, pos.y + height), px(3), px(1), 110);
+  } else {
+    SoftShadow(list, pos, ImVec2(pos.x + width, pos.y + height), px(6), px(3), 120);
+  }
   for (int i = 0; i < count; ++i) {
     const GroupButton& button = buttons[i];
     const Action* action = FindAction(button.action);
@@ -653,6 +671,7 @@ void DirectorUi::Frame(const FrameInput& input) {
   actors_ = host_->Actors();
   window_ = host_->HasWindow() ? host_->WindowState() : WindowNow{};
   FollowSettings();
+  SetAccent(settings_.accent);
   Advance(input.dt);
   HandleShortcuts();
   // After the shortcuts, which rest while a key is awaited: the key read here is not also run.
@@ -808,7 +827,7 @@ void DirectorUi::DrawPicture() {
     const ImVec2 chip_min(std::round(monitor_.x + (monitor_.w - width) * 0.5f), monitor_.y + px(10));
     const ImVec2 chip_max(chip_min.x + width, chip_min.y + chip_height);
     Glass(list, chip_min, chip_max, px(5), 220);
-    DrawIcon(list, Icon::Pause, ImVec2(chip_min.x + px(14), (chip_min.y + chip_max.y) * 0.5f), px(11), color::kAccent);
+    DrawIcon(list, Icon::Pause, ImVec2(chip_min.x + px(14), (chip_min.y + chip_max.y) * 0.5f), px(11), color::Accent());
     list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(chip_min.x + px(25), chip_min.y + px(5)),
                   color::kText, label.c_str());
   }
@@ -858,23 +877,29 @@ void DirectorUi::DrawTopBar() {
   HLine(list, bar.x, bar.right(), bar.y, IM_COL32(255, 255, 255, 20));
   HLine(list, bar.x, bar.right(), bar.bottom() - Pixel(), color::kSeam);
 
-  const float button = px(28);
+  // The controls are 24 units high in the 32-unit bar and centred in it, as a native caption's
+  // are; the grooves between them are a little shorter.
+  const float button = px(24);
   const float y = bar.y + std::round((bar.h - button) * 0.5f);
+  const float groove_top = bar.y + px(7);
+  const float groove_bottom = bar.bottom() - px(7);
   // The menus first, at the left, as in any program's title bar.
   float x = DrawMenuBar(ImVec2(bar.x + px(6), y), button) + px(12);
 
   // The film's name, with an asterisk while it has changes that are not saved.
   const Film& film = doc_->film();
-  const float text_y = bar.y + std::round((bar.h - fonts_.body->FontSize) * 0.5f);
+  // Centred in the row of controls, as the menus' names and the search field's text are, so the
+  // three share one line at every size.
+  const float text_y = y + std::round((button - fonts_.body->FontSize) * 0.5f);
   const float search_width = std::min(px(340), bar.w * 0.28f);
   const float search_x = std::round(bar.x + (bar.w - search_width) * 0.5f);
   const float title_room = search_x - px(16) - x;
   const std::string title = (film.title.empty() ? std::string("Untitled film") : film.title) + (doc_->dirty() ? " *" : "");
   if (title_room > px(24)) {
-    EtchV(list, x - px(6), bar.y + px(11), bar.bottom() - px(11));
+    EtchV(list, x - px(6), groove_top, groove_bottom);
     DrawTextFit(list, fonts_.body, ImVec2(x + px(6), text_y), title_room - px(6), color::kTextDim, title);
-    ImGui::SetCursorScreenPos(ImVec2(x + px(6), bar.y + px(8)));
-    ImGui::Dummy(ImVec2(std::min(TextWidth(fonts_.body, title), title_room - px(6)), bar.h - px(16)));
+    ImGui::SetCursorScreenPos(ImVec2(x + px(6), y));
+    ImGui::Dummy(ImVec2(std::min(TextWidth(fonts_.body, title), title_room - px(6)), button));
     if (ImGui::IsItemHovered()) {
       Tooltip(doc_->dirty() ? "This film has changes that are not saved" : film_path_.empty() ? "Not saved yet" : "Saved",
               {});
@@ -883,52 +908,61 @@ void DirectorUi::DrawTopBar() {
 
   // Search: the way to every action.
   {
-    const ImVec2 box_min(search_x, bar.y + std::round((bar.h - px(28)) * 0.5f));
-    const ImVec2 box_max(search_x + search_width, box_min.y + px(28));
+    const ImVec2 box_min(search_x, y);
+    const ImVec2 box_max(search_x + search_width, y + button);
     ImGui::SetCursorScreenPos(box_min);
-    const bool clicked = ImGui::InvisibleButton("##search", ImVec2(search_width, px(28)));
+    const bool clicked = ImGui::InvisibleButton("##search", ImVec2(search_width, button));
     const bool hovered = ImGui::IsItemHovered();
     Recessed(list, box_min, box_max, px(6), hovered ? color::kInsetHover : color::kInset);
-    DrawIcon(list, Icon::Search, ImVec2(box_min.x + px(16), box_min.y + px(14)), px(15), color::kTextDim);
+    DrawIcon(list, Icon::Search, ImVec2(box_min.x + px(16), box_min.y + button * 0.5f), px(15), color::kTextDim);
     list->AddText(fonts_.body, fonts_.body->FontSize,
-                  ImVec2(box_min.x + px(32), box_min.y + std::round((px(28) - fonts_.body->FontSize) * 0.5f)),
+                  ImVec2(box_min.x + px(32), box_min.y + std::round((button - fonts_.body->FontSize) * 0.5f)),
                   hovered ? color::kText : color::kTextDim, "Search actions");
-    const float cap = KeyCap(list, ImVec2(0, 0), "Ctrl+K", false);
-    KeyCap(list, ImVec2(box_max.x - cap - px(6), box_min.y + std::round((px(28) - fonts_.caption->FontSize - px(5)) * 0.5f)),
-           "Ctrl+K");
+    // A low key, centred with its skirt: a full one would fill the field from rim to rim.
+    const float cap = KeyCap(list, ImVec2(0, 0), "Ctrl+K", false, true);
+    KeyCap(list, ImVec2(box_max.x - cap - px(6), box_min.y + std::round((button - KeyCapHeight(true)) * 0.5f)),
+           "Ctrl+K", true, true);
     if (clicked) OpenPalette();
   }
 
   // Right: undo and redo. In the game the bar is the window's title bar, and the window's own
-  // buttons come last, at the far right. Full screen takes the place of maximise: the picture
-  // is as large as the window, so it fills the whole screen, taskbar and all.
+  // buttons come last, as Windows 11 draws a caption's: cells as high as the bar and 46 units
+  // wide, flush with its top and right edges. Full screen takes the place of maximise, and does
+  // what it does: the picture is as large as the window, which fills the screen up to the
+  // taskbar.
+  const float group_cell = px(26);
   float right = bar.right() - px(8);
   if (host_->HasWindow()) {
-    const ImVec2 cell(px(34), button);
-    right = bar.right() - px(6) - cell.x;
-    WindowButton("close-game", Icon::Close, ImVec2(right, y), cell, true);
-    right -= cell.x + px(2);
-    WindowButton("full-screen", window_.full_screen ? Icon::LeaveFullScreen : Icon::FullScreen, ImVec2(right, y), cell,
-                 false);
-    right -= cell.x + px(2);
-    WindowButton("minimise", Icon::Minimise, ImVec2(right, y), cell, false);
-    right -= px(9);
+    const ImVec2 cell(px(46), bar.h);
+    right = bar.right() - cell.x;
+    WindowButton("close-game", Icon::Close, ImVec2(right, bar.y), cell, true);
+    right -= cell.x;
+    WindowButton("full-screen", window_.full_screen ? Icon::LeaveFullScreen : Icon::FullScreen, ImVec2(right, bar.y),
+                 cell, false);
+    right -= cell.x;
+    WindowButton("minimise", Icon::Minimise, ImVec2(right, bar.y), cell, false);
+    right -= px(4);
   }
   right -= px(1);
-  EtchV(list, right, bar.y + px(11), bar.bottom() - px(11));
+  EtchV(list, right, groove_top, groove_bottom);
+  // The two groups are lower than the bar's other controls and cast a short shadow, so that
+  // their raised faces sit in the middle of the bar with room above and below (the person,
+  // 2026-12-07: they were "cutting it REALLY close to falling off the bottom of the title bar").
+  const float group_height = px(20);
+  const float group_y = bar.y + std::round((bar.h - group_height) * 0.5f);
   const GroupButton history[] = {{"undo", Icon::Undo, false, doc_->CanUndo()},
                                  {"redo", Icon::Redo, false, doc_->CanRedo()}};
-  const float history_width = px(31) * 2 - Pixel();
+  const float history_width = group_cell * 2 - Pixel();
   right -= px(10) + history_width;
-  ButtonGroup(ImVec2(right, y), px(31), button, history, 2);
+  ButtonGroup(ImVec2(right, group_y), group_cell, group_height, history, 2, true);
   // The panels, shown or hidden, beside them: the room the bar has left over is at the right.
   const GroupButton views[] = {{"toggle-left", Icon::PanelLeft, panels_.left},
                                {"toggle-timeline", Icon::PanelBottom, panels_.timeline},
                                {"toggle-right", Icon::PanelRight, panels_.right}};
-  const float views_width = px(31) * 3 - Pixel() * 2;
+  const float views_width = group_cell * 3 - Pixel() * 2;
   if (right - px(10) - views_width > search_x + search_width + px(10)) {
     right -= px(10) + views_width;
-    ButtonGroup(ImVec2(right, y), px(31), button, views, 3);
+    ButtonGroup(ImVec2(right, group_y), group_cell, group_height, views, 3, true);
   }
 
   // The rest of the bar holds the window: pressed and dragged, it moves it. It comes after
@@ -954,9 +988,11 @@ void DirectorUi::DrawTopBar() {
 // Each side of the window is a thin window of its own, kept in front of every other, so that
 // no panel or scroll bar that reaches the edge has the pointer first. A press takes hold of
 // the side, or of both sides at a corner; the host's window follows the pointer until the
-// button comes up, and the game's picture takes the new size.
+// button comes up, and the game's picture takes the new size. A picture that fills its screen
+// has no sides to take hold of, as a maximised window has none: nothing is drawn over the top
+// bar's corners then, and the pointer pushed into the screen's top right corner is on Close.
 void DirectorUi::DrawWindowEdges() {
-  if (!host_->HasWindow()) {
+  if (!host_->HasWindow() || window_.full_screen) {
     edge_held_ = 0;
     return;
   }
@@ -989,7 +1025,7 @@ void DirectorUi::DrawWindowEdges() {
     ImGui::PopStyleVar(3);
     ImGui::SetCursorScreenPos(side.pos);
     ImGui::InvisibleButton("##side", side.size);
-    const int edges = EdgesAt(mouse.x, mouse.y, w, h, band, corner);
+    const int edges = EdgesAt(mouse.x, mouse.y, w, h, band, corner, window_.full_screen);
     if (ImGui::IsItemActivated() && edges != 0) {
       edge_held_ = edges;
       host_->ResizeWindow(edges);
@@ -1018,9 +1054,10 @@ void DirectorUi::DrawWindowEdges() {
   }
 }
 
-// One of the window's own buttons: nothing behind the icon until the pointer is over it,
-// like the editor's other icon buttons. Close turns red under the pointer, the colour of
-// removal, because it ends the game.
+// One of the window's own buttons, a cell of the top bar flush with its top: nothing behind the
+// icon until the pointer is over it, then a face as wide and high as the cell, as Windows 11
+// lights a caption's buttons. The face stops at the bar's lower seam, which runs on under it.
+// Close turns red under the pointer, the colour of removal, because it ends the game.
 bool DirectorUi::WindowButton(const char* action_id, Icon icon, ImVec2 pos, ImVec2 size, bool danger) {
   const Action* action = FindAction(action_id);
   if (!action) return false;
@@ -1031,20 +1068,19 @@ bool DirectorUi::WindowButton(const char* action_id, Icon icon, ImVec2 pos, ImVe
   const bool held = ImGui::IsItemActive();
   ImGui::PopID();
   ImDrawList* list = ImGui::GetWindowDrawList();
-  const ImVec2 max(pos.x + size.x, pos.y + size.y);
+  const ImVec2 max(pos.x + size.x, pos.y + size.y - Pixel());
   if (danger && held) {
-    // Pushed in: the seam, and the red shaded darker from above.
-    list->AddRectFilled(pos, max, color::kSeam, px(5));
-    FillV(list, ImVec2(pos.x + Pixel(), pos.y + Pixel()), ImVec2(max.x - Pixel(), max.y - Pixel()),
-          Shade(color::kRecord, 0.55f), Shade(color::kRecord, 0.7f), std::max(0.0f, px(5) - Pixel()));
+    // Pushed in: the red shaded darker from above.
+    FillV(list, pos, max, Shade(color::kRecord, 0.55f), Shade(color::kRecord, 0.7f));
   } else if (danger && hovered) {
-    Raised(list, pos, max, px(5), Blend(color::kRecord, IM_COL32_WHITE, 0.08f), Shade(color::kRecord, 0.78f));
-  } else if (hovered || held) {
-    ButtonFace(list, pos, max, px(5), held ? Face::Held : Face::Hover);
+    FillV(list, pos, max, Blend(color::kRecord, IM_COL32_WHITE, 0.08f), Shade(color::kRecord, 0.78f));
+  } else if (held) {
+    FillV(list, pos, max, Hex(0x222222), Hex(0x2D2D2D));
+  } else if (hovered) {
+    FillV(list, pos, max, Hex(0x454545), Hex(0x383838));
   }
   const ImU32 colour = hovered || held ? color::kText : color::kTextDim;
-  DrawIcon(list, icon, ImVec2(pos.x + size.x * 0.5f, pos.y + size.y * 0.5f + (held ? Pixel() : 0.0f)),
-           std::round(size.y * 0.58f), colour);
+  DrawIcon(list, icon, ImVec2(pos.x + size.x * 0.5f, pos.y + size.y * 0.5f + (held ? Pixel() : 0.0f)), px(16), colour);
   if (hovered) Tooltip(action->title, ShortcutText(*action));
   if (clicked) action->run();
   return clicked;
@@ -1122,7 +1158,7 @@ void DirectorUi::DrawToasts() {
     const float height = fonts_.body->FontSize + px(18);
     const ImVec2 box_min(area.right() - px(18) - width, y - height);
     const ImVec2 box_max(area.right() - px(18), y);
-    const ImU32 bar = toast.level == 1 ? color::kGo : toast.level == 2 ? color::kRecord : color::kAccent;
+    const ImU32 bar = toast.level == 1 ? color::kGo : toast.level == 2 ? color::kRecord : color::Accent();
     const int first = list->VtxBuffer.Size;
     SoftShadow(list, box_min, box_max, px(7), px(12), 190);
     Raised(list, box_min, box_max, px(7), Hex(0x3A3A3A), Hex(0x2C2C2C));
@@ -1213,7 +1249,7 @@ void DirectorUi::DrawPalette() {
     const bool current = static_cast<int>(i) == palette_index_;
     if (current) {
       Raised(list, row_min, row_max, px(6), Hex(0x4A4A4A), Hex(0x3C3C3C));
-      list->AddRectFilled(ImVec2(row_min.x + px(4), row_min.y + px(8)), ImVec2(row_min.x + px(7), row_max.y - px(8)), color::kAccent, px(1.5f));
+      list->AddRectFilled(ImVec2(row_min.x + px(4), row_min.y + px(8)), ImVec2(row_min.x + px(7), row_max.y - px(8)), color::Accent(), px(1.5f));
     }
     const float text_y = y + std::round((row - fonts_.body->FontSize) * 0.5f);
     list->AddText(fonts_.body, fonts_.body->FontSize, ImVec2(row_min.x + px(16), text_y),

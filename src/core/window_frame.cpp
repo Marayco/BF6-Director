@@ -108,7 +108,36 @@ PixelRect ResizedClient(PixelRect client, FrameInsets insets, int width, int hei
           window.bottom - insets.bottom};
 }
 
-int EdgesAt(float x, float y, float width, float height, float band, float corner) {
+namespace {
+
+bool SameRect(PixelRect a, PixelRect b) {
+  return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+}
+
+}  // namespace
+
+bool FillsScreen(PixelRect client, PixelRect monitor, PixelRect work) {
+  return SameRect(client, work) || SameRect(client, monitor);
+}
+
+FullScreenMove ToggledFullScreen(PixelRect client, FrameInsets insets, PixelRect monitor, PixelRect work,
+                                 PixelRect before) {
+  if (FillsScreen(client, monitor, work)) {
+    return {before.width() > 0 ? before : ResizedClient(client, insets, 1280, 720, monitor, work), false};
+  }
+  return {work, true};
+}
+
+bool MaySizeAgain(SizeSettle last, uint64_t now_ms, bool picture_is_client, uint64_t presents_now) {
+  if (last.changed_at_ms == 0) return true;
+  const uint64_t since = now_ms > last.changed_at_ms ? now_ms - last.changed_at_ms : 0;
+  if (since >= kSettleMostMs) return true;
+  if (since < kSettleLeastMs) return false;
+  return picture_is_client && presents_now >= last.presents + kSettlePresents;
+}
+
+int EdgesAt(float x, float y, float width, float height, float band, float corner, bool fills_screen) {
+  if (fills_screen) return 0;
   if (width <= 0 || height <= 0 || x < 0 || y < 0 || x >= width || y >= height) return 0;
   const bool in_left = x < band;
   const bool in_right = x >= width - band;

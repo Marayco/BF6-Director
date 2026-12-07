@@ -79,6 +79,10 @@ with `"ok"`.
 | `mods` | Loaded modules |
 | `r <addr> <len>` | Bytes as hex (up to 1 MiB) |
 | `w <addr> <hex>` | Writes bytes to writable memory |
+| `wq <addr> <value>` / `wd` / `wb` / `wf` | Writes one value: 8, 4 or 1 bytes of a whole number (decimal or `0x` hex; refused when it does not fit), or a 4-byte float (`wf`, refused unless finite). The reply gives the value `before` (to put it back) and `after` (read back). Use these rather than `w` for anything that is a number: bytes typed by hand are how a pointer once lost a digit and crashed the game |
+| `wptr <addr> <value>` | Writes an 8-byte pointer, only if it is 0 or points at committed memory that can be read now (guard pages count as unreadable); otherwise nothing is written. Replies like `wq` |
+| `mem alloc <size>` / `mem free <addr>` / `mem list` | Memory of the plugin's own (zeroed, read-write, whole pages, 1 byte to 1 MiB a block) for structs built by hand and passed into the game: an event, a request, a string. `free` takes only a block the plugin gave out. Blocks still out when the plugin leaves stay where they are (the log names them), because the game may hold on to what it was given |
+| `seek <value>...` / `seek state` / `seek hits <value> [max]` | Finds every 8-byte aligned place in the game's private read-write memory that holds one of up to 16 values, reading only pages that are in memory (it never pages anything in), on a low-priority thread of its own (about 5 GB in 17-30 s in a level). Seeking a class's function table finds every live object of that class. `state` says whether it runs, how far it is, how much it read and how many places each value had; `hits` gives where (at most 4096 kept for each value). One scan at a time; the plugin's own copies of the values are never found |
 | `str <addr> [max]` | C string |
 | `q <addr>` | Region state, type, protection, owning module |
 | `scan <pattern> [section] [max]` | Pattern scan of the executable, `??` wildcards |
@@ -94,19 +98,19 @@ with `"ok"`.
 | `fly to <x> <y> <z> [<yaw> <pitch> <roll>]` | Puts the camera being flown somewhere, and optionally turns it (radians, as `fly state` reports them). Replies once the flight has taken it |
 | `fly legacy on` / `fly legacy off` / `fly legacy state` | Whether the game's windows get legacy mouse messages while the free camera holds the raw input. On by default: without them a click on the game's window does not bring it to the front. The game reads the mouse through raw input and its polling calls, which are held back while the free camera is on, not through these messages. Replies say how the mouse is registered now |
 | `input state` / `input block on\|off` / `input move <dx> <dy>` / `input button left\|right\|middle down\|up` / `input click left\|right\|middle` / `input wheel <notches>` / `input key <vk> down\|up` | `state`: what the game itself reads from the mouse and keyboard (DirectInput, `GetAsyncKeyState`/`GetKeyState`, `GetCursorPos`) and its calls to hold the cursor (`ClipCursor`, `SetCursorPos`), and how much is held back while the free camera is on. `block` holds it back or gives it back by hand. The others send real input through the system, only while the game is in front: they change what the user sees |
-| `window state` / `window borderless on` / `window borderless off` / `window size <width> <height>` / `window full` | The game's window, which has no frame of its own while the editor is up: the editor's top bar is its title bar. `size` gives the game's picture that size (640x360 to 7680x4320) around its middle, kept on its screen; `full` makes the picture fill its screen, taskbar and all, or puts it back where and as large as it was (F11 in the editor). `state` gives the style now and the game's own, the window and client rectangles on the screen (`[x, y, width, height]`), where the client was when the frame came off (`client_at_take`), the frame that goes back (`insets`), the screen (`monitor`) and its part without the taskbar (`work`), the 16:9 sizes that fit on that screen (`sizes`), the last size asked for (`asked`), whether the picture fills its screen (`full_screen`), whether a side or a corner is being dragged (`resizing`, towards `resize_to`), and counts of frames taken off, put back, moves sent while dragging and sizes given to the picture (`resizes`). `borderless off` keeps the game's frame until `borderless on` |
+| `window state` / `window borderless on` / `window borderless off` / `window size <width> <height>` / `window full` | The game's window, which has no frame of its own while the editor is up: the editor's top bar is its title bar. `size` gives the game's picture that size (640x360 to 7680x4320) around its middle, kept on its screen; `full` makes the picture fill its screen up to the taskbar, which stays in view, or puts it back where and as large as it was (F11 in the editor). `state` gives the style now and the game's own, the window and client rectangles on the screen (`[x, y, width, height]`), where the client was when the frame came off (`client_at_take`), the frame that goes back (`insets`), the screen (`monitor`) and its part without the taskbar (`work`), the 16:9 sizes that fit on that screen (`sizes`), the last size asked for (`asked`), whether the picture fills its screen (`full_screen`), whether a side or a corner is being dragged (`resizing`, towards `resize_to`), and counts of frames taken off, put back, moves sent while dragging and sizes given to the picture (`resizes`). `borderless off` keeps the game's frame until `borderless on` |
 | `path add` / `path remove` / `path clear` / `path seconds <n>` / `path play` / `path stop` / `path pause` / `path resume` / `path state` | The camera path of the view being flown: `add` places a key at the view as it is, `remove` takes the last one away, `seconds` sets the time from key to key (3 by default), `play` flies from the first key through all of them. Every reply gives the number of keys, the duration, and whether and where it is playing |
 | `time state` / `time freeze` / `time resume` / `time toggle` / `time scale <x>` / `time faster` / `time slower` / `time restore` | The speed of the world: 1 is normal, 0 is frozen, at most 4. `faster` and `slower` step through 0.1, 0.25, 0.5, 1, 2, 4. `restore` puts back what the game had. In the supported build the plugin finds the time scale by itself |
 | `time use <address>` | Says where the time scale is (a float), for a process that is not the supported build |
-| `ui on` / `ui off` / `ui state` / `ui page <camera\|look\|world\|actor>` / `ui run <action>` | The editor, drawn into the frames the game presents (see "The editor"). `state` gives the swap chain and queue it draws on, the picture's size and format, frames presented and drawn, `monitor` (where the editor shows the game's picture, in the picture's pixels), `page` (the page its Properties panel shows), `browser` (the animation browser is open) and `popouts` (the effect windows that are open). `page` turns that panel to another page from the editor's next frame on. `run` does one of the editor's actions in its next frame, by the id its action search knows it by: `animations` opens or closes the animation browser; `exposure-settings`, `dof-settings`, `bloom-settings` and `vignette-settings` an effect's window; `full-screen`, `canvas`, `interface`, `freeze`, `key` and the others as in `src/ui/director_ui.cpp` |
+| `ui on` / `ui off` / `ui state` / `ui page <camera\|look\|world\|actor>` / `ui run <action>` | The editor, drawn into the frames the game presents (see "The editor"). `state` gives the swap chain and queue it draws on, the picture's size and format, frames presented and drawn, `monitor` (where the editor shows the game's picture, in the picture's pixels), `page` (the page its Properties panel shows), `browser` (the animation browser is open) and `popouts` (the effect windows that are open). `page` turns that panel to another page from the editor's next frame on. `run` does one of the editor's actions in its next frame, by the id its action search knows it by: `animations` opens or closes the animation browser; `exposure-settings`, `dof-settings`, `bloom-settings`, `vignette-settings` and `grain-settings` an effect's window; `full-screen`, `canvas`, `interface`, `freeze`, `key` and the others as in `src/ui/director_ui.cpp` |
 | `film state` / `film key` / `film unkey [frame]` / `film playhead <frame>` / `film play [start]` / `film stop` / `film clear` / `film length <frames>` / `film move <from> <to>` | The film the editor shows, for the camera in use: `key` keys the flown view at the playhead and moves the playhead on three seconds, `unkey` without a frame takes the last key away, `play start` plays from the first key. Every reply gives the frame rate, length, playhead, whether it plays, and the camera's keys |
-| `look state` / `look set <name> <value>` / `look reset <name>` | What the editor's Camera, Look and World pages change, by name: `fov`, `roll`, `speed`; `brightness`, `fade`, `sharpness`, `tone` (4 the game's own, 3 filmic, 0 flat), `exposure-shift`, `exposure-fixed`, `exposure`, `bloom`, `bloom-amount`, `vignette`, `vignette-amount`, `grain`, `lens`, `occlusion`, `reflections`, `dof`, `dof-focus`, `dof-blur`; `frozen`, `world-speed`, `interface`, `canvas`, `ground`, `particles`, `sky`, `soldiers` (the level's soldiers; 0 hides every one that is not an actor), `own-soldier` (0, the director's default, keeps the person's own soldier out of the picture). `state` says which can be reached now, their values, and which the plugin has changed. `reset` puts the game's own back |
+| `look state` / `look set <name> <value>` / `look reset <name>` | What the editor's Camera, Look and World pages change, by name: `fov`, `roll`, `speed`; `brightness`, `fade`, `sharpness`, `tone` (4 the game's own, 3 filmic, 0 flat), `exposure-shift`, `exposure-fixed`, `exposure`, `bloom`, `bloom-amount`, `vignette`, `vignette-amount`, `grain`, `grain-amount` (0 none, 3 the level's own), `grain-size` (1 the level's own, 2 twice as coarse), `grain-saturation` (0 to 100 percent: 0 grey, as the level's own grain is; given while the game's own grain is in, it forces the grain at the level's amount, and back at 0 the game's own returns), `grain-hue` (the grain's colour in degrees, 30 at first: orange), `grain-moving`, `grain-soft`, `lens`, `occlusion`, `reflections`, `dof`, `dof-focus`, `dof-blur`; `frozen`, `world-speed`, `interface`, `canvas`, `ground`, `particles`, `sky`, `soldiers` (the level's soldiers; 0 hides every one that is not an actor), `own-soldier` (0, the director's default, keeps the person's own soldier out of the picture). `state` says which can be reached now, their values, and which the plugin has changed. `reset` puts the game's own back |
 | `frame stats` | Measures the next frame the game presents, before the editor is drawn over it: mean red, green and blue (0 to 1), `detail` (how much a pixel differs from the next, which grain raises and blur lowers) and `change` (how much the picture differs from the one measured before, -1 for none). One short stall of the game's queue per measurement |
 | `frame save <name> [editor\|depth]` | The next frame the game presents, as `<name>.png` in a `shots` folder next to the plugin (`build\live\shots`), with the same numbers as `frame stats`. With `editor`, the frame with the editor drawn over it. With `depth`, the depth the game last handed to DLSS, as a grey picture (near light, far dark, nothing drawn black), with its range, the share of empty pixels and the distance at the middle in metres; it needs `sltap on`, and the game hands over a depth only with DLSS or DLAA on (see "Depth"). Only the game's own frame is read, never the screen, so it works with the game behind other windows. Names are letters, digits, `-` and `_` |
 | `sltap on` / `sltap off` / `sltap state` | Passes the game's calls into Streamline (NVIDIA's layer for DLSS) through the plugin on their way, which notes what the game tags each frame (the depth among it) and the camera it hands over; `off` puts the calls back as they were. Only in the supported build. `state` gives how many tag calls, tags, camera constants and feature evaluations passed, the last depth tag (`null` when none came) and the last camera: near and far planes, field of view, aspect, whether depth is inverted, position, forward and `view_to_clip` |
 | `setting get <group> <offset> <type>` / `setting set <group> <offset> <type> <value>` / `setting restore <group> <offset>` / `setting restore all` / `setting list` | Any field of the game's settings groups, by the group's name and the field's offset in its instance (`build\live\settings-level-full.txt` lists them). Types `bool`, `u8`, `int`, `uint`, `float`. The game's own value is kept at the first write and put back by `restore` and when the plugin unloads; `list` names what is changed now. For trying a field before it goes into the editor |
 | `actor list` / `actor soldiers` / `actor frame <soldier id>` / `actor show <actor>` / `actor hide <actor>` | The film's actors and the level's soldiers (see "Actors and animations"). `list` gives the actors whose soldiers are in the level, as the outliner shows them: the actor's item, its soldier's id and name, place, heading, distance from the camera and whether it is drawn, and how many soldiers the plugin has hidden. `soldiers` gives every soldier of the level, with whether the director hid it (`hid`) and the actor it plays, if any. `frame` brings the camera to a soldier. `show` and `hide` take an actor's item and draw its soldier or stop drawing it (with its shadow and the marker over it), as the Visible switch on its page does. Actors are added with `ui run add-actor`. Hidden soldiers are drawn again when the free camera is left and when the plugin unloads |
-| `keys state` / `keys set <id> <1\|2> <key\|none>` / `keys reset <id\|all>` / `keys size <0.75 to 1.5>` / `keys label on\|off` / `keys animations on\|off` | The person's settings, as Settings shows them: the keys of every action (two each), the editor's size, the camera's label on the picture and the editor's small animations. A change is written to `Documents\BF6 Director\settings.json`, as one made in Settings is. `state` also gives the file, a problem reading it if there was one, and whether a key is being captured |
+| `keys state` / `keys set <id> <1\|2> <key\|none>` / `keys reset <id\|all>` / `keys size <0.75 to 1.5>` / `keys label on\|off` / `keys animations on\|off` / `keys accent <RRGGBB\|name>` | The person's settings, as Settings shows them: the keys of every action (two each), the editor's size, the camera's label on the picture, the editor's small animations and its accent (six hex digits, with or without `#`, which PowerShell reads as a comment unless quoted; or `amber`, `lime`, `cyan`, `blue`, `violet`, `pink`). A change is written to `Documents\BF6 Director\settings.json`, as one made in Settings is. `state` also gives the file, a problem reading it if there was one, and whether a key is being captured |
 | `cursor state` | The system's cursor over the game's window: whether it shows, its shape, where it is, the game's own idea of it, and the plugin's part (the window's subclass, the hooks on the game's `ShowCursor` and `SetCursor`) |
 | `anim scan` / `anim state` / `anim list [max] [words...]` | The animation clips of the level: `scan` reads them out of the game's memory on a thread of its own (see "Actors and animations"), `state` says whether it reads, how far it is, how many clips it found and how long it took, `list` gives up to `max` (20 by default, at most 5000) whose path holds every word, with their frames and frame rate |
 | `freecam eyes player` / `camera` / `all` / `only <place>...`, `freecam askers` | Whose eyes the game takes for the player's while the free camera is on (see "The free camera"). `askers` lists the places in the game's code that asked for the active camera, how often, and which answer each gets |
@@ -239,13 +243,13 @@ The top bar holds the menus (File, Edit, View, Timeline, Effects, Settings, Help
 item is an action of the same registry that the search, the shortcut sheet and the keys use.
 Films are saved and opened from the File menu (`Documents\BF6 Director\Films`, one
 `.bf6film` each, JSON), and every change can be undone. Settings has two pages: Keys (every
-binding, two keys each, MGSV Director's by default) and Editor (the editor's size, the
-camera's label on the picture, and the editor's small animations), kept in
+binding, two keys each, MGSV Director's by default) and Editor (the editor's size, its accent,
+the camera's label on the picture, and the editor's small animations), kept in
 `Documents\BF6 Director\settings.json`. [FEATURES.md](FEATURES.md) walks through all of it.
 
 The animations (0.14.0) are eased in `core/motion.h`: a value moves toward its target so that
 95 percent of the way is covered in a set time, the same at any frame rate. The raised plate
-under the chosen page or option slides to a new one in 0.16 s and the amber of the word goes
+under the chosen page or option slides to a new one in 0.16 s and the accent of the word goes
 with it; a page comes in from the side of its tab, fading up, in 0.2 s (`ui/ui_style.h`
 `Fade` and `Shift` move what was drawn into the page's draw list); switches slide in 0.14 s;
 the hover light of buttons fades in 0.1 s; a menu fades in over 0.12 s. A control that was not
@@ -270,6 +274,7 @@ written in the running game and the presented frame measured with `frame stats`,
 | Look | Fixed exposure, exposure (EV) | `PostProcess.ForceEVEnable` (+0x389), `ForceEV` (+0x260) |
 | Look | Depth of field, focus distance, blur | `PostProcess.ForceDofEnable` (+0x224, an int: 1 forced, -1 not), `ForceDofFocusDistance` (+0x1D8), `ForceDofBlurFactor` (+0x258); switched on it starts from 5 m and 0.5 |
 | Look | Bloom and its amount, vignette and its amount, film grain | `PostProcess.BloomEnable` (+0x368), `ForceBloomScale` (+0x30, three floats, -1 when not forced), `VignetteEnable` (+0x380), `ForceVignetteScale` (+0x1C4, two floats), `FilmGrainEnable` (+0x364) |
+| Look | Film grain's window: amount, size, saturation, colour, moving grain, soft grain | `PostProcess.ForceFilmGrainColorScale` (+0x40, three floats, -1 when not forced; 3 is the level's own): the red, green and blue scales of one grey pattern (at 10, 0, 0 only red moved), so the amount is the strongest of the three and the saturation and colour are how much less the other two are (`core/grain_tint.h`); a saturation given over the game's own grain forces the amount at 3, and back at 0 the game's own returns. `ForceFilmGrainTextureScale` (+0x1BC, two floats; the level's own is 1.5 and the editor's size is 1.5 over it, so 1 is the level's own and a larger size a coarser grain), `ForceFilmGrainRandomEnable` (+0x2F0, an int: -1 not forced, 0 one pattern holds still), `ForceFilmGrainLinearFilteringEnable` (+0x1D4, an int: 0 crisper). Measured 2026-12-07 with the world frozen, so that only the grain moved; the day before they had been put down as ignored by a measure that could not see grain |
 | Look | Lens distortion | `WorldRender.FilmicEffectsEnable` (+0x827): off, the edges of the picture stop bending and lose their colour fringes |
 | Look | Ambient occlusion, reflections | `PostProcess.DynamicAOEnable` (+0x375), `ScreenSpaceRaytraceEnable` (+0x37F) |
 | World | Frozen, speed | `SimulationTime.TimeScale` (see Time) |
@@ -282,8 +287,8 @@ written in the running game and the presented frame measured with `frame stats`,
 Written, kept by the game and without any effect on the picture, so left out:
 `PostProcess` Brightness, Contrast and Saturation (+0x60, +0x50, +0x20) and their three
 channels, Hue, `ColorGradingEnable` (+0x348), `ColorGradingForceUpdateAlways` (+0x34D),
-`LocalExposureEnable`, `AdaptationTimeEnable`, `EVClampEnable`, `ForceFilmGrainColorScale`,
-`ForceVignetteColor`; `VisualEnvironment.SunRotationX`/`Y` (+0x20, +0x28) and
+`LocalExposureEnable`, `AdaptationTimeEnable`, `EVClampEnable`, `ForceVignetteColor`;
+`VisualEnvironment.SunRotationX`/`Y` (+0x20, +0x28) and
 `SkyRotationPhi`; `WorldRender` `SkyRenderMode`, `SkyCelestialEnable`, `GBufferForceAlbedo`,
 `SkyHeightFogEnable`, `SkyDepthFogEnable`; `Render` `StaticModelEnable`,
 `StaticModelMeshesEnable`, `EntityRenderEnable`, `EdgeModelsEnable`,
@@ -298,8 +303,8 @@ grading stays. The game's own values are kept at the first change and put back w
 free camera is left and when the plugin is unloaded.
 
 Effects with more than a switch keep their settings in a window of their own, as an effect's
-controls open in a compositor: fixed exposure, depth of field, bloom and vignette have a
-sliders button on their row that opens the window beside it (the page keeps only the
+controls open in a compositor: fixed exposure, depth of field, bloom, vignette and film grain
+have a sliders button on their row that opens the window beside it (the page keeps only the
 switch). Each window can be moved, several can be open at once, Esc closes the one opened
 last (the animation browser counts as one of them), and `ui state` lists the open ones
 under `popouts`.
@@ -382,9 +387,17 @@ sized through the window:
   while the cursor moves a new size goes out at most every 300 ms, or once it rests for
   100 ms, and once more where it is let go. Not smaller than 960x540.
 - Full screen: the button between minimise and close, F11, or a double click on the top
-  bar. The picture covers its screen, taskbar and all; again puts it back where and as
-  large as it was. A full-screen picture cannot be dragged by its top bar.
+  bar. The picture fills its screen's work area, so the taskbar stays in view as beside a
+  maximised app (a screen without a taskbar is covered whole); again puts it back where and
+  as large as it was. A full-screen picture cannot be dragged by its top bar.
 - `window size <width> <height>` from outside.
+- A size from full screen or `window size` waits until the game has caught up with the one
+  before: a second after it at least, with the picture at the client's size and 30 frames
+  presented since (at most five seconds, for a game that does not present). On 2026-12-07 two
+  full-screen clicks 1.7 s apart hung the game for good: its drawing threads waited inside the
+  NVIDIA driver on a graphics card with nothing to do (0 % on every engine, no driver reset),
+  and no plugin thread took part. Since 0.15.2. Such a game has to be ended in Task Manager: it
+  runs as administrator.
 
 The editor's scale is the smaller of width/1920 and height/1080, in steps of 0.05, kept
 between 0.7 and 2.5, so it takes about the same share of the window at every resolution
@@ -440,6 +453,31 @@ opened to the account the game runs as. A new build is swapped in with `load` an
 without another prompt. The cost of that convenience: while the plugin is loaded, any
 program running as the same user can send it commands, including memory writes and calls
 inside an elevated process.
+
+Pass `--dll build\plugin\bf6director.dll`, the build output. `inject` makes its own copy in
+`build\live` and first deletes the earlier copies there; since 2026-12-07 it spares the file
+it was handed, but a copy of your own in that folder is still the wrong thing to pass.
+
+A start without administrator rights does not work on this install: the game stops on its
+logo (`bf6 up` starts it that way, so it stops there too). Without anyone at the screen, the
+game can only be started, and the plugin attached, through two scheduled tasks that run as
+administrator. They are registered once, with one prompt:
+
+```
+bf6 elevated install     # one prompt; `bf6 elevated remove` takes them away (one prompt)
+bf6 start                # starts the campaign as administrator, no prompt
+bf6 attach               # once the level is up: bf6d inject as administrator, no prompt
+```
+
+Each task runs `scripts\elevated.ps1 -Task start|attach` in a console host without a window
+(`conhost --headless`, so nothing flashes on the screen) and at normal priority (a task's
+default, below normal, would pass on to the game). What the tasks do is written in the
+script, so changing it needs no new registration and no prompt. The headless host does not
+pass on exit codes; the replies are `build\live\start.json` and `build\live\attach.json`.
+
+The cost: any program running as the same user can then start the game as administrator and
+load whatever is at `build\plugin\bf6director.dll` into it, even while nobody is at the
+screen, and whatever `scripts\elevated.ps1` says runs as administrator.
 
 ### bf6d
 

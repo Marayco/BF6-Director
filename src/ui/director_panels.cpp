@@ -110,6 +110,12 @@ const KnobRow kRows[] = {
     {Page::Look, "Lens effects", Knob::LookVignette, "Vignette", 0, 0, nullptr, kNone},
     {Page::Look, "Lens effects", Knob::LookVignetteAmount, "Vignette amount", 0.0f, 2.0f, "%.2f", Knob::LookVignette},
     {Page::Look, "Lens effects", Knob::LookGrain, "Film grain", 0, 0, nullptr, kNone},
+    {Page::Look, "Lens effects", Knob::LookGrainAmount, "Grain amount", 0.0f, 12.0f, "%.1f", Knob::LookGrain},
+    {Page::Look, "Lens effects", Knob::LookGrainSize, "Grain size", 0.5f, 8.0f, "%.1f\xC3\x97", Knob::LookGrain},
+    {Page::Look, "Lens effects", Knob::LookGrainSaturation, "Grain saturation", 0.0f, 100.0f, "%.0f%%", Knob::LookGrain},
+    {Page::Look, "Lens effects", Knob::LookGrainHue, "Grain colour", 0.0f, 360.0f, "%.0f\xC2\xB0", Knob::LookGrain},
+    {Page::Look, "Lens effects", Knob::LookGrainMoving, "Moving grain", 0, 0, nullptr, Knob::LookGrain},
+    {Page::Look, "Lens effects", Knob::LookGrainSoft, "Soft grain", 0, 0, nullptr, Knob::LookGrain},
     {Page::Look, "Lens effects", Knob::LookLens, "Lens distortion", 0, 0, nullptr, kNone},
     {Page::Look, "Light", Knob::LookOcclusion, "Ambient occlusion", 0, 0, nullptr, kNone},
     {Page::Look, "Light", Knob::LookReflections, "Reflections", 0, 0, nullptr, kNone},
@@ -141,7 +147,9 @@ const Knob kLookKnobs[] = {
     Knob::LookBrightness, Knob::LookSharpness,   Knob::LookTone,           Knob::LookFade,
     Knob::LookExposureShift, Knob::LookExposureFixed, Knob::LookExposure, Knob::LookBloom,
     Knob::LookBloomAmount, Knob::LookVignette,   Knob::LookVignetteAmount, Knob::LookGrain,
-    Knob::LookLens,       Knob::LookOcclusion,   Knob::LookReflections,
+    Knob::LookGrainAmount, Knob::LookGrainSize,  Knob::LookGrainSaturation, Knob::LookGrainHue,
+    Knob::LookGrainMoving, Knob::LookGrainSoft,  Knob::LookLens,           Knob::LookOcclusion,
+    Knob::LookReflections,
 };
 
 struct PresetValue {
@@ -267,7 +275,7 @@ void DirectorUi::DrawKeyList(ImDrawList* list, float width, int fps, const Item&
     RowPlate(list, ImVec2(at.x + px(6), at.y + px(1)), ImVec2(at.x + width - px(6), at.y + height - px(1)), here, hovered);
     if (here) {
       // Where you are: an amber bar.
-      list->AddRectFilled(ImVec2(at.x + px(6), at.y + px(8)), ImVec2(at.x + px(9), at.y + height - px(8)), color::kAccent,
+      list->AddRectFilled(ImVec2(at.x + px(6), at.y + px(8)), ImVec2(at.x + px(9), at.y + height - px(8)), color::Accent(),
                           px(1.5f));
     }
     KeyDiamond(list, ImVec2(at.x + px(24), at.y + height * 0.5f), px(5), Tape(camera.tape));
@@ -444,7 +452,7 @@ float DirectorUi::PageStrip(ImVec2 pos, float width) {
   for (int i = 0; i < kTabs; ++i) {
     const float cell = cells[static_cast<size_t>(i)];
     const float lit = std::max(0.0f, 1.0f - std::fabs(at - static_cast<float>(i)));
-    const ImU32 colour = Blend(Blend(color::kTextDim, color::kText, hover[i]), color::kAccent, lit);
+    const ImU32 colour = Blend(Blend(color::kTextDim, color::kText, hover[i]), color::Accent(), lit);
     // Centred in its cell. A strip narrower than its words cuts them short rather than letting
     // them out of the box.
     const float room = std::max(0.0f, cell - inset * 2);
@@ -525,8 +533,8 @@ bool DirectorUi::SliderField(const char* label, float* value, float low, float h
   list->AddRectFilled(groove_min, groove_max, color::kSeam, groove_h * 0.5f);
   if (t > 0) {
     const ImVec2 lit_max(groove_min.x + std::max(groove_h, (groove_max.x - groove_min.x) * t), groove_max.y);
-    const ImU32 lit = active ? color::kAccent : hovered ? color::kText : color::kTextDim;
-    if (active) Glow(list, groove_min, lit_max, groove_h * 0.5f, px(4), color::kAccent, 60);
+    const ImU32 lit = active ? color::Accent() : hovered ? color::kText : color::kTextDim;
+    if (active) Glow(list, groove_min, lit_max, groove_h * 0.5f, px(4), color::Accent(), 60);
     list->AddRectFilled(groove_min, lit_max, lit, groove_h * 0.5f);
   }
   list->AddText(fonts_.body, fonts_.body->FontSize,
@@ -556,8 +564,8 @@ bool DirectorUi::ToggleField(const char* label, bool* value) {
   ImGui::PopID();
   ImDrawList* list = ImGui::GetWindowDrawList();
   // A slot with a knob in it. On, the slot is lit.
-  if (on > 0.004f) Glow(list, sw_min, sw_max, height * 0.5f, px(5), color::kAccent, static_cast<uint32_t>(45.0f * on));
-  Recessed(list, sw_min, sw_max, height * 0.5f, Blend(color::kInset, Shade(color::kAccent, 0.78f), on));
+  if (on > 0.004f) Glow(list, sw_min, sw_max, height * 0.5f, px(5), color::Accent(), static_cast<uint32_t>(45.0f * on));
+  Recessed(list, sw_min, sw_max, height * 0.5f, Blend(color::kInset, Shade(color::Accent(), 0.78f), on));
   const float radius = height * 0.5f - px(3);
   const ImVec2 knob(sw_min.x + height * 0.5f + (sw_max.x - sw_min.x - height) * on, sw_min.y + height * 0.5f);
   list->AddCircleFilled(ImVec2(knob.x, knob.y + px(1)), radius + Pixel(), Hex(0x000000, 130), 24);
@@ -639,7 +647,7 @@ int DirectorUi::ChoiceField(const char* label, const Choice* choices, int count,
     DrawTextFit(list, fonts_.body,
                 ImVec2(std::round((mins[n].x + maxs[n].x - text_width) * 0.5f),
                        std::round(mins[n].y + (height - fonts_.body->FontSize) * 0.5f)),
-                room, Blend(Blend(color::kTextDim, color::kText, hover[n]), color::kAccent, lit), choices[i].label);
+                room, Blend(Blend(color::kTextDim, color::kText, hover[n]), color::Accent(), lit), choices[i].label);
   }
   ImGui::PopID();
   ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(34) + below));
@@ -737,6 +745,17 @@ void DirectorUi::DrawKnobRow(size_t index, bool settings_button) {
     if (SliderField(row.label, &value, row.low, row.high, levels_own ? std::string(kLevelsOwn) : Format(row.format, value))) {
       host_->Set(row.knob, value);
     }
+    // The grain's colour: a swatch of the hue at full strength, at the right end of its well.
+    if (row.knob == Knob::LookGrainHue) {
+      float r = 0;
+      float g = 0;
+      float b = 0;
+      ImGui::ColorConvertHSVtoRGB(std::fmod(std::max(0.0f, value), 360.0f) / 360.0f, 1.0f, 1.0f, r, g, b);
+      const auto channel = [](float c, int shift) { return static_cast<uint32_t>(std::lround(c * 255.0f)) << shift; };
+      const float half = px(6);
+      Swatch(list, ImVec2(at.x + row_width_ - px(8) - half, at.y + std::round((px(28) - px(6)) * 0.5f)), half,
+             channel(r, 16) | channel(g, 8) | channel(b, 0));
+    }
   } else {
     bool on = host_->Get(row.knob) > 0.5f;
     if (ToggleField(row.label, &on)) host_->Set(row.knob, on ? 1.0f : 0.0f);
@@ -750,10 +769,17 @@ void DirectorUi::DrawKnobRow(size_t index, bool settings_button) {
   const float size = px(26);
   const ImVec2 pos(at.x + row_width_ - size, at.y + std::round((px(28) - size) * 0.5f));
   const size_t k = static_cast<size_t>(row.knob);
+  // Where it is while it can be seen: the effect's window grows out of it as it opens.
+  if (ImGui::IsRectVisible(pos, ImVec2(pos.x + size, pos.y + size))) {
+    settings_button_[k] = ImVec2(pos.x + size * 0.5f, pos.y + size * 0.5f);
+    settings_button_frame_[k] = motion_frame_;
+  }
   ImGui::PushID(static_cast<int>(index));
   if (IconButton("##settings", Icon::Sliders, pos, size, std::string(row.label) + " settings", {}, settings_open_[k])) {
     // Beside the properties panel, its first row level with this one.
     ToggleSettings(row.knob, ImVec2(layout_.right.x - px(10), at.y - px(56)));
+    // Opened by this button, it grows out of it (DrawSettingsOf).
+    settings_from_button_[k] = settings_open_[k];
   }
   ImGui::PopID();
   ImGui::SetCursorScreenPos(after);
@@ -772,6 +798,7 @@ void DirectorUi::ToggleSettings(Knob knob, ImVec2 anchor) {
   if (k >= static_cast<size_t>(Knob::Count)) return;
   settings_open_[k] = !settings_open_[k];
   settings_anchor_[k] = anchor;
+  settings_from_button_[k] = false;   // DrawKnobRow says so when its button did it
   NotePopOut(knob, settings_open_[k]);
   if (settings_open_[k]) settings_focus_ = knob;
 }
@@ -819,9 +846,15 @@ void DirectorUi::DrawSettingsOf(Knob knob) {
   std::snprintf(id, sizeof(id), "##settings%d", static_cast<int>(k));
   const bool focus = settings_focus_ == knob;
   if (focus) settings_focus_ = Knob::Count;
+  // It opens out of its button on the page when that button opened it and the page shows it
+  // (DrawKnobRow, earlier in this frame). Opened from the palette or a menu, it opens out of its
+  // own middle: nothing on the page was pressed.
+  const ImVec2* from =
+      settings_from_button_[k] && settings_button_frame_[k] == motion_frame_ ? &settings_button_[k] : nullptr;
   bool open = true;
   Rect content;
-  if (BeginPopOut(id, effect.label, ImVec2(px(380), height), ImVec2(px(300), height), &open, focus, &content, &anchor)) {
+  if (BeginPopOut(id, effect.label, ImVec2(px(380), height), ImVec2(px(300), height), &open, focus, &content, &anchor,
+                  from)) {
     const ImVec2 window = ImGui::GetWindowPos();
     const float window_width = ImGui::GetWindowSize().x;
     const float reset_height = fonts_.caption->FontSize + px(8);
@@ -1157,7 +1190,7 @@ void DirectorUi::DrawTimeline() {
     DrawDigits(list, fonts_.body,
                ImVec2(std::round(x + (well_w - DigitsWidth(fonts_.body, now)) * 0.5f),
                       std::round(by + (button - fonts_.body->FontSize) * 0.5f)),
-               color::kAccent, now);
+               color::Accent(), now);
     x += well_w + px(10);
   }
 
@@ -1404,21 +1437,21 @@ void DirectorUi::DrawTimeline() {
   const float head_w = std::max(1.0f, std::round(s_));
   rows->PushClipRect(ImVec2(area.x + header, clip_min.y), ImVec2(area.right(), clip_min.y + rows_height), true);
   rows->AddRectFilled(ImVec2(head_x - head_w * 2.5f, clip_min.y), ImVec2(head_x + head_w * 2.5f, clip_min.y + rows_height),
-                      WithAlpha(color::kAccent, 26));
-  rows->AddLine(ImVec2(head_x, clip_min.y), ImVec2(head_x, clip_min.y + rows_height), color::kAccent, head_w);
+                      WithAlpha(color::Accent(), 26));
+  rows->AddLine(ImVec2(head_x, clip_min.y), ImVec2(head_x, clip_min.y + rows_height), color::Accent(), head_w);
   rows->PopClipRect();
   ImGui::EndChild();
   ImGui::PopStyleVar();
 
   // Playhead cap in the ruler.
-  list->AddLine(ImVec2(head_x, body_top + px(4)), ImVec2(head_x, rows_top), color::kAccent, head_w);
+  list->AddLine(ImVec2(head_x, body_top + px(4)), ImVec2(head_x, rows_top), color::Accent(), head_w);
   const float cap = px(6);
   const ImVec2 points[5] = {{head_x - cap, body_top + px(3)},
                             {head_x + cap, body_top + px(3)},
                             {head_x + cap, body_top + px(11)},
                             {head_x, body_top + px(18)},
                             {head_x - cap, body_top + px(11)}};
-  list->AddConvexPolyFilled(points, 5, color::kAccent);
+  list->AddConvexPolyFilled(points, 5, color::Accent());
   list->AddLine(ImVec2(head_x - cap + Pixel(), body_top + px(3) + Pixel() * 0.5f),
                 ImVec2(head_x + cap - Pixel(), body_top + px(3) + Pixel() * 0.5f), Hex(0xFFFFFF, 110), Pixel());
 }

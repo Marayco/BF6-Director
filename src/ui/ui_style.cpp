@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "core/accent.h"
 #include "imgui_internal.h"
 
 namespace bf6d::ui {
@@ -22,7 +23,22 @@ std::string FontPath(const char* file) {
 
 ImVec2 Add(ImVec2 a, ImVec2 b) { return ImVec2(a.x + b.x, a.y + b.y); }
 
+ImU32 g_accent = Hex(kDefaultAccent);
+
+// The stock widgets' colours that follow the accent.
+void StyleAccent(ImGuiStyle* style) {
+  style->Colors[ImGuiCol_TextSelectedBg] = ImGui::ColorConvertU32ToFloat4(WithAlpha(g_accent, 90));
+  style->Colors[ImGuiCol_NavHighlight] = ImGui::ColorConvertU32ToFloat4(g_accent);
+}
+
 }  // namespace
+
+ImU32 color::Accent() { return g_accent; }
+
+void SetAccent(uint32_t rgb) {
+  g_accent = Hex(rgb & 0xFFFFFFu);
+  if (ImGui::GetCurrentContext()) StyleAccent(&ImGui::GetStyle());
+}
 
 ImU32 Tape(int index, uint32_t alpha) {
   static const uint32_t tapes[kTapeCount] = {
@@ -106,9 +122,8 @@ void ApplyStyle(float scale) {
   c[ImGuiCol_Header] = v(color::kLine);
   c[ImGuiCol_HeaderHovered] = v(color::kLine);
   c[ImGuiCol_HeaderActive] = v(color::kLineStrong);
-  c[ImGuiCol_TextSelectedBg] = v(Hex(0xFFB224, 90));
-  c[ImGuiCol_NavHighlight] = v(color::kAccent);
   c[ImGuiCol_Separator] = v(color::kLine);
+  StyleAccent(&style);
   ImGui::GetStyle() = style;
 }
 
@@ -201,6 +216,18 @@ void Recessed(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding, ImU32 fi
     if (top == 0) top = ImDrawFlags_RoundCornersNone;
     FillV(list, a, ImVec2(b.x, a.y + band), Shade(fill, 0.42f), fill, inner, top);
   }
+}
+
+void Swatch(ImDrawList* list, ImVec2 centre, float half, uint32_t rgb, ImVec2* min_out, ImVec2* max_out) {
+  const ImVec2 min(std::round(centre.x - half), std::round(centre.y - half));
+  const ImVec2 max(min.x + half * 2, min.y + half * 2);
+  const float rounding = std::round(half * 0.5f);   // the same shape at every size
+  // A seam around it, and the colour lit a little toward its top, as a raised surface is.
+  list->AddRectFilled(ImVec2(min.x - g_pixel, min.y - g_pixel), ImVec2(max.x + g_pixel, max.y + g_pixel), color::kSeam,
+                      rounding + g_pixel);
+  FillV(list, min, max, Blend(Hex(rgb), IM_COL32_WHITE, 0.14f), Shade(Hex(rgb), 0.9f), rounding);
+  if (min_out) *min_out = min;
+  if (max_out) *max_out = max;
 }
 
 void ButtonFace(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding, Face face, ImDrawFlags flags) {
@@ -485,11 +512,16 @@ void DrawIcon(ImDrawList* list, Icon icon, ImVec2 center, float size, ImU32 colo
     case Icon::PanelLeft:
     case Icon::PanelRight:
     case Icon::PanelBottom: {
-      // A thin frame, so the filled side is what the eye reads.
-      list->AddRect(p(2.5f, 3.5f), p(13.5f, 12.5f), colour, u * 1.5f, 0, std::max(1.0f, std::round(u)));
-      if (icon == Icon::PanelLeft) list->AddRectFilled(p(2.5f, 3.5f), p(6.5f, 12.5f), colour, u);
-      if (icon == Icon::PanelRight) list->AddRectFilled(p(9.5f, 3.5f), p(13.5f, 12.5f), colour, u);
-      if (icon == Icon::PanelBottom) list->AddRectFilled(p(2.5f, 9), p(13.5f, 12.5f), colour, u);
+      // A thin frame, so the filled side is what the eye reads. Its corners sit on whole pixels:
+      // at the top bar's small sizes (12 px at 0.85) a frame between pixels reads as a soft ring.
+      const auto snap = [&](float x, float y) {
+        const ImVec2 v = p(x, y);
+        return ImVec2(std::round(v.x), std::round(v.y));
+      };
+      list->AddRect(snap(2.5f, 3.5f), snap(13.5f, 12.5f), colour, u * 1.5f, 0, std::max(1.0f, std::round(u)));
+      if (icon == Icon::PanelLeft) list->AddRectFilled(snap(2.5f, 3.5f), snap(6.5f, 12.5f), colour, u);
+      if (icon == Icon::PanelRight) list->AddRectFilled(snap(9.5f, 3.5f), snap(13.5f, 12.5f), colour, u);
+      if (icon == Icon::PanelBottom) list->AddRectFilled(snap(2.5f, 9), snap(13.5f, 12.5f), colour, u);
       break;
     }
     case Icon::Expand: {

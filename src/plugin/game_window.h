@@ -59,8 +59,9 @@ void Resize(int width, int height);
 // ten sizes in two seconds held it to ten frames a second), so while the cursor moves a new
 // size goes out at most every few hundred milliseconds, and once more where it is let go.
 void BeginResize(int edges);
-// The picture fills the screen the window is on, taskbar and all, or goes back to where and
-// as large as it was before.
+// The picture fills the work area of the screen the window is on, so that the taskbar stays in
+// view as it does beside a maximised app, or goes back to where and as large as it was before
+// (core/window_frame.h, ToggledFullScreen).
 void ToggleFullScreen();
 
 // The game's window has been found.
@@ -98,7 +99,7 @@ struct State {
   PixelRect work;                // of it, the part without the taskbar
   PixelSize asked;               // the last size Resize asked for (0 x 0: none yet)
   uint64_t resizes = 0;          // sizes given to the client
-  bool full_screen = false;      // the picture covers its screen
+  bool full_screen = false;      // the picture fills its screen: the work area, or all of it
   bool resizing = false;         // a side or a corner is being dragged
   PixelSize resize_to;           // while it is: the size the picture is being given
   uint64_t takes = 0;            // frames taken off

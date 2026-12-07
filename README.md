@@ -9,7 +9,7 @@ Fly the engine's own free camera through a level, key camera paths on a timeline
   <img src="https://img.shields.io/badge/game-Battlefield_6_campaign_1.0.387-4b6b3c.svg" alt="Game: Battlefield 6 campaign 1.0.387">
   <img src="https://img.shields.io/badge/graphics-Direct3D_12-555555.svg" alt="Graphics: Direct3D 12">
   <img src="https://img.shields.io/badge/editor-Dear_ImGui_1.88-8A2BE2.svg" alt="Editor: Dear ImGui 1.88">
-  <img src="https://img.shields.io/badge/plugin-0.14.0-c98a1b.svg" alt="Plugin 0.14.0">
+  <img src="https://img.shields.io/badge/plugin-0.15.2-c98a1b.svg" alt="Plugin 0.15.2">
 </p>
 
 <p align="center">
@@ -95,12 +95,12 @@ Everything happens in the game's own window. Cameras and their keys sit on the l
 - **The free camera.** The engine's own free camera, flown with MGSV Director's keys: hold the right mouse button and use W A S D, Space and Ctrl, the mouse, the wheel to zoom, Z and C to roll, R to level, Shift and Alt for speed, minus and plus to change it. Your soldier stands still and ignores the mouse and keys while you fly.
 - **Camera paths on a timeline.** Middle click while flying (or K) keys the camera at the playhead. Every camera has its own colour and lane; drag keys to retime them, step and scrub, and play the path back with Space, or from the start with Play Cine (F3). Several cameras per film, undo and redo for every change, and films saved and opened as files.
 - **Time.** N freezes and unfreezes the world, and a playing film waits for it. Left and Right slow the world down and speed it up while flying.
-- **Look.** Three presets and the controls under them: brightness, sharpness, tone, fade to black, exposure shift and fixed exposure, depth of field, bloom, vignette, film grain, lens distortion, ambient occlusion and reflections. Every one is a setting of the game's own renderer, put back as it was when you leave.
+- **Look.** Three presets and the controls under them: brightness, sharpness, tone, fade to black, exposure shift and fixed exposure, depth of field, bloom, vignette, film grain (with its own window: amount, size, saturation and colour, moving, soft), lens distortion, ambient occlusion and reflections. Every one is a setting of the game's own renderer, put back as it was when you leave.
 - **World.** Frozen time and its speed, the game's interface, ground, sky, particles, your own soldier (hidden by default), the level's soldiers, and a blank canvas that takes most of the level out at once.
 - **Actors (a stand-in).** Turn the camera to a soldier and click + : the soldier nearest the middle of the picture plays the actor. Show or hide it, bring the camera to it, or recast it.
 - **The animation browser.** The level's animation clips, read out of the running game, in folders and with a search that matches every word anywhere in a clip's path.
 - **Search actions.** Ctrl+K finds any action of the editor by name and shows its key.
-- **Keys and settings.** Every key can be changed (two per action, MGSV Director's by default). The editor's size goes from 75 to 150 percent of what it takes at the window's size; the camera's label on the picture and the editor's small animations can be switched off.
+- **Keys and settings.** Every key can be changed (two per action, MGSV Director's by default). The editor's size goes from 75 to 150 percent of what it takes at the window's size; its accent is amber or a colour of your own; the camera's label on the picture and the editor's small animations can be switched off.
 - **The window.** No Windows frame while the editor is up; full screen from the title bar, F11 or a double click; sides and corners that size the game's picture live.
 
 ## Status

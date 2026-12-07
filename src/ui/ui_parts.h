@@ -19,10 +19,12 @@ bool InputString(const char* id, std::string* text, ImGuiInputTextFlags flags = 
 void PushWellStyle(float pad_x, float height);
 void PopWellStyle();
 
-// The well that has the keyboard: an amber rim.
+// The well that has the keyboard: a rim in the accent.
 void FocusRim(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding);
 
 // Faint text that wraps inside `width` from `x`, at `y`, in the current window.
 void Note(ImFont* font, float x, float y, float width, const char* text);
+// The same in another colour, for a note that must be read.
+void Note(ImFont* font, float x, float y, float width, const char* text, ImU32 colour);
 
 }  // namespace bf6d::ui
