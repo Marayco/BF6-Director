@@ -51,6 +51,7 @@ constexpr int kSmallestHeight = 540;
 std::atomic<bool> g_wanted{false};
 std::atomic<bool> g_drawn{false};
 std::atomic<bool> g_allowed{true};
+std::atomic<bool> g_lent{false};      // record mode: the cursor is the game's
 std::atomic<bool> g_grab{false};
 std::atomic<bool> g_release{false};
 std::atomic<ULONGLONG> g_drag_heard{0};
@@ -461,7 +462,7 @@ class Keeper {
   // call costs next to nothing; one the window's thread did not answer in time is tried again
   // at a later look.
   void KeepCursor() {
-    if (g_wanted.load() && g_drawn.load()) {
+    if (g_wanted.load() && g_drawn.load() && !g_lent.load()) {
       native_cursor::Take(reinterpret_cast<uintptr_t>(hwnd_));
     } else {
       native_cursor::Give();
@@ -884,6 +885,11 @@ void Drawn() {
 
 void Allow(bool allowed) {
   g_allowed.store(allowed);
+  Wake();
+}
+
+void LendCursor(bool lend) {
+  g_lent.store(lend);
   Wake();
 }
 

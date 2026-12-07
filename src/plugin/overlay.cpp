@@ -30,8 +30,10 @@
 #include "plugin/keys.h"
 #include "plugin/log.h"
 #include "plugin/native_cursor.h"
+#include "plugin/record.h"
 #include "plugin/sl_tap.h"
 #include "ui/key_codes.h"
+#include "ui/record_badge.h"
 #include "ui/ui_style.h"
 #include "xhook/core/memory.hpp"
 #include "xhook/core/target.hpp"
@@ -161,6 +163,7 @@ std::atomic<bool> g_gone{false};      // the detours are out: both calls start w
 std::atomic<int> g_inside{0};
 
 std::atomic<bool> g_visible{false};
+std::atomic<bool> g_recording{false};   // record mode (SetRecording)
 std::atomic<bool> g_closing{false};
 std::atomic<bool> g_broken{false};    // drawing faulted once: it is never tried again
 std::atomic<uint64_t> g_presents{0};
@@ -741,6 +744,21 @@ bool ButtonDown(bool raw, int button) {
   return fly::ButtonDown(button) && (!fly::Legacy() || Down(kButtonKeys[button]));
 }
 
+// The mouse, the buttons and the keys all let go of, for the editor: the pointer is away.
+void LetGo(Renderer& r, ImGuiIO& io) {
+  io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+  for (int b = 0; b < 5; ++b) io.AddMouseButtonEvent(b, false);
+  for (int vk = 1; vk < 256; ++vk) {
+    const ImGuiKey key = ui::ImGuiKeyOfVk(vk);
+    if (r.down[vk] && key != ImGuiKey_None) io.AddKeyEvent(key, false);
+  }
+  io.AddKeyEvent(ImGuiKey_ModCtrl, false);
+  io.AddKeyEvent(ImGuiKey_ModShift, false);
+  io.AddKeyEvent(ImGuiKey_ModAlt, false);
+  std::fill(std::begin(r.down), std::end(r.down), false);
+  fly::TakeWheel();
+}
+
 // The mouse and the keyboard, read where the frame is drawn: no window procedure of the
 // host is touched, and Dear ImGui hears about them on the one thread it lives on.
 void ReadInput(Renderer& r, ImGuiIO& io) {
@@ -754,17 +772,7 @@ void ReadInput(Renderer& r, ImGuiIO& io) {
   }
   if (mode == PointerMode::Away || mode == PointerMode::Flying) {
     // Away from the game, or flying the camera: everything is let go of.
-    io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
-    for (int b = 0; b < 5; ++b) io.AddMouseButtonEvent(b, false);
-    for (int vk = 1; vk < 256; ++vk) {
-      const ImGuiKey key = ui::ImGuiKeyOfVk(vk);
-      if (r.down[vk] && key != ImGuiKey_None) io.AddKeyEvent(key, false);
-    }
-    io.AddKeyEvent(ImGuiKey_ModCtrl, false);
-    io.AddKeyEvent(ImGuiKey_ModShift, false);
-    io.AddKeyEvent(ImGuiKey_ModAlt, false);
-    std::fill(std::begin(r.down), std::end(r.down), false);
-    fly::TakeWheel();
+    LetGo(r, io);
     return;
   }
   io.AddMousePosEvent(at.x, at.y);
@@ -1242,16 +1250,23 @@ bool DrawFrame(IDXGISwapChain* swap) {
   r.last_time = now;
   const int64_t scaling = Now();
   if (FollowScale(r)) Took(Cost::Scale, scaling);
-  const bool picture = EnsurePicture(r, buffer);
+  // Record mode: the frame's view is the take's, and only the timer is drawn over it.
+  const bool taking = g_recording.load(std::memory_order_acquire);
+  if (taking) record::Frame();
+  const bool picture = !taking && EnsurePicture(r, buffer);
   ImGuiIO& io = ImGui::GetIO();
   io.DisplaySize = ImVec2(static_cast<float>(r.width), static_cast<float>(r.height));
   io.DeltaTime = dt > 0.0001f ? (dt < 1.0f ? dt : 1.0f) : 0.0001f;
   // The system's own cursor shows the editor's shapes over the picture (plugin/native_cursor.h).
   // Whenever it is not seen to, the editor draws its pointer into the frame instead, at the
   // system cursor's size (1.5 was found too big, 2026-12-06).
-  io.MouseDrawCursor = !native_cursor::Showing();
+  io.MouseDrawCursor = !taking && !native_cursor::Showing();
   ImGui::GetStyle().MouseCursorScale = 1.0f;
-  ReadInput(r, io);
+  if (taking) {
+    LetGo(r, io);
+  } else {
+    ReadInput(r, io);
+  }
   ImGui_ImplDX12_NewFrame();
   ImGui::NewFrame();
   director::FrameArgs args;
@@ -1261,12 +1276,16 @@ bool DrawFrame(IDXGISwapChain* swap) {
   args.dt = io.DeltaTime;
   args.picture = picture ? PictureId(r) : nullptr;
   args.picture_aspect = r.height ? static_cast<float>(r.width) / static_cast<float>(r.height) : 16.0f / 9.0f;
-  director::Frame(r.fonts, args);
+  if (taking) {
+    ui::DrawRecordBadge(r.fonts, args.width, args.height, r.scale, record::Get().elapsed);
+  } else {
+    director::Frame(r.fonts, args);
+  }
   // The shape for the system's cursor: none while the right button flies the camera, an arrow
   // while the pointer is away from the picture, otherwise the one the editor wants. Posted to
   // the window's thread only when it changes; nothing here waits.
   const PointerMode pointer = static_cast<PointerMode>(g_pointer_mode.load());
-  native_cursor::Want(pointer == PointerMode::Flying ? ImGuiMouseCursor_None
+  if (!taking) native_cursor::Want(pointer == PointerMode::Flying ? ImGuiMouseCursor_None
                       : pointer == PointerMode::Away ? ImGuiMouseCursor_Arrow
                                                      : ImGui::GetMouseCursor());
   const int64_t rendering = Now();
@@ -1517,6 +1536,13 @@ bool Show(bool visible, std::string* error) {
   return true;
 }
 
+void SetRecording(bool on) {
+  if (on != g_recording.exchange(on)) log::Line(on ? "interface: recording a take" : "interface: the take is over");
+  if (on) g_pointer_mode.store(static_cast<int>(PointerMode::Away));
+  // The game's own cursor while the person plays; the editor's again after.
+  game_window::LendCursor(on);
+}
+
 namespace {
 
 bool MeasureNext(Stats* out, std::string* error, std::vector<uint8_t>* pixels, bool with_editor, bool depth) {
@@ -1591,6 +1617,7 @@ State Get() {
   state.bound = state.swap_chain != 0;
   state.queue = g_queue.load();
   state.visible = g_visible.load();
+  state.recording = g_recording.load();
   state.presents = g_presents.load();
   state.frames = g_frames.load();
   state.skipped = g_skipped.load();

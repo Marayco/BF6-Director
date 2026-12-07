@@ -9,7 +9,7 @@ Fly the engine's own free camera through a level, key camera paths on a timeline
   <img src="https://img.shields.io/badge/game-Battlefield_6_campaign_1.0.387-4b6b3c.svg" alt="Game: Battlefield 6 campaign 1.0.387">
   <img src="https://img.shields.io/badge/graphics-Direct3D_12-555555.svg" alt="Graphics: Direct3D 12">
   <img src="https://img.shields.io/badge/editor-Dear_ImGui_1.88-8A2BE2.svg" alt="Editor: Dear ImGui 1.88">
-  <img src="https://img.shields.io/badge/plugin-0.15.2-c98a1b.svg" alt="Plugin 0.15.2">
+  <img src="https://img.shields.io/badge/plugin-0.16.0-c98a1b.svg" alt="Plugin 0.16.0">
 </p>
 
 <p align="center">
@@ -94,6 +94,7 @@ Everything happens in the game's own window. Cameras and their keys sit on the l
 
 - **The free camera.** The engine's own free camera, flown with MGSV Director's keys: hold the right mouse button and use W A S D, Space and Ctrl, the mouse, the wheel to zoom, Z and C to roll, R to level, Shift and Alt for speed, minus and plus to change it. Your soldier stands still and ignores the mouse and keys while you fly.
 - **Camera paths on a timeline.** Middle click while flying (or K) keys the camera at the playhead. Every camera has its own colour and lane; drag keys to retime them, step and scrub, and play the path back with Space, or from the start with Play Cine (F3). Several cameras per film, undo and redo for every change, and films saved and opened as files.
+- **Record mode.** Record (F6), left of Search actions in the top bar, puts you back in first person with a timer at the top right; play as you like, then F6 again (or F8) and you are back in the free camera with the take on the timeline as a camera of its own, its keys thinned from what the game showed.
 - **Time.** N freezes and unfreezes the world, and a playing film waits for it. Left and Right slow the world down and speed it up while flying.
 - **Look.** Three presets and the controls under them: brightness, sharpness, tone, fade to black, exposure shift and fixed exposure, depth of field, bloom, vignette, film grain (with its own window: amount, size, saturation and colour, moving, soft), lens distortion, ambient occlusion and reflections. Every one is a setting of the game's own renderer, put back as it was when you leave.
 - **World.** Frozen time and its speed, the game's interface, ground, sky, particles, your own soldier (hidden by default), the level's soldiers, and a blank canvas that takes most of the level out at once.
@@ -107,9 +108,9 @@ Everything happens in the game's own window. Cameras and their keys sit on the l
 
 | | |
 |---|---|
-| **Works today** | The free camera, the editor in the game, camera paths on the timeline with saved films, the Look and World pages, effect windows, the animation browser, search actions, changeable keys, and the window's size and full screen. |
+| **Works today** | The free camera, the editor in the game, camera paths on the timeline with saved films, record mode, the Look and World pages, effect windows, the animation browser, search actions, changeable keys, and the window's size and full screen. |
 | **Stand-in** | Actors are the level's own soldiers, borrowed: one can be taken into the film, framed, shown and hidden, but not yet moved, posed or animated. Clips can be browsed, not yet played. |
-| **Being researched** | A real actor system (any soldier, any animation, any level, its own weapons), paths for actors to walk, empty levels without missions or other soldiers, a launcher that goes straight into a level, a first-person record mode that gives the timeline real time, and a white studio for one actor. |
+| **Being researched** | A real actor system (any soldier, any animation, any level, its own weapons), paths for actors to walk, empty levels without missions or other soldiers, a launcher that goes straight into a level, and a white studio for one actor. |
 
 ## How it runs
 
@@ -119,9 +120,12 @@ BF6 Director is a plugin loaded into the running campaign by its own tool, `bf6d
 
 You need Windows x64, the Visual Studio C++ build tools (x64) with the Windows SDK, Python 3.12 and a checkout of [xHook](https://github.com/Marayco/xHook). Copy `local.example.json` to `local.json` and fill it in.
 
+Once built, double-click **BF6 Director.cmd** at the root to start the game (if it is not running) and attach the director; load a mission and the free camera comes up by itself.
+
 ```powershell
 .\bf6 build      # compile everything and run the offline gate (no game needed)
-.\bf6 up         # start the campaign and load the plugin
+.\bf6 play       # the loader: start the campaign if needed and attach the director
+.\bf6 up         # start the campaign and load the plugin (for tests: takes the machine lock)
 .\bf6 reload     # swap a new build of the plugin into the running game
 .\bf6 down       # unload, close the game
 ```

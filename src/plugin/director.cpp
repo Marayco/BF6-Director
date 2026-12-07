@@ -19,6 +19,7 @@
 #include "core/fly_camera.h"
 #include "core/forced_value.h"
 #include "core/grain_tint.h"
+#include "core/take.h"
 #include "plugin/actors.h"
 #include "plugin/anim_library.h"
 #include "plugin/fly.h"
@@ -225,6 +226,7 @@ float g_grain_hue = kGrainHueDefault;
 bool g_in_frame = false;           // the editor's frame is being drawn: the host answers from g_snap
 std::atomic<bool> g_typing{false};
 std::atomic<bool> g_fly_request{false};
+std::atomic<bool> g_record_request{false};   // the editor's Record button, for the free camera's watcher
 float g_monitor[4] = {};
 // Who is drawn (core/cast.h): the person's own soldier is hidden from the start, as a director
 // wants it, and stays hidden from one free camera to the next until the World page says
@@ -1017,6 +1019,9 @@ class GameHost : public ui::Host {
   // Not here: the editor is drawn inside the present call, and taking it down from there
   // would wait on the very call it is in. The free camera's watcher does it.
   void Fly() override { g_fly_request.store(true); }
+  // Record mode starts from the flight; the free camera's watcher carries it out.
+  bool CanRecord() const override { return g_supported && Flight().flying; }
+  void Record() override { g_record_request.store(true); }
 
   // The film's actors whose soldiers are in the level. Read a few times a second, not on every
   // frame the game presents; each reading draws the soldiers as the film says, the ones new to
@@ -1338,6 +1343,35 @@ void Frame(const ui::Fonts& fonts, const FrameArgs& args) {
 bool Typing() { return g_typing.load(); }
 
 bool TakeFlyRequest() { return g_fly_request.exchange(false); }
+
+bool TakeRecordRequest() { return g_record_request.exchange(false); }
+
+void RecordingStarted() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (g_doc) g_doc->Stop();
+  g_held = false;
+  // In first person the person plays, and the level is theirs: everyone the plugin hid is drawn,
+  // the person's own soldier too. The World page's switches keep their settings, and the next
+  // flight hides again whom they say (FlightStarted).
+  actors::ShowAll();
+}
+
+int AddTake(const std::vector<TakeSample>& samples, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  Document& doc = *g_doc;
+  const int fps = std::max(1, doc.film().fps);
+  const std::vector<TakeKey> keys = KeysOfTake(samples, fps);
+  if (keys.empty()) {
+    *error = "the take has no views: the game showed none the recorder could read";
+    return 0;
+  }
+  const double seconds = samples.size() > 1 ? samples.back().seconds - samples.front().seconds : 0;
+  const int id = bf6d::AddTake(&doc, NextTakeName(doc.shot()), keys, seconds);
+  // The camera goes to the take's first frame, where the playhead is.
+  Apply();
+  return id;
+}
 
 void Monitor(float* x, float* y, float* w, float* h) {
   std::lock_guard<std::mutex> lock(g_mutex);

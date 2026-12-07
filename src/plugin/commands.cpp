@@ -25,6 +25,7 @@
 #include "plugin/keys.h"
 #include "plugin/native_cursor.h"
 #include "plugin/overlay.h"
+#include "plugin/record.h"
 #include "plugin/safe_point.h"
 #include "plugin/scratch_memory.h"
 #include "plugin/sl_tap.h"
@@ -1183,6 +1184,7 @@ std::string Ui(const Tokens& t) {
       .Bool("hooked", state.hooked)
       .Bool("bound", state.bound)
       .Bool("visible", state.visible)
+      .Bool("recording", state.recording)
       .U64("presents", state.presents)
       .U64("frames", state.frames)
       .U64("skipped", state.skipped)
@@ -2111,6 +2113,46 @@ std::string FreeCam(const Context& context, const Tokens& t) {
       .Done();
 }
 
+// record start | stop | state | view: record mode (plugin/free_camera.h). start and stop are the
+// record key's; state is the take's so far; view reads what the player sees through now.
+std::string RecordCommand(const Tokens& t) {
+  const std::string usage = "usage: record start | record stop | record state | record view";
+  if (t.size() != 2) return protocol::Error(usage);
+  std::string error;
+  if (t[1] == "view") {
+    FlyPose pose;
+    float fov = 0;
+    if (!free_camera::PlayerView(&pose, &fov)) return protocol::Error("the game does not show the player's view now");
+    return Reply()
+        .Bool("ok", true)
+        .Raw("x", Number(pose.position[0]))
+        .Raw("y", Number(pose.position[1]))
+        .Raw("z", Number(pose.position[2]))
+        .Raw("yaw", Number(pose.yaw))
+        .Raw("pitch", Number(pose.pitch))
+        .Raw("roll", Number(pose.roll))
+        .Raw("fov", Number(fov))
+        .Done();
+  }
+  if (t[1] == "start" && !free_camera::StartRecording(&error)) return protocol::Error(error);
+  if (t[1] == "stop" && !free_camera::StopRecording(&error)) return protocol::Error(error);
+  if (t[1] != "start" && t[1] != "stop" && t[1] != "state") return protocol::Error(usage);
+  const record::State state = record::Get();
+  const director::State film = director::Get();
+  return Reply()
+      .Bool("ok", true)
+      .Bool("recording", free_camera::Recording())
+      .Raw("elapsed", Number(state.elapsed))
+      .Raw("seconds", Number(state.seconds))
+      .U64("samples", state.samples)
+      .U64("frames", state.frames)
+      .U64("missed", state.missed)
+      .Str("camera", film.camera_name)
+      .U64("keys", film.keys.size())
+      .U64("length", static_cast<uint64_t>(film.length))
+      .Done();
+}
+
 // load <path>: loads another copy of the plugin into this process. Only a bf6director*.dll
 // that sits in the folder this copy was loaded from is accepted. The new copy starts serving
 // the pipe as soon as this one has been told to unload and has let go of it.
@@ -2173,6 +2215,7 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "vcall") return TableCall(context, t);
   if (name == "fly") return Fly(context, t);
   if (name == "freecam") return FreeCam(context, t);
+  if (name == "record") return RecordCommand(t);
   if (name == "path") return Path(t);
   if (name == "time") return Time(context, t);
   if (name == "ui") return Ui(t);

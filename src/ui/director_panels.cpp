@@ -1228,42 +1228,7 @@ void DirectorUi::DrawTimeline() {
         doc_->SetPlayhead(doc_->playhead());
       }
     }
-  }
-
-  // Play Cine, right, once a camera has a path to play. Keys are placed with K and the middle mouse
-  // button.
-  if (const Item* camera = CinematicCamera(shot, doc_->selected_id())) {
-    const Action* action = FindAction("cinematic");
-    const bool stop = playing;
-    const char* label = stop ? "Stop Cine" : "Play Cine";
-    const std::string shortcut = action ? ShortcutText(*action) : std::string();
-    const float cap = shortcut.empty() ? 0.0f : KeyCap(list, ImVec2(0, 0), shortcut, false);
-    const float width = std::max(TextWidth(fonts_.body, "Play Cine"), TextWidth(fonts_.body, "Stop Cine")) + cap + px(48);
-    const ImVec2 cine_min(area.right() - px(10) - width, by);
-    const ImVec2 cine_max(area.right() - px(10), by + button);
-    ImGui::SetCursorScreenPos(cine_min);
-    const bool clicked = ImGui::InvisibleButton("##cinematic", ImVec2(width, button));
-    const bool hovered = ImGui::IsItemHovered();
-    const bool held = ImGui::IsItemActive();
-    SoftShadow(list, cine_min, cine_max, px(6), px(3), 120);
-    ButtonFace(list, cine_min, cine_max, px(6), held ? Face::Held : hovered ? Face::Hover : Face::Rest);
-    const float nudge = held ? Pixel() : 0.0f;
-    DrawIcon(list, stop ? Icon::Stop : Icon::Play, ImVec2(cine_min.x + px(15), cine_min.y + button * 0.5f + nudge),
-             px(13), stop ? color::kText : color::kGo);
-    list->AddText(fonts_.body, fonts_.body->FontSize,
-                  ImVec2(cine_min.x + px(28), cine_min.y + std::round((button - fonts_.body->FontSize) * 0.5f) + nudge),
-                  color::kText, label);
-    if (!shortcut.empty()) {
-      KeyCap(list,
-             ImVec2(cine_max.x - cap - px(6), cine_min.y + std::round((button - fonts_.caption->FontSize - px(4)) * 0.5f) + nudge),
-             shortcut);
-    }
-    if (hovered) {
-      Tooltip(stop ? std::string("Stop playing")
-                   : "Look through " + camera->name + " and play its path once, from its first key to its last",
-              {});
-    }
-    if (clicked && action) action->run();
+    x += width + px(14);
   }
 
   const float body_top = area.y + strip;

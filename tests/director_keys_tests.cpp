@@ -10,7 +10,7 @@ namespace {
 
 // Virtual-key codes, as Windows numbers them.
 constexpr int kMiddleMouse = 0x04, kTab = 0x09, kLeft = 0x25, kRight = 0x27, kF2 = 0x71, kF3 = 0x72, kF4 = 0x73,
-              kF7 = 0x76, kF8 = 0x77;
+              kF6 = 0x75, kF7 = 0x76, kF8 = 0x77;
 
 // Where a key is pressed: with the editor down (as the director's keys were first made), over
 // the editor, or flying the camera with the right mouse button held.
@@ -55,6 +55,16 @@ void TestTheFreeCameraHasTwoKeys() {
 
 void TestF7SwitchesWhoseEyesTheGameTakesForThePlayers() { CHECK(Press(Keymap(), kF7) == DirectorAction::ToggleEyes); }
 
+// Record mode: F6 starts a take in first person, and ends it, back in the free camera.
+void TestF6StartsAndStopsATake() {
+  CHECK(Press(Keymap(), kF6) == DirectorAction::Record);
+  CHECK(At(Where::Editor, Keymap(), Of(kF6)) == DirectorAction::Record);
+  CHECK(At(Where::Flying, Keymap(), Of(kF6)) == DirectorAction::Record);
+  CHECK(DirectorActionForBinding("record") == DirectorAction::Record);
+  CHECK(DirectorKeyActs(DirectorAction::Record, true, true, false));
+  CHECK(DirectorKeyActs(DirectorAction::Record, false, false, false));
+}
+
 // The editor is always up with the free camera: Tab is the editor's own key again.
 void TestTabDoesNothing() { CHECK(Press(Keymap(), kTab) == DirectorAction::None); }
 
@@ -74,12 +84,12 @@ void TestTheFlightAndEditorKeysAreNotDirectorKeys() {
 void TestEveryActionHasADefaultKey() {
   // Each action must be on at least one of the default keys, but the editor's toggle, which no
   // key has now.
-  bool seen[11] = {};
+  bool seen[12] = {};
   for (const KeyBinding& binding : DefaultBindings()) {
     const DirectorAction action = DirectorActionForBinding(binding.id);
     seen[static_cast<int>(action)] = true;
   }
-  for (int action = 1; action < 11; ++action) {
+  for (int action = 1; action < 12; ++action) {
     if (action != static_cast<int>(DirectorAction::ToggleEditor)) CHECK(seen[action]);
   }
   CHECK(!seen[static_cast<int>(DirectorAction::ToggleEditor)]);
@@ -241,6 +251,7 @@ int main() {
   TestTheCameraPathKeys();
   TestTheFreeCameraHasTwoKeys();
   TestF7SwitchesWhoseEyesTheGameTakesForThePlayers();
+  TestF6StartsAndStopsATake();
   TestTabDoesNothing();
   TestTheFlightAndEditorKeysAreNotDirectorKeys();
   TestEveryActionHasADefaultKey();

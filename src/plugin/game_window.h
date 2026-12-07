@@ -34,6 +34,9 @@ void Want(bool borderless);
 void Drawn();
 // For commands: false keeps the game's frame on whatever the editor does. True by default.
 void Allow(bool allowed);
+// Record mode: the window keeps no frame of its own, but the cursor is the game's, as in play
+// (plugin/native_cursor.h steps aside). False gives it back to the editor.
+void LendCursor(bool lend);
 
 // The top bar was pressed (BeginDrag), is held (Drag, every frame), was let go (EndDrag).
 // The window follows the system cursor. A drag that hears nothing for a moment ends.

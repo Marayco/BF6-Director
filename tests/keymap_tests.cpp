@@ -16,7 +16,7 @@ namespace {
 constexpr int kLeftMouse = 0x01, kRightMouse = 0x02, kMiddleMouse = 0x04, kMouse4 = 0x05, kMouse5 = 0x06;
 constexpr int kShift = 0x10, kCtrl = 0x11, kAlt = 0x12, kEsc = 0x1B, kSpace = 0x20, kHome = 0x24, kLeft = 0x25,
               kRight = 0x27, kDel = 0x2E, kLeftWin = 0x5B, kRightWin = 0x5C, kNumPlus = 0x6B, kNumMinus = 0x6D;
-constexpr int kF2 = 0x71, kF3 = 0x72, kF4 = 0x73, kF7 = 0x76, kF8 = 0x77, kF9 = 0x78, kF11 = 0x7A;
+constexpr int kF2 = 0x71, kF3 = 0x72, kF4 = 0x73, kF6 = 0x75, kF7 = 0x76, kF8 = 0x77, kF9 = 0x78, kF11 = 0x7A;
 constexpr int kPlus = 0xBB, kComma = 0xBC, kMinus = 0xBD;
 
 Chord Key(int key, bool ctrl = false, bool shift = false, bool alt = false) {
@@ -480,8 +480,8 @@ void TestResetAllPutsEveryBindingBack() {
 
 void TestTheWatcherPollsTheDirectorKeysAndThePressedFlightKeys() {
   const Keymap keymap;
-  const std::vector<int> expected = {kF8,      kF2,   'N',       kF3,          kF4, kF7,  'R',   kPlus,
-                                     kNumPlus, kMinus, kNumMinus, kMiddleMouse, 'L', kLeft, kRight};
+  const std::vector<int> expected = {kF8,  kF2,      'N',    kF3,       kF4,          kF7, kF6,  'R',
+                                     kPlus, kNumPlus, kMinus, kNumMinus, kMiddleMouse, 'L', kLeft, kRight};
   const std::vector<int> keys = keymap.PressedKeys();
   CHECK(keys == expected);
   // The held flight keys are read while flying, not polled for presses.
@@ -526,7 +526,7 @@ void TestTheRevisionMovesOnlyWhenSomethingChanges() {
 
 void TestTheDefaultsAreMgsvDirectorsBinds() {
   const std::vector<KeyBinding>& defaults = DefaultBindings();
-  CHECK(defaults.size() == 46);
+  CHECK(defaults.size() == 47);
   if (defaults.empty()) return;
   CHECK(defaults.front().id == "free-camera" && defaults.back().id == "full-screen");
   const Keymap keymap;

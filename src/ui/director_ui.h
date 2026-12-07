@@ -153,6 +153,10 @@ class Host {
   virtual bool View(CameraView* view) const = 0;     // what the camera sees now; false with none to read
   virtual bool CanFly() const = 0;                   // there is a flight to hand the keys back to
   virtual void Fly() = 0;                            // the editor goes down and the camera is flown
+  // Record mode: the person plays in first person while the camera is recorded, and the take
+  // comes back as a camera of the film. Only a request: the host does it away from the drawing.
+  virtual bool CanRecord() const { return false; }
+  virtual void Record() {}
   // The editor fills a window the host can move, minimise and close: the top bar is then
   // that window's title bar, with its buttons at the far right. A host without one has no
   // such buttons. Only requests: the host must not wait on the window from here.

@@ -44,6 +44,7 @@ constexpr int kVkF1 = 0x70;
 constexpr int kVkF2 = 0x71;
 constexpr int kVkF3 = 0x72;
 constexpr int kVkF4 = 0x73;
+constexpr int kVkF6 = 0x75;
 constexpr int kVkF7 = 0x76;
 constexpr int kVkF8 = 0x77;
 constexpr int kVkF11 = 0x7A;
@@ -372,6 +373,7 @@ std::vector<KeyBinding> MakeDefaults() {
       DirectorKey("cinematic", "Play cinematic", KeyOnly(kVkF3)),
       DirectorKey("stop", "Stop playing", KeyOnly(kVkF4)),
       DirectorKey("eyes", "Whose eyes the game uses for the player's", KeyOnly(kVkF7)),
+      DirectorKey("record", "Record a take in first person, or end it", KeyOnly(kVkF6)),
       // Flying, held. Ctrl here is the Ctrl key itself, not a modifier.
       HeldFlightKey("fly-forward", "Fly forward", KeyOnly('W')),
       HeldFlightKey("fly-back", "Fly back", KeyOnly('S')),

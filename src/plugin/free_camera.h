@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+#include "core/fly_camera.h"
+
 namespace bf6d::free_camera {
 
 struct State {
@@ -23,6 +25,7 @@ struct State {
   uintptr_t camera = 0;
   uint32_t mode = 0;        // the GameView's: 2 game camera, 1 free camera
   bool eyes_with_player = false;   // the game is being answered with the player's camera
+  bool recording = false;          // record mode: a take in first person
 };
 
 // Call once after the plugin has identified its host. In the supported build, starts
@@ -47,6 +50,19 @@ void SetEyesWithPlayer(bool with_player);
 void SetEyesOnlyFor(const std::vector<uintptr_t>& places);
 // Back to the default list.
 void SetEyesForPlayerAskers();
+
+// Record mode (plugin/record.h). From the free camera: the game gets the player, the mouse and
+// the keys back, in first person, the world runs at its own speed and the person's soldier is
+// drawn; the editor gives way to a timer at the top right, and the view is recorded. Ending it
+// (StopRecording, or the free camera's key or the record key) goes back into the free camera,
+// where the take is the film's newest camera, its keys on the timeline. A request from the
+// editor is carried out by the watcher here, never inside the drawing.
+bool StartRecording(std::string* error);
+bool StopRecording(std::string* error);
+bool Recording();
+// What the player sees through now: the view's active camera, when it is the player's, its pose
+// and field of view. False while it is not (the free camera is on, or there is no level).
+bool PlayerView(FlyPose* pose, float* fov);
 
 // Research: where in the game's code the active camera was asked for while the free camera
 // was on, and how often.
