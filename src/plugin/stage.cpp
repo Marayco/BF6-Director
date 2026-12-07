@@ -11,6 +11,7 @@
 #include <mutex>
 #include <thread>
 
+#include "core/cast.h"
 #include "plugin/actors.h"
 #include "plugin/log.h"
 #include "plugin/scratch_memory.h"
@@ -44,6 +45,9 @@ constexpr float kPairDistance = 0.5f;
 std::atomic<bool> g_supported{false};
 std::mutex g_mutex;
 std::vector<uintptr_t> g_soldiers;   // server soldiers of the last scan
+// Client soldier -> his server soldier, once paired by position. Kept while the scan still finds
+// him, so that a soldier whose two halves drift apart (a warp) is still found.
+std::map<uintptr_t, uintptr_t> g_pairs;
 std::vector<Cue> g_cues;
 Status g_status;
 std::thread g_worker;
@@ -127,6 +131,7 @@ void Scan() {
   }
   std::vector<uintptr_t> soldiers;
   std::vector<Cue> cues;
+  size_t warping = 0;
   for (size_t v = 0; v < values.size(); ++v) {
     std::vector<uintptr_t> hits;
     size_t total = 0;
@@ -146,6 +151,10 @@ void Scan() {
       cue.params = data + 0x20;
       cue.name = StateName(state);
       if (cue.name.empty()) continue;
+      if (!CueStaysInPlace(cue.name)) {
+        ++warping;
+        continue;
+      }
       cues.push_back(cue);
     }
   }
@@ -153,11 +162,16 @@ void Scan() {
   const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
   std::lock_guard<std::mutex> lock(g_mutex);
   g_soldiers = std::move(soldiers);
+  for (auto it = g_pairs.begin(); it != g_pairs.end();) {
+    const bool found = std::find(g_soldiers.begin(), g_soldiers.end(), it->second) != g_soldiers.end();
+    it = found ? std::next(it) : g_pairs.erase(it);
+  }
   g_cues = std::move(cues);
   g_status.scanning = false;
   g_status.ready = true;
   g_status.soldiers = g_soldiers.size();
   g_status.cues = g_cues.size();
+  g_status.warping = warping;
   g_status.seconds = seconds;
   g_status.error.clear();
   log::Line("stage: %zu server soldiers, %zu cues in %.1f s", g_status.soldiers, g_status.cues, seconds);
@@ -255,21 +269,33 @@ uintptr_t ServerOf(uintptr_t client_soldier) {
   actors::Actor actor;
   if (!actors::Find(client_soldier, &actor)) return 0;
   std::vector<uintptr_t> soldiers;
+  std::map<uintptr_t, uintptr_t> pairs;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     soldiers = g_soldiers;
+    pairs = g_pairs;
   }
+  const auto paired = pairs.find(client_soldier);
+  if (paired != pairs.end() && IsServerSoldier(paired->second)) return paired->second;
   uintptr_t best = 0;
   float best_distance = kPairDistance;
   for (uintptr_t soldier : soldiers) {
     float p[3];
     if (!IsServerSoldier(soldier) || !ServerPosition(soldier, p)) continue;
+    const bool taken = std::any_of(pairs.begin(), pairs.end(), [&](const auto& pair) {
+      return pair.second == soldier && pair.first != client_soldier;
+    });
+    if (taken) continue;
     const float dx = p[0] - actor.position[0], dy = p[1] - actor.position[1], dz = p[2] - actor.position[2];
     const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
     if (distance < best_distance) {
       best_distance = distance;
       best = soldier;
     }
+  }
+  if (best) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_pairs[client_soldier] = best;
   }
   return best;
 }

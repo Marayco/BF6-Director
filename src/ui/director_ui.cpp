@@ -407,10 +407,20 @@ void DirectorUi::AddActor() {
   while (used("Actor " + std::to_string(number))) ++number;
   const std::string name = "Actor " + std::to_string(number);
   const int before = doc_->selected_id();
-  const int id = doc_->AddItem(ItemKind::Actor, name);
-  doc_->Select(before);
+  // The add and the mark it gets where its soldier stands are one undo step (one gesture).
+  const char* gesture = "add-actor";
+  const int id = doc_->AddItem(ItemKind::Actor, name, gesture);
   host_->GiveSoldier(id, soldier);
   actors_ = host_->Actors();   // this frame's rows have it already
+  if (const ActorInfo* info = ActorInfoOf(id)) {
+    if (Item* item = doc_->EditItem(id, "Add actor", gesture)) {
+      for (int i = 0; i < 3; ++i) item->position[i] = info->position[i];
+      item->marked = true;
+    }
+    host_->MarksChanged();
+  }
+  doc_->EndGesture();
+  doc_->Select(before);
   PickActor(id, false);
   Notify(name + " is " + soldier_name + ".");
 }
@@ -429,6 +439,7 @@ void DirectorUi::TakeSoldier(int item_id) {
     return;
   }
   host_->GiveSoldier(item_id, soldier);
+  host_->MarksChanged();   // the new soldier goes to the actor's mark
   actors_ = host_->Actors();
   Notify(item->name + " is " + soldier_name + " now.");
 }

@@ -209,9 +209,27 @@ void TestAClickTakesTheSoldierItIsOn() {
   CHECK(SoldierAt(view, kAspect, 0.5f, 0.5f, {Soldier(1, 0.0f, 0.0f, 10.0f)}, 0.05f) == 0);   // behind
 }
 
+// A cue that warps its soldier away from his mark is left out of the Perform list. Measured live
+// on 2026-12-07 (23 cues of the Prologue, one soldier, 7 s each): the patrol idle went to its post
+// 14 m off, the sitting station's warp clip 38 m, and the six states named only "Player" sent him
+// to the map's origin and on to the person's soldier, over and over. Every other cue (explosion
+// flinches, the truck, forklift and giving-orders vignettes) kept him within a centimetre.
+void TestACueThatWarpsItsSoldierIsNotOffered() {
+  CHECK(CueStaysInPlace("AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Front_01"));
+  CHECK(CueStaysInPlace("AS_Stand_Civilain_Vignette_M01_TruckDiscussion_A"));
+  CHECK(CueStaysInPlace("AS_Stand_Civilian_Vignette_M01_Forklift_Loop_B"));
+  CHECK(CueStaysInPlace("AS_Stand_Civilian_Giving_Orders_ExtState_Loop"));
+  CHECK(!CueStaysInPlace("AS_Idle_Stand_Patrol_All_Various_SF"));
+  CHECK(!CueStaysInPlace("MM.ActionStationIdleSitting.WarpClip"));
+  CHECK(!CueStaysInPlace("Player"));
+  CHECK(!CueStaysInPlace("player"));
+  CHECK(!CueStaysInPlace(""));
+}
+
 }  // namespace
 
 int main() {
+  TestACueThatWarpsItsSoldierIsNotOffered();
   TestAPointShowsWhereTheLensPutsIt();
   TestTheRollTurnsThePicture();
   TestAClickBelowTheHorizonIsOnTheGround();

@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 // Which soldiers the director draws, and which one + takes for an actor.
 //
@@ -7,6 +7,7 @@
 // own soldier is never an actor.
 
 #include <cstdint>
+#include <string_view>
 #include <vector>
 
 #include "core/film.h"
@@ -60,5 +61,9 @@ bool GroundAt(const CameraView& view, float aspect, float u, float v, float heig
 // picture's height), the nearest to the camera. 0 when the click is on none.
 uint64_t SoldierAt(const CameraView& view, float aspect, float u, float v, const std::vector<Candidate>& soldiers,
                    float reach);
+
+// Whether a cue of the level (a motion machine state, by its name) keeps its soldier where he
+// stands. Those that warp him to a post of their own, or to the map's origin, do not.
+bool CueStaysInPlace(std::string_view name);
 
 }  // namespace bf6d

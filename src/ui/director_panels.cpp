@@ -1127,17 +1127,21 @@ void DirectorUi::DrawMark(int item_id, const std::string& name, const ActorInfo*
     if (one.id == item_id) item = &one;
   }
   if (!item) return;
+  // An actor holds its mark from the moment it is added; an actor of an older film without one
+  // shows where its soldier stands, and gets a mark at the first change.
   const bool marked = item->marked;
   float position[3] = {item->position[0], item->position[1], item->position[2]};
+  if (!marked && here) {
+    for (int i = 0; i < 3; ++i) position[i] = here->position[i];
+  }
   Section("Mark", false);
   {
     const ImVec2 at = ImGui::GetCursorScreenPos();
-    const std::string text = marked ? "Kept on this mark. Drag " + name + " in the picture, or change the numbers."
-                                    : "Not placed: the level moves " + name + " as it likes.";
+    const std::string text = "Drag " + name + " in the picture, or change the numbers. It stays where it is put.";
     Note(fonts_.caption, at.x, at.y, row_width_, text.c_str());
     ImGui::Dummy(ImVec2(row_width_, px(6)));
   }
-  if (marked) {
+  if (marked || here) {
     // X, Y and Z, each a field dragged sideways to change it, or double-clicked to type.
     const ImVec2 at = ImGui::GetCursorScreenPos();
     const float gap = px(6);
@@ -1174,27 +1178,13 @@ void DirectorUi::DrawMark(int item_id, const std::string& name, const ActorInfo*
   }
   {
     const ImVec2 at = ImGui::GetCursorScreenPos();
-    const float gap = px(6);
-    const float half = std::floor((row_width_ - gap) * 0.5f);
     const bool waiting = placing_ == item_id;
     if (TextButton("##place", waiting ? "Click in the picture..." : "Place in the picture", ImVec2(at.x, at.y + px(4)),
-                   ImVec2(at.x + half, at.y + px(34)), "The next click in the picture puts " + name + " there")) {
+                   ImVec2(at.x + row_width_, at.y + px(34)), "The next click in the picture puts " + name + " there")) {
       if (waiting) {
         placing_ = 0;
       } else {
         PlaceActor(item_id);
-      }
-    }
-    if (marked) {
-      if (TextButton("##let-go", "Let go", ImVec2(at.x + half + gap, at.y + px(4)), ImVec2(at.x + row_width_, at.y + px(34)),
-                     "Takes the mark away: the level moves " + name + " as it likes again")) {
-        if (Item* edited = doc_->EditItem(item_id, "Let go of actor")) edited->marked = false;
-        host_->MarksChanged();
-      }
-    } else if (here) {
-      if (TextButton("##hold", "Keep here", ImVec2(at.x + half + gap, at.y + px(4)), ImVec2(at.x + row_width_, at.y + px(34)),
-                     "Marks the place " + name + " stands on now, and keeps it there")) {
-        MarkActor(item_id, here->position, "Mark actor");
       }
     }
     ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(42)));

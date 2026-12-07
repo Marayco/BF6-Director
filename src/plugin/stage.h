@@ -51,6 +51,7 @@ struct Status {
   bool ready = false;        // a scan has finished
   size_t soldiers = 0;       // server soldiers found
   size_t cues = 0;
+  size_t warping = 0;        // cues left out: they warp the soldier away (core/cast CueStaysInPlace)
   double seconds = 0;        // the last scan took
   std::string error;
 };

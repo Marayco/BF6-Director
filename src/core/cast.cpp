@@ -1,6 +1,8 @@
 #include "core/cast.h"
 
+#include <cctype>
 #include <cmath>
+#include <string>
 
 #include "core/fly_camera.h"
 
@@ -178,6 +180,16 @@ uint64_t SoldierAt(const CameraView& view, float aspect, float u, float v, const
     }
   }
   return chosen;
+}
+
+bool CueStaysInPlace(std::string_view name) {
+  std::string lower(name);
+  for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (lower.empty() || lower == "player") return false;   // the person's own states: to the origin
+  for (const char* warps : {"warp", "patrol"}) {           // to a post of the cue's own
+    if (lower.find(warps) != std::string::npos) return false;
+  }
+  return true;
 }
 
 }  // namespace bf6d

@@ -1442,6 +1442,7 @@ std::string StageCommand(const Tokens& t) {
         .Bool("ready", s.ready)
         .U64("soldiers", s.soldiers)
         .U64("cues", s.cues)
+        .U64("warping", s.warping)
         .Raw("seconds", Number(static_cast<float>(s.seconds)))
         .Str("error", s.error)
         .Done();
