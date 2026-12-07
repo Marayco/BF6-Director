@@ -467,7 +467,12 @@ bool Step(Session* session, float seconds) {
     const float asked = g_fov_request.exchange(kNoRequest);
     float wanted = session->fov;
     if (on_path) {
-      if (path_fov > 0) wanted = StepFlyFov(path_fov, 0);
+      // A field of view asked for after the place was (SetFov) is the newer word.
+      if (path_fov > 0) {
+        wanted = StepFlyFov(path_fov, 0);
+      } else if (asked != kNoRequest) {
+        wanted = StepFlyFov(asked, 0);
+      }
     } else {
       if (asked != kNoRequest) wanted = StepFlyFov(asked, 0);
       if (wheel != 0) wanted = StepFlyFov(wanted, wheel);
@@ -710,6 +715,11 @@ void SetSpeed(float metres_per_second) {
 
 bool SetFov(float degrees) {
   if (!std::isfinite(degrees) || !g_flying.load() || !g_has_fov.load()) return false;
+  // The later word wins: a place still waiting for the flight's next step keeps its pose and
+  // leaves the field of view to this (it used to take this request with it and drop it, which
+  // lost a zoom asked for right after a key was set).
+  std::lock_guard<std::mutex> lock(g_path_mutex);
+  if (g_place_pending) g_place_fov = 0.0f;
   g_fov_request.store(StepFlyFov(degrees, 0));
   return true;
 }
@@ -757,6 +767,7 @@ void Place(const float position[3], const float angles[3], float fov) {
   g_place.pitch = std::max(-limit, std::min(limit, angles[1]));
   g_place.roll = angles[2];
   g_place_fov = std::isfinite(fov) && fov > 0 ? fov : 0.0f;
+  if (g_place_fov > 0) g_fov_request.store(kNoRequest);   // and a place's field of view over one asked before it
   g_place_pending = true;
 }
 

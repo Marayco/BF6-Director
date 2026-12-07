@@ -11,6 +11,8 @@
 
 #include "core/png_writer.h"
 #include "core/pointer_census.h"
+#include "core/portrait.h"
+#include "core/video_writer.h"
 #include "core/protocol.h"
 #include "plugin/actors.h"
 #include "plugin/anim_library.h"
@@ -1267,10 +1269,181 @@ std::string FilmReply() {
 // film state | key | unkey [frame] | playhead <frame> | play [cinematic] | stop | clear |
 // length <frames> | move <from> <to>: the film the editor shows, for the camera in use.
 // `play cinematic` (or `play start`, its older name) is F3's: a camera's path once.
+// film clip list | film clip add <actor item> <start frame> <frames, 0 for the cue's own length> <cue> |
+// film clip remove <actor item> <index>: the actors' performances on the timeline
+// (core/performance.h), as the + beside a cue and Delete make and remove them.
+std::string FilmClips(const Tokens& t) {
+  const std::string usage =
+      "usage: film clip list | film clip add <actor item> <start frame> <frames, 0: the cue's own> <cue> | "
+      "film clip remove <actor item> <index>";
+  std::string error;
+  uint64_t item = 0;
+  int a = 0;
+  int b = 0;
+  if (t.size() == 7 && t[2] == "add") {
+    if (!protocol::ParseU64(t[3], &item) || !ParseFrame(t[4], &a) || !ParseFrame(t[5], &b)) return protocol::Error(usage);
+    if (director::AddClip(static_cast<int>(item), t[6], a, b, &error) < 0) return protocol::Error(error);
+  } else if (t.size() == 5 && t[2] == "remove") {
+    if (!protocol::ParseU64(t[3], &item) || !ParseFrame(t[4], &a)) return protocol::Error(usage);
+    if (!director::RemoveClip(static_cast<int>(item), a, &error)) return protocol::Error(error);
+  } else if (t.size() != 3 || t[2] != "list") {
+    return protocol::Error(usage);
+  }
+  std::string list = "[";
+  for (const director::ClipState& clip : director::Clips()) {
+    if (list.size() > 1) list.push_back(',');
+    list += Reply()
+                .U64("item", static_cast<uint64_t>(clip.item))
+                .U64("index", static_cast<uint64_t>(clip.index))
+                .U64("start", static_cast<uint64_t>(clip.start))
+                .U64("length", static_cast<uint64_t>(clip.length))
+                .Str("cue", clip.cue)
+                .Done();
+  }
+  list.push_back(']');
+  return Reply().Bool("ok", true).Raw("clips", list).Done();
+}
+
+bool WritePng(const std::wstring& path, uint32_t width, uint32_t height, const std::vector<uint8_t>& pixels,
+              std::string* error);
+std::string Floats(const float* values, size_t count);
+
+// The rest of a command's words as one text: a path may have spaces in it.
+std::string Rest(const Tokens& t, size_t from) {
+  std::string out;
+  for (size_t i = from; i < t.size(); ++i) out += (i > from ? " " : "") + t[i];
+  return out;
+}
+
+// video export [path] | video state | video cancel | video info <path> | video frame <n> <path> |
+// video diff <a> <b> <path>: a video of the camera's path (director.h ExportVideo), and a look
+// into a video file: its size, rate and frames counted by decoding them; one of its frames as a
+// PNG beside it; how much two of its frames differ (the mean over every pixel and channel, 0 to 1).
+std::string VideoCommand(const Tokens& t) {
+  const std::string usage = "usage: video export [path] | video state | video cancel | video info <path> | "
+                            "video frame <n> <path> | video diff <a> <b> <path>";
+  if (t.size() < 2) return protocol::Error(usage);
+  std::string error;
+  if (t[1] == "export") {
+    if (!director::ExportVideo(Rest(t, 2), &error)) return protocol::Error(error);
+  } else if (t[1] == "cancel" && t.size() == 2) {
+    director::CancelVideo();
+  } else if (t[1] == "info" && t.size() >= 3) {
+    VideoInfo info;
+    if (!ReadVideoInfo(Widen(Rest(t, 2)), &info, &error)) return protocol::Error(error);
+    return Reply()
+        .Bool("ok", true)
+        .U64("width", info.width)
+        .U64("height", info.height)
+        .Raw("fps", Number(static_cast<float>(info.fps)))
+        .Raw("seconds", Number(static_cast<float>(info.seconds)))
+        .U64("frames", info.frames)
+        .Done();
+  } else if (t[1] == "frame" && t.size() >= 4) {
+    uint64_t index = 0;
+    if (!protocol::ParseU64(t[2], &index)) return protocol::Error(usage);
+    const std::wstring video = Widen(Rest(t, 3));
+    uint32_t width = 0, height = 0;
+    std::vector<uint8_t> rgb;
+    if (!ReadVideoFrame(video, index, &width, &height, &rgb, &error)) return protocol::Error(error);
+    const std::wstring png = video + L".frame" + std::to_wstring(index) + L".png";
+    if (!WritePng(png, width, height, rgb, &error)) return protocol::Error(error);
+    double sum[3] = {};
+    for (size_t i = 0; i + 2 < rgb.size(); i += 3) {
+      for (int c = 0; c < 3; ++c) sum[c] += rgb[i + static_cast<size_t>(c)];
+    }
+    const double pixels = std::max<double>(1.0, static_cast<double>(rgb.size() / 3)) * 255.0;
+    return Reply()
+        .Bool("ok", true)
+        .Str("path", Narrow(png))
+        .U64("width", width)
+        .U64("height", height)
+        .Raw("r", Number(static_cast<float>(sum[0] / pixels)))
+        .Raw("g", Number(static_cast<float>(sum[1] / pixels)))
+        .Raw("b", Number(static_cast<float>(sum[2] / pixels)))
+        .Done();
+  } else if (t[1] == "diff" && t.size() >= 5) {
+    uint64_t a = 0, b = 0;
+    if (!protocol::ParseU64(t[2], &a) || !protocol::ParseU64(t[3], &b)) return protocol::Error(usage);
+    const std::wstring video = Widen(Rest(t, 4));
+    uint32_t width = 0, height = 0, width_b = 0, height_b = 0;
+    std::vector<uint8_t> first, second;
+    if (!ReadVideoFrame(video, a, &width, &height, &first, &error) ||
+        !ReadVideoFrame(video, b, &width_b, &height_b, &second, &error)) {
+      return protocol::Error(error);
+    }
+    if (first.size() != second.size() || first.empty()) return protocol::Error("the two frames are not of one size");
+    double sum = 0;
+    for (size_t i = 0; i < first.size(); ++i) sum += std::abs(static_cast<int>(first[i]) - static_cast<int>(second[i]));
+    return Reply()
+        .Bool("ok", true)
+        .U64("width", width)
+        .U64("height", height)
+        .Raw("difference", Number(static_cast<float>(sum / (static_cast<double>(first.size()) * 255.0))))
+        .Done();
+  } else if (t[1] != "state" || t.size() != 2) {
+    return protocol::Error(usage);
+  }
+  const ui::VideoNow video = director::VideoState();
+  return Reply()
+      .Bool("ok", true)
+      .Bool("busy", video.busy)
+      .U64("frame", static_cast<uint64_t>(video.frame))
+      .U64("frames", static_cast<uint64_t>(video.frames))
+      .U64("serial", video.serial)
+      .Bool("failed", video.failed)
+      .Str("note", video.note)
+      .Done();
+}
+
+// booth state: the catalog's booth (director.h), as the editor's "Select your actor" has it.
+// booth sheet <cell>: for tests, the middle of the next frame goes into the portraits' sheet as
+// that cell, the way a soldier's portrait does.
+std::string BoothCommand(const Tokens& t) {
+  if (t.size() == 3 && t[1] == "sheet") {
+    uint64_t cell = 0;
+    if (!protocol::ParseU64(t[2], &cell) || cell >= static_cast<uint64_t>(kPortraitCells)) {
+      return protocol::Error("no such cell of the sheet");
+    }
+    overlay::Stats stats;
+    std::string error;
+    std::vector<uint8_t> pixels, portrait;
+    if (!overlay::Measure(&stats, &error, &pixels, false)) return protocol::Error(error);
+    if (!MakePortrait(pixels.data(), stats.width, stats.height, 0.4f, 0.2f, 0.6f, 0.8f, &portrait) ||
+        !overlay::SetPortrait(static_cast<int>(cell), portrait)) {
+      return protocol::Error("no portrait could be made of the frame");
+    }
+  } else if (t.size() != 2 || t[1] != "state") {
+    return protocol::Error("usage: booth state | booth sheet <cell>");
+  }
+  const ui::BoothNow now = director::BoothState();
+  const director::BoothInfo info = director::Booth();
+  size_t kept = 0, uploaded = 0;
+  overlay::Portraits(&kept, &uploaded);
+  return Reply()
+      .Bool("ok", true)
+      .Bool("open", now.open)
+      .Bool("busy", now.busy)
+      .Addr("kind", static_cast<uintptr_t>(now.kind))
+      .Bool("standing", now.standing)
+      .Addr("soldier", static_cast<uintptr_t>(info.soldier))
+      .Raw("spot", Floats(info.spot, 3))
+      .Raw("camera", Floats(info.camera, 3))
+      .Raw("feet", Floats(now.feet, 3))
+      .Bool("failed", now.failed)
+      .Str("note", now.note)
+      .U64("portraits", info.portraits)
+      .U64("portraits_kept", kept)
+      .U64("portraits_drawn", uploaded)
+      .Done();
+}
+
 std::string FilmCommand(const Tokens& t) {
   const std::string usage = "usage: film state | film key | film unkey [frame] | film playhead <frame> | "
-                            "film play [cinematic] | film stop | film clear | film length <frames> | film move <from> <to>";
+                            "film play [cinematic] | film stop | film clear | film length <frames> | film move <from> <to> | "
+                            "film clip list|add|remove";
   if (t.size() < 2) return protocol::Error(usage);
+  if (t[1] == "clip") return FilmClips(t);
   std::string error;
   bool done = true;
   int a = 0;
@@ -1471,7 +1644,13 @@ std::string StageCommand(const Tokens& t) {
       }
       if (!match) continue;
       if (list.size() > 1) list.push_back(',');
-      list += Reply().U64("cue", i).Str("name", cues[i].name).Addr("state", cues[i].state).Done();
+      list += Reply()
+                  .U64("cue", i)
+                  .Str("name", cues[i].name)
+                  .Addr("state", cues[i].state)
+                  .Raw("seconds", Number(cues[i].seconds))
+                  .Bool("loops", cues[i].loops)
+                  .Done();
     }
     list.push_back(']');
     return Reply().Bool("ok", true).Raw("cues", list).Done();
@@ -2514,6 +2693,8 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "ui") return Ui(t);
   if (name == "window") return WindowCommand(t);
   if (name == "film") return FilmCommand(t);
+  if (name == "video") return VideoCommand(t);
+  if (name == "booth") return BoothCommand(t);
   if (name == "look") return Look(t);
   if (name == "keys") return KeysCommand(t);
   if (name == "actor") return Actor(t);

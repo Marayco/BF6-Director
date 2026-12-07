@@ -22,6 +22,7 @@ struct State {
   float scale = 1.0f;       // what it is held at (0 when frozen)
   float resume = 1.0f;      // what a frozen world goes back to
   float game = 1.0f;        // the host's own value, for Restore
+  bool breathing = false;   // frozen, and let run a little for the stage's work (Breathe)
 };
 
 // Call once after the plugin has identified its host.
@@ -42,6 +43,20 @@ bool SetScale(float scale, std::string* error);
 bool Step(int steps, std::string* error);
 // Back to the host's own value. True when there was nothing to put back, too.
 bool Restore(std::string* error);
+// A frozen world takes a breath: for milliseconds from now it runs at a 200th of its speed, and
+// then stands still again. The game's AI and its motion machines only work while the world's
+// clock moves (measured live 2026-12-07: a soldier turned or moved in a frozen world stayed as
+// he was until it ran; at a scale of 0.001 he followed at once), so the stage breathes for as
+// long as it has a soldier to move, turn or stop. The world still counts as frozen meanwhile.
+// Nothing happens when it is not frozen. A later call makes the breath longer, never shorter.
+void Breathe(int milliseconds);
+// A frozen world lets `seconds` of its own time pass, at a tenth of its speed (so it takes ten
+// times as long, 5 s at most), and then breathes on. A soldier just made is not drawn until some
+// of the world's time has passed (measured live 2026-12-07: not after 25 ms of it, however many
+// ticks went by; drawn after 75 ms). Waits for it; false, at once, when the world is not frozen.
+bool Pass(float seconds);
+// The breath ends at most milliseconds from now: the work it was taken for is done.
+void Settle(int milliseconds);
 // How it stands. Cheap enough for every frame of the editor: the time scale is read where it
 // was found last, for up to a second and while it reads as one, rather than looked up again.
 State Get();

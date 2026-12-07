@@ -130,6 +130,16 @@ struct DepthStats {
 // to 3 s. Not to be called on the presenting thread.
 bool MeasureDepth(DepthStats* out, std::string* error, std::vector<uint8_t>* pixels = nullptr);
 
+// A soldier's portrait for the editor's catalog (core/portrait.h): one cell's pixels (kPortraitWidth
+// by kPortraitHeight, red, green, blue, alpha). Kept here, and copied into the sheet the editor
+// draws its cards from when a later frame is drawn, one cell a frame. From any thread. False for a
+// cell there is none of, or pixels of another size.
+bool SetPortrait(int cell, const std::vector<uint8_t>& rgba);
+// The cell's portrait is in the sheet on the graphics card: the editor may draw it.
+bool PortraitReady(int cell);
+// How many cells have a portrait, and how many of them are in the sheet on the graphics card.
+void Portraits(size_t* kept, size_t* uploaded);
+
 // Takes the detour out and lets go of everything. False when it could not be taken out
 // cleanly: the plugin must then stay mapped.
 bool Shutdown();

@@ -42,6 +42,7 @@ struct FrameArgs {
   float dt = 0;
   ImTextureID picture = nullptr;
   float picture_aspect = 16.0f / 9.0f;
+  ImTextureID portraits = nullptr;   // the sheet of the soldiers' portraits (overlay::SetPortrait)
 };
 void Frame(const ui::Fonts& fonts, const FrameArgs& args);
 // True while a text field of the editor has the keyboard: letters are letters then.
@@ -127,6 +128,38 @@ bool ShowActor(int item, bool visible, std::string* error);
 bool MarkActor(int item, const float* position, std::string* error);
 // Gives it a facing (degrees, Item::heading), kept with its mark (one undo step).
 bool FaceActor(int item, float degrees, std::string* error);
+
+// The actors' performances on the timeline (core/performance.h), for commands. AddClip puts the
+// cue of that name on the actor's track from frame `start` for `length` frames (0: as long as the
+// cue is, or two seconds for one that loops) and returns the clip's index, -1 with the reason.
+int AddClip(int item, const std::string& cue, int start, int length, std::string* error);
+bool RemoveClip(int item, int index, std::string* error);
+struct ClipState {
+  int item = 0;
+  int index = 0;
+  int start = 0;
+  int length = 0;
+  std::string cue;
+};
+std::vector<ClipState> Clips();
+
+// A video of the camera's path, first key to last (ui::Host::ExportVideo). With no path it goes to
+// Documents\BF6 Director\Videos under the film's time. False when one is being written.
+bool ExportVideo(const std::string& path, std::string* error);
+ui::VideoNow VideoState();
+void CancelVideo();
+
+// The catalog's booth, as the editor sees it.
+ui::BoothNow BoothState();
+// For the commands: its spot, its camera and who stands there.
+struct BoothInfo {
+  bool open = false;
+  float spot[3] = {};
+  float camera[3] = {};
+  uint64_t soldier = 0;
+  size_t portraits = 0;   // kinds that have one
+};
+BoothInfo Booth();
 
 // Every soldier of the level, and what the director makes of it, for commands.
 struct Soldier {

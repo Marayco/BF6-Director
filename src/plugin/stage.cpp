@@ -4,10 +4,13 @@
 #include <xmmintrin.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <set>
@@ -32,6 +35,7 @@ constexpr uintptr_t kPlayMmEntity = 0x1488B2298;       // PlayMotionMachineExter
 constexpr uintptr_t kBrain = 0x148648008;              // the AI brain component
 constexpr uintptr_t kServerMmComponent = 0x1488B3218;  // ServerMotionMachineComponent
 constexpr uintptr_t kMmPlayer = 0x1488B3AC0;           // its player (the mailbox)
+constexpr uintptr_t kClipPlayer = 0x1488B9EE0;         // a state's part that plays one clip
 constexpr uintptr_t kTeleport = 0x14502C0D0;           // server soldier slot 128
 constexpr uintptr_t kMmBody = 0x1488B3528;             // the motion machine's body, server soldier [+0x208]
 constexpr uintptr_t kPlay = 0x143CCBB30;               // player slot 7
@@ -67,8 +71,14 @@ std::atomic<bool> g_stop{false};
 // The soldiers the stage made itself (Spawn), under g_mutex.
 std::vector<Made> g_made;
 uintptr_t g_spawner = 0;   // the character spawner the last one came from
-// Client soldiers playing a cue the director gave them (Play), until Stop.
-std::set<uintptr_t> g_performing;
+// Client soldiers playing a cue the director gave them (Play): until Stop for a cue that loops,
+// and for as long as the cue is for one that plays once, counted in the world's own time.
+struct Act {
+  bool loops = true;
+  double left = 0;   // seconds of the world's time
+  std::chrono::steady_clock::time_point counted{};
+};
+std::map<uintptr_t, Act> g_performing;
 
 template <typename T>
 bool Read(uintptr_t address, T* out) {
@@ -111,6 +121,28 @@ std::string AsciiAt(uintptr_t address, size_t most) {
     text.push_back(c);
   }
   return text;
+}
+
+// How long a state plays and whether it starts over: its clip player's length in 60ths of a
+// second (+0x70) and its loop flag (+0x78). Read live 2026-12-07 on the Prologue's 26 cues: the
+// length was the clip's frames at 60 a second every time (an explosion flinch 90 to 109, the
+// squad's kneel 190, the vignettes 1380 to 1980), the flag 1 on the idles and vignettes only.
+void StateLength(uintptr_t state, float* seconds, bool* loops) {
+  *seconds = 0;
+  *loops = true;   // not known: taken to play until it is stopped
+  const uintptr_t parts = Word(state + 0x80);
+  uint32_t count = 0;
+  if (!parts || !Read(parts - 4, &count)) return;
+  for (uint32_t i = 0; i < std::min<uint32_t>(count, 8); ++i) {
+    const uintptr_t part = Word(parts + i * 8u);
+    int32_t sixtieths = 0;
+    uint8_t loop = 0;
+    if (!part || vtable_probe::TableOf(part) != kClipPlayer) continue;
+    if (!Read(part + 0x70, &sixtieths) || !Read(part + 0x78, &loop) || sixtieths <= 0 || sixtieths > 60 * 600) return;
+    *seconds = static_cast<float>(sixtieths) / 60.0f;
+    *loops = loop != 0;
+    return;
+  }
 }
 
 // The state's name: its first part's sequence name (+0x20), else the first named part.
@@ -168,6 +200,7 @@ void Scan() {
       cue.params = data + 0x20;
       cue.name = StateName(state);
       if (cue.name.empty()) continue;
+      StateLength(state, &cue.seconds, &cue.loops);
       if (!CueStaysInPlace(cue.name)) {
         ++warping;
         continue;
@@ -206,6 +239,11 @@ void Scan() {
 std::mutex g_call_mutex;
 bool OnBrain(uintptr_t brain, uintptr_t function, const uint64_t args[4], std::string* error) {
   std::lock_guard<std::mutex> lock(g_call_mutex);
+  // A frozen world's AI does not run: it takes a breath for the call (world_time.h).
+  world_time::Breathe(static_cast<int>(kCallTimeoutMs) + 200);
+  struct Settled {
+    ~Settled() { world_time::Settle(250); }
+  } settled;
   if (!vtable_probe::Has(brain)) {
     uint32_t watched = 0;
     if (!vtable_probe::Add(brain, 0, error, &watched)) return false;
@@ -468,7 +506,15 @@ bool Face(uintptr_t client_soldier, float heading, std::string* error) {
   // them (0x143C8B170), and a turn written before a copy is lost (measured live: written from his
   // brain's update it was lost every time; from another thread it held). So the turn is written
   // from here, read back after a few ticks, and written again until it holds.
+  //
+  // In a frozen world that is not enough (measured live 2026-12-07): the first turn after the world
+  // froze read back as written and never reached the soldier the person sees, three times out of
+  // three, while the same turn written once more did within 0.7 s. So there the turn counts only
+  // when his client half shows it, and is written again when it does not.
+  const bool frozen = world_time::Get().frozen;
+  bool held = false;
   for (int attempt = 0; attempt < kTurnAttempts; ++attempt) {
+    world_time::Breathe(400);   // a frozen world's motion machines stand still (world_time.h)
     const uintptr_t rotation = RotationSlot(cast.soldier, error);
     if (!rotation) return false;
     if (!StoreTurn(rotation, q)) {
@@ -477,10 +523,20 @@ bool Face(uintptr_t client_soldier, float heading, std::string* error) {
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(80));
     float now[4];
-    if (xhook::memory::ReadSafe(rotation, now, sizeof(now)) && HeadingApart(HeadingOfRotation(now), heading) < 0.03f) {
-      return true;
+    held = xhook::memory::ReadSafe(rotation, now, sizeof(now)) && HeadingApart(HeadingOfRotation(now), heading) < 0.03f;
+    if (!held) continue;
+    if (!frozen) return true;
+    for (int look = 0; look < 14; ++look) {   // up to 0.85 s
+      world_time::Breathe(400);
+      std::this_thread::sleep_for(std::chrono::milliseconds(60));
+      actors::Actor seen;
+      if (actors::Find(client_soldier, &seen) && HeadingApart(seen.heading, heading) < 0.05f) return true;
+      if (g_stop) return true;
     }
+    if (attempt >= 2) return true;   // written three times and kept each time: he is left so
   }
+  // Written and kept, though he was not seen to turn: nothing more can be done from here.
+  if (held) return true;
   *error = "the game turned him back each time";
   return false;
 }
@@ -538,8 +594,33 @@ bool PlayCue(uintptr_t client_soldier, size_t index, std::string* error) {
 bool Play(uintptr_t client_soldier, size_t index, std::string* error) {
   if (!PlayCue(client_soldier, index, error)) return false;
   std::lock_guard<std::mutex> lock(g_mutex);
-  g_performing.insert(client_soldier);
+  Act act;
+  if (index < g_cues.size() && g_cues[index].seconds > 0) {
+    act.loops = g_cues[index].loops;
+    act.left = g_cues[index].seconds;
+  }
+  act.counted = std::chrono::steady_clock::now();
+  g_performing[client_soldier] = act;
   return true;
+}
+
+bool PlayNamed(uintptr_t client_soldier, const std::string& name, std::string* error) {
+  std::vector<size_t> named;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (size_t i = 0; i < g_cues.size(); ++i) {
+      if (g_cues[i].name == name) named.push_back(i);
+    }
+  }
+  if (named.empty()) {
+    *error = "this level has no cue named " + name;
+    return false;
+  }
+  // A cue of one name is there once for each kind of motion machine: his own takes one of them.
+  for (size_t index : named) {
+    if (Play(client_soldier, index, error)) return true;
+  }
+  return false;
 }
 
 bool Stop(uintptr_t client_soldier, std::string* error) {
@@ -566,8 +647,20 @@ bool Stop(uintptr_t client_soldier, std::string* error) {
 }
 
 bool Performing(uintptr_t client_soldier) {
+  const world_time::State time = world_time::Get();
   std::lock_guard<std::mutex> lock(g_mutex);
-  return g_performing.count(client_soldier) != 0;
+  const auto found = g_performing.find(client_soldier);
+  if (found == g_performing.end()) return false;
+  Act& act = found->second;
+  if (act.loops) return true;
+  // A cue that plays once is over when the world has run for as long as it is.
+  const auto now = std::chrono::steady_clock::now();
+  const double scale = time.found ? std::max(0.0f, time.value) : 1.0;
+  act.left -= std::chrono::duration<double>(now - act.counted).count() * scale;
+  act.counted = now;
+  if (act.left > 0) return true;
+  g_performing.erase(found);
+  return false;
 }
 
 namespace {
@@ -676,6 +769,56 @@ void StopLater(uintptr_t client_soldier, const std::string& name) {
   });
 }
 
+namespace {
+
+// What the film's clips ask for (Perform, EndPerformance), carried out in the order asked.
+struct Asked {
+  uintptr_t client_soldier = 0;
+  std::string cue;   // empty: end what he plays
+};
+std::mutex g_script_mutex;
+std::condition_variable g_script_wake;
+std::deque<Asked> g_script;
+std::thread g_script_thread;
+bool g_script_stop = false;
+
+void ScriptLoop() {
+  for (;;) {
+    Asked asked;
+    {
+      std::unique_lock<std::mutex> lock(g_script_mutex);
+      g_script_wake.wait(lock, [] { return g_script_stop || !g_script.empty(); });
+      if (g_script_stop) return;
+      asked = std::move(g_script.front());
+      g_script.pop_front();
+    }
+    std::string error;
+    const bool ok = asked.cue.empty() ? (!Performing(asked.client_soldier) || Stop(asked.client_soldier, &error))
+                                      : PlayNamed(asked.client_soldier, asked.cue, &error);
+    if (!ok) {
+      log::Line("stage: the film asked %p for %s: %s", reinterpret_cast<void*>(asked.client_soldier),
+                asked.cue.empty() ? "an end" : asked.cue.c_str(), error.c_str());
+    }
+  }
+}
+
+void Ask(Asked asked) {
+  if (!g_supported) return;
+  std::lock_guard<std::mutex> lock(g_script_mutex);
+  if (g_script_stop || g_script.size() > 64) return;
+  g_script.push_back(std::move(asked));
+  if (!g_script_thread.joinable()) g_script_thread = std::thread(ScriptLoop);
+  g_script_wake.notify_all();
+}
+
+}  // namespace
+
+void Perform(uintptr_t client_soldier, const std::string& cue) {
+  if (!cue.empty()) Ask({client_soldier, cue});
+}
+
+void EndPerformance(uintptr_t client_soldier) { Ask({client_soldier, std::string()}); }
+
 Outcome LastOutcome() {
   std::lock_guard<std::mutex> lock(g_request_mutex);
   return g_outcome;
@@ -752,6 +895,7 @@ bool WaitFor(int ms, Done done) {
   for (;;) {
     if (done()) return true;
     if (g_stop || std::chrono::steady_clock::now() > until) return false;
+    world_time::Breathe(300);   // what is waited for happens only while the world's clock moves
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
 }
@@ -786,11 +930,6 @@ bool Spawn(const float position[3], float heading, const std::vector<uintptr_t>&
     return false;
   }
   if (GiveAgain(position, heading, taken, kind, lift, client)) return true;
-  const world_time::State time = world_time::Get();
-  if (time.found && (time.frozen || time.value < 0.001f)) {
-    *error = "the world is frozen, and the game makes a soldier only while it runs: let it run (N), then add the actor";
-    return false;
-  }
   // The level's soldiers, and through them its spawners.
   if (!Get().ready) {
     std::string ignored;
@@ -921,6 +1060,8 @@ bool Spawn(const float position[3], float heading, const std::vector<uintptr_t>&
             reinterpret_cast<void*>(made.server_soldier), reinterpret_cast<void*>(made.client_soldier),
             reinterpret_cast<void*>(made.spawner), made.spawner_before, made.spawner_after, made.players_before,
             made.players_after, made.clients_before, made.clients_after, made.seconds);
+  // In a frozen world he is there but not drawn until a little of the world's time has passed.
+  world_time::Pass(0.12f);
   std::string ignored;
   if (!Face(made.client_soldier, heading, &ignored)) {
     // A soldier of some kinds comes with his facing held by the game (measured live 2026-12-07 on
@@ -948,18 +1089,26 @@ Spawned g_spawned;
 
 }  // namespace
 
-void SpawnLater(const float position[3], float heading, const std::vector<uintptr_t>& taken, uint64_t kind, float lift) {
-  const float p[3] = {position[0], position[1], position[2]};
+void SpawnLater(const float position[3], float heading, const std::vector<uintptr_t>& taken, uint64_t kind, float lift,
+                uintptr_t park, const float* park_at) {
+  const std::array<float, 3> p = {position[0], position[1], position[2]};
+  const std::array<float, 3> aside = park_at ? std::array<float, 3>{park_at[0], park_at[1], park_at[2]} : p;
+  if (!park_at) park = 0;
   std::lock_guard<std::mutex> lock(g_spawn_mutex);
   if (g_spawned.busy) return;
   if (g_spawn_thread.joinable()) g_spawn_thread.join();
   g_spawned.busy = true;
   if (!std::isfinite(lift) || lift < 0) lift = 0.3f;
-  g_spawn_thread = std::thread([p, heading, taken, kind, lift]() {
+  g_spawn_thread = std::thread([p, aside, park, heading, taken, kind, lift]() {
     std::string error;
     uintptr_t client = 0;
     bool made = false;
-    const bool ok = Spawn(p, heading, taken, kind, lift, &client, &made, &error);
+    if (park) {
+      // Whoever stood there steps aside first; when he cannot, the next still comes.
+      std::string why;
+      if (!MarkAt(park, aside.data(), &why, false)) log::Line("stage: the soldier in the way stayed: %s", why.c_str());
+    }
+    const bool ok = Spawn(p.data(), heading, taken, kind, lift, &client, &made, &error);
     if (!ok) log::Line("stage: no soldier made: %s", error.c_str());
     std::lock_guard<std::mutex> inner(g_spawn_mutex);
     g_spawned.busy = false;
@@ -1038,9 +1187,11 @@ std::vector<Keep> g_marks;
 Kept g_kept;
 std::thread g_keeper;
 std::atomic<bool> g_keeper_stop{false};
+std::atomic<uint32_t> g_put_back{0};   // counted up by PutBackAll
 
 struct Held {
   float sent[3] = {0, 0, 0};   // the mark he was last put on
+  float lift = 0;              // how far above it
   bool ever = false;
   std::chrono::steady_clock::time_point at{};
   float turned = 0;            // the heading he was last turned to
@@ -1113,7 +1264,13 @@ float Apart(const float a[3], const float b[3]) {
 void KeepLoop() {
   std::map<uintptr_t, Held> held;
   auto scanned = std::chrono::steady_clock::time_point{};
+  uint32_t put_back = g_put_back.load();
   while (!g_keeper_stop) {
+    // Asked to put everyone on his mark again: as if none had been put there yet.
+    if (const uint32_t asked = g_put_back.load(); asked != put_back) {
+      put_back = asked;
+      for (auto& one : held) one.second.ever = false;
+    }
     std::vector<Keep> marks;
     {
       std::lock_guard<std::mutex> lock(g_keep_mutex);
@@ -1141,7 +1298,10 @@ void KeepLoop() {
           busy = true;
           continue;
         }
-        bool move = !h.ever || Apart(mark.position, h.sent) > kMoved;
+        const float lift = std::isfinite(mark.lift) && mark.lift >= 0 ? mark.lift : 0.3f;
+        // Moved with his mark; and put down again once the floor under a mark he was dropped onto
+        // from a guess is known (in a frozen world he would hang where he was dropped from).
+        bool move = !h.ever || Apart(mark.position, h.sent) > kMoved || h.lift - lift > 0.1f;
         if (!move && now - h.at > kPatience) {
           actors::Actor actor;
           if (actors::Find(mark.client_soldier, &actor)) {
@@ -1158,11 +1318,11 @@ void KeepLoop() {
           if (mark.faced && Turn(mark, &h, now, performing)) busy = true;
           continue;
         }
-        const float lift = std::isfinite(mark.lift) && mark.lift >= 0 ? mark.lift : 0.3f;
         const float lifted[3] = {mark.position[0], mark.position[1] + lift, mark.position[2]};
         std::string error;
         const bool ok = MarkAt(mark.client_soldier, lifted, &error, false);
         for (int i = 0; i < 3; ++i) h.sent[i] = mark.position[i];
+        h.lift = lift;
         h.ever = true;
         h.ever_turned = false;   // turned again on the next pass
         h.at = std::chrono::steady_clock::now();
@@ -1199,6 +1359,8 @@ void KeepMarks(const std::vector<Keep>& marks) {
   }
 }
 
+void PutBackAll() { ++g_put_back; }
+
 Kept KeptState() {
   std::lock_guard<std::mutex> lock(g_keep_mutex);
   return g_kept;
@@ -1215,6 +1377,14 @@ void Shutdown() {
   if (keeper.joinable()) keeper.join();
   g_stop = true;
   if (g_worker.joinable()) g_worker.join();
+  std::thread script;
+  {
+    std::lock_guard<std::mutex> lock(g_script_mutex);
+    g_script_stop = true;
+    script = std::move(g_script_thread);
+  }
+  g_script_wake.notify_all();
+  if (script.joinable()) script.join();
   std::thread spawner;
   {
     std::lock_guard<std::mutex> lock(g_spawn_mutex);

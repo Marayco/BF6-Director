@@ -77,6 +77,7 @@ Fonts LoadFonts(ImGuiIO& io, float scale) {
   fonts.body = load(15.0f);
   fonts.caption = load(13.0f);
   fonts.title = load(19.0f);
+  fonts.display = load(30.0f);
   io.FontDefault = fonts.body;
   return fonts;
 }

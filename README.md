@@ -9,7 +9,7 @@ Fly the engine's own free camera through a level, key camera paths on a timeline
   <img src="https://img.shields.io/badge/game-Battlefield_6_campaign_1.0.387-4b6b3c.svg" alt="Game: Battlefield 6 campaign 1.0.387">
   <img src="https://img.shields.io/badge/graphics-Direct3D_12-555555.svg" alt="Graphics: Direct3D 12">
   <img src="https://img.shields.io/badge/editor-Dear_ImGui_1.88-8A2BE2.svg" alt="Editor: Dear ImGui 1.88">
-  <img src="https://img.shields.io/badge/plugin-0.16.1-c98a1b.svg" alt="Plugin 0.16.1">
+  <img src="https://img.shields.io/badge/plugin-0.17.0-c98a1b.svg" alt="Plugin 0.17.0">
 </p>
 
 <p align="center">
@@ -98,8 +98,9 @@ Everything happens in the game's own window. Cameras and their keys sit on the l
 - **Time.** N freezes and unfreezes the world, and a playing film waits for it. Left and Right slow the world down and speed it up while flying.
 - **Look.** Three presets and the controls under them: brightness, sharpness, tone, fade to black, exposure shift and fixed exposure, depth of field, bloom, vignette, film grain (with its own window: amount, size, saturation and colour, moving, soft), lens distortion, ambient occlusion and reflections. Every one is a setting of the game's own renderer, put back as it was when you leave.
 - **World.** Frozen time and its speed, the game's interface (hidden by default), ground, sky, particles, your own soldier (hidden by default), the level's soldiers (hidden by default, so only the actors show), and a blank canvas that takes most of the level out at once.
-- **Actors (a stand-in).** Turn the camera to a soldier and click + , or choose any soldier of the level from the Actor page's Played by list. Click an actor in the picture to pick it, Ctrl+click to pick more, drag to move them along the ground, or set X, Y and Z: each placed actor stays on its mark. Play the level's ready-made performances on it.
-- **Stills.** File > Export still saves the picture, without the editor, as a PNG in Documents\BF6 Director\Stills.
+- **Actors.** Click + and Select your actor opens: the kinds of soldier the level can make, the chosen one standing in front of the camera. Select, click the ground, and the game makes that soldier there for the film. Click an actor in the picture to pick it, Ctrl+click to pick more, drag to move them along the ground, R to turn them, or set X, Y, Z and Facing: each placed actor stays on its mark, in a frozen world too.
+- **Performances.** Play the level's ready-made performances on an actor, or put them on its track of the timeline with +: they play when the film does, and a frozen world holds them.
+- **Stills and video.** File > Export still saves the picture, without the editor, as a PNG in Documents\BF6 Director\Stills. File > Export a video of the camera's path writes the path frame by frame as an .mp4 in Documents\BF6 Director\Videos, no frame dropped.
 - **The animation browser.** The level's animation clips, read out of the running game, in folders and with a search that matches every word anywhere in a clip's path.
 - **Search actions.** Ctrl+K finds any action of the editor by name and shows its key.
 - **Keys and settings.** Every key can be changed (two per action, MGSV Director's by default). The editor's size goes from 75 to 150 percent of what it takes at the window's size; its accent is amber or a colour of your own; the camera's label on the picture and the editor's small animations can be switched off.
@@ -109,9 +110,9 @@ Everything happens in the game's own window. Cameras and their keys sit on the l
 
 | | |
 |---|---|
-| **Works today** | The free camera, the editor in the game, camera paths on the timeline with saved films, record mode, the Look and World pages, effect windows, the animation browser, search actions, changeable keys, and the window's size and full screen. |
-| **Stand-in** | Actors are the level's own soldiers, borrowed: one can be taken into the film, placed and moved, framed, shown and hidden, and given the level's ready-made performances, but not yet turned or given any clip. Clips can be browsed, not yet played. |
-| **Being researched** | A real actor system (any soldier, any animation, any level, its own weapons), paths for actors to walk, empty levels without missions or other soldiers, a launcher that goes straight into a level, and a white studio for one actor. |
+| **Works today** | The free camera, the editor in the game, camera paths on the timeline with saved films, video and still export, record mode, the Look and World pages, effect windows, actors made for the film (placed, moved, turned, kept on their marks) with the level's performances on the timeline, the animation browser, search actions, changeable keys, and the window's size and full screen. |
+| **Partly there** | Actors are new soldiers, but only of the kinds the loaded level makes, with the look and weapon of their kind, and they perform only the level's ready-made cues. Clips can be browsed, not yet played. |
+| **Being researched** | Any character, any animation clip and its own weapons for an actor, paths for actors to walk, empty levels without missions or other soldiers, a launcher that goes straight into a level, and a white studio for one actor. |
 
 ## How it runs
 

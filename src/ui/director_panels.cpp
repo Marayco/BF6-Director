@@ -9,6 +9,7 @@
 #include "core/anim_names.h"
 #include "core/cast.h"
 #include "core/motion.h"
+#include "core/performance.h"
 #include "core/timecode.h"
 #include "imgui_internal.h"
 #include "ui/director_ui.h"
@@ -173,6 +174,34 @@ std::string Distance(float metres) {
   return metres < 10.0f ? Format("%.1f m", metres) : Format("%.0f m", metres);
 }
 
+// A cue as it is shown: without the long prefix the level's names share, its marks as spaces.
+std::string CueTitle(const std::string& name) {
+  std::string shown = name;
+  for (const char* prefix : {"AI_3P_SP_Rifle_Alert_Stand_React_", "AS_Stand_Civilian_Vignette_M01_",
+                             "AS_Stand_Civilain_Vignette_M01_", "AISE_M01_0310_", "AS_Stand_Civilian_"}) {
+    const size_t length = std::strlen(prefix);
+    if (shown.compare(0, length, prefix) == 0) shown = shown.substr(length);
+  }
+  for (char& c : shown) {
+    if (c == '_') c = ' ';
+  }
+  return shown;
+}
+
+// How long a cue plays: "1.6 s", or "loops 3.2 s" for one that starts over; nothing when not known.
+std::string CueLength(const StageCue& cue) {
+  if (!(cue.seconds > 0)) return cue.loops ? std::string("loops") : std::string();
+  return (cue.loops ? "loops " : "") + Format("%.1f s", cue.seconds);
+}
+
+bool SameClips(const std::vector<Clip>& a, const std::vector<Clip>& b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (a[i].start != b[i].start || a[i].length != b[i].length || a[i].label != b[i].label) return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 // --- left: the outliner ----------------------------------------------------------------------
@@ -324,20 +353,11 @@ void DirectorUi::DrawActorList(ImDrawList* list, float width) {
     const ImVec2 at = ImGui::GetCursorScreenPos();
     EtchH(list, at.x + px(14), at.x + width - px(14), at.y);
   }
-  const ImVec2 header_at = ImGui::GetCursorScreenPos();
   if (SectionHeader("Actors", true,
-                    makes_soldiers_ ? "Add an actor: choose a soldier, then click the ground to place it"
+                    makes_soldiers_ ? "Add an actor: select your actor, then click the ground to place it"
                                     : "Add the soldier in the middle of the picture")) {
     RunAction("add-actor");
   }
-  // The kinds of soldier, under the +.
-  if (kinds_wanted_) {
-    kinds_wanted_ = false;
-    ImGui::OpenPopup("##actor-kinds");
-  }
-  ImGui::SetNextWindowPos(ImVec2(header_at.x + px(10), header_at.y + px(34)));
-  ImGui::SetNextWindowSizeConstraints(ImVec2(std::max(px(200), width - px(20)), 0), ImVec2(px(420), px(420)));
-  DrawKindList();
   int remove = 0;
   uint64_t framed_soldier = 0;
   std::string framed_name;
@@ -399,7 +419,7 @@ void DirectorUi::DrawActorList(ImDrawList* list, float width) {
   if (!any) {
     const ImVec2 at = ImGui::GetCursorScreenPos();
     Note(fonts_.caption, at.x + px(14), at.y + px(2), width - px(28),
-         makes_soldiers_ ? "No actors yet. Click +, choose a soldier, then click the ground in the picture."
+         makes_soldiers_ ? "No actors yet. Click +, select your actor, then click the ground in the picture."
                          : "No actors yet. Turn the camera to a soldier and click + to take it into the film.");
     ImGui::SetCursorScreenPos(ImVec2(at.x, ImGui::GetCursorScreenPos().y));
   }
@@ -408,43 +428,6 @@ void DirectorUi::DrawActorList(ImDrawList* list, float width) {
     Notify("The camera cannot be brought to " + framed_name + " now.", 2);
   }
   if (remove) RemoveActor(remove);
-}
-
-// The soldiers the host can make, one row a kind: choosing one puts its figure on the pointer.
-// The list is read again twice a second while it is open (the host may still be reading the level).
-void DirectorUi::DrawKindList() {
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(6), px(6)));
-  ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, px(7));
-  const bool shown = ImGui::BeginPopup("##actor-kinds");
-  ImGui::PopStyleVar(2);
-  if (!shown) return;
-  if (ImGui::GetTime() - kinds_read_at_ > 0.5) {
-    kinds_ = host_->SoldierKinds();
-    kinds_read_at_ = ImGui::GetTime();
-  }
-  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(px(18), px(8)));
-  ImGui::PushFont(fonts_.caption);
-  ImGui::PushStyleColor(ImGuiCol_Text, color::kTextFaint);
-  ImGui::TextUnformatted("New actor: a soldier made for the film");
-  ImGui::PopStyleColor();
-  ImGui::PopFont();
-  ImGui::PushFont(fonts_.body);
-  if (kinds_.empty()) {
-    // Not read yet, or a level whose soldiers name no kit: the ordinary soldier can still be made.
-    if (ImGui::MenuItem("Soldier")) BeginPlacing(0, "Soldier");
-    if (host_->StageState().scanning) ImGui::MenuItem("Reading the level's soldiers...", nullptr, false, false);
-  }
-  for (const SoldierKind& kind : kinds_) {
-    ImGui::PushID(static_cast<int>(kind.id & 0x7FFFFFFF));
-    const std::string made = kind.made > 0 ? std::to_string(kind.made) + " made" : std::string();
-    if (ImGui::MenuItem(kind.name.c_str(), !kind.ready ? "busy" : made.empty() ? nullptr : made.c_str(), false, kind.ready)) {
-      BeginPlacing(kind.id, kind.name);
-    }
-    ImGui::PopID();
-  }
-  ImGui::PopFont();
-  ImGui::PopStyleVar();
-  ImGui::EndPopup();
 }
 
 // --- right: properties -----------------------------------------------------------------------
@@ -1307,41 +1290,51 @@ void DirectorUi::DrawStage(uint64_t soldier, const std::string& name) {
     ImGui::Dummy(ImVec2(row_width_, 0));
     return;
   }
-  const std::vector<std::string> cues = host_->StageCues();
+  const std::vector<StageCue> cues = host_->StageCues();
   list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(at.x, at.y + px(2)), color::kTextFaint,
-                (std::to_string(cues.size()) + " cues: click one to play it").c_str());
+                (std::to_string(cues.size()) + " cues: click to play, + for the timeline").c_str());
   if (CaptionButton("##cues-again", "Read again", ImVec2(at.x + row_width_, at.y - px(2)),
                     "Reads the level's soldiers and cues again, after the level changed")) {
     host_->StageRefresh();
   }
-  // Stop: a cue that loops (a kneel, a patrol idle) plays until it is ended.
-  const bool performing = host_->Performing(soldier);
-  if (TextButton("##stop-cue", performing ? "Stop performing" : "Stop", ImVec2(at.x, at.y + px(24)),
-                 ImVec2(at.x + row_width_, at.y + px(52)),
-                 "Ends what " + name + " is performing, a cue that loops included: he stands as he did") &&
-      !stage.busy) {
-    host_->StageStop(soldier);
+  // Stop is there only while he performs: a cue that loops plays until it is ended, one that plays
+  // once for as long as it is.
+  float top = px(24);
+  if (host_->Performing(soldier)) {
+    if (TextButton("##stop-cue", "Stop performing", ImVec2(at.x, at.y + top), ImVec2(at.x + row_width_, at.y + top + px(28)),
+                   "Ends what " + name + " is performing: he stands as he did") &&
+        !stage.busy) {
+      host_->StageStop(soldier);
+    }
+    top += px(36);
   }
-  ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(60)));
+  ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + top));
   const float row = px(26);
   const float height = std::min(static_cast<float>(cues.size()) * row, px(26) * 9) + px(4);
   ImGui::BeginChild("##cues", ImVec2(row_width_, height), false);
+  ImDrawList* rows = ImGui::GetWindowDrawList();
+  const float plus = px(24);
   for (size_t i = 0; i < cues.size(); ++i) {
-    // Shown without the long prefix the level's names share.
-    std::string shown = cues[i];
-    for (const char* prefix : {"AI_3P_SP_Rifle_Alert_Stand_React_", "AS_Stand_Civilian_Vignette_M01_",
-                               "AS_Stand_Civilain_Vignette_M01_", "AISE_M01_0310_"}) {
-      const size_t length = std::strlen(prefix);
-      if (shown.compare(0, length, prefix) == 0) shown = shown.substr(length);
-    }
-    for (char& c : shown) {
-      if (c == '_') c = ' ';
-    }
+    const std::string shown = CueTitle(cues[i].name);
+    const std::string length = CueLength(cues[i]);
     const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float right = p.x + row_width_ - px(4) - plus - px(4);
     ImGui::PushID(static_cast<int>(i));
-    if (TextButton("##cue", shown.c_str(), p, ImVec2(p.x + row_width_ - px(4), p.y + row - px(2)), cues[i]) &&
-        !stage.busy) {
+    if (TextButton("##cue", "", p, ImVec2(right, p.y + row - px(2)), cues[i].name) && !stage.busy) {
       host_->StageCue(soldier, i);
+    }
+    // Its name, and how long it plays at the right end of its row.
+    const float length_width = length.empty() ? 0.0f : TextWidth(fonts_.caption, length) + px(10);
+    DrawTextFit(rows, fonts_.body, ImVec2(p.x + px(10), p.y + std::round((row - px(2) - fonts_.body->FontSize) * 0.5f)),
+                right - p.x - px(18) - length_width, color::kText, shown);
+    if (!length.empty()) {
+      rows->AddText(fonts_.caption, fonts_.caption->FontSize,
+                    ImVec2(right - length_width, p.y + std::round((row - px(2) - fonts_.caption->FontSize) * 0.5f)),
+                    color::kTextFaint, length.c_str());
+    }
+    if (IconButton("##to-timeline", Icon::Plus, ImVec2(right + px(4), p.y + std::round((row - px(2) - plus) * 0.5f)), plus,
+                   "Put this on " + name + "'s track at the playhead: it plays when the film does", {})) {
+      AddClip(actor_, cues[i]);
     }
     ImGui::PopID();
     ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + row));
@@ -1560,7 +1553,7 @@ void DirectorUi::DrawTimeline() {
         list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(tx + px(5), body_top + px(3)), color::kTextFaint, label);
       }
     }
-    list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(area.x + px(14), body_top + px(5)), color::kTextFaint, "Cameras");
+    list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(area.x + px(14), body_top + px(5)), color::kTextFaint, "Tracks");
 
     // Scrub by dragging in the ruler.
     ImGui::SetCursorScreenPos(ImVec2(area.x + header, body_top));
@@ -1664,6 +1657,144 @@ void DirectorUi::DrawTimeline() {
       const float r = lifted || (key == under && lane_hovered) ? px(6.5f) : px(5.5f);
       KeyDiamond(rows, ImVec2(frame_x(key), cy), r, here || lifted ? color::kText : Tape(item.tape));
     }
+  }
+
+  // The actors' tracks: what each performs, and when (core/performance.h). A clip is a cue of the
+  // level; it plays when the film's time reaches it while the film plays.
+  for (const Item& item : shot.items) {
+    if (item.kind != ItemKind::Actor) continue;
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    const bool current = picks_.count(item.id) > 0;
+    ImGui::PushID(item.id);
+    if (ImGui::InvisibleButton("##head", ImVec2(header, row))) PickActor(item.id, ImGui::GetIO().KeyCtrl);
+    const bool head_hovered = ImGui::IsItemHovered();
+    ImGui::SameLine(0, 0);
+    ImGui::InvisibleButton("##lane", ImVec2(area.w - header, row));
+    const bool lane_hovered = ImGui::IsItemHovered();
+    const bool activated = ImGui::IsItemActivated();
+    const bool active = ImGui::IsItemActive();
+    const bool deactivated = ImGui::IsItemDeactivated();
+    ImGui::PopID();
+
+    // The clip under the pointer, and whether the pointer is on its end (which makes it longer or
+    // shorter).
+    const auto clip_x0 = [&](const Clip& clip) { return frame_x(clip.start); };
+    const auto clip_x1 = [&](const Clip& clip) { return time_x(static_cast<double>(clip.start + clip.length)); };
+    int under = -1;
+    bool on_end = false;
+    if (lane_hovered || activated) {
+      for (size_t i = 0; i < item.clips.size(); ++i) {
+        const float x0 = clip_x0(item.clips[i]), x1 = clip_x1(item.clips[i]);
+        if (mouse.x < x0 - Pixel() || mouse.x > x1 + px(3)) continue;
+        under = static_cast<int>(i);
+        on_end = mouse.x >= x1 - px(6) && x1 - x0 >= px(12);
+      }
+    }
+    if (activated) {
+      StopPlayback();
+      if (under >= 0) {
+        clip_item_ = item.id;
+        clip_index_ = under;
+        clip_focus_ = true;
+        clip_drag_ = on_end ? 2 : 1;
+        clip_grab_ = x_frame(mouse.x) - item.clips[static_cast<size_t>(under)].start;
+        PickActor(item.id, false);
+        actor_focus_ = false;   // Delete is the clip's now, not the actor's
+      } else {
+        clip_item_ = 0;
+        clip_index_ = -1;
+      }
+    }
+    const bool mine = clip_item_ == item.id && clip_index_ >= 0 && clip_index_ < static_cast<int>(item.clips.size());
+    if (active) {
+      StopPlayback();
+      if (clip_drag_ != 0 && mine) {
+        // Tried on a copy first: an undo step is made only for a change.
+        std::vector<Clip> clips = item.clips;
+        const int target = x_frame(mouse.x);
+        int index = clip_index_;
+        if (clip_drag_ == 1) {
+          index = MoveClip(&clips, clip_index_, target - clip_grab_, shot.length);
+        } else {
+          ResizeClip(&clips, clip_index_, target - clips[static_cast<size_t>(clip_index_)].start + 1, shot.length);
+        }
+        if (index >= 0 && !SameClips(clips, item.clips)) {
+          if (Item* edit = doc_->EditItem(item.id, clip_drag_ == 1 ? "Move performance" : "Change performance's length",
+                                          "drag-clip")) {
+            edit->clips = std::move(clips);
+            clip_index_ = index;
+          }
+        }
+      } else if (clip_drag_ == 0) {
+        doc_->SetPlayhead(x_frame(mouse.x));
+      }
+    }
+    if (deactivated && clip_drag_ != 0 && clip_item_ == item.id) {
+      doc_->EndGesture();
+      clip_drag_ = 0;
+    }
+    const bool dragging_clip = clip_drag_ != 0 && clip_item_ == item.id;
+    if (dragging_clip ? clip_drag_ == 2 : (under >= 0 && lane_hovered && on_end)) {
+      ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+    } else if (dragging_clip || (under >= 0 && lane_hovered)) {
+      ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    }
+    if (under >= 0 && lane_hovered && !dragging_clip) {
+      const Clip& clip = item.clips[static_cast<size_t>(under)];
+      Tooltip(CueTitle(clip.label) + ", " + Format("%.1f s", static_cast<double>(clip.length) / fps) +
+                  ". Drag to move it, drag its end for how long it plays, Delete removes it.",
+              {});
+    }
+
+    // The name plate, on the panel.
+    RowPlate(rows, ImVec2(at.x + px(6), at.y + px(1)), ImVec2(at.x + header - px(6), at.y + row - px(1)), current,
+             head_hovered || lane_hovered);
+    TapeStrip(rows, ImVec2(at.x + px(14), at.y + px(8)), ImVec2(at.x + px(19), at.y + row - px(8)), Tape(item.tape), px(1.5f));
+    DrawIcon(rows, Icon::Actor, ImVec2(at.x + px(34), at.y + row * 0.5f), px(15), current ? color::kText : color::kTextDim);
+    DrawTextFit(rows, fonts_.body, ImVec2(at.x + px(50), at.y + std::round((row - fonts_.body->FontSize) * 0.5f)),
+                header - px(62), current ? color::kText : Hex(0xC8C8C8), item.name);
+
+    // The lane, in the well.
+    const ImVec2 lane_min(area.x + header + Pixel(), at.y);
+    const ImVec2 lane_max(area.right(), at.y + row);
+    if (current) {
+      rows->AddRectFilled(lane_min, lane_max, Hex(0x1D1D1D));
+    } else if (head_hovered || lane_hovered) {
+      rows->AddRectFilled(lane_min, lane_max, Hex(0x181818));
+    }
+    HLine(rows, lane_min.x, lane_max.x, at.y + row - Pixel(), Hex(0x0B0B0B));
+    if (item.clips.empty() && (current || lane_hovered)) {
+      rows->AddText(fonts_.caption, fonts_.caption->FontSize,
+                    ImVec2(lane_x + px(4), at.y + std::round((row - fonts_.caption->FontSize) * 0.5f)), color::kTextFaint,
+                    "No performance yet: + on a cue of the Actor page puts one here");
+    }
+
+    // The clips: blocks in the actor's tape colour, each with its cue's name.
+    rows->PushClipRect(lane_min, lane_max, true);
+    for (size_t i = 0; i < item.clips.size(); ++i) {
+      const Clip& clip = item.clips[i];
+      const bool picked = mine && static_cast<int>(i) == clip_index_;
+      const bool lit = picked || (static_cast<int>(i) == under && lane_hovered);
+      const ImVec2 min(clip_x0(clip), at.y + px(4));
+      const ImVec2 max(std::max(min.x + px(3), clip_x1(clip)), at.y + row - px(5));
+      const ImU32 tape = Tape(item.tape);
+      SoftShadow(rows, min, max, px(4), px(3), 90);
+      FillV(rows, min, max, Blend(Hex(0x262626), tape, lit ? 0.62f : 0.46f), Blend(Hex(0x1C1C1C), tape, lit ? 0.46f : 0.32f), px(4));
+      rows->AddRect(min, max, picked ? color::Accent() : Hex(0x080808), px(4), 0, picked ? std::max(1.0f, px(1.5f)) : Pixel());
+      HLine(rows, min.x + px(3), max.x - px(3), min.y + Pixel(), Hex(0xFFFFFF, 34));
+      // The grip at its end, where it is made longer or shorter.
+      if (max.x - min.x >= px(12)) {
+        VLine(rows, max.x - px(4), min.y + px(5), max.y - px(5), Hex(0xFFFFFF, lit ? 120u : 60u));
+      }
+      if (max.x - min.x > px(26)) {
+        rows->PushClipRect(ImVec2(min.x + px(2), min.y), ImVec2(max.x - px(7), max.y), true);
+        rows->AddText(fonts_.caption, fonts_.caption->FontSize,
+                      ImVec2(min.x + px(7), std::round((min.y + max.y - fonts_.caption->FontSize) * 0.5f)),
+                      lit ? color::kText : Hex(0xDADADA), CueTitle(clip.label).c_str());
+        rows->PopClipRect();
+      }
+    }
+    rows->PopClipRect();
   }
 
   // Playhead through the rows.

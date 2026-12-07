@@ -503,18 +503,67 @@ class LabHost : public ui::Host {
     out.ready = true;
     return out;
   }
-  std::vector<std::string> StageCues() const override {
-    return {"AISE_M01_0310_Squad_Run_to_GearUp_Crate_Idle_Dash",
-            "AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Back_01",
-            "AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Front_01",
-            "AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_R090_01",
-            "AS_Idle_Stand_Patrol_All_Various_SF",
-            "AS_Stand_Civilian_Giving_Orders_ExtState_Loop",
-            "AS_Stand_Civilian_Vignette_M01_Forklift_Loop_A",
-            "AS_Stand_Civilian_Vignette_M01_GivingOrders_B",
-            "AS_Stand_Civilain_Vignette_M01_TruckDiscussion_A",
-            "MM.ActionStationIdleSitting.WarpClip"};
+  std::vector<ui::StageCue> StageCues() const override {
+    return {{"AISE_M01_0310_Squad_Run_to_GearUp_Crate_Idle_Dash", 3.17f, true},
+            {"AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Back_01", 1.6f, false},
+            {"AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Front_01", 1.5f, false},
+            {"AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_R090_01", 1.8f, false},
+            {"AS_Stand_Civilian_Giving_Orders_ExtState_Loop", 23.0f, true},
+            {"AS_Stand_Civilian_Vignette_M01_Forklift_Loop_A", 33.0f, true},
+            {"AS_Stand_Civilian_Vignette_M01_GivingOrders_B", 26.9f, true},
+            {"AS_Stand_Civilain_Vignette_M01_TruckDiscussion_A", 29.2f, true}};
   }
+  // The actor the lab pretends is performing (the Stop button shows for him).
+  bool Performing(uint64_t id) const override { return id == performing_; }
+  uint64_t performing_ = 0;
+  // The catalog: the kinds a level makes, and a booth that is the lab's own picture.
+  bool makes_ = false;
+  ui::NewSoldierNow NewSoldierState() const override {
+    ui::NewSoldierNow now;
+    now.can = makes_;
+    return now;
+  }
+  std::vector<ui::SoldierKind> SoldierKinds() const override {
+    if (!makes_) return {};
+    std::vector<ui::SoldierKind> kinds;
+    const struct {
+      const char* name;
+      int in_film;
+    } rows[] = {{"Enemy Assault", 2}, {"Squad Assault", 0}, {"Squad Recon", 1}, {"Squad Support", 0}};
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
+      ui::SoldierKind kind;
+      kind.id = 0x3001 + i;
+      kind.name = rows[i].name;
+      kind.in_film = rows[i].in_film;
+      kind.ready = i != 3;
+      kinds.push_back(kind);
+    }
+    return kinds;
+  }
+  ui::BoothNow BoothState() const override {
+    ui::BoothNow booth;
+    booth.can = makes_;
+    booth.open = booth_open_;
+    booth.kind = booth_kind_;
+    booth.standing = booth_kind_ != 0;
+    booth.feet[0] = view_.position[0] - std::sin(view_.yaw) * 3.6f;
+    booth.feet[1] = view_.position[1] - 1.15f;
+    booth.feet[2] = view_.position[2] - std::cos(view_.yaw) * 3.6f;
+    return booth;
+  }
+  bool OpenBooth(std::string*) override {
+    booth_open_ = true;
+    view_.pitch = -0.047f;
+    view_.roll = 0;
+    return true;
+  }
+  void ShowInBooth(uint64_t kind) override { booth_kind_ = kind; }
+  void CloseBooth() override { booth_open_ = false; }
+  bool booth_open_ = false;
+  uint64_t booth_kind_ = 0;
+  // A video being written, as the "video" state pretends.
+  ui::VideoNow video_;
+  ui::VideoNow VideoState() const override { return video_; }
   ui::AnimListing Animations(const std::string& filter, size_t most) const override {
     ui::AnimListing out;
     out.can_read = true;
@@ -671,6 +720,30 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     host->view_.roll = 0.0f;
   }
   if (state == "actor" || state == "actor-empty" || state == "actor-mark") editor->ShowPage(ui::DirectorUi::Page::Actor);
+  if (state == "performance" || state == "performing") {
+    // An actor with two performances on its track, the first picked; in "performing", he plays one.
+    const int selected = doc->selected_id();
+    const int first = doc->AddItem(ItemKind::Actor, "Actor 1");
+    host->GiveSoldier(first, 0x1001);
+    Item* actor = doc->EditItem(first, "Add performance");
+    actor->clips.push_back({90, 96, "AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Front_01"});
+    actor->clips.push_back({260, 190, "AISE_M01_0310_Squad_Run_to_GearUp_Crate_Idle_Dash"});
+    doc->Select(selected);
+    doc->EndGesture();
+    editor->RunAction("page-actor");
+    if (state == "performing") host->performing_ = 0x1001;
+  }
+  if (state == "catalog" || state == "catalog-second") {
+    host->makes_ = true;
+    editor->RunAction("add-actor");
+    if (state == "catalog-second") editor->RunAction("catalog-next");
+  }
+  if (state == "video") {
+    host->video_.can = true;
+    host->video_.busy = true;
+    host->video_.frame = 212;
+    host->video_.frames = 541;
+  }
   if (state == "browser") {
     editor->ShowPage(ui::DirectorUi::Page::Actor);
     editor->OpenBrowser("3P/Weapons/Rifles", host->ClipEndingIn("A_3P_HK433_Stand_ReloadEmpty_01"));

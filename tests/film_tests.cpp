@@ -502,9 +502,23 @@ void TestADocumentIsToldApartFromTheOneItReplaces() {
   CHECK(first != 0 && doc.serial() != 0);
 }
 
+// The time set between frames, as an exporter steps the film: the playhead is the frame it is in.
+void TestSettingTheTime() {
+  Document doc(GameFilm());
+  doc.SetTime(12.5);
+  CHECK(doc.time() == 12.5);
+  CHECK(doc.playhead() == 12);
+  doc.SetTime(-4.0);
+  CHECK(doc.time() == 0.0 && doc.playhead() == 0);
+  doc.SetTime(1e9);
+  CHECK(doc.playhead() == doc.shot().length - 1);
+  CHECK(doc.time() <= static_cast<double>(doc.shot().length - 1));
+}
+
 }  // namespace
 
 int main() {
+  TestSettingTheTime();
   TestSample();
   TestSelectionAndPlayhead();
   TestEditUndoRedo();

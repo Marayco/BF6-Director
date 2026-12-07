@@ -156,7 +156,38 @@ struct SoldierKind {
   uint64_t id = 0;
   std::string name;           // "Enemy Assault"
   bool ready = false;         // one can be made now
-  int made = 0;               // soldiers of this kind made so far
+  int in_film = 0;            // actors of the film played by a soldier of this kind
+  int portrait = -1;         // his portrait's cell in FrameInput::portraits (core/portrait.h); -1 before he was seen
+};
+
+// A cue of the level (Host::StageCues): a ready-made performance.
+struct StageCue {
+  std::string name;
+  float seconds = 0;          // how long it plays once through; 0 when not known
+  bool loops = true;          // it starts over until it is stopped
+};
+
+// The booth of the catalog (Host::BoothState): where a kind of soldier is shown before it is chosen.
+struct BoothNow {
+  bool can = false;           // the host has a booth: it can show a soldier before he is placed
+  bool open = false;
+  bool busy = false;          // the soldier asked for is on his way
+  uint64_t kind = 0;          // the kind standing in it (or on its way)
+  bool standing = false;      // he stands there now
+  float feet[3] = {};         // where
+  bool failed = false;        // he could not be brought; note says why
+  std::string note;
+};
+
+// How the last video went (Host::VideoState).
+struct VideoNow {
+  bool can = false;           // the host can make one at all
+  bool busy = false;
+  int frame = 0;              // while busy: frames written, of `frames`
+  int frames = 0;
+  uint64_t serial = 0;        // counts finished videos, so the editor sees a new outcome
+  bool failed = false;
+  std::string note;           // the outcome, as a sentence
 };
 
 // How the last new soldier went (Host::NewSoldierState).
@@ -254,7 +285,7 @@ class Host {
   // All of it are requests: the host does them away from the drawing, and StageNow says how the
   // last one went. The cues are the level's ready-made performances (MotionMachine states).
   virtual StageNow StageState() const { return {}; }
-  virtual std::vector<std::string> StageCues() const { return {}; }
+  virtual std::vector<StageCue> StageCues() const { return {}; }
   virtual void StageRefresh() {}
   virtual void StageCue(uint64_t id, size_t cue) {}
   // Ends what the soldier performs, a cue that loops included: he stands as he did.
@@ -271,6 +302,24 @@ class Host {
   // StillNow says how it went.
   virtual StillNow StillState() const { return {}; }
   virtual void ExportStill(const std::string& path) {}
+  // A video of the camera's path: the film from the camera's first key to its last, frame by frame
+  // at the film's rate, without the editor, written as an MP4 to `path`. Only a request: it takes
+  // far longer than the film is, VideoNow says how far it is, and CancelVideo ends it (what was
+  // written so far stays a film that plays).
+  virtual VideoNow VideoState() const { return {}; }
+  virtual void ExportVideo(const std::string& path) {}
+  virtual void CancelVideo() {}
+  // The catalog's booth: OpenBooth brings the camera to a spot in front of where it is; ShowInBooth
+  // stands a soldier of that kind there, facing the camera (a request: BoothNow says when he
+  // stands); CloseBooth puts the camera back where it was. A soldier shown is given again when one
+  // of his kind is made.
+  virtual BoothNow BoothState() const { return {}; }
+  virtual bool OpenBooth(std::string* error) {
+    *error = "There is no booth here";
+    return false;
+  }
+  virtual void ShowInBooth(uint64_t kind) {}
+  virtual void CloseBooth() {}
   // The level's animation clips whose names match `filter`, at most `most` of them.
   virtual AnimListing Animations(const std::string& filter, size_t most) const { return {}; }
   // Finds the level's clips again (it takes a few seconds, away from the drawing).
@@ -298,7 +347,9 @@ struct FrameInput {
   // the lab crops its stand-in to the shape of its window.
   ImVec2 picture_uv0 = ImVec2(0, 0);
   ImVec2 picture_uv1 = ImVec2(1, 1);
-  bool connected = false;              // true when the picture comes from the game
+  // The sheet of the soldiers' portraits (core/portrait.h), for the catalog's cards; null with none.
+  ImTextureID portraits = nullptr;
+  bool connected = false;             // true when the picture comes from the game
   std::string link;                    // one line for the status bar
   bool own_clock = true;               // the editor moves a playing film on; false: the host does
   bool held = false;                   // a playing film waits (the world is frozen with it)
@@ -340,6 +391,8 @@ class DirectorUi {
   const Rect& monitor() const { return monitor_; }
   // True while a text field has the keyboard.
   bool typing() const { return typing_; }
+  // The catalog ("Select your actor"), which + opens.
+  bool catalog_open() const { return catalog_open_; }
   // The Settings window, a window of its own: the keys, each one changeable, and the editor.
   enum class SettingsPage { Keys, Editor };
   void OpenSettingsWindow(SettingsPage page);
@@ -385,12 +438,12 @@ class DirectorUi {
   void KeyCamera();
   void RemoveKeyAtPlayhead();
   void RemoveCamera(int item_id);
-  // The film's actors. + lists the kinds of soldier the host can make; the one chosen follows the
-  // pointer over the picture as a figure with its shadow on the ground ("so i can place them after
-  // selecting add new actor"), and a click puts the new soldier there. The actor is added when the
-  // soldier is there (FollowNewSoldier), with its mark where it was put. With a host that makes
-  // none, and from "take-actor", the level's soldier in the middle of the picture is taken. An
-  // actor can take another soldier the same way, and goes with an undo step.
+  // The film's actors. + opens the catalog of the kinds of soldier the host can make; the one
+  // chosen follows the pointer over the picture as a figure with its shadow on the ground ("so i
+  // can place them after selecting add new actor"), and a click puts the new soldier there. The
+  // actor is added when the soldier is there (FollowNewSoldier), with its mark where it was put.
+  // With a host that makes none, and from "take-actor", the level's soldier in the middle of the
+  // picture is taken. An actor can take another soldier the same way, and goes with an undo step.
   void AddActor();
   void AddActorHere(size_t kind_index);   // without the pointer: in the middle of the picture
   void BeginPlacing(uint64_t kind, const std::string& kind_name);
@@ -400,12 +453,10 @@ class DirectorUi {
   void AddActorWith(uint64_t soldier, const std::string& soldier_name, const float* place = nullptr,
                     const float* degrees = nullptr);
   void FollowNewSoldier();
-  void DrawKindList();                 // the list behind +, in the outliner
   bool makes_soldiers_ = false;        // the host can make soldiers (NewSoldierNow::can), as of this frame
   bool making_soldier_ = false;        // a place was clicked and the soldier is on its way
   uint64_t made_serial_ = 0;           // the host's serial when it was asked
-  bool kinds_wanted_ = false;          // + was clicked: the list opens where the outliner draws it
-  std::vector<SoldierKind> kinds_;     // as last read for the list
+  std::vector<SoldierKind> kinds_;     // as last read for the catalog
   double kinds_read_at_ = -1;
   bool placing_ = false;               // a kind was chosen: its figure follows the pointer until a click
   uint64_t placing_kind_ = 0;
@@ -443,6 +494,36 @@ class DirectorUi {
   // The heading an actor is drawn and kept with: its facing once set, else its soldier's. Radians.
   bool ActorHeading(const Item& item, float* out) const;
   void ExportStill();
+  void ExportVideo();
+  void DrawVideoProgress();            // over the workspace while a video is written
+  uint64_t video_serial_ = 0;          // the last video whose outcome has been shown
+
+  // An actor's performances on the timeline (core/performance.h): a cue put there is a clip of the
+  // actor's track, played when the film's time reaches it. A clip is picked by a click, moved by a
+  // drag, made longer or shorter by its right edge, and removed with Delete.
+  void AddClip(int item_id, const StageCue& cue);
+  void RemovePickedClip();
+  int clip_item_ = 0;                  // the actor whose clip is picked; 0 none
+  int clip_index_ = -1;
+  bool clip_focus_ = false;            // the last click picked a clip: Delete removes it
+  int clip_drag_ = 0;                  // 0 none, 1 the clip is moved, 2 its end is
+  int clip_grab_ = 0;                  // frames from the clip's start to where it was grabbed
+
+  // catalog.cpp: the catalog, "Select your actor". The kinds of soldier as cards with their
+  // portraits, the one chosen standing in the booth in the middle, what is known of him beside
+  // it; Select goes on to placing him, Back gives up.
+  void OpenCatalog();
+  void CloseCatalog();
+  void ChooseInCatalog(int index);
+  void SelectFromCatalog();
+  void DrawCatalog();
+  void DrawBoothInPicture();
+  bool catalog_open_ = false;
+  int catalog_index_ = 0;              // of kinds_: the card chosen
+  float catalog_age_ = 0;              // seconds since it opened
+  double catalog_asked_at_ = -1;       // ImGui time the booth was last asked for a soldier
+  uint64_t catalog_told_ = 0;          // the kind whose failure to be shown was told
+  double catalog_wanted_until_ = -1;   // ImGui time until which it opens by itself once the soldiers are read
 
   // menus.cpp: the menus at the left of the top bar. DrawMenuBar returns where they end.
   float DrawMenuBar(ImVec2 pos, float height);

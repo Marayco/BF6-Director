@@ -97,6 +97,18 @@ function FloatsHex([double[]]$values) {
   -join ($values | ForEach-Object { [BitConverter]::GetBytes([single]$_) | ForEach-Object { $_.ToString('x2') } })
 }
 
+# The flight's state once `when` holds of it, looked at every 50 ms for up to 2 s: the flight
+# places the camera on its own thread, which a busy machine keeps waiting. The last state read.
+function FlyStateWhen([int]$id, [scriptblock]$when) {
+  $deadline = (Get-Date).AddSeconds(2)
+  do {
+    $state = (Tool cmd --pid $id fly state).json
+    if (& $when $state) { break }
+    Start-Sleep -Milliseconds 50
+  } while ((Get-Date) -lt $deadline)
+  $state
+}
+
 function Near($a, $b) { $null -ne $a -and [math]::Abs([double]$a - [double]$b) -lt 0.001 }
 
 # An address a number of bytes further on.
@@ -540,14 +552,16 @@ try {
   $r = Tool cmd --pid $b.id path state
   Check 'path: starts with no keys' ($r.code -eq 0 -and $r.json.keys -eq 0 -and $r.json.playing -eq $false)
   $null = Tool cmd --pid $b.id fly fov 40
-  Start-Sleep -Milliseconds 150
+  $s = FlyStateWhen $b.id { param($f) [math]::Abs($f.fov - 40) -lt 0.01 }
+  if ([math]::Abs($s.fov - 40) -ge 0.01) { Write-Host "  film: the field of view asked for (40) reads $($s.fov)" }
   $null = Tool cmd --pid $b.id fly to 0 0 0 0 0 0
   $r = Tool cmd --pid $b.id path add
   Check 'path: a key is placed at the view being flown' ($r.code -eq 0 -and $r.json.keys -eq 1)
   $r = Tool cmd --pid $b.id path play
   Check 'path: one key is not a path to fly' ($r.code -ne 0 -and $r.json.ok -eq $false)
   $null = Tool cmd --pid $b.id fly fov 80
-  Start-Sleep -Milliseconds 150
+  $s = FlyStateWhen $b.id { param($f) [math]::Abs($f.fov - 80) -lt 0.01 }
+  if ([math]::Abs($s.fov - 80) -ge 0.01) { Write-Host "  film: the field of view asked for (80) reads $($s.fov)" }
   $null = Tool cmd --pid $b.id fly to 10 0 0
   $null = Tool cmd --pid $b.id path add
   $null = Tool cmd --pid $b.id fly to 10 0 10
@@ -600,20 +614,22 @@ try {
   Check 'film: starts with one camera and no keys' ($r.code -eq 0 -and $r.json.cameras -eq 1 -and "$($r.json.keys)" -eq '' -and
     $r.json.fps -eq 60 -and $r.json.playhead -eq 0)
   $null = Tool cmd --pid $b.id fly fov 40
-  Start-Sleep -Milliseconds 150
+  $s = FlyStateWhen $b.id { param($f) [math]::Abs($f.fov - 40) -lt 0.01 }
+  if ([math]::Abs($s.fov - 40) -ge 0.01) { Write-Host "  film: the field of view asked for (40) reads $($s.fov)" }
   $null = Tool cmd --pid $b.id fly to 0 0 0 0 0 0
   $r = Tool cmd --pid $b.id film key
   Check 'film: a key goes on the playhead, and the playhead stays' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0' -and
     $r.json.playhead -eq 0)
   $null = Tool cmd --pid $b.id fly fov 80
-  Start-Sleep -Milliseconds 150
+  $s = FlyStateWhen $b.id { param($f) [math]::Abs($f.fov - 80) -lt 0.01 }
+  if ([math]::Abs($s.fov - 80) -ge 0.01) { Write-Host "  film: the field of view asked for (80) reads $($s.fov)" }
   $null = Tool cmd --pid $b.id fly to 10 0 0
   $r = Tool cmd --pid $b.id film key
   Check 'film: keyed on a key, the next goes a second after the last, the playhead with it' ($r.code -eq 0 -and
     "$($r.json.keys)" -eq '0 60' -and $r.json.playhead -eq 60)
   $r = Tool cmd --pid $b.id film playhead 30
-  Start-Sleep -Milliseconds 150
-  $s = (Tool cmd --pid $b.id fly state).json
+  $s = FlyStateWhen $b.id { param($f) [math]::Abs($f.x - 5) -lt 0.01 -and [math]::Abs($f.fov - 60) -lt 0.5 }
+  if ([math]::Abs($s.x - 5) -ge 0.01 -or [math]::Abs($s.fov - 60) -ge 0.5) { Write-Host "  halfway: x $($s.x), y $($s.y), fov $($s.fov)" }
   Check 'film: halfway between two keys the camera is halfway' ($r.code -eq 0 -and [math]::Abs($s.x - 5) -lt 0.01 -and
     [math]::Abs($s.y) -lt 0.01 -and [math]::Abs($s.fov - 60) -lt 0.5)
   Check 'film: the host''s transform follows the playhead' ([BitConverter]::ToSingle([byte[]]((Bytes $b.id (Offset $b.camera 0x30) 4) -split '(..)' -ne '' | ForEach-Object { [Convert]::ToByte($_, 16) }), 0) -gt 4.99)
@@ -643,7 +659,8 @@ try {
     Start-Sleep -Milliseconds 50
     $p = (Tool cmd --pid $b.id film state).json
   } while ($p.playing -and (Get-Date) -lt $deadline)
-  $s = (Tool cmd --pid $b.id fly state).json
+  $s = FlyStateWhen $b.id { param($f) (Near $f.x 10) -and [math]::Abs($f.fov - 80) -lt 0.01 }
+  if (-not ($p.playhead -eq 30 -and (Near $s.x 10) -and [math]::Abs($s.fov - 80) -lt 0.01)) { Write-Host "  cinematic: playing $($p.playing), playhead $($p.playhead), x $($s.x), fov $($s.fov)" }
   Check 'film: the cinematic ends on the last key, before the end of the film' ($p.playing -eq $false -and $p.playhead -eq 30 -and
     (Near $s.x 10) -and (Near $s.y 0) -and [math]::Abs($s.fov - 80) -lt 0.01)
   $r = Tool cmd --pid $b.id film unkey 15
@@ -980,6 +997,73 @@ try {
     Check 'ui run: an unknown action is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'no such action')
     $r = Tool cmd --pid $g.id frame save ..\escape
     Check 'frame save: a name that would leave its folder is refused' ($r.code -ne 0 -and $r.json.ok -eq $false)
+
+    # The soldiers' portraits: a cell of the sheet is filled from the host's frame and goes to the
+    # graphics card with a later frame of the editor's (Direct3D's debug layer watches it).
+    $r = Tool cmd --pid $g.id booth state
+    Check 'booth: closed, with no portraits to begin with' ($r.code -eq 0 -and $r.json.open -eq $false -and $r.json.portraits_kept -eq 0)
+    $r = Tool cmd --pid $g.id booth sheet 0
+    Check 'booth sheet: takes a portrait from the frame' ($r.code -eq 0 -and $r.json.portraits_kept -eq 1)
+    $null = Tool cmd --pid $g.id booth sheet 7
+    Start-Sleep -Milliseconds 400
+    $r = Tool cmd --pid $g.id booth state
+    Check 'booth sheet: the portraits are in the sheet the editor draws from' ($r.code -eq 0 -and $r.json.portraits_kept -eq 2 -and
+      $r.json.portraits_drawn -eq 2)
+    $r = Tool cmd --pid $g.id booth sheet 99
+    Check 'booth sheet: a cell the sheet does not have is an error' ($r.code -ne 0 -and $r.json.ok -eq $false)
+
+    # A video of the camera's path: every frame from its first key to its last, read from the
+    # host's own frames and written as an MP4 that plays.
+    $video = Join-Path $scratch 'loop video.mp4'
+    Remove-Item -LiteralPath $video -ErrorAction SilentlyContinue
+    $null = Tool cmd --pid $g.id video export $video
+    Start-Sleep -Milliseconds 300
+    $r = Tool cmd --pid $g.id video state
+    Check 'video: no video without a flight' ($r.code -eq 0 -and $r.json.busy -eq $false -and $r.json.failed -eq $true -and
+      -not (Test-Path -LiteralPath $video))
+    $r = Tool cmd --pid $g.id fly on $g.camera $g.fov
+    Check 'video: the stand-in''s camera is flown' ($r.code -eq 0)
+    $null = Tool cmd --pid $g.id film clear
+    $null = Tool cmd --pid $g.id fly to 0 0 0 0 0 0
+    $null = Tool cmd --pid $g.id film key
+    $null = Tool cmd --pid $g.id film playhead 9
+    $null = Tool cmd --pid $g.id fly to 9 0 0
+    $r = Tool cmd --pid $g.id film key
+    Check 'video: a path of two keys' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0 9')
+    $null = Tool cmd --pid $g.id film playhead 3
+    $before = FlyStateWhen $g.id { param($f) $f.x -gt 0.5 -and $f.x -lt 8.5 }
+    $r = Tool cmd --pid $g.id video export $video
+    Check 'video: an export starts' ($r.code -eq 0 -and $r.json.busy -eq $true)
+    $r2 = Tool cmd --pid $g.id video export $video
+    Check 'video: one at a time' ($r2.code -ne 0 -and $r2.json.ok -eq $false)
+    $deadline = (Get-Date).AddSeconds(30)
+    do {
+      Start-Sleep -Milliseconds 200
+      $r = Tool cmd --pid $g.id video state
+    } while ($r.json.busy -and (Get-Date) -lt $deadline)
+    Check 'video: it finishes and says so' ($r.json.busy -eq $false -and $r.json.failed -eq $false -and $r.json.frame -eq 10 -and
+      "$($r.json.note)" -match 'Saved the video')
+    if ($r.json.failed) { Write-Host "  video: $($r.json.note)" }
+    $s = FlyStateWhen $g.id { param($f) Near $f.x $before.x }
+    $p = (Tool cmd --pid $g.id film state).json
+    Check 'video: the playhead and the camera are back where they were' ($p.playhead -eq 3 -and $before.x -gt 0.5 -and
+      $before.x -lt 8.5 -and (Near $s.x $before.x))
+    if (-not ($p.playhead -eq 3 -and (Near $s.x $before.x))) { Write-Host "  playhead $($p.playhead), x $($s.x), before $($before.x)" }
+    $r = Tool cmd --pid $g.id video info $video
+    Check 'video: the file plays: every frame of the path, at the film''s rate and the picture''s size' ($r.code -eq 0 -and
+      $r.json.frames -eq 10 -and $r.json.width -eq 1280 -and $r.json.height -eq 720 -and [math]::Abs($r.json.fps - 60) -lt 0.5)
+    $r = Tool cmd --pid $g.id video frame 4 $video
+    $png = "$($r.json.path)"
+    Check 'video: a frame of it is the host''s picture, without the editor' ($r.code -eq 0 -and [math]::Abs($r.json.r - 0.2) -lt 0.03 -and
+      [math]::Abs($r.json.g - 0.4) -lt 0.03 -and [math]::Abs($r.json.b - 0.6) -lt 0.03)
+    if ($png -ne '' -and (Test-Path -LiteralPath $png)) { Remove-Item -LiteralPath $png }
+    Remove-Item -LiteralPath $video -ErrorAction SilentlyContinue
+    $r = Tool cmd --pid $g.id film clip list
+    Check 'film clip: no performances in a film without actors' ($r.code -eq 0 -and @($r.json.clips).Count -eq 0)
+    $r = Tool cmd --pid $g.id film clip add 99 0 0 Some_Cue
+    Check 'film clip: no performance for an actor the film does not have' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor')
+    $null = Tool cmd --pid $g.id fly off
+    $null = Tool cmd --pid $g.id film clear
 
     # sltap: the tap on the game's calls into Streamline knows the supported build only. The
     # stand-in is not it, so the tap stays off, and with no depth tagged there is none to save.

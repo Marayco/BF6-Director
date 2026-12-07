@@ -1,3 +1,5 @@
+#include "core/performance.h"
+#include "ui/ui_parts.h"
 #include "ui/director_ui.h"
 
 #include <algorithm>
@@ -117,9 +119,13 @@ void DirectorUi::BuildActions() {
       KeyCamera();
     }
   });
-  // Delete: the picked actors when the last click picked one, else the camera's key.
-  add("unkey", "Remove the key at the playhead, or the picked actors", "Camera", ImGuiKey_Delete, 0, false, [this] {
-    if (actor_focus_ && !picks_.empty()) {
+  // Delete: the performance picked on the timeline, the picked actors when the last click picked
+  // one, else the camera's key.
+  add("unkey", "Remove the key at the playhead, the picked performance or the picked actors", "Camera", ImGuiKey_Delete, 0,
+      false, [this] {
+    if (clip_focus_ && clip_item_ != 0) {
+      RemovePickedClip();
+    } else if (actor_focus_ && !picks_.empty()) {
       RemovePickedActors();
     } else {
       RemoveKeyAtPlayhead();
@@ -143,8 +149,16 @@ void DirectorUi::BuildActions() {
     StopPlayback();
     host_->Record();
   });
-  add("add-actor", "Add an actor: choose a soldier, then click the ground to place it", "Actor", ImGuiKey_None, 0, false,
-      [this] { AddActor(); });
+  add("add-actor", "Add an actor: select your actor, then click the ground to place it", "Actor", ImGuiKey_None, 0,
+      false, [this] { AddActor(); });
+  // The catalog's own, for when it is up: by command, as its keys do.
+  add("catalog-next", "Catalog: the next character", "Actor", ImGuiKey_None, 0, false,
+      [this] { if (catalog_open_) ChooseInCatalog(catalog_index_ + 1); });
+  add("catalog-previous", "Catalog: the previous character", "Actor", ImGuiKey_None, 0, false,
+      [this] { if (catalog_open_) ChooseInCatalog(catalog_index_ - 1); });
+  add("catalog-select", "Catalog: select this character", "Actor", ImGuiKey_None, 0, false,
+      [this] { if (catalog_open_) SelectFromCatalog(); });
+  add("catalog-back", "Catalog: back", "Actor", ImGuiKey_None, 0, false, [this] { if (catalog_open_) CloseCatalog(); });
   add("add-actor-here", "Add an actor in the middle of the picture", "Actor", ImGuiKey_None, 0, false,
       [this] { AddActorHere(0); });
   add("take-actor", "Add the level's soldier in the middle of the picture as an actor", "Actor", ImGuiKey_None, 0,
@@ -268,6 +282,13 @@ void DirectorUi::BuildActions() {
     const std::string folder = StillsFolder();
     std::string error;
     if (folder.empty() || !ShowFolder(folder, &error)) Notify("The stills folder cannot be shown: " + error, 2);
+  });
+  // A video of the camera's path, into Documents\BF6 Director\Videos.
+  add("export-video", "Export a video of the camera's path", "File", ImGuiKey_None, 0, false, [this] { ExportVideo(); });
+  add("show-videos", "Show the videos folder", "File", ImGuiKey_None, 0, false, [this] {
+    const std::string folder = VideosFolder();
+    std::string error;
+    if (folder.empty() || !ShowFolder(folder, &error)) Notify("The videos folder cannot be shown: " + error, 2);
   });
   add("settings", "Settings", "Settings", ImGuiKey_Comma, 1, false, [this] { OpenSettingsWindow(SettingsPage::Editor); });
   add("settings-keys", "Keys", "Settings", ImGuiKey_None, 0, false, [this] { OpenSettingsWindow(SettingsPage::Keys); });
@@ -421,13 +442,52 @@ void DirectorUi::AddActor() {
     placing_ = false;
     return;
   }
-  // The kinds are listed where the outliner draws its +; without the outliner, the ordinary soldier.
-  kinds_ = host_->SoldierKinds();
-  kinds_read_at_ = ImGui::GetTime();
-  if (panels_.left) {
-    kinds_wanted_ = true;
-  } else {
-    BeginPlacing(0, {});
+  OpenCatalog();
+}
+
+// A cue put on the actor's track at the playhead: as long as the cue plays once through (two seconds
+// when that is not known), cut short where the next clip begins or the film ends.
+void DirectorUi::AddClip(int item_id, const StageCue& cue) {
+  const Item* actor = nullptr;
+  for (const Item& item : doc_->shot().items) {
+    if (item.id == item_id && item.kind == ItemKind::Actor) actor = &item;
+  }
+  if (!actor) return;
+  const int fps = std::max(1, doc_->film().fps);
+  Clip clip;
+  clip.start = doc_->playhead();
+  clip.length = std::max(1, static_cast<int>(std::lround((cue.seconds > 0 ? cue.seconds : 2.0f) * static_cast<float>(fps))));
+  clip.label = cue.name;
+  // Tried on a copy first: an undo step is made only when it finds room.
+  std::vector<Clip> clips = actor->clips;
+  const int index = PlaceClip(&clips, clip, doc_->shot().length);
+  if (index < 0) {
+    Notify("There is no room on " + actor->name + "'s track at the playhead. Move the playhead, or make the film longer.", 2);
+    return;
+  }
+  const std::string name = actor->name;
+  const int start = clips[static_cast<size_t>(index)].start;
+  if (Item* edit = doc_->EditItem(item_id, "Add performance")) edit->clips = std::move(clips);
+  clip_item_ = item_id;
+  clip_index_ = index;
+  clip_focus_ = true;
+  panels_.timeline = true;
+  Notify(name + " performs it from " + FormatTimecode(start, fps) + " when the film plays.", 1);
+}
+
+void DirectorUi::RemovePickedClip() {
+  const int item_id = clip_item_;
+  const int index = clip_index_;
+  clip_item_ = 0;
+  clip_index_ = -1;
+  clip_focus_ = false;
+  for (const Item& item : doc_->shot().items) {
+    if (item.id != item_id || index < 0 || index >= static_cast<int>(item.clips.size())) continue;
+    if (Item* edit = doc_->EditItem(item_id, "Remove performance")) {
+      edit->clips.erase(edit->clips.begin() + index);
+      Notify("Removed the performance. Ctrl+Z brings it back.", 1);
+    }
+    return;
   }
 }
 
@@ -1068,6 +1128,72 @@ void DirectorUi::ExportStill() {
   Notify("Taking a still...");
 }
 
+// The camera's path as a video: from its first key to its last, at the film's rate.
+void DirectorUi::ExportVideo() {
+  const VideoNow video = host_->VideoState();
+  if (!video.can) {
+    Notify("A video can only be made in the game.", 2);
+    return;
+  }
+  if (video.busy) return;
+  const Item* camera = Camera();
+  if (!camera || camera->keys.size() < 2) {
+    Notify("Place two keys or more on the camera first: the video is its path from the first key to the last.", 2);
+    return;
+  }
+  const std::string folder = VideosFolder();
+  if (folder.empty()) {
+    Notify("Windows did not say where Documents is: the video has nowhere to go.", 2);
+    return;
+  }
+  const std::time_t seconds = std::time(nullptr);
+  std::tm now = {};
+  localtime_s(&now, &seconds);
+  char stamp[32];
+  std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H-%M-%S", &now);
+  const std::string name = SafeFileName(FilmName());
+  StopPlayback();
+  if (catalog_open_) CloseCatalog();
+  placing_ = false;
+  host_->ExportVideo(folder + "\\" + (name.empty() ? std::string("Video") : name) + " " + stamp + ".mp4");
+}
+
+// While a video is written the editor waits behind a panel that says how far it is: the camera is
+// the exporter's, frame after frame.
+void DirectorUi::DrawVideoProgress() {
+  const VideoNow video = host_->VideoState();
+  if (video.serial != video_serial_) {
+    video_serial_ = video.serial;
+    if (!video.note.empty()) Notify(video.note, video.failed ? 2 : 1);
+  }
+  if (!video.busy) return;
+  const Rect panel = BeginDialog("##video-progress", px(420), px(170));
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  const float x = panel.x + px(22);
+  const float width = panel.w - px(44);
+  list->AddText(fonts_.title, fonts_.title->FontSize, ImVec2(x, panel.y + px(18)), color::kText, "Exporting the video");
+  const int fps = std::max(1, doc_->film().fps);
+  const std::string count = video.frames > 0 ? "Frame " + std::to_string(video.frame) + " of " + std::to_string(video.frames) +
+                                                   ", " + Format("%.1f s", static_cast<double>(video.frames) / fps) + " of film"
+                                             : std::string("Getting ready...");
+  list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(x, panel.y + px(50)), color::kTextDim, count.c_str());
+  // How far it is: a well that fills in the accent.
+  const ImVec2 bar_min(x, panel.y + px(76));
+  const ImVec2 bar_max(x + width, panel.y + px(88));
+  Recessed(list, bar_min, bar_max, px(6), color::kInset);
+  const float share = video.frames > 0 ? std::min(1.0f, static_cast<float>(video.frame) / static_cast<float>(video.frames)) : 0.0f;
+  if (share > 0) {
+    const ImVec2 fill_max(bar_min.x + std::max(px(12), (bar_max.x - bar_min.x) * share), bar_max.y);
+    FillV(list, ImVec2(bar_min.x + Pixel(), bar_min.y + Pixel()), ImVec2(fill_max.x - Pixel(), fill_max.y - Pixel()),
+          color::Accent(), Shade(color::Accent(), 0.78f), px(5));
+  }
+  list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(x, panel.y + panel.h - px(40)), color::kTextFaint,
+                "Leave the camera where it is until this is done.");
+  const float button = DialogButtonWidth("Cancel");
+  if (DialogButton("Cancel", ImVec2(panel.right() - px(22) - button, panel.bottom() - px(50)), button, 0)) host_->CancelVideo();
+  ImGui::End();
+}
+
 void DirectorUi::Advance(float dt) {
   if (in_->own_clock && !in_->held) doc_->Advance(dt);
   for (Toast& toast : toasts_) toast.age += dt;
@@ -1077,6 +1203,13 @@ void DirectorUi::Advance(float dt) {
 
 void DirectorUi::HandleShortcuts() {
   ImGuiIO& io = ImGui::GetIO();
+  // A video being written has the editor to itself: Esc ends it, and nothing else is run.
+  if (host_->VideoState().busy) {
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) host_->CancelVideo();
+    return;
+  }
+  // So has the catalog, whose keys are its own (DrawCatalog).
+  if (catalog_open_) return;
   if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
     if (placing_) {
       placing_ = false;
@@ -1334,6 +1467,7 @@ void DirectorUi::Frame(const FrameInput& input) {
     const bool on_actor_page = page_ == Page::Actor && at.x >= right.x && at.x < right.x + right.w && at.y >= right.y &&
                                at.y < right.y + right.h;
     if (!on_actor_page) actor_focus_ = false;
+    clip_focus_ = false;   // a click on a clip of the timeline, in the drawing below, takes it again
   }
   // The picture's region is cut to the shape of the game's frame, so the monitor shows all of it
   // with no bars. The aspect gate is drawn over the frame and moves nothing.
@@ -1364,7 +1498,9 @@ void DirectorUi::Frame(const FrameInput& input) {
     DrawSettings();
     DrawAnimBrowser();
   }
+  DrawCatalog();
   DrawSettingsWindow();
+  DrawVideoProgress();
   DrawToasts();
   DrawPalette();
   DrawShortcutSheet();
@@ -1520,7 +1656,12 @@ void DirectorUi::DrawPicture() {
     }
   }
 
-  DrawActorsInPicture();
+  // While the catalog is open the picture is the booth's: the one chosen, and no actor to pick.
+  if (catalog_open_) {
+    DrawBoothInPicture();
+  } else {
+    DrawActorsInPicture();
+  }
 }
 
 // --- top bar ---------------------------------------------------------------------------------

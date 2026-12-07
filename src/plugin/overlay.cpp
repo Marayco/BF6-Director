@@ -20,6 +20,7 @@
 
 #include "backends/imgui_impl_dx12.h"
 #include "core/director_keys.h"
+#include "core/portrait.h"
 #include "core/screen_pointer.h"
 #include "core/ui_layout.h"
 #include "imgui.h"
@@ -52,6 +53,7 @@ constexpr size_t kPresent1Slot = 22;   // IDXGISwapChain1::Present1
 constexpr UINT kMaxBuffers = 8;
 constexpr UINT kTextures = 8;          // room in the texture heap; the font takes the first
 constexpr UINT kPictureSlot = 1;       // the copy of the game's frame
+constexpr UINT kPortraitSlot = 2;      // the sheet of the soldiers' portraits (core/portrait.h)
 constexpr size_t kQueueSearchWords = 0x100;   // how far into a swap chain its queue is looked for
 constexpr DWORD kDrainMs = 3000;
 constexpr DWORD kGraceMs = 50;
@@ -104,6 +106,13 @@ struct Renderer {
   UINT picture_width = 0;
   UINT picture_height = 0;
   DXGI_FORMAT picture_format = DXGI_FORMAT_UNKNOWN;
+  // The soldiers' portraits, side by side in one sheet (core/portrait.h), made when the first
+  // portrait comes; kept in the PIXEL_SHADER_RESOURCE state between frames. A cell goes into it
+  // through `portrait_upload`, a buffer the size of one cell.
+  ID3D12Resource* portraits = nullptr;
+  ID3D12Resource* portrait_upload = nullptr;
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT portrait_footprint{};
+  bool portraits_failed = false;
   ui::Fonts fonts;
   float scale = 0;
   // The picture's size as FollowScale saw it last, and since when it has been that size.
@@ -407,6 +416,23 @@ void Transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, D3D12
   list->ResourceBarrier(1, &barrier);
 }
 
+// The soldiers' portraits as they were given (SetPortrait), and which of them the sheet on the
+// graphics card does not have yet. Under a lock of its own, taken last.
+std::mutex g_portrait_mutex;
+std::vector<uint8_t> g_portrait_pixels[kPortraitCells];
+bool g_portrait_waiting[kPortraitCells] = {};
+std::atomic<int> g_portraits_waiting{0};
+
+void ForgetPortraitUploads() {
+  std::lock_guard<std::mutex> lock(g_portrait_mutex);
+  int waiting = 0;
+  for (int i = 0; i < kPortraitCells; ++i) {
+    g_portrait_waiting[i] = !g_portrait_pixels[i].empty();
+    waiting += g_portrait_waiting[i] ? 1 : 0;
+  }
+  g_portraits_waiting.store(waiting);
+}
+
 bool WaitForFence(Renderer& r, UINT64 value, DWORD timeout_ms) {
   if (r.fence->GetCompletedValue() >= value) return true;
   if (FAILED(r.fence->SetEventOnCompletion(value, r.event))) return false;
@@ -427,6 +453,9 @@ void ReleaseRenderer() {
   }
   for (FrameSlot& slot : r.slots) Release(slot.allocator);
   Release(r.picture);
+  Release(r.portraits);
+  Release(r.portrait_upload);
+  ForgetPortraitUploads();   // a renderer made later starts with an empty sheet
   Release(r.list);
   Release(r.fence);
   if (r.event) CloseHandle(r.event);
@@ -634,6 +663,107 @@ ImTextureID PictureId(const Renderer& r) {
   D3D12_GPU_DESCRIPTOR_HANDLE handle = r.texture_heap->GetGPUDescriptorHandleForHeapStart();
   handle.ptr += static_cast<UINT64>(kPictureSlot) * r.texture_size;
   return reinterpret_cast<ImTextureID>(handle.ptr);
+}
+
+// The sheet of the soldiers' portraits, with a view for the editor to draw its cards through, and
+// the buffer a cell's pixels go to the graphics card in. Made when the first portrait is there.
+bool EnsurePortraits(Renderer& r) {
+  if (r.portraits) return true;
+  if (r.portraits_failed) return false;
+  D3D12_HEAP_PROPERTIES heap{};
+  heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+  D3D12_RESOURCE_DESC sheet{};
+  sheet.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  sheet.Width = kPortraitSheetWidth;
+  sheet.Height = kPortraitSheetHeight;
+  sheet.DepthOrArraySize = 1;
+  sheet.MipLevels = 1;
+  sheet.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  sheet.SampleDesc.Count = 1;
+  sheet.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+  D3D12_RESOURCE_DESC cell = sheet;
+  cell.Width = kPortraitWidth;
+  cell.Height = kPortraitHeight;
+  UINT64 bytes = 0;
+  r.device->GetCopyableFootprints(&cell, 0, 1, 0, &r.portrait_footprint, nullptr, nullptr, &bytes);
+  D3D12_HEAP_PROPERTIES upload{};
+  upload.Type = D3D12_HEAP_TYPE_UPLOAD;
+  D3D12_RESOURCE_DESC buffer{};
+  buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  buffer.Width = bytes;
+  buffer.Height = 1;
+  buffer.DepthOrArraySize = 1;
+  buffer.MipLevels = 1;
+  buffer.Format = DXGI_FORMAT_UNKNOWN;
+  buffer.SampleDesc.Count = 1;
+  buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  if (bytes == 0 ||
+      FAILED(r.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &sheet,
+                                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                               IID_PPV_ARGS(&r.portraits))) ||
+      FAILED(r.device->CreateCommittedResource(&upload, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                               nullptr, IID_PPV_ARGS(&r.portrait_upload)))) {
+    Release(r.portraits);
+    Release(r.portrait_upload);
+    r.portraits_failed = true;   // not tried again on every frame
+    return false;
+  }
+  D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+  view.Format = sheet.Format;
+  view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  view.Texture2D.MipLevels = 1;
+  D3D12_CPU_DESCRIPTOR_HANDLE slot = r.texture_heap->GetCPUDescriptorHandleForHeapStart();
+  slot.ptr += static_cast<SIZE_T>(kPortraitSlot) * r.texture_size;
+  r.device->CreateShaderResourceView(r.portraits, &view, slot);
+  return true;
+}
+
+ImTextureID PortraitsId(const Renderer& r) {
+  D3D12_GPU_DESCRIPTOR_HANDLE handle = r.texture_heap->GetGPUDescriptorHandleForHeapStart();
+  handle.ptr += static_cast<UINT64>(kPortraitSlot) * r.texture_size;
+  return reinterpret_cast<ImTextureID>(handle.ptr);
+}
+
+// One portrait that the sheet does not have yet goes into it with this frame's commands. True when
+// commands were added: the frame's work must then be done before the buffer is used again.
+bool UploadPortrait(Renderer& r) {
+  if (g_portraits_waiting.load(std::memory_order_acquire) <= 0 || !EnsurePortraits(r)) return false;
+  void* mapped = nullptr;
+  const D3D12_RANGE none{0, 0};
+  if (FAILED(r.portrait_upload->Map(0, &none, &mapped)) || !mapped) return false;
+  int cell = -1;
+  {
+    std::lock_guard<std::mutex> lock(g_portrait_mutex);
+    for (int i = 0; i < kPortraitCells && cell < 0; ++i) {
+      if (g_portrait_waiting[i]) cell = i;
+    }
+    if (cell >= 0) {
+      const size_t row = static_cast<size_t>(kPortraitWidth) * 4;
+      const uint8_t* from = g_portrait_pixels[cell].data();
+      uint8_t* to = static_cast<uint8_t*>(mapped) + r.portrait_footprint.Offset;
+      for (int y = 0; y < kPortraitHeight; ++y) {
+        std::memcpy(to + static_cast<size_t>(y) * r.portrait_footprint.Footprint.RowPitch, from + static_cast<size_t>(y) * row, row);
+      }
+      g_portrait_waiting[cell] = false;
+      g_portraits_waiting.fetch_sub(1);
+    }
+  }
+  r.portrait_upload->Unmap(0, nullptr);
+  int x = 0, y = 0;
+  if (cell < 0 || !PortraitCellOrigin(cell, &x, &y)) return false;
+  Transition(r.list, r.portraits, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+  D3D12_TEXTURE_COPY_LOCATION to{};
+  to.pResource = r.portraits;
+  to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  to.SubresourceIndex = 0;
+  D3D12_TEXTURE_COPY_LOCATION from{};
+  from.pResource = r.portrait_upload;
+  from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  from.PlacedFootprint = r.portrait_footprint;
+  r.list->CopyTextureRegion(&to, static_cast<UINT>(x), static_cast<UINT>(y), 0, &from, nullptr);
+  Transition(r.list, r.portraits, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+  return true;
 }
 
 bool Down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
@@ -1293,6 +1423,7 @@ bool DrawFrame(IDXGISwapChain* swap) {
   args.dt = io.DeltaTime;
   args.picture = picture ? PictureId(r) : nullptr;
   args.picture_aspect = r.height ? static_cast<float>(r.width) / static_cast<float>(r.height) : 16.0f / 9.0f;
+  args.portraits = r.portraits ? PortraitsId(r) : nullptr;
   if (taking) {
     ui::DrawRecordBadge(r.fonts, args.width, args.height, r.scale, record::Get().elapsed, StopKey());
   } else {
@@ -1310,10 +1441,13 @@ bool DrawFrame(IDXGISwapChain* swap) {
   double render_ms = Milliseconds(rendering, Now());
 
   bool drawn = false;
+  bool portrait = false;
   if (SUCCEEDED(slot.allocator->Reset()) && SUCCEEDED(r.list->Reset(slot.allocator, nullptr))) {
     D3D12_CPU_DESCRIPTOR_HANDLE target = r.target_heap->GetCPUDescriptorHandleForHeapStart();
     target.ptr += static_cast<SIZE_T>(index) * r.target_size;
     r.device->CreateRenderTargetView(buffer, nullptr, target);
+    // A soldier's portrait new to the sheet goes in first, one a frame.
+    portrait = UploadPortrait(r);
     // A frame that is being presented is in the PRESENT state, and has to be again after.
     // The game's picture is copied out first, for the editor's monitor.
     if (picture) {
@@ -1339,6 +1473,11 @@ bool DrawFrame(IDXGISwapChain* swap) {
       slot.fence_value = r.fence_value;
       drawn = true;
     }
+  }
+  if (portrait) {
+    // The buffer the portrait went through is used again for the next: the copy has to be done
+    // first. Commands that never ran leave the sheet without it, so every portrait goes in again.
+    if (!drawn || !WaitForFence(r, r.fence_value, 2000)) ForgetPortraitUploads();
   }
   AddTime(Cost::Render, render_ms);
   if (after_editor) {
@@ -1626,6 +1765,36 @@ int64_t Now() {
 void Took(Cost cost, int64_t since) { AddTime(cost, Milliseconds(since, Now())); }
 
 void TickSkipped() { g_ticks_skipped.fetch_add(1, std::memory_order_relaxed); }
+
+bool SetPortrait(int cell, const std::vector<uint8_t>& rgba) {
+  if (cell < 0 || cell >= kPortraitCells || rgba.size() != static_cast<size_t>(kPortraitWidth) * kPortraitHeight * 4) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(g_portrait_mutex);
+  g_portrait_pixels[cell] = rgba;
+  if (!g_portrait_waiting[cell]) {
+    g_portrait_waiting[cell] = true;
+    g_portraits_waiting.fetch_add(1);
+  }
+  return true;
+}
+
+bool PortraitReady(int cell) {
+  if (cell < 0 || cell >= kPortraitCells) return false;
+  std::lock_guard<std::mutex> lock(g_portrait_mutex);
+  return !g_portrait_pixels[cell].empty() && !g_portrait_waiting[cell];
+}
+
+void Portraits(size_t* kept, size_t* uploaded) {
+  std::lock_guard<std::mutex> lock(g_portrait_mutex);
+  *kept = 0;
+  *uploaded = 0;
+  for (int i = 0; i < kPortraitCells; ++i) {
+    if (g_portrait_pixels[i].empty()) continue;
+    ++*kept;
+    if (!g_portrait_waiting[i]) ++*uploaded;
+  }
+}
 
 State Get() {
   State state;

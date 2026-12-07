@@ -46,6 +46,8 @@ struct Cue {
   uintptr_t state = 0;
   uintptr_t params = 0;
   std::string name;   // the state's sequence, e.g. AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Front_01
+  float seconds = 0;  // how long it plays once through; 0 when that could not be read
+  bool loops = true;  // it starts over until it is stopped (also said of one whose length is not known)
 };
 
 struct Status {
@@ -92,8 +94,11 @@ bool Play(uintptr_t client_soldier, size_t index, std::string* error);
 // (player+0x220+layer*0x20) was empty 0.3 s later and he stood up within a second. The player's
 // Stop (slot 9) and Interrupt (slot 10) alone left him kneeling.
 bool Stop(uintptr_t client_soldier, std::string* error);
-// Whether he plays a cue the director gave him and has not been stopped since. A cue that plays
-// once leaves the player's mailbox as it was when it ends, so this cannot tell that it ended.
+// Plays the first cue of that name that his motion machine takes (a level has a cue once for
+// each kind of motion machine).
+bool PlayNamed(uintptr_t client_soldier, const std::string& name, std::string* error);
+// Whether he plays a cue the director gave him: one that loops until it is stopped, one that
+// plays once for as long as it is (Cue::seconds of the world's own time: a frozen world holds it).
 // The keeper of the marks leaves a performing soldier's facing alone and does not release him.
 bool Performing(uintptr_t client_soldier);
 // Pauses or resumes his AI brain.
@@ -113,6 +118,11 @@ void PlayLater(uintptr_t client_soldier, size_t cue, const std::string& name);
 void StopLater(uintptr_t client_soldier, const std::string& name);
 Outcome LastOutcome();
 
+// For the film's clips (core/performance.h): he plays the cue of that name, or ends what he
+// plays. Carried out in the order asked, on a thread of the stage's own; these never wait.
+void Perform(uintptr_t client_soldier, const std::string& cue);
+void EndPerformance(uintptr_t client_soldier);
+
 // The director's marks (core/film.h, Item::marked): every soldier listed is kept standing on his
 // mark from now on, and one no longer listed is let go where he stands. A soldier is moved at
 // once when his mark moves (a drag in the picture), and again when he has strayed more than
@@ -130,6 +140,8 @@ struct Keep {
   float heading = 0;               // radians
 };
 void KeepMarks(const std::vector<Keep>& marks);
+// Every kept soldier is put on his mark once more, strayed or not (others may have pushed him).
+void PutBackAll();
 
 // A soldier of the director's own: a new one, made by the game's own spawn code, not one of the
 // level's taken over. Measured in the running campaign on 2026-12-07 (Prologue, pid 4820):
@@ -149,7 +161,8 @@ void KeepMarks(const std::vector<Keep>& marks);
 //     client had 33 soldiers where it had 32. The pointer is put back at once.
 //   - The new soldier has a brain and a motion machine as the level's have, and stood where he
 //     was made for as long as he was watched; he is moved, turned and cued as they are.
-// A spawner update does nothing while the world is frozen, so a soldier is made only while it runs.
+// A spawner update does nothing while the world stands still: a frozen world takes a breath for it
+// (world_time.h), as for every other thing the stage asks of the game.
 // Spawn puts him at `position` (his feet), turned to `heading` (radians). A soldier made before
 // that no actor has any more (`taken` are the soldiers in use) is given again rather than
 // another made. Only a request: it takes up to some seconds on a thread of the stage's own, one
@@ -162,9 +175,11 @@ struct Spawned {
   uintptr_t client_soldier = 0;
   bool made = false;          // a new one was made (false: one made before was given again)
 };
-// `kind` is one of Kinds(), or 0 for the level's ordinary soldier; `lift` as Keep's.
+// `kind` is one of Kinds(), or 0 for the level's ordinary soldier; `lift` as Keep's. With `park`,
+// that soldier is first moved to `park_at`, out of the way (the catalog's booth: the one who stood
+// there makes room for the next).
 void SpawnLater(const float position[3], float heading, const std::vector<uintptr_t>& taken, uint64_t kind = 0,
-                float lift = 0.3f);
+                float lift = 0.3f, uintptr_t park = 0, const float* park_at = nullptr);
 Spawned LastSpawn();
 // The kinds of soldier this level can make: one for each kit its spawners give. Read live
 // 2026-12-07: an AI spawner's data is [ai+0x38]; its +0x20 is the kit (table 0x148674808) with its

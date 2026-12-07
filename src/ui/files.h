@@ -16,6 +16,8 @@ std::string HomeFolder();
 std::string FilmsFolder();
 // Its Stills folder, where File > Export still writes, made when missing; empty as above.
 std::string StillsFolder();
+// Where videos go: Documents\BF6 Director\Videos, made when it is not there. Empty when it cannot be.
+std::string VideosFolder();
 // The extension of a film's file.
 constexpr char kFilmExtension[] = ".bf6film";
 

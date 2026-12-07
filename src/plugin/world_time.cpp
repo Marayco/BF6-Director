@@ -1,9 +1,12 @@
 #include "plugin/world_time.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <mutex>
+#include <thread>
 
 #include "core/time_control.h"
 #include "plugin/log.h"
@@ -33,6 +36,16 @@ TimeControl g_time;
 // before may belong to a level that has gone.
 uintptr_t g_kept = 0;
 std::chrono::steady_clock::time_point g_kept_at{};
+
+// A frozen world's breath (Breathe): the scale it runs at meanwhile, and until when.
+constexpr float kBreath = 0.005f;
+constexpr float kPass = 0.1f;        // the scale at which a frozen world lets some of its time pass (Pass)
+float g_breath_scale = kBreath;      // what a breath runs at now: kPass while Pass waits
+bool g_breathing = false;
+std::chrono::steady_clock::time_point g_breath_until{};
+std::thread g_breather;
+std::condition_variable g_breath_wake;
+bool g_breather_stop = false;
 
 bool ReadScale(uintptr_t address, float* out) {
   float value = 0;
@@ -92,7 +105,10 @@ bool Apply(Change change, std::string* error) {
     game = now;
   }
   const TimeControl next = change(time);
-  if (!xhook::memory::WriteSafe(address, &next.scale, sizeof(next.scale))) {
+  // A world frozen in the middle of a breath stays in it until the breath is over.
+  if (!IsFrozen(next)) g_breathing = false;
+  const float written = g_breathing ? g_breath_scale : next.scale;
+  if (!xhook::memory::WriteSafe(address, &written, sizeof(written))) {
     *error = "the time scale cannot be written";
     return false;
   }
@@ -114,6 +130,7 @@ bool Apply(Change change, std::string* error) {
 }
 
 bool RestoreLocked(std::string* error) {
+  g_breathing = false;
   if (!g_held) return true;
   g_held = false;
   g_time = TimeControl{};
@@ -127,6 +144,30 @@ bool RestoreLocked(std::string* error) {
   return true;
 }
 
+// The breath is over: a world still frozen stands still again.
+void EndBreath() {
+  if (!g_breathing) return;
+  g_breathing = false;
+  const float still = 0.0f;
+  if (g_held && IsFrozen(g_time) && Locate(nullptr) == g_address) {
+    xhook::memory::WriteSafe(g_address, &still, sizeof(still));
+  }
+}
+
+void BreathLoop() {
+  std::unique_lock<std::mutex> lock(g_mutex);
+  while (!g_breather_stop) {
+    if (!g_breathing) {
+      g_breath_wake.wait(lock);
+    } else if (std::chrono::steady_clock::now() < g_breath_until) {
+      g_breath_wake.wait_until(lock, g_breath_until);
+    } else {
+      EndBreath();
+    }
+  }
+  EndBreath();
+}
+
 }  // namespace
 
 void Init(bool supported_build) {
@@ -135,6 +176,14 @@ void Init(bool supported_build) {
 }
 
 void Shutdown() {
+  std::thread breather;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_breather_stop = true;
+    breather = std::move(g_breather);
+  }
+  g_breath_wake.notify_all();
+  if (breather.joinable()) breather.join();
   std::string error;
   if (!Restore(&error)) log::Line("time: could not put the host's speed back: %s", error.c_str());
 }
@@ -173,6 +222,51 @@ bool Restore(std::string* error) {
   return RestoreLocked(error);
 }
 
+void Breathe(int milliseconds) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (g_breather_stop || !g_held || !IsFrozen(g_time) || Locate(nullptr) != g_address) return;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, milliseconds));
+  if (!g_breathing) {
+    if (!xhook::memory::WriteSafe(g_address, &g_breath_scale, sizeof(g_breath_scale))) return;
+    g_breathing = true;
+    g_breath_until = until;
+    if (!g_breather.joinable()) g_breather = std::thread(BreathLoop);
+  } else {
+    g_breath_until = std::max(g_breath_until, until);
+  }
+  g_breath_wake.notify_all();
+}
+
+bool Pass(float seconds) {
+  if (!std::isfinite(seconds) || seconds <= 0) return false;
+  const auto wait = std::chrono::milliseconds(static_cast<int>(std::min(5.0f, seconds / kPass) * 1000.0f));
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_breather_stop || !g_held || !IsFrozen(g_time) || Locate(nullptr) != g_address) return false;
+    if (!xhook::memory::WriteSafe(g_address, &kPass, sizeof(kPass))) return false;
+    g_breath_scale = kPass;
+    g_breathing = true;
+    g_breath_until = std::max(g_breath_until, std::chrono::steady_clock::now() + wait + std::chrono::milliseconds(100));
+    if (!g_breather.joinable()) g_breather = std::thread(BreathLoop);
+    g_breath_wake.notify_all();
+  }
+  std::this_thread::sleep_for(wait);
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_breath_scale = kBreath;
+  // Still in the breath (the world was not let run meanwhile): back to its slow pace until it ends.
+  if (g_breathing && g_held && IsFrozen(g_time) && Locate(nullptr) == g_address) {
+    xhook::memory::WriteSafe(g_address, &kBreath, sizeof(kBreath));
+  }
+  return true;
+}
+
+void Settle(int milliseconds) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (!g_breathing) return;
+  g_breath_until = std::min(g_breath_until, std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, milliseconds)));
+  g_breath_wake.notify_all();
+}
+
 State Get() {
   std::lock_guard<std::mutex> lock(g_mutex);
   State state;
@@ -187,6 +281,7 @@ State Get() {
   state.scale = time.scale;
   state.resume = time.resume;
   state.game = held ? g_game : state.value;
+  state.breathing = g_breathing;
   return state;
 }
 

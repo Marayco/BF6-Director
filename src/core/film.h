@@ -117,6 +117,9 @@ class Document {
   void SelectShot(int index);
   void Select(int item_id);
   void SetPlayhead(int frame);
+  // The playhead with a part of a frame, for a film that is stepped by a clock other than its
+  // own (a video export). Kept inside the shot.
+  void SetTime(double frames);
   bool NextKey(int* frame) const;   // keys of the selection, or of the whole shot
   bool PrevKey(int* frame) const;
 

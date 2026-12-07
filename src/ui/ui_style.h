@@ -58,6 +58,7 @@ struct Fonts {
   ImFont* body = nullptr;    // 15 px at scale 1
   ImFont* caption = nullptr; // 13 px
   ImFont* title = nullptr;   // 19 px
+  ImFont* display = nullptr; // 30 px: a name that is the subject of a whole screen (the catalog)
 };
 
 // Loads the interface fonts for `scale` into the atlas (Bahnschrift, else Segoe UI, else the

@@ -250,6 +250,14 @@ void Document::SetPlayhead(int frame) {
   ClampView();
 }
 
+void Document::SetTime(double frames) {
+  const double last = static_cast<double>(std::max(0, shot().length - 1));
+  const double time = !(frames > 0.0) ? 0.0 : std::min(frames, last);
+  playhead_ = static_cast<int>(time);
+  fraction_ = time - static_cast<double>(playhead_);
+  ClampView();
+}
+
 void Document::Play() {
   if (playhead_ >= shot().length - 1) playhead_ = 0;
   fraction_ = 0;

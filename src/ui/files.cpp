@@ -84,6 +84,13 @@ std::string StillsFolder() {
   return MakeFolder(Wide(stills)) ? stills : std::string();
 }
 
+std::string VideosFolder() {
+  const std::string home = HomeFolder();
+  if (home.empty()) return {};
+  const std::string videos = home + "\\Videos";
+  return MakeFolder(Wide(videos)) ? videos : std::string();
+}
+
 bool ReadText(const std::string& path, std::string* text, std::string* error) {
   const HANDLE file = CreateFileW(Wide(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                   FILE_ATTRIBUTE_NORMAL, nullptr);

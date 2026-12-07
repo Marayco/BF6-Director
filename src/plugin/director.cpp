@@ -1,10 +1,13 @@
 #include "plugin/director.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -20,8 +23,11 @@
 #include "core/fly_camera.h"
 #include "core/forced_value.h"
 #include "core/grain_tint.h"
+#include "core/performance.h"
 #include "core/png_writer.h"
+#include "core/portrait.h"
 #include "core/take.h"
+#include "core/video_writer.h"
 #include "plugin/actors.h"
 #include "plugin/stage.h"
 #include "plugin/anim_library.h"
@@ -258,6 +264,62 @@ ui::StillNow g_still;
 std::thread g_still_thread;
 float g_picture_aspect = 16.0f / 9.0f;   // the game's picture, width over height, as last drawn
 std::vector<std::string> g_actions;   // the editor's actions asked for by command, run in its next frame
+
+// A camera that is not the hands' nor the film's for a while: the catalog's booth looks at the
+// soldier shown in it, a video being written goes through the path frame by frame. The flight's
+// tick puts the camera there every step, so nothing else steers it. Under a lock of its own,
+// taken last and never held over a wait: the tick reads it before it tries g_mutex.
+struct Forced {
+  bool on = false;
+  float position[3] = {};
+  float angles[3] = {};
+  float fov = 0;
+};
+std::mutex g_forced_mutex;
+Forced g_forced;
+
+// File > Export a video: the camera's path from its first key to its last, frame by frame, on a
+// thread of its own. Not under g_mutex, as the still.
+std::mutex g_video_mutex;
+ui::VideoNow g_video;
+std::thread g_video_thread;
+std::atomic<bool> g_video_cancel{false};
+std::atomic<bool> g_exporting{false};
+
+// The actors' clips (core/performance.h), as the playing film last went over them.
+bool g_clips_playing = false;      // the film played at the last tick
+bool g_clips_live = false;         // and its clips were followed (the world ran)
+double g_clip_time = 0;            // the film's time then
+
+// The catalog's booth (core/portrait.h): a spot in front of where the director's camera was, the
+// camera looking at it, and the soldier shown standing on it.
+struct BoothRoom {
+  bool open = false;
+  float spot[3] = {};              // where he stands: his feet
+  bool grounded = false;           // the game's ground told of the spot's height
+  bf6d::Booth view;                // the type, not director::Booth()
+  float back_position[3] = {};     // the director's camera, for when the booth closes
+  float back_angles[3] = {};
+  float back_fov = 0;
+  uint64_t kind = 0;               // the kind asked for last
+  bool waiting = false;            // he is on his way (the stage's spawn)
+  uint64_t asked_serial = 0;       // stage::LastSpawn().serial when he was asked for
+  uintptr_t soldier = 0;           // who stands there
+  bool failed = false;
+  std::string note;
+  // Whether he stands there, looked at a few times a second.
+  std::chrono::steady_clock::time_point looked_at{};
+  bool standing = false;
+  float feet[3] = {};
+  std::chrono::steady_clock::time_point stood_since{};
+};
+BoothRoom g_booth;
+// Each kind's portrait in the sheet (overlay::SetPortrait), by the kind's id; and the thread that
+// cuts one from the game's frame. Under a lock of their own.
+std::mutex g_portrait_mutex;
+std::map<uint64_t, int> g_portrait_cells;
+std::thread g_portrait_thread;
+std::atomic<bool> g_portrait_busy{false};
 
 // Not under g_mutex but a lock of its own, taken last: the seconds the flight's ticks could not
 // move the film on because g_mutex was taken, for the next tick that gets it (Tick).
@@ -662,13 +724,27 @@ Role RoleOf(const actors::Actor& soldier, bool* hidden) {
 // Each soldier drawn or not as the film and the World page say (core/cast.h). Only while the
 // free camera flies: outside it the person plays, and the level is theirs. A soldier the game
 // keeps out of the picture itself is left so. True when a soldier was written.
+//
+// A soldier the stage made that no actor has is the director's, not the level's: he waits out of
+// the picture until he is given to an actor, whatever the World page says of the level's
+// soldiers. While the catalog's booth is open the one shown in it is drawn and nobody else is: he
+// stands alone in front of the camera, wherever the film's actors are.
 bool ApplyCast(const std::vector<actors::Actor>& all) {
   if (!g_supported || !fly::Get().flying) return false;
   CheckLeases();
+  const std::vector<stage::Made> made = stage::MadeSoldiers();
   bool wrote = false;
   for (const actors::Actor& soldier : all) {
     bool hidden = false;
-    const bool want = WantDrawn(g_cast, RoleOf(soldier, &hidden), hidden);
+    const Role role = RoleOf(soldier, &hidden);
+    bool want = WantDrawn(g_cast, role, hidden);
+    if (g_booth.open) {
+      want = soldier.entity == g_booth.soldier;
+    } else if (role == Role::Level && std::any_of(made.begin(), made.end(), [&](const stage::Made& one) {
+                 return one.client_soldier == soldier.entity;
+               })) {
+      want = false;
+    }
     switch (CastFor(want, soldier.visible, soldier.hid)) {
       case CastWrite::Draw:
         wrote = actors::SetVisible(soldier.entity, true) || wrote;
@@ -691,6 +767,7 @@ struct Floor {
 };
 std::map<int, Floor> g_floors;
 constexpr float kGroundLift = 0.05f;   // metres over a floor the game told of that a soldier is put
+constexpr float kFrozenLift = 0.01f;   // the same while the world stands still
 
 // The film's actors that have a mark (Item::marked) are kept on it by the stage, while the free
 // camera flies; outside it the level is the person's, and every soldier is let go.
@@ -698,6 +775,7 @@ void KeepMarks() {
   std::vector<stage::Keep> marks;
   if (g_supported && fly::Get().flying) {
     CheckLeases();
+    const bool frozen = world_time::Get().frozen;
     for (const auto& [id, lease] : g_leases) {
       const Item* item = ActorItem(id);
       if (!item || !item->marked) continue;
@@ -720,7 +798,8 @@ void KeepMarks() {
       }
       if (floor.known) {
         keep.position[1] = floor.height;
-        keep.lift = kGroundLift;
+        // In a frozen world he does not fall the last centimetres (he would hang over the floor).
+        keep.lift = frozen ? kFrozenLift : kGroundLift;
       }
       keep.faced = item->faced;
       keep.heading = item->heading * 3.14159265f / 180.0f;
@@ -826,6 +905,13 @@ bool SameKeys(const CameraPath& a, const CameraPath& b) {
   return true;
 }
 
+bool ForcedNow() {
+  std::lock_guard<std::mutex> lock(g_forced_mutex);
+  return g_forced.on;
+}
+
+const Item* CameraInUse();
+
 // Brings the camera to the film: when the playhead or the camera's keys changed since the
 // last time, the camera is put where its path is at the playhead. `place` false only notes
 // where things are, so that a new flight starts where it is.
@@ -847,6 +933,7 @@ void Apply(bool place = true) {
   if (!changed && time == g_placed_time) return;
   g_placed_time = time;
   if (!place || g_path.size() == 0) return;
+  if (ForcedNow()) return;   // the booth or a video has the camera
   FlyPose pose;
   float fov = 0;
   if (!g_path.Sample(static_cast<float>(time / fps), &pose, &fov)) return;
@@ -856,6 +943,518 @@ void Apply(bool place = true) {
 
 void Ensure() {
   if (!g_doc) g_doc = std::make_unique<Document>(GameFilm());
+}
+
+// --- the actors' clips ---
+
+// The soldier the film's actor `item` was given, 0 when it has none.
+uintptr_t SoldierOf(int item) {
+  CheckLeases();
+  const auto lease = g_leases.find(item);
+  return lease == g_leases.end() || !ActorItem(item) ? 0 : lease->second.soldier;
+}
+
+bool HasClips(const Shot& shot) {
+  for (const Item& item : shot.items) {
+    if (item.kind == ItemKind::Actor && !item.clips.empty()) return true;
+  }
+  return false;
+}
+
+// What the clips ask of the actors is passed on to the stage: a cue begun, or what he plays ended.
+void RunClipEvents(const Shot& shot, const std::vector<ClipEvent>& events) {
+  for (const ClipEvent& event : events) {
+    const uintptr_t soldier = SoldierOf(event.item);
+    if (!soldier) continue;
+    if (!event.begins || event.clip < 0) {
+      stage::EndPerformance(soldier);
+      continue;
+    }
+    for (const Item& item : shot.items) {
+      if (item.id != event.item || event.clip >= static_cast<int>(item.clips.size())) continue;
+      stage::Perform(soldier, item.clips[static_cast<size_t>(event.clip)].label);
+    }
+  }
+}
+
+// The film stopped, or a video is done: every actor in the middle of a clip ends what he plays.
+void EndClips(const Shot& shot, double time) {
+  for (const ClipEvent& event : ClipsUnderway(shot, time)) {
+    if (event.clip < 0) continue;
+    if (const uintptr_t soldier = SoldierOf(event.item)) stage::EndPerformance(soldier);
+  }
+}
+
+// The playing film's clips, tick by tick. A frozen world holds every performance, so its clips
+// are not followed: they are taken up where the film is when the world runs again.
+void FollowClips() {
+  const Document& doc = *g_doc;
+  const bool playing = doc.playing();
+  const double now = doc.time();
+  if (!playing) {
+    if (g_clips_playing && g_clips_live) EndClips(doc.shot(), g_clip_time);
+    g_clips_playing = false;
+    g_clips_live = false;
+    return;
+  }
+  g_clips_playing = true;
+  if (!HasClips(doc.shot())) {
+    g_clips_live = false;
+    return;
+  }
+  if (g_held || world_time::Get().frozen) {
+    g_clips_live = false;
+    return;
+  }
+  if (!g_clips_live || now < g_clip_time) {
+    RunClipEvents(doc.shot(), ClipsUnderway(doc.shot(), now));   // it began to play, or went back
+  } else if (now > g_clip_time) {
+    RunClipEvents(doc.shot(), ClipEventsBetween(doc.shot(), g_clip_time, now));
+  }
+  g_clips_live = true;
+  g_clip_time = now;
+}
+
+// --- the catalog's booth ---
+
+void Force(const float position[3], const float angles[3], float fov) {
+  std::lock_guard<std::mutex> lock(g_forced_mutex);
+  g_forced.on = true;
+  for (int i = 0; i < 3; ++i) {
+    g_forced.position[i] = position[i];
+    g_forced.angles[i] = angles[i];
+  }
+  g_forced.fov = fov;
+}
+
+void Unforce() {
+  std::lock_guard<std::mutex> lock(g_forced_mutex);
+  g_forced.on = false;
+}
+
+constexpr float kBoothAhead = 3.6f;      // metres in front of the director's camera, along the ground
+constexpr float kBoothAside = 3.0f;      // metres to the side the one who stood there steps
+constexpr float kBoothRoom = 1.3f;       // metres the spot keeps from every soldier of the level
+constexpr float kBoothNear = 0.35f;      // metres from the spot he counts as standing on it
+constexpr auto kBoothLook = std::chrono::milliseconds(100);
+constexpr auto kPortraitAfter = std::chrono::milliseconds(1200);   // of standing, before his portrait is taken
+
+// The booth closes: the soldier shown goes out of the picture and waits to be given to an actor.
+// With `back`, the director's camera goes back where it was.
+void CloseBoothLocked(bool back) {
+  if (!g_booth.open) return;
+  g_booth.open = false;
+  g_booth.soldier = 0;
+  g_booth.kind = 0;
+  g_booth.waiting = false;
+  g_booth.standing = false;
+  Unforce();
+  if (back && fly::Get().flying) fly::Place(g_booth.back_position, g_booth.back_angles, g_booth.back_fov);
+  ApplyCast(actors::List());
+  // The ones shown may have stood where an actor does and pushed him a little: every mark again.
+  stage::PutBackAll();
+}
+
+bool OpenBoothLocked(std::string* error) {
+  if (!g_supported) {
+    *error = "Not the supported build of the game";
+    return false;
+  }
+  if (g_exporting.load()) {
+    *error = "A video is being written";
+    return false;
+  }
+  const fly::State camera = fly::Get();
+  if (!camera.flying) {
+    *error = "The free camera is off: there is nowhere to show a soldier";
+    return false;
+  }
+  if (g_booth.open) return true;
+  if (g_doc) g_doc->Stop();
+  BoothRoom booth;
+  booth.open = true;
+  for (int i = 0; i < 3; ++i) booth.back_position[i] = camera.position[i];
+  booth.back_angles[0] = camera.yaw;
+  booth.back_angles[1] = camera.pitch;
+  booth.back_angles[2] = camera.roll;
+  booth.back_fov = camera.fov;
+  // The spot: in front of the camera along the ground, nearer when something stands in the way,
+  // on the floor under it. The game's ground answers here, in the editor's frame. Soldiers push
+  // each other (measured live: an actor half a metre from the spot was shoved 0.6 m and the one
+  // shown never stood still), drawn or not, so the booth turns aside until nobody stands near:
+  // the first of these ways with room, else the one with the most.
+  const std::vector<actors::Actor> all = actors::List();
+  float reach = kBoothAhead;
+  float best_room = -1;
+  for (const float aside : {0.0f, 0.45f, -0.45f, 0.9f, -0.9f, 1.4f, -1.4f, 2.0f, -2.0f, 2.6f, -2.6f, 3.1416f}) {
+    const float yaw = camera.yaw + aside;
+    const float ahead[3] = {-std::sin(yaw), 0, -std::cos(yaw)};
+    float far = kBoothAhead;
+    const float to[3] = {camera.position[0] + ahead[0] * (far + 0.6f), camera.position[1],
+                         camera.position[2] + ahead[2] * (far + 0.6f)};
+    float hit[3];
+    if (ground::Cast(camera.position, to, hit)) {
+      const float dx = hit[0] - camera.position[0], dz = hit[2] - camera.position[2];
+      far = std::max(1.2f, std::min(far, std::sqrt(dx * dx + dz * dz) - 0.6f));
+    }
+    const float x = camera.position[0] + ahead[0] * far, z = camera.position[2] + ahead[2] * far;
+    float room = kBoothRoom * 4.0f;
+    for (const actors::Actor& soldier : all) {
+      const float dx = soldier.position[0] - x, dz = soldier.position[2] - z;
+      if (std::fabs(soldier.position[1] - camera.position[1]) < 6.0f) room = std::min(room, std::sqrt(dx * dx + dz * dz));
+    }
+    // A way cut short by a wall is a poorer booth than a full one with the same room.
+    const float worth = std::min(room, kBoothRoom) + (far >= kBoothAhead - 0.01f ? 0.0f : -0.4f);
+    if (worth > best_room) {
+      best_room = worth;
+      reach = far;
+      booth.spot[0] = x;
+      booth.spot[2] = z;
+    }
+    if (room >= kBoothRoom && far >= kBoothAhead - 0.01f) break;
+  }
+  booth.spot[1] = camera.position[1] - 1.6f;
+  const float over[3] = {booth.spot[0], camera.position[1], booth.spot[2]};
+  float height = 0;
+  if (ground::Below(over, 0.2f, kFloorDepth, &height)) {
+    booth.spot[1] = height;
+    booth.grounded = true;
+  }
+  booth.view = BoothFor(booth.spot, camera.position, std::max(1.5f, reach));
+  for (int i = 0; i < 3; ++i) booth.feet[i] = booth.spot[i];
+  g_booth = booth;
+  const float angles[3] = {booth.view.yaw, booth.view.pitch, 0};
+  Force(booth.view.camera, angles, booth.view.fov);
+  return true;
+}
+
+// A soldier of that kind is asked onto the spot; whoever stood there steps aside first.
+void ShowInBoothLocked(uint64_t kind) {
+  if (!g_booth.open || g_booth.waiting || stage::LastSpawn().busy) return;
+  if (kind == g_booth.kind && (g_booth.soldier != 0 || g_booth.failed)) return;
+  CheckLeases();
+  const std::vector<actors::Actor> all = actors::List();
+  std::vector<uintptr_t> taken;
+  for (const actors::Actor& soldier : all) {
+    if (ActorOf(soldier.entity)) taken.push_back(soldier.entity);
+  }
+  // Aside: to the booth camera's right, as far as it takes to stand clear of everyone (soldiers
+  // push each other, and an actor may stand there).
+  const float right[3] = {std::cos(g_booth.view.yaw), 0, -std::sin(g_booth.view.yaw)};
+  float aside = kBoothAside;
+  for (int step = 0; step < 16; ++step, aside += 1.2f) {
+    const float x = g_booth.spot[0] + right[0] * aside, z = g_booth.spot[2] + right[2] * aside;
+    const bool clear = std::none_of(all.begin(), all.end(), [&](const actors::Actor& soldier) {
+      const float dx = soldier.position[0] - x, dz = soldier.position[2] - z;
+      return soldier.entity != g_booth.soldier && std::fabs(soldier.position[1] - g_booth.spot[1]) < 6.0f &&
+             dx * dx + dz * dz < kBoothRoom * kBoothRoom;
+    });
+    if (clear) break;
+  }
+  const float park_at[3] = {g_booth.spot[0] + right[0] * aside, g_booth.spot[1] + 0.3f, g_booth.spot[2] + right[2] * aside};
+  const float lift = !g_booth.grounded ? 0.3f : world_time::Get().frozen ? kFrozenLift : kGroundLift;
+  g_booth.asked_serial = stage::LastSpawn().serial;
+  stage::SpawnLater(g_booth.spot, g_booth.view.heading, taken, kind, lift, g_booth.soldier, park_at);
+  g_booth.kind = kind;
+  g_booth.waiting = true;
+  g_booth.soldier = 0;
+  g_booth.failed = false;
+  g_booth.note.clear();
+  g_booth.standing = false;
+  ApplyCast(actors::List());   // the one who stood there is out of the picture at once
+}
+
+// One portrait at a time: the game's next frame, his head and shoulders cut from it.
+void TakePortrait(uint64_t kind, uintptr_t soldier, const float feet[3]) {
+  if (g_portrait_busy.exchange(true)) return;
+  if (g_portrait_thread.joinable()) g_portrait_thread.join();
+  CameraView view;
+  for (int i = 0; i < 3; ++i) view.position[i] = g_booth.view.camera[i];
+  view.yaw = g_booth.view.yaw;
+  view.pitch = g_booth.view.pitch;
+  view.roll = 0;
+  view.fov = g_booth.view.fov;
+  const std::array<float, 3> at = {feet[0], feet[1], feet[2]};
+  g_portrait_thread = std::thread([kind, soldier, view, at]() {
+    overlay::Stats stats;
+    std::string error;
+    std::vector<uint8_t> pixels;
+    std::vector<uint8_t> portrait;
+    float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
+    bool ok = overlay::Measure(&stats, &error, &pixels, false) && stats.height > 0;
+    ok = ok && PortraitFrame(view, static_cast<float>(stats.width) / static_cast<float>(stats.height), at.data(), &u0, &v0,
+                             &u1, &v1);
+    ok = ok && MakePortrait(pixels.data(), stats.width, stats.height, u0, v0, u1, v1, &portrait);
+    if (ok) {
+      // Only when he still stood there as the frame was taken: the booth open on him.
+      std::lock_guard<std::mutex> lock(g_mutex);
+      ok = g_booth.open && g_booth.soldier == soldier && g_booth.kind == kind && g_booth.standing;
+    }
+    if (ok) {
+      std::lock_guard<std::mutex> lock(g_portrait_mutex);
+      int cell = -1;
+      const auto known = g_portrait_cells.find(kind);
+      if (known != g_portrait_cells.end()) {
+        cell = known->second;
+      } else if (static_cast<int>(g_portrait_cells.size()) < kPortraitCells) {
+        cell = static_cast<int>(g_portrait_cells.size());
+      }
+      if (cell >= 0 && overlay::SetPortrait(cell, portrait)) g_portrait_cells[kind] = cell;
+    }
+    g_portrait_busy.store(false);
+  });
+}
+
+// The kind's portrait in the sheet, -1 while it has none the editor can draw yet.
+int PortraitOf(uint64_t kind) {
+  int cell = -1;
+  {
+    std::lock_guard<std::mutex> lock(g_portrait_mutex);
+    const auto known = g_portrait_cells.find(kind);
+    if (known != g_portrait_cells.end()) cell = known->second;
+  }
+  return cell >= 0 && overlay::PortraitReady(cell) ? cell : -1;
+}
+
+bool HasPortrait(uint64_t kind) {
+  std::lock_guard<std::mutex> lock(g_portrait_mutex);
+  return g_portrait_cells.count(kind) != 0;
+}
+
+// How the booth stands, for the catalog; follows the soldier asked for on his way.
+ui::BoothNow BoothNowLocked() {
+  ui::BoothNow out;
+  out.can = g_supported;
+  if (!g_booth.open) return out;
+  if (!fly::Get().flying) {   // the free camera was left: the booth goes with it
+    CloseBoothLocked(false);
+    return out;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (g_booth.waiting) {
+    const stage::Spawned last = stage::LastSpawn();
+    if (!last.busy && last.serial != g_booth.asked_serial) {
+      g_booth.waiting = false;
+      g_booth.failed = last.failed || last.client_soldier == 0;
+      g_booth.note = last.note;
+      g_booth.soldier = g_booth.failed ? 0 : last.client_soldier;
+      g_booth.looked_at = {};
+      ApplyCast(actors::List());
+    }
+  }
+  if (g_booth.soldier && now - g_booth.looked_at >= kBoothLook) {
+    g_booth.looked_at = now;
+    actors::Actor soldier;
+    bool standing = false;
+    if (actors::Find(g_booth.soldier, &soldier)) {
+      const float dx = soldier.position[0] - g_booth.spot[0], dz = soldier.position[2] - g_booth.spot[2];
+      standing = soldier.visible && dx * dx + dz * dz < kBoothNear * kBoothNear &&
+                 std::fabs(soldier.position[1] - g_booth.spot[1]) < 1.0f;
+      if (standing) {
+        for (int i = 0; i < 3; ++i) g_booth.feet[i] = soldier.position[i];
+      }
+    }
+    if (standing && !g_booth.standing) g_booth.stood_since = now;
+    g_booth.standing = standing;
+    if (standing && now - g_booth.stood_since >= kPortraitAfter && !HasPortrait(g_booth.kind)) {
+      TakePortrait(g_booth.kind, g_booth.soldier, g_booth.feet);
+    }
+  }
+  out.open = true;
+  out.busy = g_booth.waiting;
+  out.kind = g_booth.kind;
+  out.standing = g_booth.soldier != 0 && g_booth.standing;
+  for (int i = 0; i < 3; ++i) out.feet[i] = out.standing ? g_booth.feet[i] : g_booth.spot[i];
+  out.failed = g_booth.failed;
+  out.note = g_booth.note;
+  return out;
+}
+
+// --- a video of the camera's path ---
+
+void VideoDone(bool ok, const std::string& note) {
+  std::lock_guard<std::mutex> lock(g_video_mutex);
+  g_video.busy = false;
+  g_video.failed = !ok;
+  g_video.note = note;
+  ++g_video.serial;
+  log::Line("video: %s", note.c_str());
+}
+
+// What each frame of a video takes on the clock: the camera is put on the frame, the game draws
+// it, the frame is read and encoded. While it lasts the world runs at the speed that moves it one
+// film frame on in that time, so what moves in the world moves at its own speed in the video.
+constexpr double kVideoFrameSeconds = 0.12;
+constexpr double kVideoSettleSeconds = 0.075;   // from the camera placed to the frame read
+
+void WriteVideo(const std::string& path) {
+  using Clock = std::chrono::steady_clock;
+  int first = 0, last = 0, fps = 60;
+  double time_before = 0;
+  std::string error;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    Ensure();
+    const Item* camera = CameraInUse();
+    if (!camera || camera->keys.size() < 2) {
+      error = "the camera needs two keys or more: the video is its path from the first to the last";
+    } else if (!fly::Get().flying) {
+      error = "the free camera is off";
+    } else if (g_booth.open) {
+      error = "the catalog is open";
+    } else {
+      first = camera->keys.front();
+      last = camera->keys.back();
+      fps = std::max(1, g_doc->film().fps);
+      time_before = g_doc->time();
+      g_doc->Stop();
+      g_held = false;
+      Apply(false);   // the path, as the keys are now
+    }
+  }
+  if (!error.empty()) {
+    VideoDone(false, "No video: " + error + ".");
+    return;
+  }
+  const int frames = last - first + 1;
+  {
+    std::lock_guard<std::mutex> lock(g_video_mutex);
+    g_video.frame = 0;
+    g_video.frames = frames;
+  }
+  // The world: a frozen one stays frozen (a move through a still scene); a running one runs slow.
+  const world_time::State world = world_time::Get();
+  const bool running = world.found && !world.frozen;
+  const float speed_before = world.held ? world.scale : world.value;
+  if (running) {
+    std::string ignored;
+    world_time::SetScale(static_cast<float>(speed_before / (fps * kVideoFrameSeconds)), &ignored);
+  }
+  g_exporting.store(true);
+  VideoWriter writer;
+  bool opened = false;
+  uint32_t width = 0, height = 0;
+  int written = 0;
+  bool cancelled = false;
+  const Clock::time_point began = Clock::now();
+  Clock::time_point due = began;
+  for (int i = 0; i < frames && error.empty(); ++i) {
+    if (g_video_cancel.load()) {
+      cancelled = true;
+      break;
+    }
+    const int frame = first + i;
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      if (!fly::Get().flying) {
+        error = "the free camera was left";
+        break;
+      }
+      FlyPose pose;
+      float fov = 0;
+      if (!g_path.Sample(static_cast<float>(frame) / static_cast<float>(fps), &pose, &fov)) {
+        error = "the camera's path could not be read";
+        break;
+      }
+      const float angles[3] = {pose.yaw, pose.pitch, pose.roll};
+      Force(pose.position, angles, fov);
+      g_doc->SetTime(frame);   // the editor's playhead shows how far it is
+      Apply(false);
+      // The actors' clips, as when the film plays; a frozen world holds every performance.
+      if (running && HasClips(g_doc->shot())) {
+        RunClipEvents(g_doc->shot(), i == 0 ? ClipsUnderway(g_doc->shot(), frame)
+                                            : ClipEventsBetween(g_doc->shot(), frame - 1, frame));
+      }
+    }
+    // A frame that took longer than its share starts the clock again from here.
+    if (Clock::now() > due + std::chrono::milliseconds(40)) due = Clock::now();
+    std::this_thread::sleep_until(due + std::chrono::duration_cast<Clock::duration>(
+                                            std::chrono::duration<double>(kVideoSettleSeconds)));
+    overlay::Stats stats;
+    std::vector<uint8_t> pixels;
+    std::string why;
+    if (!overlay::Measure(&stats, &why, &pixels, false)) {
+      error = "the game's frame could not be read (" + why + ")";
+      break;
+    }
+    if (!opened) {
+      width = stats.width;
+      height = stats.height;
+      if (!writer.Open(std::filesystem::u8path(path).wstring(), width, height, static_cast<uint32_t>(fps),
+                       VideoBitrate(width, height, static_cast<uint32_t>(fps), 2), &why)) {
+        error = "the file could not be started (" + why + ")";
+        break;
+      }
+      opened = true;
+    } else if (stats.width != width || stats.height != height) {
+      error = "the picture changed its size";
+      break;
+    }
+    if (!writer.Write(pixels.data(), stats.width, &why)) {
+      error = "a frame could not be written (" + why + ")";
+      break;
+    }
+    ++written;
+    {
+      std::lock_guard<std::mutex> lock(g_video_mutex);
+      g_video.frame = written;
+    }
+    due += std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(kVideoFrameSeconds));
+    std::this_thread::sleep_until(due);
+  }
+  std::string closing;
+  const bool closed = !opened || writer.Close(&closing);
+  if (!closed && error.empty()) error = "the file could not be finished (" + closing + ")";
+  // Everything back as it was: the world's speed, the camera, the playhead.
+  if (running) {
+    std::string ignored;
+    if (world.held) {
+      world_time::SetScale(speed_before, &ignored);
+    } else {
+      world_time::Restore(&ignored);
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_exporting.store(false);
+    Unforce();
+    if (g_doc) {
+      if (running) EndClips(g_doc->shot(), g_doc->time());
+      g_doc->SetTime(time_before);
+      g_placed_time = -1;
+      Apply();
+    }
+  }
+  const size_t slash = path.find_last_of("\\/");
+  const std::string file = slash == std::string::npos ? path : path.substr(slash + 1);
+  const double took = std::chrono::duration<double>(Clock::now() - began).count();
+  if (!error.empty()) {
+    VideoDone(false, written > 0 ? "The video stopped at frame " + std::to_string(written) + " of " +
+                                       std::to_string(frames) + ": " + error + ". What was written is in " + file + "."
+                                 : "No video: " + error + ".");
+  } else if (cancelled) {
+    VideoDone(true, written > 0 ? "Stopped. The first " + std::to_string(written) + " of " + std::to_string(frames) +
+                                      " frames are in " + file + " in Documents\\BF6 Director\\Videos."
+                                : "Stopped before the first frame: no video.");
+  } else {
+    char text[160];
+    std::snprintf(text, sizeof(text), " (%d frames, %ux%u, %.1f s of film; it took %.0f s)", written, width & ~1u,
+                  height & ~1u, static_cast<double>(written) / fps, took);
+    VideoDone(true, "Saved the video " + file + " in Documents\\BF6 Director\\Videos" + text + ".");
+  }
+}
+
+// Starts a video on its thread; false when one is being written.
+bool StartVideo(const std::string& path) {
+  std::lock_guard<std::mutex> lock(g_video_mutex);
+  if (g_video.busy) return false;
+  if (g_video_thread.joinable()) g_video_thread.join();
+  g_video.busy = true;
+  g_video.frame = 0;
+  g_video.frames = 0;
+  g_video_cancel.store(false);
+  g_video_thread = std::thread([path]() { WriteVideo(path); });
+  return true;
 }
 
 // The game, for the editor. Inside the editor's frame it answers from what was read for the
@@ -1233,12 +1832,18 @@ class GameHost : public ui::Host {
       if (!status.scanning) stage::Refresh(&ignored);
       return kinds_;
     }
+    const std::vector<stage::Made> made = stage::MadeSoldiers();
     for (const stage::Kind& kind : stage::Kinds()) {
       ui::SoldierKind one;
       one.id = kind.id;
       one.name = kind.name;
       one.ready = kind.ready > 0;
-      one.made = static_cast<int>(kind.made);
+      // Of his kind in the film: the ones made from this card that an actor has (one shown in the
+      // booth, or waiting to be given again, is not in the film).
+      one.in_film = static_cast<int>(std::count_if(made.begin(), made.end(), [&](const stage::Made& soldier) {
+        return soldier.kind == kind.id && ActorOf(soldier.client_soldier) != nullptr;
+      }));
+      one.portrait = PortraitOf(kind.id);
       kinds_.push_back(std::move(one));
     }
     return kinds_;
@@ -1260,10 +1865,35 @@ class GameHost : public ui::Host {
     for (const actors::Actor& soldier : actors::List()) {
       if (ActorOf(soldier.entity)) taken.push_back(soldier.entity);
     }
-    stage::SpawnLater(place, heading, taken, kind, grounded ? kGroundLift : 0.3f);
+    const float lift = !grounded ? 0.3f : world_time::Get().frozen ? kFrozenLift : kGroundLift;
+    stage::SpawnLater(place, heading, taken, kind, lift);
     kinds_once_ = false;
     return true;
   }
+
+  ui::BoothNow BoothState() const override { return BoothNowLocked(); }
+  bool OpenBooth(std::string* error) override {
+    if (!OpenBoothLocked(error)) return false;
+    listed_once_ = false;
+    return true;
+  }
+  void ShowInBooth(uint64_t kind) override {
+    ShowInBoothLocked(kind);
+    kinds_once_ = false;
+  }
+  void CloseBooth() override {
+    CloseBoothLocked(true);
+    listed_once_ = false;
+  }
+
+  ui::VideoNow VideoState() const override {
+    std::lock_guard<std::mutex> lock(g_video_mutex);
+    ui::VideoNow out = g_video;
+    out.can = true;
+    return out;
+  }
+  void ExportVideo(const std::string& path) override { StartVideo(path); }
+  void CancelVideo() override { g_video_cancel.store(true); }
 
   bool FrameActor(uint64_t id) override {
     actors::Actor actor;
@@ -1326,10 +1956,16 @@ class GameHost : public ui::Host {
     return out;
   }
 
-  std::vector<std::string> StageCues() const override {
-    std::vector<std::string> names;
-    for (const stage::Cue& cue : stage::Cues()) names.push_back(cue.name);
-    return names;
+  std::vector<ui::StageCue> StageCues() const override {
+    std::vector<ui::StageCue> out;
+    for (const stage::Cue& cue : stage::Cues()) {
+      ui::StageCue one;
+      one.name = cue.name;
+      one.seconds = cue.seconds;
+      one.loops = cue.loops;
+      out.push_back(std::move(one));
+    }
+    return out;
   }
 
   void StageRefresh() override {
@@ -1472,6 +2108,11 @@ float TakeOwed() {
 // the next tick that gets it, so a playing film still comes as far as it would have. A tick
 // that is left out has nothing to place: the film did not move on in it.
 void Tick(float seconds) {
+  // The booth's camera, or a video's: put there every step, whoever holds the film.
+  {
+    std::lock_guard<std::mutex> forced(g_forced_mutex);
+    if (g_forced.on) fly::Place(g_forced.position, g_forced.angles, g_forced.fov);
+  }
   const int64_t asked = overlay::Now();
   std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
   overlay::Took(overlay::Cost::TickWait, asked);
@@ -1483,7 +2124,10 @@ void Tick(float seconds) {
   }
   seconds += TakeOwed();
   if (!g_doc) return;
+  // A video being written moves the film itself, frame by frame.
+  if (g_exporting.load(std::memory_order_acquire)) return;
   if (g_doc->playing() && !g_held) g_doc->Advance(seconds);
+  FollowClips();
   Apply();
 }
 
@@ -1533,6 +2177,22 @@ void Shutdown() {
     }
     if (still.joinable()) still.join();
   }
+  {
+    // A video being written ends at its next frame; a portrait waits at most 3 s for one.
+    g_video_cancel.store(true);
+    std::thread video;
+    {
+      std::lock_guard<std::mutex> lock(g_video_mutex);
+      video = std::move(g_video_thread);
+    }
+    if (video.joinable()) video.join();
+    std::thread portrait;
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      portrait = std::move(g_portrait_thread);
+    }
+    if (portrait.joinable()) portrait.join();
+  }
   RestoreLook();
   std::lock_guard<std::mutex> lock(g_mutex);
   g_ui.reset();
@@ -1545,6 +2205,7 @@ void RestoreLook() {
   g_grain_saturation = 0;
   g_grain_hue = kGrainHueDefault;
   g_grain_lent = false;
+  CloseBoothLocked(false);   // the catalog's booth goes with the free camera
   ShowEveryone();   // every soldier the plugin hid is drawn again, the person's own too
   stage::KeepMarks({});   // and the actors are let go where they stand: the level is the person's again
 }
@@ -1587,6 +2248,7 @@ void Frame(const ui::Fonts& fonts, const FrameArgs& args) {
   input.dt = args.dt;
   input.picture = args.picture;
   input.picture_aspect = args.picture_aspect;
+  input.portraits = args.portraits;
   if (std::isfinite(args.picture_aspect) && args.picture_aspect > 0.1f) g_picture_aspect = args.picture_aspect;
   input.connected = true;
   input.link = g_snap.flight.flying ? "In the game: hold the right mouse button to fly" : "In the game";
@@ -1616,6 +2278,7 @@ void RecordingStarted() {
   std::lock_guard<std::mutex> lock(g_mutex);
   if (g_doc) g_doc->Stop();
   g_held = false;
+  CloseBoothLocked(false);
   // In first person the person plays, and the level is theirs: everyone the plugin hid is drawn,
   // the person's own soldier too. The World page's switches keep their settings, and the next
   // flight hides again whom they say (FlightStarted).
@@ -1992,6 +2655,109 @@ bool FaceActor(int item, float degrees, std::string* error) {
   edited->faced = true;
   KeepMarks();
   return true;
+}
+
+int AddClip(int item, const std::string& cue, int start, int length, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* actor = ActorItem(item);
+  if (!actor) {
+    *error = "no actor " + std::to_string(item) + " in the film";
+    return -1;
+  }
+  const int fps = std::max(1, g_doc->film().fps);
+  Clip clip;
+  clip.start = start;
+  clip.label = cue;
+  clip.length = length;
+  if (length <= 0) {
+    float seconds = 2.0f;
+    for (const stage::Cue& one : stage::Cues()) {
+      if (one.name == cue && one.seconds > 0) seconds = one.seconds;
+    }
+    clip.length = std::max(1, static_cast<int>(std::lround(seconds * static_cast<float>(fps))));
+  }
+  std::vector<Clip> clips = actor->clips;
+  const int index = PlaceClip(&clips, clip, g_doc->shot().length);
+  if (index < 0) {
+    *error = "no room for it on the actor's track there";
+    return -1;
+  }
+  g_doc->EditItem(item, "Add performance")->clips = std::move(clips);
+  return index;
+}
+
+bool RemoveClip(int item, int index, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* actor = ActorItem(item);
+  if (!actor || index < 0 || index >= static_cast<int>(actor->clips.size())) {
+    *error = "no such performance";
+    return false;
+  }
+  Item* edit = g_doc->EditItem(item, "Remove performance");
+  edit->clips.erase(edit->clips.begin() + index);
+  return true;
+}
+
+std::vector<ClipState> Clips() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  std::vector<ClipState> out;
+  for (const Item& item : g_doc->shot().items) {
+    if (item.kind != ItemKind::Actor) continue;
+    for (size_t i = 0; i < item.clips.size(); ++i) {
+      ClipState clip;
+      clip.item = item.id;
+      clip.index = static_cast<int>(i);
+      clip.start = item.clips[i].start;
+      clip.length = item.clips[i].length;
+      clip.cue = item.clips[i].label;
+      out.push_back(std::move(clip));
+    }
+  }
+  return out;
+}
+
+bool ExportVideo(const std::string& path, std::string* error) {
+  std::string to = path;
+  if (to.empty()) {
+    const std::string folder = ui::VideosFolder();
+    if (folder.empty()) {
+      *error = "Windows did not say where Documents is";
+      return false;
+    }
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch());
+    to = folder + "\\Video " + std::to_string(now.count()) + ".mp4";
+  }
+  if (!StartVideo(to)) {
+    *error = "a video is being written";
+    return false;
+  }
+  return true;
+}
+
+ui::VideoNow VideoState() { return g_host.VideoState(); }
+
+void CancelVideo() { g_video_cancel.store(true); }
+
+ui::BoothNow BoothState() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  return BoothNowLocked();
+}
+
+BoothInfo Booth() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  BoothInfo out;
+  out.open = g_booth.open;
+  for (int i = 0; i < 3; ++i) {
+    out.spot[i] = g_booth.spot[i];
+    out.camera[i] = g_booth.view.camera[i];
+  }
+  out.soldier = g_booth.soldier;
+  std::lock_guard<std::mutex> portraits(g_portrait_mutex);
+  out.portraits = g_portrait_cells.size();
+  return out;
 }
 
 std::vector<Soldier> Soldiers() {
