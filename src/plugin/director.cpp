@@ -1105,6 +1105,7 @@ class GameHost : public ui::Host {
       info.id = soldier->entity;
       info.name = SoldierName(soldier->number);
       info.visible = soldier->visible;
+      info.made = stage::IsMade(soldier->entity);
       for (int i = 0; i < 3; ++i) info.position[i] = soldier->position[i];
       info.heading = soldier->heading;
       if (camera.flying) {
@@ -1167,6 +1168,51 @@ class GameHost : public ui::Host {
   void Recast() override {
     ApplyCast(actors::List());
     listed_once_ = false;
+  }
+
+  ui::NewSoldierNow NewSoldierState() const override {
+    ui::NewSoldierNow out;
+    const stage::Spawned last = stage::LastSpawn();
+    out.can = g_supported;
+    out.busy = last.busy;
+    out.serial = last.serial;
+    out.failed = last.failed;
+    out.note = last.note;
+    out.soldier = last.client_soldier;
+    actors::Actor soldier;
+    if (last.client_soldier && actors::Find(last.client_soldier, &soldier)) out.name = SoldierName(soldier.number);
+    return out;
+  }
+
+  // The new soldier goes on the ground in front of the camera (core/cast NewActorPlace: the level
+  // has no ground to ask, the soldier standing nearest says how high it is), facing the camera.
+  bool MakeSoldier(std::string* error) override {
+    if (!g_supported) {
+      *error = "Not the supported build of the game";
+      return false;
+    }
+    CameraView view;
+    if (!View(&view)) {
+      *error = "The free camera is off: there is no picture to put a new soldier in";
+      return false;
+    }
+    CheckLeases();
+    std::vector<Candidate> ground;
+    std::vector<uintptr_t> taken;
+    for (const actors::Actor& soldier : actors::List()) {
+      Candidate one;
+      one.id = soldier.entity;
+      for (int i = 0; i < 3; ++i) one.position[i] = soldier.position[i];
+      ground.push_back(one);
+      if (ActorOf(soldier.entity)) taken.push_back(soldier.entity);
+    }
+    float place[3];
+    if (!NewActorPlace(view, ground, place)) {
+      *error = "There is no soldier in this level to tell where the ground is";
+      return false;
+    }
+    stage::SpawnLater(place, FacingToward(place, view.position), taken);
+    return true;
   }
 
   bool FrameActor(uint64_t id) override {

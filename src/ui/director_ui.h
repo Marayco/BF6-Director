@@ -118,6 +118,7 @@ struct ActorInfo {
   uint64_t id = 0;            // its soldier: the same for as long as the soldier is in the level
   std::string name;           // the soldier's, such as "Soldier 7"
   bool visible = true;        // drawn in the picture
+  bool made = false;          // made for the film (Host::MakeSoldier), not one of the level's
   float position[3] = {};     // metres, at the feet
   float heading = 0;          // radians
   float distance = -1;        // metres from the camera; below 0 when there is no camera to measure from
@@ -148,6 +149,17 @@ struct SoldierChoice {
   std::string name;           // "Soldier 7"
   float distance = -1;        // metres from the camera; below 0 with none
   int actor = 0;              // the film's actor that has him now; 0 for none
+};
+
+// How the last new soldier went (Host::NewSoldierState).
+struct NewSoldierNow {
+  bool can = false;           // the host can make soldiers at all
+  bool busy = false;          // one is being made
+  uint64_t serial = 0;        // counts finished requests, so the editor sees a new outcome
+  bool failed = false;
+  std::string note;           // why it failed, as a sentence
+  uint64_t soldier = 0;       // the soldier, for GiveSoldier
+  std::string name;           // its name
 };
 
 // How the last still went (Host::StillState).
@@ -208,6 +220,15 @@ class Host {
   }
   // Gives the actor `item` that soldier, in place of the one it had.
   virtual void GiveSoldier(int item, uint64_t soldier) {}
+  // A soldier of the film's own: a new one, made by the game on the ground in front of the camera,
+  // rather than one of the level's taken over. Only a request (it takes a second or two, away from
+  // the drawing): NewSoldierState says how it went, and + makes the actor when the soldier is
+  // there. False, with the reason as a sentence, when it could not be asked for.
+  virtual NewSoldierNow NewSoldierState() const { return {}; }
+  virtual bool MakeSoldier(std::string* error) {
+    *error = "No soldiers can be made here";
+    return false;
+  }
   // The film changed whom it draws (an actor shown, hidden or taken away): the host draws them
   // so now rather than on its next look.
   virtual void Recast() {}
@@ -342,9 +363,17 @@ class DirectorUi {
   void KeyCamera();
   void RemoveKeyAtPlayhead();
   void RemoveCamera(int item_id);
-  // The film's actors: + takes the soldier in the middle of the picture for a new one; an actor
-  // can take another soldier the same way, and goes with an undo step.
+  // The film's actors. + asks the host for a new soldier in front of the camera, and the actor is
+  // added when the soldier is there (FollowNewSoldier); with a host that makes none, and from
+  // "take-actor", it takes the level's soldier in the middle of the picture. An actor can take
+  // another soldier the same way, and goes with an undo step.
   void AddActor();
+  void TakeActorFromLevel();
+  void AddActorWith(uint64_t soldier, const std::string& soldier_name);
+  void FollowNewSoldier();
+  bool makes_soldiers_ = false;        // the host can make soldiers (NewSoldierNow::can), as of this frame
+  bool making_soldier_ = false;        // + asked for one and waits for it
+  uint64_t made_serial_ = 0;           // the host's serial when it was asked
   void TakeSoldier(int item_id);
   void RemoveActor(int item_id);
   // What the host has of the actor `item_id` now: null when it has no soldier here.

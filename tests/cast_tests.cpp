@@ -299,6 +299,60 @@ void TestTheReleaseIsAFlinchWhereHeStands() {
   CHECK(order[0] == 2 && order[1] == 1);          // a flinch from the front first, then other flinches
   CHECK(ReleaseCues({}).empty());
 }
+
+// A new actor's soldier is made by one of the level's own spawners (plugin/stage.h Spawn).
+void TestANewSoldierComesFromAnOrdinarySpawnerThatIsReady() {
+  std::vector<SpawnerChoice> spawners = {
+      {0x10, 7, true},    // a squad mate's: the only one of its kind
+      {0x20, 3, false},   // an ordinary soldier's, busy
+      {0x30, 3, true},
+      {0x40, 3, true},
+  };
+  CHECK(DefaultSpawner(spawners, 0) == 0x30);      // of the kind most of the level's are, the first that is ready
+  CHECK(DefaultSpawner(spawners, 0x40) == 0x40);   // the one used before, while it is ready
+  CHECK(DefaultSpawner(spawners, 0x20) == 0x30);   // not while it is busy
+  CHECK(DefaultSpawner(spawners, 0x99) == 0x30);   // nor one that is gone
+  spawners[2].ready = spawners[3].ready = false;
+  CHECK(DefaultSpawner(spawners, 0) == 0x10);      // one of another kind rather than none
+  spawners[0].ready = false;
+  CHECK(DefaultSpawner(spawners, 0) == 0);
+  CHECK(DefaultSpawner({}, 0) == 0);
+}
+
+// The level has no ground to ask: the nearest soldier's feet say how high it is.
+void TestANewActorGoesOnTheGroundInFrontOfTheCamera() {
+  CameraView view;
+  view.position[0] = 0, view.position[1] = 2, view.position[2] = 0;   // looking level along -z
+  const std::vector<Candidate> soldiers = {{1, {5, 0.5f, -4}}, {2, {100, 9, 0}}};
+  float place[3] = {0, 0, 0};
+  CHECK(NewActorPlace(view, soldiers, place));
+  CHECK_NEAR(place[0], 0, 0.001f);
+  CHECK_NEAR(place[1], 0.5f, 0.001f);   // the feet of the soldier nearest the spot
+  CHECK_NEAR(place[2], -4, 0.001f);     // 4 m ahead
+  // The camera turned a quarter to the left: ahead is along -x.
+  view.yaw = 1.5707963f;
+  CHECK(NewActorPlace(view, soldiers, place));
+  CHECK_NEAR(place[0], -4, 0.001f);
+  CHECK_NEAR(place[2], 0, 0.001f);
+  CHECK(!NewActorPlace(view, {}, place));   // no soldier, no ground
+}
+
+void TestANewActorGoesWhereTheCameraLooksDownAt() {
+  CameraView view;
+  view.position[0] = 0, view.position[1] = 10.5f, view.position[2] = 0;
+  view.pitch = -0.7853982f;   // 45 degrees down: the middle of the picture meets the ground 10 m ahead
+  const std::vector<Candidate> soldiers = {{1, {1, 0.5f, -9}}};
+  float place[3] = {0, 0, 0};
+  CHECK(NewActorPlace(view, soldiers, place));
+  CHECK_NEAR(place[0], 0, 0.01f);
+  CHECK_NEAR(place[1], 0.5f, 0.001f);
+  CHECK_NEAR(place[2], -10, 0.01f);
+  // Looking at ground too far away to place anyone on: 4 m ahead instead.
+  view.pitch = -0.1f;   // meets it about 100 m ahead
+  CHECK(NewActorPlace(view, soldiers, place));
+  CHECK_NEAR(place[2], -4, 0.001f);
+  CHECK_NEAR(place[1], 0.5f, 0.001f);
+}
 }  // namespace
 
 int main() {
@@ -307,6 +361,9 @@ int main() {
   TestHeadingsAreComparedTheShortWayRound();
   TestTheKeeperReleasesASoldierTheLevelKeepsTakingBack();
   TestTheReleaseIsAFlinchWhereHeStands();
+  TestANewSoldierComesFromAnOrdinarySpawnerThatIsReady();
+  TestANewActorGoesOnTheGroundInFrontOfTheCamera();
+  TestANewActorGoesWhereTheCameraLooksDownAt();
   TestACueThatWarpsItsSoldierIsNotOffered();
   TestAPointShowsWhereTheLensPutsIt();
   TestTheRollTurnsThePicture();

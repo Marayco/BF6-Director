@@ -143,8 +143,10 @@ void DirectorUi::BuildActions() {
     StopPlayback();
     host_->Record();
   });
-  add("add-actor", "Add the soldier in the middle of the picture as an actor", "Actor", ImGuiKey_None, 0, false,
+  add("add-actor", "Add an actor: a new soldier in front of the camera", "Actor", ImGuiKey_None, 0, false,
       [this] { AddActor(); });
+  add("take-actor", "Add the level's soldier in the middle of the picture as an actor", "Actor", ImGuiKey_None, 0,
+      false, [this] { TakeActorFromLevel(); });
   add("rotate-actors", "Move or turn the picked actors in the picture", "Actor", ImGuiKey_R, 0, false,
       [this] { ToggleTurning(); });
 
@@ -398,6 +400,39 @@ void DirectorUi::RemoveCamera(int item_id) {
 // The soldier is chosen before the actor is made, so that an actor is only ever added with one
 // and the undo step it makes is a whole one. The selection stays on the camera it was on.
 void DirectorUi::AddActor() {
+  const NewSoldierNow now = host_->NewSoldierState();
+  if (!now.can) {
+    TakeActorFromLevel();
+    return;
+  }
+  if (making_soldier_ || now.busy) {
+    Notify("A new soldier is on its way.");
+    return;
+  }
+  std::string error;
+  if (!host_->MakeSoldier(&error)) {
+    Notify(error + ".", 2);
+    return;
+  }
+  making_soldier_ = true;
+  made_serial_ = now.serial;
+  Notify("Making a new soldier in front of the camera...");
+}
+
+// The soldier + asked for is there (or is not to be had): the actor is added with it.
+void DirectorUi::FollowNewSoldier() {
+  const NewSoldierNow now = host_->NewSoldierState();
+  makes_soldiers_ = now.can;
+  if (!making_soldier_ || now.busy || now.serial == made_serial_) return;
+  making_soldier_ = false;
+  if (now.failed || now.soldier == 0) {
+    Notify(now.note.empty() ? std::string("No new soldier could be made.") : now.note, 2);
+    return;
+  }
+  AddActorWith(now.soldier, now.name);
+}
+
+void DirectorUi::TakeActorFromLevel() {
   std::string soldier_name;
   std::string error;
   const uint64_t soldier = host_->SoldierInView(0, &soldier_name, &error);
@@ -405,6 +440,10 @@ void DirectorUi::AddActor() {
     Notify(error + ".", 2);
     return;
   }
+  AddActorWith(soldier, soldier_name);
+}
+
+void DirectorUi::AddActorWith(uint64_t soldier, const std::string& soldier_name) {
   const auto used = [this](const std::string& name) {
     for (const Item& item : doc_->shot().items) {
       if (item.kind == ItemKind::Actor && item.name == name) return true;
@@ -1084,6 +1123,7 @@ void DirectorUi::Frame(const FrameInput& input) {
   SetPixel(input.scale);
   typing_ = ImGui::GetIO().WantTextInput;
   actors_ = host_->Actors();
+  FollowNewSoldier();
   {
     const StillNow still = host_->StillState();
     if (still.serial != still_serial_) {

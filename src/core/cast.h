@@ -92,4 +92,23 @@ bool ShouldRelease(const Tug& tug, double now);
 // The cues to try for a release, best first: flinches from the front, then other flinches, then
 // the rest (a cue plays only on the kind of motion machine it was made for).
 std::vector<size_t> ReleaseCues(const std::vector<std::string>& names);
+
+// A soldier of the director's own is made by one of the level's spawners, run once more
+// (plugin/stage.h Spawn). `kind` is what the spawner makes (its data); `ready` says it can take
+// a request now.
+struct SpawnerChoice {
+  uint64_t id = 0;
+  uint64_t kind = 0;
+  bool ready = false;
+};
+// The spawner a new soldier comes from: `preferred` (the one used before) while it is ready; else
+// the first ready one of the kind most of the level's spawners are (the ordinary soldier, not a
+// squad mate with a part of his own); else any ready one. 0 when none is ready.
+uint64_t DefaultSpawner(const std::vector<SpawnerChoice>& spawners, uint64_t preferred);
+
+// Where a new actor's feet go: on the ground in front of the camera. The level has no ground to
+// ask, so its height is the feet of the soldier standing nearest the spot. The spot is where the
+// middle of the picture meets that ground, when the camera looks down at it between 1.5 and 30 m
+// away; else 4 m ahead of the camera the way it faces. False when no soldier gives a height.
+bool NewActorPlace(const CameraView& view, const std::vector<Candidate>& soldiers, float out[3]);
 }  // namespace bf6d

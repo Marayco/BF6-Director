@@ -1428,7 +1428,8 @@ std::string KeysCommand(const Tokens& t) {
 std::string StageCommand(const Tokens& t) {
   const std::string usage =
       "usage: stage refresh | stage state | stage cues [words...] | stage mark <soldier> <x> <y> <z> [heading] | "
-      "stage parts <soldier> | stage play <soldier> <cue> | stage hold <soldier> on|off";
+      "stage parts <soldier> | stage play <soldier> <cue> | stage hold <soldier> on|off | "
+      "stage spawn <x> <y> <z> [heading] | stage made";
   std::string error;
   if (t.size() == 2 && t[1] == "refresh") {
     if (!stage::Refresh(&error)) return protocol::Error(error);
@@ -1471,6 +1472,48 @@ std::string StageCommand(const Tokens& t) {
     }
     list.push_back(']');
     return Reply().Bool("ok", true).Raw("cues", list).Done();
+  }
+  // A soldier of the director's own (stage.h Spawn): the request, and what each one made was read as.
+  if ((t.size() == 5 || t.size() == 6) && t[1] == "spawn") {
+    float position[3];
+    for (int i = 0; i < 3; ++i) {
+      if (!ParseNumber(t[2 + i], &position[i])) return protocol::Error(usage);
+    }
+    float heading = 0;
+    if (t.size() == 6 && !ParseNumber(t[5], &heading)) return protocol::Error(usage);
+    if (stage::LastSpawn().busy) return protocol::Error("a soldier is being made");
+    stage::SpawnLater(position, heading, {});
+    return Reply().Bool("ok", true).Bool("started", true).Done();
+  }
+  if (t.size() == 2 && t[1] == "made") {
+    const stage::Spawned last = stage::LastSpawn();
+    std::string list = "[";
+    for (const stage::Made& made : stage::MadeSoldiers()) {
+      if (list.size() > 1) list.push_back(',');
+      list += Reply()
+                  .Addr("client", made.client_soldier)
+                  .Addr("server", made.server_soldier)
+                  .Addr("spawner", made.spawner)
+                  .U64("spawner_before", made.spawner_before)
+                  .U64("spawner_after", made.spawner_after)
+                  .U64("ai_players_before", made.players_before)
+                  .U64("ai_players_after", made.players_after)
+                  .U64("client_soldiers_before", made.clients_before)
+                  .U64("client_soldiers_after", made.clients_after)
+                  .Raw("seconds", Number(static_cast<float>(made.seconds)))
+                  .Done();
+    }
+    list.push_back(']');
+    return Reply()
+        .Bool("ok", true)
+        .Bool("busy", last.busy)
+        .U64("serial", last.serial)
+        .Bool("failed", last.failed)
+        .Str("note", last.note)
+        .Addr("last", last.client_soldier)
+        .Bool("last_made", last.made)
+        .Raw("made", list)
+        .Done();
   }
   uint64_t soldier = 0;
   if (t.size() < 3 || !protocol::ParseU64(t[2], &soldier)) return protocol::Error(usage);
@@ -1565,6 +1608,7 @@ std::string Actor(const Tokens& t) {
                   .Bool("visible", soldier.visible)
                   .Bool("hid", soldier.hid)
                   .U64("actor", static_cast<uint64_t>(soldier.actor))
+                  .Bool("made", stage::IsMade(static_cast<uintptr_t>(soldier.id)))
                   .Raw("x", Number(soldier.position[0]))
                   .Raw("y", Number(soldier.position[1]))
                   .Raw("z", Number(soldier.position[2]))
@@ -1581,6 +1625,7 @@ std::string Actor(const Tokens& t) {
                 .U64("item", static_cast<uint64_t>(actor.item))
                 .Addr("id", static_cast<uintptr_t>(actor.id))
                 .Str("name", actor.name)
+                .Bool("made", stage::IsMade(static_cast<uintptr_t>(actor.id)))
                 .Bool("visible", actor.visible)
                 .Raw("x", Number(actor.position[0]))
                 .Raw("y", Number(actor.position[1]))

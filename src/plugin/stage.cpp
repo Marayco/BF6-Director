@@ -18,6 +18,7 @@
 #include "plugin/scratch_memory.h"
 #include "plugin/seek.h"
 #include "plugin/vtable_probe.h"
+#include "plugin/world_time.h"
 #include "xhook/core/memory.hpp"
 
 namespace bf6d::stage {
@@ -37,6 +38,11 @@ constexpr uintptr_t kBrainOnEvent = 0x1437AA230;       // brain slot 5
 constexpr uintptr_t kEntityEvent = 0x148588E40;
 constexpr uint32_t kPause = 0x0DD8DDF7;
 constexpr uint32_t kUnpause = 0xCE2E462C;
+constexpr uintptr_t kCharacterSpawner = 0x148643230;   // ServerSPAICharacterSpawnEntity
+constexpr uintptr_t kAiSpawner = 0x14862CCA8;          // ServerDiceAISpawnerEntity
+constexpr uintptr_t kAiSpawnerOnEvent = 0x141423760;   // its slot 5
+constexpr uint32_t kSpawn = 0x0DC320DE;
+constexpr uintptr_t kAiManager = 0x14A02BF08;          // [it]: AI players at +0x10/+0x18
 
 constexpr uint32_t kBrainUpdateSlot = 39;   // 30 a second, on the server's AI thread
 constexpr uint32_t kCallTimeoutMs = 3000;
@@ -55,6 +61,9 @@ std::vector<Cue> g_cues;
 Status g_status;
 std::thread g_worker;
 std::atomic<bool> g_stop{false};
+// The soldiers the stage made itself (Spawn), under g_mutex.
+std::vector<Made> g_made;
+uintptr_t g_spawner = 0;   // the character spawner the last one came from
 
 template <typename T>
 bool Read(uintptr_t address, T* out) {
@@ -164,6 +173,13 @@ void Scan() {
   std::sort(cues.begin(), cues.end(), [](const Cue& a, const Cue& b) { return a.name < b.name; });
   const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
   std::lock_guard<std::mutex> lock(g_mutex);
+  // A soldier made while the scan ran may have been missed by it: he is known all the same.
+  for (const Made& made : g_made) {
+    if (IsServerSoldier(made.server_soldier) &&
+        std::find(soldiers.begin(), soldiers.end(), made.server_soldier) == soldiers.end()) {
+      soldiers.push_back(made.server_soldier);
+    }
+  }
   g_soldiers = std::move(soldiers);
   for (auto it = g_pairs.begin(); it != g_pairs.end();) {
     const bool found = std::find(g_soldiers.begin(), g_soldiers.end(), it->second) != g_soldiers.end();
@@ -305,13 +321,9 @@ uintptr_t ServerOf(uintptr_t client_soldier) {
 
 namespace {
 
-// Mark, said in the log or not: the keeper of the marks moves a dragged soldier many times a second.
-// The move keeps his facing; with a heading he is turned to it as well (Face).
-bool MarkAt(uintptr_t client_soldier, const float position[3], std::string* error, bool logged,
-            const float* heading = nullptr) {
-  Cast cast;
-  if (!Resolve(client_soldier, &cast, error)) return false;
-  if (Word(vtable_probe::TableOf(cast.soldier) + 128 * 8) != kTeleport) {
+// Moves a server soldier to `position` on his brain's update (his slot 128, the teleport).
+bool MoveServer(uintptr_t soldier, uintptr_t brain, const float position[3], float h, std::string* error) {
+  if (Word(vtable_probe::TableOf(soldier) + 128 * 8) != kTeleport) {
     *error = "his slot 128 is not the teleport";
     return false;
   }
@@ -327,6 +339,24 @@ bool MarkAt(uintptr_t client_soldier, const float position[3], std::string* erro
     *error = "no memory";
     return false;
   }
+  if (!std::isfinite(h)) h = 0;
+  // A LinearTransform: right, up, forward, position, each 16 bytes. Forward is the third row,
+  // (-sin h, 0, -cos h) for heading h (actors.cpp reads it back that way).
+  const float s = std::sin(h), c = std::cos(h);
+  const float transform[16] = {-c, 0, s, 0, 0, 1, 0, 0, -s, 0, -c, 0, position[0], position[1], position[2], 1};
+  std::memcpy(reinterpret_cast<void*>(block), transform, sizeof(transform));
+  const uint64_t args[4] = {soldier, block, 0, 0};
+  const bool ok = OnBrain(brain, kTeleport, args, error);
+  scratch_memory::Free(block);
+  return ok;
+}
+
+// Mark, said in the log or not: the keeper of the marks moves a dragged soldier many times a second.
+// The move keeps his facing; with a heading he is turned to it as well (Face).
+bool MarkAt(uintptr_t client_soldier, const float position[3], std::string* error, bool logged,
+            const float* heading = nullptr) {
+  Cast cast;
+  if (!Resolve(client_soldier, &cast, error)) return false;
   float h = 0;
   actors::Actor actor;
   if (heading) {
@@ -334,15 +364,7 @@ bool MarkAt(uintptr_t client_soldier, const float position[3], std::string* erro
   } else if (actors::Find(client_soldier, &actor)) {
     h = actor.heading;
   }
-  if (!std::isfinite(h)) h = 0;
-  // A LinearTransform: right, up, forward, position, each 16 bytes. Forward is the third row,
-  // (-sin h, 0, -cos h) for heading h (actors.cpp reads it back that way).
-  const float s = std::sin(h), c = std::cos(h);
-  const float transform[16] = {-c, 0, s, 0, 0, 1, 0, 0, -s, 0, -c, 0, position[0], position[1], position[2], 1};
-  std::memcpy(reinterpret_cast<void*>(block), transform, sizeof(transform));
-  const uint64_t args[4] = {cast.soldier, block, 0, 0};
-  bool ok = OnBrain(cast.brain, kTeleport, args, error);
-  scratch_memory::Free(block);
+  bool ok = MoveServer(cast.soldier, cast.brain, position, h, error);
   // The move keeps his facing whatever the transform says; a heading given is set apart.
   if (ok && heading) ok = Face(client_soldier, h, error);
   if (ok && logged) {
@@ -580,6 +602,287 @@ Outcome LastOutcome() {
 
 namespace {
 
+// The pair of spawners a soldier of the level came from (stage.h, Spawn).
+struct Spawner {
+  uintptr_t character = 0;   // the ServerSPAICharacterSpawnEntity that built him
+  uintptr_t ai = 0;          // its ServerDiceAISpawnerEntity
+  uintptr_t data = 0;        // the character spawner's data: what it makes
+  uintptr_t soldier = 0;     // a living soldier of it: his brain's update is where the request is made
+  bool ready = false;        // it can take a request now
+};
+
+size_t ListCount(uintptr_t character) {
+  const uintptr_t begin = Word(character + 0x250), end = Word(character + 0x258);
+  return begin && end >= begin ? static_cast<size_t>((end - begin) / 8) : 0;
+}
+
+size_t AiPlayers() {
+  const uintptr_t manager = Word(kAiManager);
+  const uintptr_t begin = manager ? Word(manager + 0x10) : 0, end = manager ? Word(manager + 0x18) : 0;
+  return begin && end >= begin ? static_cast<size_t>((end - begin) / 8) : 0;
+}
+
+bool SpawnerOf(uintptr_t soldier, Spawner* out) {
+  const uintptr_t character = Word(soldier + 0x130);
+  if (!character || vtable_probe::TableOf(character) != kCharacterSpawner) return false;
+  const uintptr_t handle = Word(character + 0x240);
+  const uintptr_t inner = handle ? Word(handle) : 0;
+  const uintptr_t ai = inner > 8 ? inner - 8 : 0;
+  if (!ai || vtable_probe::TableOf(ai) != kAiSpawner) return false;
+  out->character = character;
+  out->ai = ai;
+  out->data = Word(character + 0x40);
+  out->soldier = soldier;
+  uint8_t enabled = 0, pending = 1, stored = 1, state = 1;
+  uint32_t bits = 1, flags = 0;
+  int32_t unlimited = 0, alive = 0;
+  // Its limit of soldiers alive is read through +0x188: a source of the level's when one is set
+  // and live (bit 0x40 of its +0x24), else the int +0x190 points at, the data's own (+0x124).
+  const uintptr_t source = Word(character + 0x188);
+  const bool own_limit = !source || (Read(source + 0x24, &flags) && (flags & 0x40) == 0);
+  out->ready = out->data && own_limit && Read(character + 0x2BC, &enabled) && enabled == 1 &&
+               Read(character + 0x2BF, &pending) && pending == 0 && Read(character + 0x2B8, &bits) && bits == 0 &&
+               Read(character + 0x230, &stored) && stored == 0 && Read(ai + 0xC0, &state) && state == 0 &&
+               Word(character + 0x190) == out->data + 0x124 && Read(out->data + 0x124, &alive) && alive >= 1 &&
+               Read(out->data + 0x120, &unlimited) && unlimited == -1;
+  return true;
+}
+
+bool WriteWord(uintptr_t address, uintptr_t value) {
+  return xhook::memory::WriteSafe(address, &value, sizeof(value));
+}
+
+bool IsTaken(const std::vector<uintptr_t>& taken, uintptr_t client) {
+  return std::find(taken.begin(), taken.end(), client) != taken.end();
+}
+
+// Waits until `done` says so, at most `ms`; false when the time ran out or the plugin is going.
+template <typename Done>
+bool WaitFor(int ms, Done done) {
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+  for (;;) {
+    if (done()) return true;
+    if (g_stop || std::chrono::steady_clock::now() > until) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+}
+
+// One made before that no actor has: he is moved to the place and given again.
+bool GiveAgain(const float position[3], float heading, const std::vector<uintptr_t>& taken, uintptr_t* client) {
+  std::vector<Made> made;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    made = g_made;
+  }
+  for (const Made& one : made) {
+    actors::Actor actor;
+    if (IsTaken(taken, one.client_soldier) || !actors::Find(one.client_soldier, &actor)) continue;
+    if (!IsServerSoldier(one.server_soldier)) continue;
+    const float lifted[3] = {position[0], position[1] + 0.3f, position[2]};
+    std::string error;
+    if (!MarkAt(one.client_soldier, lifted, &error, true, &heading)) continue;
+    *client = one.client_soldier;
+    return true;
+  }
+  return false;
+}
+
+// Makes one soldier more (stage.h, Spawn) and puts him at `position`.
+bool Spawn(const float position[3], float heading, const std::vector<uintptr_t>& taken, uintptr_t* client, bool* was_made,
+           std::string* error) {
+  *was_made = false;
+  if (!g_supported) {
+    *error = "not the supported build";
+    return false;
+  }
+  if (GiveAgain(position, heading, taken, client)) return true;
+  const world_time::State time = world_time::Get();
+  if (time.found && (time.frozen || time.value < 0.001f)) {
+    *error = "the world is frozen, and the game makes a soldier only while it runs: let it run (N), then add the actor";
+    return false;
+  }
+  // The level's soldiers, and through them its spawners.
+  if (!Get().ready) {
+    std::string ignored;
+    Refresh(&ignored);
+    if (!WaitFor(20000, [] { return Get().ready; })) {
+      *error = "the level's soldiers could not be read";
+      return false;
+    }
+  }
+  std::vector<uintptr_t> soldiers;
+  uintptr_t preferred = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    soldiers = g_soldiers;
+    preferred = g_spawner;
+  }
+  std::vector<Spawner> spawners;
+  std::vector<SpawnerChoice> choices;
+  for (uintptr_t soldier : soldiers) {
+    Spawner one;
+    if (vtable_probe::TableOf(soldier) != kServerAiSoldier || !SpawnerOf(soldier, &one)) continue;
+    if (!ComponentOf(soldier, kBrain)) continue;
+    const bool known = std::any_of(spawners.begin(), spawners.end(),
+                                   [&](const Spawner& s) { return s.character == one.character; });
+    if (known) continue;
+    spawners.push_back(one);
+    choices.push_back({one.character, one.data, one.ready});
+  }
+  const uint64_t chosen = DefaultSpawner(choices, preferred);
+  if (chosen == 0) {
+    *error = spawners.empty() ? "this level has no spawner of AI soldiers to make one with"
+                              : "none of the level's spawners can take a request now";
+    return false;
+  }
+  const Spawner spawner = *std::find_if(spawners.begin(), spawners.end(),
+                                        [&](const Spawner& s) { return s.character == chosen; });
+
+  std::vector<uintptr_t> clients_before;
+  for (const actors::Actor& actor : actors::List()) clients_before.push_back(actor.entity);
+  Made made;
+  made.spawner = spawner.character;
+  made.spawner_before = ListCount(spawner.character);
+  made.players_before = AiPlayers();
+  made.clients_before = clients_before.size();
+  const auto started = std::chrono::steady_clock::now();
+
+  // The Spawn event, on the brain's update of the spawner's own soldier (the server's AI thread).
+  size_t granted = 0;
+  const uintptr_t event = scratch_memory::Alloc(16, &granted);
+  if (!event) {
+    *error = "no memory";
+    return false;
+  }
+  const uint64_t table = kEntityEvent;
+  std::memcpy(reinterpret_cast<void*>(event), &table, 8);
+  std::memcpy(reinterpret_cast<void*>(event + 8), &kSpawn, 4);
+  // Its limit of one soldier alive is lifted for as long as the request takes, and put back.
+  const uintptr_t limit = spawner.character + 0x190;
+  if (!WriteWord(limit, spawner.data + 0x120)) {
+    scratch_memory::Free(event);
+    *error = "the spawner could not be written";
+    return false;
+  }
+  const uint64_t args[4] = {spawner.ai, event, 0, 0};
+  const bool sent = OnBrain(ComponentOf(spawner.soldier, kBrain), kAiSpawnerOnEvent, args, error);
+  const bool built = sent && WaitFor(6000, [&] { return ListCount(spawner.character) > made.spawner_before; });
+  WriteWord(limit, spawner.data + 0x124);
+  scratch_memory::Free(event);
+  if (!sent) return false;
+  if (!built) {
+    *error = "the game took the request and made no soldier within 6 s";
+    uint8_t pending = 0;
+    Read(spawner.character + 0x2BF, &pending);
+    log::Line("stage: spawner %p made no soldier (pending %u)", reinterpret_cast<void*>(spawner.character),
+              static_cast<unsigned>(pending));
+    return false;
+  }
+  made.spawner_after = ListCount(spawner.character);
+  made.server_soldier = Word(Word(spawner.character + 0x250) + 8 * made.spawner_before);
+  if (!IsServerSoldier(made.server_soldier)) {
+    *error = "what the spawner made is not a soldier";
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_soldiers.push_back(made.server_soldier);
+    g_status.soldiers = g_soldiers.size();
+  }
+  // He is moved to his place first: alone there, his client half is told from every other.
+  uintptr_t brain = 0;
+  if (!WaitFor(3000, [&] { return (brain = ComponentOf(made.server_soldier, kBrain)) != 0; })) {
+    *error = "the new soldier has no AI brain";
+    return false;
+  }
+  const float lifted[3] = {position[0], position[1] + 0.3f, position[2]};
+  if (!MoveServer(made.server_soldier, brain, lifted, heading, error)) return false;
+  const bool seen = WaitFor(6000, [&] {
+    float at[3];
+    if (!ServerPosition(made.server_soldier, at)) return false;
+    for (const actors::Actor& actor : actors::List()) {
+      if (actor.player || std::find(clients_before.begin(), clients_before.end(), actor.entity) != clients_before.end()) {
+        continue;
+      }
+      const float dx = actor.position[0] - at[0], dy = actor.position[1] - at[1], dz = actor.position[2] - at[2];
+      if (dx * dx + dy * dy + dz * dz > 1.5f * 1.5f) continue;
+      made.client_soldier = actor.entity;
+      return true;
+    }
+    return false;
+  });
+  if (!seen) {
+    *error = "the new soldier did not show on the client within 6 s";
+    return false;
+  }
+  made.players_after = AiPlayers();
+  made.clients_after = actors::List().size();
+  made.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_pairs[made.client_soldier] = made.server_soldier;
+    g_made.push_back(made);
+    g_spawner = spawner.character;
+  }
+  log::Line("stage: made a soldier: server %p, client %p, spawner %p (its soldiers %zu -> %zu, AI players %zu -> %zu, "
+            "client soldiers %zu -> %zu) in %.1f s",
+            reinterpret_cast<void*>(made.server_soldier), reinterpret_cast<void*>(made.client_soldier),
+            reinterpret_cast<void*>(made.spawner), made.spawner_before, made.spawner_after, made.players_before,
+            made.players_after, made.clients_before, made.clients_after, made.seconds);
+  std::string ignored;
+  if (!Face(made.client_soldier, heading, &ignored)) log::Line("stage: the new soldier was not turned: %s", ignored.c_str());
+  // He lands before he is handed over: his mark is where he stands then.
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  *client = made.client_soldier;
+  *was_made = true;
+  return true;
+}
+
+std::mutex g_spawn_mutex;
+std::thread g_spawn_thread;
+Spawned g_spawned;
+
+}  // namespace
+
+void SpawnLater(const float position[3], float heading, const std::vector<uintptr_t>& taken) {
+  const float p[3] = {position[0], position[1], position[2]};
+  std::lock_guard<std::mutex> lock(g_spawn_mutex);
+  if (g_spawned.busy) return;
+  if (g_spawn_thread.joinable()) g_spawn_thread.join();
+  g_spawned.busy = true;
+  g_spawn_thread = std::thread([p, heading, taken]() {
+    std::string error;
+    uintptr_t client = 0;
+    bool made = false;
+    const bool ok = Spawn(p, heading, taken, &client, &made, &error);
+    if (!ok) log::Line("stage: no soldier made: %s", error.c_str());
+    std::lock_guard<std::mutex> inner(g_spawn_mutex);
+    g_spawned.busy = false;
+    g_spawned.failed = !ok;
+    g_spawned.note = ok ? std::string() : "No new soldier: " + error + ".";
+    g_spawned.client_soldier = ok ? client : 0;
+    g_spawned.made = made;
+    ++g_spawned.serial;
+  });
+}
+
+Spawned LastSpawn() {
+  std::lock_guard<std::mutex> lock(g_spawn_mutex);
+  return g_spawned;
+}
+
+std::vector<Made> MadeSoldiers() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  return g_made;
+}
+
+bool IsMade(uintptr_t client_soldier) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  return std::any_of(g_made.begin(), g_made.end(), [&](const Made& m) { return m.client_soldier == client_soldier; });
+}
+
+namespace {
+
 constexpr float kStray = 0.4f;     // metres off his mark, along the ground, before he is put back
 constexpr float kMoved = 0.02f;    // metres a mark moves before he is moved with it
 constexpr float kLift = 0.3f;      // metres above his mark he is put, to fall onto the ground
@@ -774,7 +1077,14 @@ void Shutdown() {
     g_marks.clear();
   }
   if (keeper.joinable()) keeper.join();
-  g_stop = true;  if (g_worker.joinable()) g_worker.join();
+  g_stop = true;
+  if (g_worker.joinable()) g_worker.join();
+  std::thread spawner;
+  {
+    std::lock_guard<std::mutex> lock(g_spawn_mutex);
+    spawner = std::move(g_spawn_thread);
+  }
+  if (spawner.joinable()) spawner.join();
   std::thread runner;
   {
     std::lock_guard<std::mutex> lock(g_request_mutex);

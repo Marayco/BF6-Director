@@ -250,4 +250,68 @@ std::vector<size_t> ReleaseCues(const std::vector<std::string>& names) {
   }
   return order;
 }
+
+uint64_t DefaultSpawner(const std::vector<SpawnerChoice>& spawners, uint64_t preferred) {
+  const SpawnerChoice* first_ready = nullptr;
+  for (const SpawnerChoice& one : spawners) {
+    if (!one.ready) continue;
+    if (one.id == preferred && preferred != 0) return one.id;
+    if (!first_ready) first_ready = &one;
+  }
+  if (!first_ready) return 0;
+  // The kind most spawners are, the earlier one of two as common.
+  uint64_t common = 0;
+  size_t most = 0;
+  for (const SpawnerChoice& one : spawners) {
+    size_t count = 0;
+    for (const SpawnerChoice& other : spawners) count += other.kind == one.kind ? 1 : 0;
+    if (count > most) {
+      most = count;
+      common = one.kind;
+    }
+  }
+  for (const SpawnerChoice& one : spawners) {
+    if (one.ready && one.kind == common) return one.id;
+  }
+  return first_ready->id;
+}
+
+bool NewActorPlace(const CameraView& view, const std::vector<Candidate>& soldiers, float out[3]) {
+  constexpr float kAhead = 4.0f;      // metres in front of the camera
+  constexpr float kClosest = 1.5f;    // a spot looked at nearer or farther than these is not used
+  constexpr float kFarthest = 30.0f;
+  if (soldiers.empty()) return false;
+  const auto ground_at = [&soldiers](float x, float z) {
+    const Candidate* nearest = nullptr;
+    float least = 0;
+    for (const Candidate& one : soldiers) {
+      const float dx = one.position[0] - x, dz = one.position[2] - z;
+      const float d = dx * dx + dz * dz;
+      if (!nearest || d < least) {
+        nearest = &one;
+        least = d;
+      }
+    }
+    return nearest->position[1];
+  };
+  const float sy = std::sin(view.yaw), cy = std::cos(view.yaw);
+  const float ahead[3] = {view.position[0] - sy * kAhead, 0, view.position[2] - cy * kAhead};
+  out[0] = ahead[0];
+  out[2] = ahead[2];
+  out[1] = ground_at(ahead[0], ahead[2]);
+  // Looking down at that ground: the spot in the middle of the picture, when it is near enough.
+  const float sp = std::sin(view.pitch), cp = std::cos(view.pitch);
+  const float drop = view.position[1] - out[1];
+  if (sp < -0.001f && drop > 0.0f) {
+    const float along = drop / -sp;         // metres along the view's axis to the ground
+    const float flat = along * cp;          // and along the ground
+    if (flat >= kClosest && flat <= kFarthest) {
+      out[0] = view.position[0] - sy * flat;
+      out[2] = view.position[2] - cy * flat;
+      // The ground's height there, from the soldier nearest that spot; the spot keeps its place.
+      out[1] = ground_at(out[0], out[2]);
+    }
+  }
+  return true;
+}
 }  // namespace bf6d

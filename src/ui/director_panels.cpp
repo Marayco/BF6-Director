@@ -324,7 +324,11 @@ void DirectorUi::DrawActorList(ImDrawList* list, float width) {
     const ImVec2 at = ImGui::GetCursorScreenPos();
     EtchH(list, at.x + px(14), at.x + width - px(14), at.y);
   }
-  if (SectionHeader("Actors", true, "Add the soldier in the middle of the picture")) RunAction("add-actor");
+  if (SectionHeader("Actors", true,
+                    makes_soldiers_ ? "Add an actor: a new soldier in front of the camera"
+                                    : "Add the soldier in the middle of the picture")) {
+    RunAction("add-actor");
+  }
   int remove = 0;
   uint64_t framed_soldier = 0;
   std::string framed_name;
@@ -356,6 +360,7 @@ void DirectorUi::DrawActorList(ImDrawList* list, float width) {
     const ImU32 name_colour = !drawn ? color::kTextFaint : current ? color::kText : Hex(0xD0D0D0);
     DrawTextFit(list, fonts_.body, ImVec2(text_x, at.y + px(5)), room, name_colour, item.name);
     std::string caption = info ? info->name : std::string("No soldier here");
+    if (info && info->made) caption += ", new";
     if (info && item.hidden) caption += ", hidden";
     DrawTextFit(list, fonts_.caption, ImVec2(text_x, at.y + px(6) + fonts_.body->FontSize + px(1)), room,
                 color::kTextFaint, caption);
@@ -385,7 +390,8 @@ void DirectorUi::DrawActorList(ImDrawList* list, float width) {
   if (!any) {
     const ImVec2 at = ImGui::GetCursorScreenPos();
     Note(fonts_.caption, at.x + px(14), at.y + px(2), width - px(28),
-         "No actors yet. Turn the camera to a soldier and click + to take it into the film.");
+         makes_soldiers_ ? "No actors yet. Click + for a new soldier in front of the camera."
+                         : "No actors yet. Turn the camera to a soldier and click + to take it into the film.");
     ImGui::SetCursorScreenPos(ImVec2(at.x, ImGui::GetCursorScreenPos().y));
   }
   // Last: both change what the rows were drawn from.
@@ -1012,12 +1018,16 @@ void DirectorUi::DrawActorPage() {
   if (!chosen) chosen = first;
   if (!chosen) {
     Note(fonts_.body, at.x, at.y, row_width_,
-         "No actors yet. Turn the camera to a soldier of the level and add it: it is drawn in the film from then on, "
-         "whatever the World page does with the others.");
+         makes_soldiers_
+             ? "No actors yet. Add one: the game makes a new soldier for it on the ground in front of the camera, and "
+               "it is drawn in the film whatever the World page does with the level's soldiers."
+             : "No actors yet. Turn the camera to a soldier of the level and add it: it is drawn in the film from then "
+               "on, whatever the World page does with the others.");
     const ImVec2 button_at = ImGui::GetCursorScreenPos();
-    if (TextButton("##add", "Add the soldier in the middle", ImVec2(button_at.x, button_at.y + px(8)),
-                   ImVec2(button_at.x + row_width_, button_at.y + px(38)),
-                   "Takes the soldier nearest the middle of the picture into the film as an actor")) {
+    if (TextButton("##add", makes_soldiers_ ? "Add an actor" : "Add the soldier in the middle",
+                   ImVec2(button_at.x, button_at.y + px(8)), ImVec2(button_at.x + row_width_, button_at.y + px(38)),
+                   makes_soldiers_ ? "Makes a new soldier in front of the camera and takes it into the film as an actor"
+                                   : "Takes the soldier nearest the middle of the picture into the film as an actor")) {
       AddActor();
     }
     ImGui::SetCursorScreenPos(ImVec2(button_at.x, button_at.y + px(46)));
@@ -1034,7 +1044,9 @@ void DirectorUi::DrawActorPage() {
   const ActorInfo shown = here ? *found : ActorInfo();
 
   list->AddText(fonts_.title, fonts_.title->FontSize, ImVec2(at.x, at.y + px(2)), color::kText, name.c_str());
-  const std::string caption = here ? "Played by " + shown.name + " of the level" : "No soldier of this level plays it";
+  const std::string caption = !here         ? "No soldier of this level plays it"
+                              : shown.made ? "Played by " + shown.name + ", made for the film"
+                                           : "Played by " + shown.name + " of the level";
   DrawTextFit(list, fonts_.caption, ImVec2(at.x, at.y + px(30)), row_width_, color::kTextFaint, caption);
   ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(52)));
   ImGui::Dummy(ImVec2(row_width_, 0));

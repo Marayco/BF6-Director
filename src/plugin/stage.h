@@ -116,6 +116,56 @@ struct Keep {
   float heading = 0;               // radians
 };
 void KeepMarks(const std::vector<Keep>& marks);
+
+// A soldier of the director's own: a new one, made by the game's own spawn code, not one of the
+// level's taken over. Measured in the running campaign on 2026-12-07 (Prologue, pid 4820):
+//   - Each AI soldier of the level was made by a pair of spawners: a ServerDiceAISpawnerEntity
+//     (table 0x14862CCA8), which makes an AI player, and the ServerSPAICharacterSpawnEntity (table
+//     0x148643230, 0xA80 after it), which builds the soldier for that player from the blueprint
+//     DiceAI/SP/Soldier/Glacier_SPAISoldier. A server soldier keeps its character spawner at
+//     +0x130; that one keeps a handle to its AI spawner at +0x240 ([[+0x240]] - 8).
+//   - The Spawn event (0x0DC320DE) given to the AI spawner's handler 0x141423760 while its state
+//     byte (+0xC0) is 0 runs the level's own chain once more: a job of the game's makes one more
+//     AI player (0x142365F60; the AI manager [0x14A02BF08] went from 31 players to 32) and hands
+//     it to the character spawner, which takes the request (+0x2BF pending, +0x170 the player).
+//   - The character spawner then waits while its first soldier lives: its limit of soldiers alive
+//     is 1 (the int its +0x190 points at, its data + 0x124). With +0x190 on the data's own -1
+//     (data + 0x120: no limit) its next update built the soldier within 0.3 s: its list
+//     (+0x250/+0x258) went from one soldier to two, its count (+0x16C) from 1 to 2, and the
+//     client had 33 soldiers where it had 32. The pointer is put back at once.
+//   - The new soldier has a brain and a motion machine as the level's have, and stood where he
+//     was made for as long as he was watched; he is moved, turned and cued as they are.
+// A spawner update does nothing while the world is frozen, so a soldier is made only while it runs.
+// Spawn puts him at `position` (his feet), turned to `heading` (radians). A soldier made before
+// that no actor has any more (`taken` are the soldiers in use) is given again rather than
+// another made. Only a request: it takes up to some seconds on a thread of the stage's own, one
+// at a time, and LastSpawn says how the last one went.
+struct Spawned {
+  bool busy = false;
+  uint64_t serial = 0;        // counts finished requests
+  bool failed = false;
+  std::string note;           // why, as a sentence
+  uintptr_t client_soldier = 0;
+  bool made = false;          // a new one was made (false: one made before was given again)
+};
+void SpawnLater(const float position[3], float heading, const std::vector<uintptr_t>& taken);
+Spawned LastSpawn();
+// The soldiers the stage made, with what was read when each was: the proof that he is new.
+struct Made {
+  uintptr_t client_soldier = 0;
+  uintptr_t server_soldier = 0;
+  uintptr_t spawner = 0;         // the character spawner that built him
+  size_t spawner_before = 0;     // soldiers in its list before and after
+  size_t spawner_after = 0;
+  size_t players_before = 0;     // AI players of the game before and after
+  size_t players_after = 0;
+  size_t clients_before = 0;     // soldiers on the client before and after
+  size_t clients_after = 0;
+  double seconds = 0;            // from the request to the soldier
+};
+std::vector<Made> MadeSoldiers();
+bool IsMade(uintptr_t client_soldier);
+
 struct Kept {
   size_t marks = 0;      // soldiers being kept
   uint64_t moves = 0;    // moves made since the plugin came
