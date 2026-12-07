@@ -30,6 +30,7 @@ constexpr uintptr_t kBrain = 0x148648008;              // the AI brain component
 constexpr uintptr_t kServerMmComponent = 0x1488B3218;  // ServerMotionMachineComponent
 constexpr uintptr_t kMmPlayer = 0x1488B3AC0;           // its player (the mailbox)
 constexpr uintptr_t kTeleport = 0x14502C0D0;           // server soldier slot 128
+constexpr uintptr_t kSetFacing = 0x14502F090;          // (soldier, yaw, pitch): body, aim and the replicated yaw
 constexpr uintptr_t kPlay = 0x143CCBB30;               // player slot 7
 constexpr uintptr_t kBrainOnEvent = 0x1437AA230;       // brain slot 5
 constexpr uintptr_t kEntityEvent = 0x148588E40;
@@ -303,7 +304,10 @@ uintptr_t ServerOf(uintptr_t client_soldier) {
 namespace {
 
 // Mark, said in the log or not: the keeper of the marks moves a dragged soldier many times a second.
-bool MarkAt(uintptr_t client_soldier, const float position[3], std::string* error, bool logged) {
+// The heading is his own (as the client shows him) unless one is given: the transform carries a turn,
+// and a soldier whose AI does not turn him back keeps it.
+bool MarkAt(uintptr_t client_soldier, const float position[3], std::string* error, bool logged,
+            const float* heading = nullptr) {
   Cast cast;
   if (!Resolve(client_soldier, &cast, error)) return false;
   if (Word(vtable_probe::TableOf(cast.soldier) + 128 * 8) != kTeleport) {
@@ -322,8 +326,18 @@ bool MarkAt(uintptr_t client_soldier, const float position[3], std::string* erro
     *error = "no memory";
     return false;
   }
-  // A LinearTransform: right, up, forward, position, each 16 bytes. The game keeps his heading.
-  const float transform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, position[0], position[1], position[2], 1};
+  float h = 0;
+  actors::Actor actor;
+  if (heading) {
+    h = *heading;
+  } else if (actors::Find(client_soldier, &actor)) {
+    h = actor.heading;
+  }
+  if (!std::isfinite(h)) h = 0;
+  // A LinearTransform: right, up, forward, position, each 16 bytes. Forward is the third row,
+  // (-sin h, 0, -cos h) for heading h (actors.cpp reads it back that way).
+  const float s = std::sin(h), c = std::cos(h);
+  const float transform[16] = {-c, 0, s, 0, 0, 1, 0, 0, -s, 0, -c, 0, position[0], position[1], position[2], 1};
   std::memcpy(reinterpret_cast<void*>(block), transform, sizeof(transform));
   const uint64_t args[4] = {cast.soldier, block, 0, 0};
   const bool ok = OnBrain(cast.brain, kTeleport, args, error);
@@ -338,6 +352,52 @@ bool MarkAt(uintptr_t client_soldier, const float position[3], std::string* erro
 
 bool Mark(uintptr_t client_soldier, const float position[3], std::string* error) {
   return MarkAt(client_soldier, position, error, true);
+}
+
+bool MarkFacing(uintptr_t client_soldier, const float position[3], float heading, std::string* error) {
+  return MarkAt(client_soldier, position, error, true, &heading);
+}
+
+namespace {
+// Called on the brain's update with the floats' bits in integer registers; passes them on in the
+// xmm registers the setter reads them from.
+uint64_t FacingThunk(uint64_t soldier, uint64_t yaw_bits, uint64_t pitch_bits, uint64_t function) {
+  float yaw = 0, pitch = 0;
+  const uint32_t y = static_cast<uint32_t>(yaw_bits), p = static_cast<uint32_t>(pitch_bits);
+  std::memcpy(&yaw, &y, 4);
+  std::memcpy(&pitch, &p, 4);
+  reinterpret_cast<void (*)(uint64_t, float, float)>(function)(soldier, yaw, pitch);
+  return 0;
+}
+}  // namespace
+
+bool Face(uintptr_t client_soldier, float heading, std::string* error) {
+  Cast cast;
+  if (!Resolve(client_soldier, &cast, error)) return false;
+  if (!std::isfinite(heading)) {
+    *error = "not a heading";
+    return false;
+  }
+  // The replicated yaw reads pi - heading (measured: 0.632 for a heading of 2.510).
+  const float yaw = 3.14159265f - heading;
+  const float pitch = 0;
+  uint32_t y = 0, p = 0;
+  std::memcpy(&y, &yaw, 4);
+  std::memcpy(&p, &pitch, 4);
+  const uint64_t args[4] = {cast.soldier, y, p, kSetFacing};
+  return OnBrain(cast.brain, reinterpret_cast<uintptr_t>(&FacingThunk), args, error);
+}
+
+Parts PartsOf(uintptr_t client_soldier) {
+  Parts parts;
+  parts.soldier = ServerOf(client_soldier);
+  if (!parts.soldier) return parts;
+  parts.brain = ComponentOf(parts.soldier, kBrain);
+  const uintptr_t component = ComponentOf(parts.soldier, kServerMmComponent);
+  if (component && vtable_probe::TableOf(component + kPlayerFromComponent) == kMmPlayer) {
+    parts.player = component + kPlayerFromComponent;
+  }
+  return parts;
 }
 
 bool Play(uintptr_t client_soldier, size_t index, std::string* error) {

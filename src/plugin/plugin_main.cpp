@@ -14,6 +14,7 @@
 #include "plugin/commands.h"
 #include "plugin/actors.h"
 #include "plugin/anim_library.h"
+#include "plugin/data_watch.h"
 #include "plugin/seek.h"
 #include "plugin/stage.h"
 #include "plugin/director.h"
@@ -113,6 +114,7 @@ DWORD WINAPI Worker(LPVOID) {
   director::Shutdown();
   stage::Shutdown();  // before the seek: its thread waits on a scan
   seek::Shutdown();   // a scan's thread must not outlive the plugin
+  data_watch::Stop();  // the threads' debug registers, and the handler that is our code
   scratch_memory::Shutdown();  // blocks still out stay: the game may hold on to them
   world_time::Shutdown();
   const bool tables_clean = vtable_probe::RemoveAll();

@@ -1,0 +1,191 @@
+#include "plugin/data_watch.h"
+
+#include <windows.h>
+#include <tlhelp32.h>
+
+#include <atomic>
+#include <cstring>
+#include <mutex>
+
+namespace bf6d::data_watch {
+namespace {
+
+constexpr size_t kMaxHits = 64;   // distinct instructions kept
+
+std::mutex g_mutex;               // Start/Stop/Get; the handler takes no lock
+std::atomic<bool> g_on{false};
+PVOID g_handler = nullptr;
+std::vector<uintptr_t> g_addresses;
+uint32_t g_threads = 0;
+
+// Filled by the handler without a lock: a slot is claimed by compare-exchange on its rip.
+struct Slot {
+  std::atomic<uintptr_t> rip{0};
+  std::atomic<uint64_t> count{0};
+  Hit first;
+  std::atomic<bool> ready{false};
+};
+Slot g_slots[kMaxHits];
+std::atomic<uint64_t> g_total{0};
+
+void Note(const CONTEXT* context, uint32_t which) {
+  g_total.fetch_add(1, std::memory_order_relaxed);
+  const uintptr_t rip = static_cast<uintptr_t>(context->Rip);
+  for (Slot& slot : g_slots) {
+    uintptr_t seen = slot.rip.load(std::memory_order_acquire);
+    if (seen == rip) {
+      slot.count.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    if (seen == 0) {
+      uintptr_t expected = 0;
+      if (slot.rip.compare_exchange_strong(expected, rip)) {
+        Hit& hit = slot.first;
+        hit.rip = rip;
+        hit.thread = GetCurrentThreadId();
+        hit.slot = which;
+        const DWORD64 regs[8] = {context->Rax, context->Rcx, context->Rdx, context->Rbx,
+                                 context->Rsp, context->Rbp, context->Rsi, context->Rdi};
+        for (int i = 0; i < 8; ++i) hit.regs[i] = regs[i];
+        // The stack is the faulting thread's own: readable.
+        std::memcpy(hit.stack, reinterpret_cast<const void*>(context->Rsp), sizeof(hit.stack));
+        slot.count.fetch_add(1, std::memory_order_relaxed);
+        slot.ready.store(true, std::memory_order_release);
+        return;
+      }
+      if (expected == rip) {
+        slot.count.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+    }
+  }
+}
+
+LONG CALLBACK Handler(EXCEPTION_POINTERS* info) {
+  if (info->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
+  CONTEXT* context = info->ContextRecord;
+  const DWORD64 dr6 = context->Dr6;
+  if ((dr6 & 0xF) == 0) return EXCEPTION_CONTINUE_SEARCH;   // not one of ours (a trap flag step)
+  if (g_on.load(std::memory_order_acquire)) {
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (dr6 & (1ull << i)) Note(context, i);
+    }
+  }
+  context->Dr6 = 0;
+  return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+DWORD64 Dr7For(size_t count, uint32_t size) {
+  const DWORD64 len = size == 1 ? 0 : size == 2 ? 1 : size == 8 ? 2 : 3;
+  DWORD64 dr7 = 0;
+  for (size_t i = 0; i < count; ++i) {
+    dr7 |= 1ull << (i * 2);                    // local enable
+    dr7 |= 1ull << (16 + i * 4);               // RW = 01: writes
+    dr7 |= len << (18 + i * 4);
+  }
+  return dr7;
+}
+
+// Sets (or clears, with no addresses) the debug registers of every other thread of the process.
+uint32_t Apply(const std::vector<uintptr_t>& addresses, uint32_t size) {
+  const DWORD self = GetCurrentThreadId();
+  const DWORD process = GetCurrentProcessId();
+  HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+  if (snapshot == INVALID_HANDLE_VALUE) return 0;
+  uint32_t done = 0;
+  THREADENTRY32 entry{};
+  entry.dwSize = sizeof(entry);
+  for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry)) {
+    if (entry.th32OwnerProcessID != process || entry.th32ThreadID == self) continue;
+    HANDLE thread = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, entry.th32ThreadID);
+    if (!thread) continue;
+    if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
+      CONTEXT context{};
+      context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+      if (GetThreadContext(thread, &context)) {
+        context.Dr0 = addresses.size() > 0 ? addresses[0] : 0;
+        context.Dr1 = addresses.size() > 1 ? addresses[1] : 0;
+        context.Dr2 = addresses.size() > 2 ? addresses[2] : 0;
+        context.Dr3 = addresses.size() > 3 ? addresses[3] : 0;
+        context.Dr6 = 0;
+        context.Dr7 = Dr7For(addresses.size(), size);
+        if (SetThreadContext(thread, &context)) ++done;
+      }
+      ResumeThread(thread);
+    }
+    CloseHandle(thread);
+  }
+  CloseHandle(snapshot);
+  return done;
+}
+
+}  // namespace
+
+bool Start(const std::vector<uintptr_t>& addresses, uint32_t size, std::string* error) {
+  if (addresses.empty() || addresses.size() > 4) {
+    *error = "one to four addresses";
+    return false;
+  }
+  if (size != 1 && size != 2 && size != 4 && size != 8) {
+    *error = "a size of 1, 2, 4 or 8";
+    return false;
+  }
+  for (uintptr_t address : addresses) {
+    if (address % size) {
+      *error = "an address must be aligned to the size";
+      return false;
+    }
+  }
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (g_on) {
+    *error = "a watch is on: watch stop first";
+    return false;
+  }
+  for (Slot& slot : g_slots) {
+    slot.ready = false;
+    slot.count = 0;
+    slot.first = Hit();
+    slot.rip = 0;
+  }
+  g_total = 0;
+  if (!g_handler) g_handler = AddVectoredExceptionHandler(1, Handler);
+  if (!g_handler) {
+    *error = "no exception handler";
+    return false;
+  }
+  g_addresses = addresses;
+  g_on = true;
+  g_threads = Apply(addresses, size);
+  return true;
+}
+
+void Stop() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (!g_on && !g_handler) return;
+  Apply({}, 4);
+  g_on = false;
+  // The handler stays registered while a breakpoint may still be in flight; removing it
+  // after the registers are clear is safe because no new single steps of ours can come.
+  if (g_handler) {
+    RemoveVectoredExceptionHandler(g_handler);
+    g_handler = nullptr;
+  }
+}
+
+State Get() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  State state;
+  state.on = g_on;
+  state.addresses = g_addresses;
+  state.threads = g_threads;
+  state.total = g_total;
+  for (const Slot& slot : g_slots) {
+    if (!slot.ready.load(std::memory_order_acquire)) continue;
+    Hit hit = slot.first;
+    hit.count = slot.count.load();
+    state.hits.push_back(hit);
+  }
+  return state;
+}
+
+}  // namespace bf6d::data_watch

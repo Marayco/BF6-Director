@@ -14,6 +14,7 @@
 #include "core/protocol.h"
 #include "plugin/actors.h"
 #include "plugin/anim_library.h"
+#include "plugin/data_watch.h"
 #include "plugin/seek.h"
 #include "plugin/stage.h"
 #include "plugin/director.h"
@@ -1417,13 +1418,14 @@ std::string KeysCommand(const Tokens& t) {
 // frame <soldier id>: the camera brought to it (as a double click on the actor's row does).
 // actor show|hide <actor item>: as the Visible switch on the actor's page. Actors are added
 // with `ui run add-actor`.
-// stage refresh | stage state | stage cues [words...] | stage mark <soldier> <x> <y> <z> |
+// stage refresh | stage state | stage cues [words...] | stage mark <soldier> <x> <y> <z> [heading] |
+// stage parts <soldier> |
 // stage play <soldier> <cue> | stage hold <soldier> on|off. A soldier is a client soldier's
 // id, as `actor soldiers` gives it.
 std::string StageCommand(const Tokens& t) {
   const std::string usage =
-      "usage: stage refresh | stage state | stage cues [words...] | stage mark <soldier> <x> <y> <z> | "
-      "stage play <soldier> <cue> | stage hold <soldier> on|off";
+      "usage: stage refresh | stage state | stage cues [words...] | stage mark <soldier> <x> <y> <z> [heading] | "
+      "stage parts <soldier> | stage play <soldier> <cue> | stage hold <soldier> on|off";
   std::string error;
   if (t.size() == 2 && t[1] == "refresh") {
     if (!stage::Refresh(&error)) return protocol::Error(error);
@@ -1467,13 +1469,27 @@ std::string StageCommand(const Tokens& t) {
   }
   uint64_t soldier = 0;
   if (t.size() < 3 || !protocol::ParseU64(t[2], &soldier)) return protocol::Error(usage);
-  if (t.size() == 6 && t[1] == "mark") {
+  if ((t.size() == 6 || t.size() == 7) && t[1] == "mark") {
     float position[3];
     for (int i = 0; i < 3; ++i) {
       if (!ParseNumber(t[3 + i], &position[i])) return protocol::Error(usage);
     }
-    if (!stage::Mark(static_cast<uintptr_t>(soldier), position, &error)) return protocol::Error(error);
+    float heading = 0;
+    if (t.size() == 7 && !ParseNumber(t[6], &heading)) return protocol::Error(usage);
+    const bool ok = t.size() == 7 ? stage::MarkFacing(static_cast<uintptr_t>(soldier), position, heading, &error)
+                                  : stage::Mark(static_cast<uintptr_t>(soldier), position, &error);
+    if (!ok) return protocol::Error(error);
     return Reply().Bool("ok", true).Addr("server", stage::ServerOf(static_cast<uintptr_t>(soldier))).Done();
+  }
+  if (t.size() == 4 && t[1] == "face") {
+    float heading = 0;
+    if (!ParseNumber(t[3], &heading)) return protocol::Error(usage);
+    if (!stage::Face(static_cast<uintptr_t>(soldier), heading, &error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Done();
+  }
+  if (t.size() == 3 && t[1] == "parts") {
+    const stage::Parts parts = stage::PartsOf(static_cast<uintptr_t>(soldier));
+    return Reply().Bool("ok", true).Addr("server", parts.soldier).Addr("brain", parts.brain).Addr("player", parts.player).Done();
   }
   if (t.size() == 4 && t[1] == "play") {
     uint64_t cue = 0;
@@ -1607,8 +1623,61 @@ std::string Anim(const Tokens& t) {
 
 // seek <value>... | seek state | seek hits <value> [max] | seek stop : where 8-byte values sit
 // in the game's memory (plugin/seek.h). Given a class's function table, its live objects.
-std::string Seek(const Tokens& t) {
-  const std::string usage = "usage: seek <value>... | seek state | seek hits <value> [max] | seek stop";
+// watch <address>... [size <1|2|4|8>] | watch state | watch stop: which code writes an address
+// (plugin/data_watch.h). Each hit is the instruction after the write, with the registers then.
+std::string Watch(const Tokens& t) {
+  const std::string usage = "usage: watch <address>... [size <1|2|4|8>] | watch state | watch stop";
+  if (t.size() == 2 && t[1] == "stop") {
+    data_watch::Stop();
+    return Reply().Bool("ok", true).Done();
+  }
+  if (t.size() == 2 && t[1] == "state") {
+    const data_watch::State s = data_watch::Get();
+    std::string hits = "[";
+    for (size_t i = 0; i < s.hits.size(); ++i) {
+      const data_watch::Hit& h = s.hits[i];
+      if (i) hits.push_back(',');
+      std::string regs = "[";
+      for (int r = 0; r < 8; ++r) {
+        if (r) regs.push_back(',');
+        regs += "\"" + xhook::HexAddress(static_cast<uintptr_t>(h.regs[r])) + "\"";
+      }
+      regs += "]";
+      std::string stack = "[";
+      for (int r = 0; r < 48; ++r) {
+        if (r) stack.push_back(',');
+        stack += "\"" + xhook::HexAddress(static_cast<uintptr_t>(h.stack[r])) + "\"";
+      }
+      stack += "]";
+      hits += Reply()
+                  .Addr("rip", h.rip)
+                  .U64("count", h.count)
+                  .U64("thread", h.thread)
+                  .U64("slot", h.slot)
+                  .Raw("regs", regs)
+                  .Raw("stack", stack)
+                  .Done();
+    }
+    hits.push_back(']');
+    return Reply().Bool("ok", true).Bool("on", s.on).U64("threads", s.threads).U64("total", s.total).Raw("hits", hits).Done();
+  }
+  std::vector<uintptr_t> addresses;
+  uint64_t size = 4;
+  for (size_t i = 1; i < t.size(); ++i) {
+    if (t[i] == "size" && i + 1 < t.size()) {
+      if (!protocol::ParseU64(t[++i], &size)) return protocol::Error(usage);
+      continue;
+    }
+    uint64_t address = 0;
+    if (!protocol::ParseU64(t[i], &address)) return protocol::Error(usage);
+    addresses.push_back(static_cast<uintptr_t>(address));
+  }
+  std::string error;
+  if (!data_watch::Start(addresses, static_cast<uint32_t>(size), &error)) return protocol::Error(error);
+  return Reply().Bool("ok", true).U64("threads", data_watch::Get().threads).Done();
+}
+
+std::string Seek(const Tokens& t) {  const std::string usage = "usage: seek <value>... | seek state | seek hits <value> [max] | seek stop";
   if (t.size() < 2) return protocol::Error(usage);
   if (t.size() == 2 && t[1] == "state") {
     const seek::Status status = seek::Get();
@@ -2318,6 +2387,7 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "stage") return StageCommand(t);
   if (name == "anim") return Anim(t);
   if (name == "seek") return Seek(t);
+  if (name == "watch") return Watch(t);
   if (name == "frame") return Frame(context, t);
   if (name == "setting") return Setting(t);
   if (name == "sltap") return SlTap(t);

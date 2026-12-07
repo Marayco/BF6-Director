@@ -68,6 +68,18 @@ uintptr_t ServerOf(uintptr_t client_soldier);
 
 // Moves the soldier's server twin to `position` (feet). He falls to the ground from above it.
 bool Mark(uintptr_t client_soldier, const float position[3], std::string* error);
+// As Mark, turned to heading (radians, as actors::Actor::heading counts it).
+bool MarkFacing(uintptr_t client_soldier, const float position[3], float heading, std::string* error);
+// Calls the game's own facing setter (server soldier 0x14502F090(soldier, yaw, pitch)) on his
+// brain's update, turning him to heading (actors::Actor::heading's sense).
+bool Face(uintptr_t client_soldier, float heading, std::string* error);
+// For research: his server soldier, brain and motion machine player, 0 where not found.
+struct Parts {
+  uintptr_t soldier = 0;
+  uintptr_t brain = 0;
+  uintptr_t player = 0;
+};
+Parts PartsOf(uintptr_t client_soldier);
 // Plays cue `index` (of Cues()) on him.
 bool Play(uintptr_t client_soldier, size_t index, std::string* error);
 // Pauses or resumes his AI brain.
