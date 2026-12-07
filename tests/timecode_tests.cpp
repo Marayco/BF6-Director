@@ -46,25 +46,11 @@ void TestRoundTrip() {
   }
 }
 
-void TestSevenSegment() {
-  // bit 0 top, 1 top right, 2 bottom right, 3 bottom, 4 bottom left, 5 top left, 6 middle
-  CHECK(SevenSegment('0') == 0b0111111);
-  CHECK(SevenSegment('1') == 0b0000110);
-  CHECK(SevenSegment('2') == 0b1011011);
-  CHECK(SevenSegment('7') == 0b0000111);
-  CHECK(SevenSegment('8') == 0b1111111);
-  CHECK(SevenSegment('9') == 0b1101111);
-  CHECK(SevenSegment('-') == 0b1000000);
-  CHECK(SevenSegment(':') == 0);
-  CHECK(SevenSegment('x') == 0);
-}
-
 }  // namespace
 
 int main() {
   TestFormat();
   TestParse();
   TestRoundTrip();
-  TestSevenSegment();
   return test::Finish("timecode_tests");
 }

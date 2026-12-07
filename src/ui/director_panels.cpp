@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "core/anim_names.h"
+#include "core/motion.h"
 #include "core/timecode.h"
 #include "imgui_internal.h"
 #include "ui/director_ui.h"
@@ -408,33 +409,48 @@ float DirectorUi::PageStrip(ImVec2 pos, float width) {
   Recessed(list, pos, ImVec2(pos.x + width, pos.y + height), px(7), color::kInset);
   // The face of the page shown sits this far inside its cell: the box's inset and its seam.
   const float inset = px(2) + Pixel();
+  // The buttons first, so that a click moves the raised face from this frame on.
+  float lefts[kTabs] = {};
+  float hover[kTabs] = {};
   float x0 = pos.x;
   for (int i = 0; i < kTabs; ++i) {
-    const Tab& tab = tabs[i];
+    lefts[i] = x0;
     const float cell = cells[static_cast<size_t>(i)];
-    const ImVec2 min(x0, pos.y);
     x0 += cell;
-    ImGui::SetCursorScreenPos(min);
+    ImGui::SetCursorScreenPos(ImVec2(lefts[i], pos.y));
     ImGui::PushID(i);
-    const bool clicked = ImGui::InvisibleButton("##page", ImVec2(std::max(1.0f, cell), height));
-    const bool hovered = ImGui::IsItemHovered();
+    if (ImGui::InvisibleButton("##page", ImVec2(std::max(1.0f, cell), height))) page_ = tabs[i].page;
+    hover[i] = Eased(ImGui::GetItemID(), ImGui::IsItemHovered() ? 1.0f : 0.0f, 0.1f);
     ImGui::PopID();
-    if (clicked) page_ = tab.page;
-    const bool on = page_ == tab.page;
-    if (on) {
-      const ImVec2 thumb_min(min.x + px(2), min.y + px(2));
-      const ImVec2 thumb_max(min.x + cell - px(2), min.y + height - px(2));
-      SoftShadow(list, thumb_min, thumb_max, px(5), px(3), 130);
-      Raised(list, thumb_min, thumb_max, px(5), Hex(0x505050), Hex(0x3E3E3E));
-    }
-    const ImU32 colour = on ? color::kAccent : hovered ? color::kText : color::kTextDim;
+  }
+  int current = 0;
+  for (int i = 0; i < kTabs; ++i) {
+    if (tabs[i].page == page_) current = i;
+  }
+  // The raised face slides from the page left to the page chosen, and the amber of the word goes
+  // with it.
+  const float at = Eased(ImGui::GetID("##page-face"), static_cast<float>(current), 0.16f);
+  const int from = std::max(0, std::min(kTabs - 1, static_cast<int>(std::floor(at))));
+  const int to = std::min(kTabs - 1, from + 1);
+  const float part = std::max(0.0f, std::min(1.0f, at - static_cast<float>(from)));
+  const float face_left = lefts[from] + (lefts[to] - lefts[from]) * part;
+  const float face_right = lefts[from] + cells[static_cast<size_t>(from)] +
+                           (lefts[to] + cells[static_cast<size_t>(to)] - lefts[from] - cells[static_cast<size_t>(from)]) * part;
+  const ImVec2 thumb_min(std::round(face_left + px(2)), pos.y + px(2));
+  const ImVec2 thumb_max(std::round(face_right - px(2)), pos.y + height - px(2));
+  SoftShadow(list, thumb_min, thumb_max, px(5), px(3), 130);
+  Raised(list, thumb_min, thumb_max, px(5), Hex(0x505050), Hex(0x3E3E3E));
+  for (int i = 0; i < kTabs; ++i) {
+    const float cell = cells[static_cast<size_t>(i)];
+    const float lit = std::max(0.0f, 1.0f - std::fabs(at - static_cast<float>(i)));
+    const ImU32 colour = Blend(Blend(color::kTextDim, color::kText, hover[i]), color::kAccent, lit);
     // Centred in its cell. A strip narrower than its words cuts them short rather than letting
     // them out of the box.
     const float room = std::max(0.0f, cell - inset * 2);
     const float shown = std::min(words[i], room);
     DrawTextFit(list, fonts_.body,
-                ImVec2(std::round(min.x + (cell - shown) * 0.5f), min.y + std::round((height - fonts_.body->FontSize) * 0.5f)),
-                room, colour, tab.label);
+                ImVec2(std::round(lefts[i] + (cell - shown) * 0.5f), pos.y + std::round((height - fonts_.body->FontSize) * 0.5f)),
+                room, colour, tabs[i].label);
   }
   return height;
 }
@@ -533,17 +549,20 @@ bool DirectorUi::ToggleField(const char* label, bool* value) {
   ImGui::SetCursorScreenPos(sw_min);
   const bool clicked = ImGui::InvisibleButton("##toggle", ImVec2(width, height));
   const bool hovered = ImGui::IsItemHovered();
-  ImGui::PopID();
   if (clicked) *value = !*value;
+  // The knob slides across and the slot lights as it goes.
+  const float on = Eased(ImGui::GetItemID(), *value ? 1.0f : 0.0f, 0.14f);
+  ImGui::PopID();
   ImDrawList* list = ImGui::GetWindowDrawList();
   // A slot with a knob in it. On, the slot is lit.
-  if (*value) Glow(list, sw_min, sw_max, height * 0.5f, px(5), color::kAccent, 45);
-  Recessed(list, sw_min, sw_max, height * 0.5f, *value ? Shade(color::kAccent, 0.78f) : color::kInset);
+  if (on > 0.004f) Glow(list, sw_min, sw_max, height * 0.5f, px(5), color::kAccent, static_cast<uint32_t>(45.0f * on));
+  Recessed(list, sw_min, sw_max, height * 0.5f, Blend(color::kInset, Shade(color::kAccent, 0.78f), on));
   const float radius = height * 0.5f - px(3);
-  const ImVec2 knob(*value ? sw_max.x - height * 0.5f : sw_min.x + height * 0.5f, sw_min.y + height * 0.5f);
+  const ImVec2 knob(sw_min.x + height * 0.5f + (sw_max.x - sw_min.x - height) * on, sw_min.y + height * 0.5f);
   list->AddCircleFilled(ImVec2(knob.x, knob.y + px(1)), radius + Pixel(), Hex(0x000000, 130), 24);
-  list->AddCircleFilled(knob, radius, *value ? Hex(0xF4F4F4) : hovered ? Hex(0xC4C4C4) : Hex(0xA6A6A6), 24);
-  list->AddCircleFilled(ImVec2(knob.x, knob.y - radius * 0.35f), radius * 0.45f, Hex(0xFFFFFF, *value ? 70u : 40u), 16);
+  list->AddCircleFilled(knob, radius, Blend(hovered ? Hex(0xC4C4C4) : Hex(0xA6A6A6), Hex(0xF4F4F4), on), 24);
+  list->AddCircleFilled(ImVec2(knob.x, knob.y - radius * 0.35f), radius * 0.45f,
+                        Hex(0xFFFFFF, static_cast<uint32_t>(40.0f + 30.0f * on)), 16);
   list->AddText(fonts_.body, fonts_.body->FontSize, ImVec2(sw_max.x + px(10), box_min.y + std::round((px(28) - fonts_.body->FontSize) * 0.5f)),
                 color::kTextDim, *value ? "On" : "Off");
   ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(34)));
@@ -576,30 +595,50 @@ int DirectorUi::ChoiceField(const char* label, const Choice* choices, int count,
   const float inset = px(2) + Pixel();
   int clicked = -1;
   ImGui::PushID(label);
+  // The cells and their buttons first; then the raised face, under the words.
+  std::vector<ImVec2> mins(words.size());
+  std::vector<ImVec2> maxs(words.size());
+  std::vector<float> hover(words.size());
+  std::vector<float> values(words.size());
   float x0 = box_min.x;
   for (int i = 0; i < count; ++i) {
     const size_t n = static_cast<size_t>(i);
-    const ImVec2 min(x0, box_min.y);
+    mins[n] = ImVec2(x0, box_min.y);
     x0 += cells[n];
-    const ImVec2 max(i == count - 1 ? box_min.x + width : x0, box_min.y + height);
-    ImGui::SetCursorScreenPos(min);
+    maxs[n] = ImVec2(i == count - 1 ? box_min.x + width : x0, box_min.y + height);
+    values[n] = choices[i].value;
+    ImGui::SetCursorScreenPos(mins[n]);
     ImGui::PushID(i);
-    if (ImGui::InvisibleButton("##choice", ImVec2(std::max(1.0f, max.x - min.x), max.y - min.y))) clicked = i;
+    if (ImGui::InvisibleButton("##choice", ImVec2(std::max(1.0f, maxs[n].x - mins[n].x), maxs[n].y - mins[n].y))) clicked = i;
     const bool hovered = ImGui::IsItemHovered();
+    hover[n] = Eased(ImGui::GetItemID(), hovered ? 1.0f : 0.0f, 0.1f);
     ImGui::PopID();
-    const bool on = std::fabs(choices[i].value - value) < 0.5f;
-    if (on) {
-      const ImVec2 thumb_min(min.x + px(2), min.y + px(2));
-      const ImVec2 thumb_max(max.x - px(2), max.y - px(2));
-      SoftShadow(list, thumb_min, thumb_max, px(4), px(3), 120);
-      Raised(list, thumb_min, thumb_max, px(4), Hex(0x505050), Hex(0x3E3E3E));
-    }
-    const float room = std::max(0.0f, max.x - min.x - inset * 2);
+    if (hovered && choices[i].tip) Tooltip(choices[i].tip, {});
+  }
+  // One is lit: the nearest to the value (core/ui_layout.h NearestChoice). Its face slides
+  // from the one chosen before.
+  const int chosen = NearestChoice(values.data(), count, value);
+  const float face_at = chosen >= 0 ? Eased(ImGui::GetID("##face"), static_cast<float>(chosen), 0.16f) : -2.0f;
+  if (chosen >= 0) {
+    const int from = std::max(0, std::min(count - 1, static_cast<int>(std::floor(face_at))));
+    const int to = std::min(count - 1, from + 1);
+    const float part = std::max(0.0f, std::min(1.0f, face_at - static_cast<float>(from)));
+    const size_t a = static_cast<size_t>(from);
+    const size_t b = static_cast<size_t>(to);
+    const ImVec2 thumb_min(std::round(mins[a].x + (mins[b].x - mins[a].x) * part + px(2)), box_min.y + px(2));
+    const ImVec2 thumb_max(std::round(maxs[a].x + (maxs[b].x - maxs[a].x) * part - px(2)), box_min.y + height - px(2));
+    SoftShadow(list, thumb_min, thumb_max, px(4), px(3), 120);
+    Raised(list, thumb_min, thumb_max, px(4), Hex(0x505050), Hex(0x3E3E3E));
+  }
+  for (int i = 0; i < count; ++i) {
+    const size_t n = static_cast<size_t>(i);
+    const float lit = std::max(0.0f, 1.0f - std::fabs(face_at - static_cast<float>(i)));
+    const float room = std::max(0.0f, maxs[n].x - mins[n].x - inset * 2);
     const float text_width = std::min(room, words[n]);
     DrawTextFit(list, fonts_.body,
-                ImVec2(std::round((min.x + max.x - text_width) * 0.5f), std::round(min.y + (height - fonts_.body->FontSize) * 0.5f)),
-                room, on ? color::kAccent : hovered ? color::kText : color::kTextDim, choices[i].label);
-    if (hovered && choices[i].tip) Tooltip(choices[i].tip, {});
+                ImVec2(std::round((mins[n].x + maxs[n].x - text_width) * 0.5f),
+                       std::round(mins[n].y + (height - fonts_.body->FontSize) * 0.5f)),
+                room, Blend(Blend(color::kTextDim, color::kText, hover[n]), color::kAccent, lit), choices[i].label);
   }
   ImGui::PopID();
   ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(34) + below));
@@ -822,15 +861,20 @@ bool DirectorUi::TextButton(const char* id, const char* label, ImVec2 min, ImVec
   const bool clicked = ImGui::InvisibleButton(id, ImVec2(std::max(1.0f, max.x - min.x), std::max(1.0f, max.y - min.y)));
   const bool hovered = ImGui::IsItemHovered();
   const bool held = ImGui::IsItemActive();
+  const float lit = Eased(ImGui::GetItemID(), hovered || held ? 1.0f : 0.0f, 0.1f);
   ImDrawList* list = ImGui::GetWindowDrawList();
-  ButtonFace(list, min, max, px(5), held ? Face::Held : hovered ? Face::Hover : Face::Rest);
+  if (held) {
+    ButtonFace(list, min, max, px(5), Face::Held);
+  } else {
+    ButtonFaceLit(list, min, max, px(5), lit);
+  }
   // The word keeps px(5) either side, the face's seam included: at every scale that leaves it
   // at least max(2, px(3)) clear of the seam, cut short if it must be.
   const float room = std::max(0.0f, max.x - min.x - px(10));
   const float width = std::min(room, TextWidth(fonts_.body, label));
   DrawTextFit(list, fonts_.body,
               ImVec2(std::round((min.x + max.x - width) * 0.5f), std::round((min.y + max.y - fonts_.body->FontSize) * 0.5f)),
-              room, hovered || held ? color::kText : color::kTextDim, label);
+              room, Blend(color::kTextDim, color::kText, lit), label);
   if (hovered && !tip.empty()) Tooltip(tip, {});
   return clicked;
 }
@@ -1042,9 +1086,19 @@ void DirectorUi::DrawProperties() {
   const float top = strip_y + strip + px(4);
   if (panel.bottom() - top < px(40)) return;
 
+  // A page just chosen comes in from the side of its tab, fading up, over a fifth of a second.
+  if (page_ != shown_page_) {
+    page_from_ = static_cast<int>(page_) > static_cast<int>(shown_page_) ? 1.0f : -1.0f;
+    shown_page_ = page_;
+    page_in_ = settings_.motion ? 0.0f : 1.0f;
+  }
+  page_in_ = std::min(1.0f, page_in_ + std::max(0.0f, in_->dt) / 0.2f);
+
   ImGui::SetCursorScreenPos(ImVec2(panel.x + Pixel(), top));   // clear of the seam
   ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
   ImGui::BeginChild("##properties", ImVec2(panel.w - Pixel(), panel.bottom() - top), false);
+  ImDrawList* page_list = ImGui::GetWindowDrawList();
+  const int page_first = page_list->VtxBuffer.Size;
   row_width_ = panel.w - Pixel() - pad * 2 - (ImGui::GetScrollMaxY() > 0 ? ImGui::GetStyle().ScrollbarSize : 0.0f);
   ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x + pad, ImGui::GetCursorScreenPos().y + px(10)));
   ImGui::BeginGroup();
@@ -1053,6 +1107,11 @@ void DirectorUi::DrawProperties() {
   ImGui::PopID();
   ImGui::Dummy(ImVec2(row_width_, px(16)));
   ImGui::EndGroup();
+  if (page_in_ < 1.0f) {
+    const float shown = EaseOut(page_in_);
+    Shift(page_list, page_first, ImVec2(std::round((1.0f - shown) * px(16) * page_from_), 0));
+    Fade(page_list, page_first, shown);
+  }
   ImGui::EndChild();
   ImGui::PopStyleVar();
 }
@@ -1084,18 +1143,18 @@ void DirectorUi::DrawTimeline() {
                                    {"to-end", Icon::ToEnd}};
   x += ButtonGroup(ImVec2(x, by), px(31), button, transport, 5) + px(14);
 
-  // The timecode: lit digits behind glass, set into the bar.
+  // The timecode: where the playhead is, in the same well and type as the length beside it, amber
+  // as the playhead is. Its digits keep their places while it runs.
   {
-    // In proportion to its well at every scale; at the smallest, 0.7, the digits are 13 pixels.
-    const float slate_height = px(18);
     const std::string now = FormatTimecode(doc_->playhead(), fps);
-    const float well_w = SlateWidth(now, slate_height) + px(20);
+    const float well_w = std::max(DigitsWidth(fonts_.body, now), TextWidth(fonts_.body, "00:00:00:00")) + px(18);
     const ImVec2 well_min(x, by);
     const ImVec2 well_max(x + well_w, by + button);
-    const ImU32 lit = color::kAccent;
-    Recessed(list, well_min, well_max, px(5), Hex(0x0C0C0C));
-    DrawSlate(list, ImVec2(x + px(10), by + std::round((button - slate_height) * 0.5f)), slate_height, now, lit,
-              Blend(Hex(0x0C0C0C), lit, 0.08f), WithAlpha(lit, 34));
+    Recessed(list, well_min, well_max, px(5), color::kInset);
+    DrawDigits(list, fonts_.body,
+               ImVec2(std::round(x + (well_w - DigitsWidth(fonts_.body, now)) * 0.5f),
+                      std::round(by + (button - fonts_.body->FontSize) * 0.5f)),
+               color::kAccent, now);
     x += well_w + px(10);
   }
 

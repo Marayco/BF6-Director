@@ -412,7 +412,7 @@ std::vector<KeyBinding> MakeDefaults() {
       EditorKey("toggle-timeline", "Show or hide the timeline", WithCtrl('2')),
       EditorKey("toggle-right", "Show or hide the properties", WithCtrl('3')),
       EditorKey("guides", "Show or hide framing guides", KeyOnly('G')),
-      EditorKey("aspect", "Next picture aspect", WithShift('G')),
+      EditorKey("aspect", "Next aspect gate", WithShift('G')),
       EditorKey("palette", "Search actions", WithCtrl('K')),
       EditorKey("shortcuts", "Show keyboard shortcuts", KeyOnly(kVkF1)),
       EditorKey("full-screen", "Full screen on or off", KeyOnly(kVkF11)),

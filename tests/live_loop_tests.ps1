@@ -595,6 +595,11 @@ try {
   $r = Tool cmd --pid $b.id keys state
   Check 'keys: lists the bindings with their keys' ($r.code -eq 0 -and $r.json.ok -eq $true -and
     @($r.json.bindings | Where-Object { $_.id -eq 'freeze' }).Count -eq 1)
+  Check 'keys: state gives the camera label and the animations' ($r.json.camera_label -is [bool] -and $r.json.animations -is [bool])
+  $r = Tool cmd --pid $b.id keys label maybe
+  Check 'keys: the camera label is on or off, nothing else' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
+  $r = Tool cmd --pid $b.id keys animations 1
+  Check 'keys: the animations are on or off, nothing else' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
   $r = Tool cmd --pid $b.id keys set sideways 1 P
   Check 'keys: an unknown binding is an error' ($r.code -ne 0 -and $r.json.ok -eq $false)
 

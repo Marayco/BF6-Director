@@ -85,13 +85,4 @@ bool ParseTimecode(std::string_view text, int fps, int64_t* frame) {
   return true;
 }
 
-uint8_t SevenSegment(char symbol) {
-  static const uint8_t digits[10] = {
-      0b0111111, 0b0000110, 0b1011011, 0b1001111, 0b1100110,
-      0b1101101, 0b1111101, 0b0000111, 0b1111111, 0b1101111,
-  };
-  if (symbol >= '0' && symbol <= '9') return digits[symbol - '0'];
-  return symbol == '-' ? 0b1000000 : 0;
-}
-
 }  // namespace bf6d

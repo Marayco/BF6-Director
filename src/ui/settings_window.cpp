@@ -425,6 +425,29 @@ void DirectorUi::DrawEditorPage(const Rect& area) {
        "The editor grows and shrinks with the game's window by itself; this makes it larger or smaller than that. "
        "Smaller leaves more room for the picture at a low resolution.");
 
+  // The camera's label on the picture, and the editor's small motions.
+  ImGui::SetCursorScreenPos(ImVec2(at.x, ImGui::GetCursorScreenPos().y + px(18)));
+  bool label = settings_.camera_label;
+  if (ToggleField("Camera label", &label)) {
+    Settings next = settings_;
+    next.camera_label = label;
+    ChangeSettings(next);
+  }
+  ImVec2 here = ImGui::GetCursorScreenPos();
+  Note(fonts_.caption, here.x, here.y, row_width_,
+       "The camera's name and field of view in the top left corner of the picture. Also in the View menu.");
+
+  ImGui::SetCursorScreenPos(ImVec2(at.x, ImGui::GetCursorScreenPos().y + px(18)));
+  bool motion = settings_.motion;
+  if (ToggleField("Animations", &motion)) {
+    Settings next = settings_;
+    next.motion = motion;
+    ChangeSettings(next);
+  }
+  here = ImGui::GetCursorScreenPos();
+  Note(fonts_.caption, here.x, here.y, row_width_,
+       "Pages, tabs, switches and menus move and fade for a moment as they change. Off, they change at once.");
+
   row_width_ = page_width;
   label_share_ = page_share;
   ImGui::EndChild();

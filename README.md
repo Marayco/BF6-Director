@@ -1,60 +1,142 @@
-# BF6 Director
+<h1 align="center">BF6 Director</h1>
 
-A filmmaking suite for the Battlefield 6 campaign, in the same family as MGSV Director:
-stage actors, key cameras and motion on a timeline, set the look, and render frame by frame
-with the game's own engine.
+<p align="center"><b>A filmmaking suite inside the Battlefield 6 campaign.</b><br>
+Fly the engine's own free camera through a level, key camera paths on a timeline, set the look and the world, and cast the level's soldiers, in an editor drawn over the game's own picture.</p>
 
-**Status: foothold.** The editor runs in the game, with cameras on a timeline; the level's
-soldiers can be listed, framed and hidden, and its animation clips browsed, but not yet
-played. What exists:
+<p align="center">
+  <img src="https://img.shields.io/badge/status-foothold-orange.svg" alt="Status: foothold">
+  <img src="https://img.shields.io/badge/platform-Windows_x64-blue.svg" alt="Platform: Windows x64">
+  <img src="https://img.shields.io/badge/game-Battlefield_6_campaign_1.0.387-4b6b3c.svg" alt="Game: Battlefield 6 campaign 1.0.387">
+  <img src="https://img.shields.io/badge/graphics-Direct3D_12-555555.svg" alt="Graphics: Direct3D 12">
+  <img src="https://img.shields.io/badge/editor-Dear_ImGui_1.88-8A2BE2.svg" alt="Editor: Dear ImGui 1.88">
+  <img src="https://img.shields.io/badge/plugin-0.14.0-c98a1b.svg" alt="Plugin 0.14.0">
+</p>
 
-- the test bench the rest is built on: a plugin that loads into the campaign executable and
-  answers commands, the tool that puts it there and takes it out again, and an offline gate
-  for both;
-- a free camera in the campaign. As soon as the game is in a level the plugin switches to
-  the engine's own free camera, freezes the soldier and brings up the editor; there is no
-  first person for now. As in MGSV Director, hold the right mouse button to fly
-  with W A S D, Space and Ctrl and the mouse, the wheel to zoom, Z and C to roll, minus and
-  plus for the speed ([details](docs/WORKFLOW.md#the-free-camera));
-- time control in the free camera: N freezes and unfreezes the world, Left and Right slow
-  it down and speed it up;
-- the editor in the game, over the game's picture, with the cameras and their keys, a
-  timeline to scrub, retime and play, and pages for the camera, the look (presets,
-  brightness, sharpness, tone curve, fade, exposure, depth of field, bloom, vignette, grain,
-  lens distortion, ambient occlusion, reflections) and the world (time, the game's
-  interface, ground, sky, particles, the other soldiers, a blank canvas)
-  ([details](docs/WORKFLOW.md#the-editor)). Exposure, depth of field, bloom and vignette
-  keep their settings in windows of their own. A middle click with the right mouse button
-  held keys the camera at the playhead, F3 plays, F4 stops. The editor's top bar is the
-  window's title bar: the Windows caption goes while it is up, the bar drags the window, and
-  its buttons minimise it, make the picture fill the screen (also F11) and close the game
-  (after asking). Its sides and corners size the game's picture, which follows live. The
-  soldier ignores the mouse and keyboard while the editor is up, and the cursor can leave the
-  window;
-- the level's soldiers in the editor's outliner and on its Actor page: framed, hidden one by
-  one, or all but the one the film is about; the person's own soldier is hidden by default.
-  The level's animation clips, read out of the running game, are in a browser window of
-  their own, searched by name and walked by folder
-  ([details](docs/WORKFLOW.md#actors-and-animations));
-- the same interface as a stand-alone lab (`tools/ui-lab`), for working on it without the
-  game.
+<p align="center">
+  <img src="docs/media/editor.jpg" width="100%" alt="BF6 Director's editor in the campaign: two cameras and the keys of one on the left, the game's picture in the middle with the camera's label and framing guides, the Camera page on the right, and both camera paths on the timeline along the bottom">
+</p>
 
-- [Feasibility and first plan](docs/2026-12-06-feasibility.md)
-- [Development and live-test workflow](docs/WORKFLOW.md)
-- [Research scripts](tools/research/README.md)
+## What it is
+
+The Battlefield 6 campaign ships with more of a film studio than it shows: a free camera, a full set of render settings, hundreds of animation clips and a level full of soldiers. BF6 Director is a plugin loaded into the running campaign that hands those to a director. As soon as a level is up, the game's view switches to the engine's own free camera, your soldier stands still, and an editor appears over the game's picture: fly the camera, key its path on a timeline and play it back, change the look and the world, and take the level's soldiers into the film as actors. It belongs to the same family as MGSV Director and flies with the same keys.
+
+## The editor
+
+Everything happens in the game's own window. Cameras and their keys sit on the left, the game's picture in the middle, one page of properties at a time on the right, and the timeline along the bottom, with a lane of keys for every camera. The editor's top bar is the window's title bar: it drags the window, holds the menus and a search of every action, and ends in minimise, full screen and close. Drag a side or a corner of the editor and the game's picture follows at its new size.
+
+<table>
+  <tr>
+    <td width="25%"><img src="docs/media/page-camera.jpg" width="100%" alt="The Camera page: the camera's name and key count, field of view, roll and fly speed"></td>
+    <td width="25%"><img src="docs/media/page-look.jpg" width="100%" alt="The Look page: Game, Natural and Film presets, brightness, sharpness, tone, fade, exposure, depth of field, bloom, vignette, grain, lens distortion, ambient occlusion and reflections"></td>
+    <td width="25%"><img src="docs/media/page-world.jpg" width="100%" alt="The World page: frozen time and its speed, the game's interface, the blank canvas, ground, sky, particles, your soldier and the level's soldiers"></td>
+    <td width="25%"><img src="docs/media/page-actor.jpg" width="100%" alt="The Actor page: the actor's soldier, whether it is drawn, where it stands, buttons to bring the camera to it or recast it, and the animation clips of the level"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Camera</sub></td>
+    <td align="center"><sub>Look</sub></td>
+    <td align="center"><sub>World</sub></td>
+    <td align="center"><sub>Actor</sub></td>
+  </tr>
+</table>
+
+<sub>The four pages of the properties panel. The raised plate slides to the page you pick, and the page comes in from its side.</sub>
+
+## Looks
+
+<table>
+  <tr>
+    <td width="33%"><img src="docs/media/look-game.jpg" width="100%" alt="The base camp with the game's own look"></td>
+    <td width="33%"><img src="docs/media/look-natural.jpg" width="100%" alt="The same frame with the Natural look: no vignette, grain or lens distortion, softer glow and sharpening"></td>
+    <td width="33%"><img src="docs/media/look-film.jpg" width="100%" alt="The same frame with the Film look: filmic tone, grain, a light vignette and a little more glow"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Game</sub></td>
+    <td align="center"><sub>Natural</sub></td>
+    <td align="center"><sub>Film</sub></td>
+  </tr>
+</table>
+
+<sub>One frozen frame of a campaign level with the three presets of the Look page; each starts from the game's own look. A control goes on the Look page only once it has been seen to change the game's picture.</sub>
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/media/effect-window.jpg" width="100%" alt="Depth of field focused at 20 metres on a truck and two soldiers, with the effect's settings in a window of its own over the picture"></td>
+    <td width="50%"><img src="docs/media/blank-canvas.jpg" width="100%" alt="The blank canvas: the ground, the particles, the interface and the level's soldiers taken out, the buildings and vehicles left standing"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Effects with settings open in windows of their own, as in a compositor</sub></td>
+    <td align="center"><sub>World: the blank canvas</sub></td>
+  </tr>
+</table>
+
+## Actors, animations and the rest
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/media/animation-browser.jpg" width="100%" alt="The animation browser: 704 clips read out of the running level, in folders on the left and as a searchable list on the right, beside the Actor page"></td>
+    <td width="50%"><img src="docs/media/search-actions.jpg" width="100%" alt="Search actions: every action of the editor by name, with its group and its key"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>The animation browser: the clips the level has loaded</sub></td>
+    <td align="center"><sub>Search actions (Ctrl+K)</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/media/settings-keys.jpg" width="100%" alt="Settings, Keys: every binding with its two keys, grouped by where it works"></td>
+    <td width="50%"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Settings: every key can be changed</sub></td>
+    <td></td>
+  </tr>
+</table>
+
+## Features
+
+- **The free camera.** The engine's own free camera, flown with MGSV Director's keys: hold the right mouse button and use W A S D, Space and Ctrl, the mouse, the wheel to zoom, Z and C to roll, R to level, Shift and Alt for speed, minus and plus to change it. Your soldier stands still and ignores the mouse and keys while you fly.
+- **Camera paths on a timeline.** Middle click while flying (or K) keys the camera at the playhead. Every camera has its own colour and lane; drag keys to retime them, step and scrub, and play the path back with Space, or from the start with Play Cine (F3). Several cameras per film, undo and redo for every change, and films saved and opened as files.
+- **Time.** N freezes and unfreezes the world, and a playing film waits for it. Left and Right slow the world down and speed it up while flying.
+- **Look.** Three presets and the controls under them: brightness, sharpness, tone, fade to black, exposure shift and fixed exposure, depth of field, bloom, vignette, film grain, lens distortion, ambient occlusion and reflections. Every one is a setting of the game's own renderer, put back as it was when you leave.
+- **World.** Frozen time and its speed, the game's interface, ground, sky, particles, your own soldier (hidden by default), the level's soldiers, and a blank canvas that takes most of the level out at once.
+- **Actors (a stand-in).** Turn the camera to a soldier and click + : the soldier nearest the middle of the picture plays the actor. Show or hide it, bring the camera to it, or recast it.
+- **The animation browser.** The level's animation clips, read out of the running game, in folders and with a search that matches every word anywhere in a clip's path.
+- **Search actions.** Ctrl+K finds any action of the editor by name and shows its key.
+- **Keys and settings.** Every key can be changed (two per action, MGSV Director's by default). The editor's size goes from 75 to 150 percent of what it takes at the window's size; the camera's label on the picture and the editor's small animations can be switched off.
+- **The window.** No Windows frame while the editor is up; full screen from the title bar, F11 or a double click; sides and corners that size the game's picture live.
+
+## Status
+
+| | |
+|---|---|
+| **Works today** | The free camera, the editor in the game, camera paths on the timeline with saved films, the Look and World pages, effect windows, the animation browser, search actions, changeable keys, and the window's size and full screen. |
+| **Stand-in** | Actors are the level's own soldiers, borrowed: one can be taken into the film, framed, shown and hidden, but not yet moved, posed or animated. Clips can be browsed, not yet played. |
+| **Being researched** | A real actor system (any soldier, any animation, any level, its own weapons), paths for actors to walk, empty levels without missions or other soldiers, a launcher that goes straight into a level, a first-person record mode that gives the timeline real time, and a white studio for one actor. |
+
+## How it runs
+
+BF6 Director is a plugin loaded into the running campaign by its own tool, `bf6d`, from the project's build folder; nothing in the game's folder changes. The plugin answers commands over a pipe, which is how the live workflow and its tests drive it, and draws the editor into the frames the game presents, on the game's own Direct3D 12 queue. It works with the single-player campaign only, and refuses any executable but the one build it was made for.
+
+## Building
+
+You need Windows x64, the Visual Studio C++ build tools (x64) with the Windows SDK, Python 3.12 and a checkout of [xHook](https://github.com/Marayco/xHook). Copy `local.example.json` to `local.json` and fill it in.
 
 ```powershell
-.\bf6 build      # compile, run the offline tests
+.\bf6 build      # compile everything and run the offline gate (no game needed)
 .\bf6 up         # start the campaign and load the plugin
+.\bf6 reload     # swap a new build of the plugin into the running game
 .\bf6 down       # unload, close the game
 ```
+
+- [What the editor does, and the parts of it to keep](docs/FEATURES.md)
+- [Development and live-test workflow](docs/WORKFLOW.md): every command, the free camera, the editor, actors and animations
+- [Feasibility and first plan](docs/2026-12-06-feasibility.md)
+- [Research scripts](tools/research/README.md)
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `src/core` | Portable code shared by everything: command protocol, build fingerprint |
-| `src/plugin` | The in-game DLL: command pipe, memory probe, table probes, the free camera, on xHook |
+| `src/core` | Portable code shared by everything: command protocol, build fingerprint, the film, keys, layout and motion |
+| `src/plugin` | The in-game DLL: command pipe, memory probe, table probes, the free camera, the editor's host, on xHook |
 | `src/ui` | The editor's interface, drawn with Dear ImGui |
 | `src/tool` | `bf6d`: launch, inject, eject, reload, commands, screenshots, input |
 | `tools/live` | Python client for the running game |
@@ -63,6 +145,7 @@ played. What exists:
 | `third_party` | Dear ImGui, under its own licence ([notices](THIRD_PARTY_NOTICES.md)) |
 | `tests` | Offline tests, one program per file |
 | `scripts` | Build and live-session scripts |
+| `docs/media` | The pictures in this file, taken from the game's own frames through the plugin |
 
 ## Scope
 
@@ -72,6 +155,10 @@ played. What exists:
   other hooking framework.
 - This repository ships no game files. Dumps, IDA databases and copies of the executable stay
   in `re/`, which git ignores. Nothing is installed into the game folder.
+
+## Related
+
+MGSV Director, the sibling project for Metal Gear Solid V, set the scope and the keys. Valorant Director set the shape of this page.
 
 Battlefield 6 and Frostbite belong to Electronic Arts. This project is not affiliated with or
 endorsed by Electronic Arts.

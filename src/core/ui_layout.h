@@ -80,4 +80,8 @@ std::vector<float> TabCells(const float* words, int count, float width, float ro
 // pixels TabCells counts in: when it is more than the strip, the cells will shrink.
 float CellsNeed(const float* words, int count, float room);
 
+// Which of a row of choices is lit for `value`: the nearest one, the first of two as near. -1 when
+// there are none or the value cannot be read. One and only one is lit otherwise.
+int NearestChoice(const float* values, int count, float value);
+
 }  // namespace bf6d

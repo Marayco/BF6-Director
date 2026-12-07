@@ -190,3 +190,16 @@ float CellsNeed(const float* words, int count, float room) {
 }
 
 }  // namespace bf6d
+
+namespace bf6d {
+
+int NearestChoice(const float* values, int count, float value) {
+  if (count <= 0 || !std::isfinite(value)) return -1;
+  int nearest = 0;
+  for (int i = 1; i < count; ++i) {
+    if (std::fabs(values[i] - value) < std::fabs(values[nearest] - value)) nearest = i;
+  }
+  return nearest;
+}
+
+}  // namespace bf6d
