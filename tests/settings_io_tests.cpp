@@ -98,6 +98,35 @@ void TestTheInterfaceSizeStaysInItsRange() {
   CHECK(Read(R"({"format": "bf6-director-settings", "interface_size": "big"})").interface_size == 1.0f);
 }
 
+// The camera's label on the picture and the editor's small motions are on unless switched off
+// (Settings > Editor), and come back as they were left.
+void TestTheLabelAndTheMotionsComeBack() {
+  const Settings defaults;
+  CHECK(defaults.camera_label);
+  CHECK(defaults.motion);
+  bool ok = false;
+  const Settings back = Read(SettingsToText(defaults), &ok);
+  CHECK(ok);
+  CHECK(back.camera_label);
+  CHECK(back.motion);
+
+  Settings off;
+  off.camera_label = false;
+  off.motion = false;
+  const std::string text = SettingsToText(off);
+  CHECK(text.find("\"camera_label\": false") != std::string::npos);
+  CHECK(text.find("\"animations\": false") != std::string::npos);
+  const Settings off_back = Read(text, &ok);
+  CHECK(ok);
+  CHECK(!off_back.camera_label);
+  CHECK(!off_back.motion);
+
+  // A file from before they were there, or one that says something else, leaves them on.
+  CHECK(Read(R"({"format": "bf6-director-settings", "version": 1})").camera_label);
+  CHECK(Read(R"({"format": "bf6-director-settings", "camera_label": "no", "animations": 0})").motion);
+  CHECK(Read(R"({"format": "bf6-director-settings", "camera_label": "no", "animations": 0})").camera_label);
+}
+
 bool Near(float a, float b) { return a > b - 1e-4f && a < b + 1e-4f; }
 
 // The editor's size multiplies the scale it takes by itself, in steps of 0.05 so that fonts are
@@ -150,5 +179,6 @@ int main() {
   TestTheInterfaceSizeStaysInItsRange();
   TestWhatIsNotSettingsIsRefused();
   TestTheEditorSizeScalesTheEditor();
+  TestTheLabelAndTheMotionsComeBack();
   return test::Finish("settings_io_tests");
 }

@@ -25,6 +25,7 @@
 #include <functional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "core/anim_names.h"
@@ -361,6 +362,11 @@ class DirectorUi {
 
   // Building blocks.
   float px(float units) const;
+  // The editor's small motions (core/motion.h). The motion `id` eased toward `target` over about
+  // `seconds`; the first time an id is asked for, it starts at its target, so nothing slides in
+  // when it is first drawn. With the motions off (Settings > Editor), the target at once.
+  float Eased(ImGuiID id, float target, float seconds = 0.12f);
+  void ForgetOldMotions();             // the motions no control has asked for in a while
   bool IconButton(const char* id, Icon icon, ImVec2 pos, float size, const std::string& tip,
                   const std::string& shortcut, bool active = false, ImU32 tint = 0);
   bool ActionButton(const char* action_id, Icon icon, ImVec2 pos, float size, bool active = false,
@@ -428,6 +434,18 @@ class DirectorUi {
   std::vector<Toast> toasts_;
   Page page_ = Page::Camera;
   bool typing_ = false;
+
+  struct Motion {
+    float value = 0;
+    int frame = 0;                     // the frame it was last asked for
+  };
+  std::unordered_map<ImGuiID, Motion> motions_;
+  int motion_frame_ = 0;
+  Page shown_page_ = Page::Camera;     // the page the properties panel showed last
+  float page_in_ = 1;                  // how far the page shown has come in since it was chosen, 0 to 1
+  float page_from_ = 1;                // the side it comes in from: 1 the right, -1 the left
+  int menu_shown_ = -1;                // the menu of the top bar that is fading in or open
+  float menu_in_ = 1;                  // how far it has faded in, 0 to 1
 
   bool guides_ = true;
   int aspect_ = 0;

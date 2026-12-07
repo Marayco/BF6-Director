@@ -16,8 +16,4 @@ std::string FormatTimecode(int64_t frame, int fps);
 // anything else.
 bool ParseTimecode(std::string_view text, int fps, int64_t* frame);
 
-// The lit segments of a seven-segment digit: bit 0 top, 1 top right, 2 bottom right,
-// 3 bottom, 4 bottom left, 5 top left, 6 middle. '-' lights the middle; other symbols none.
-uint8_t SevenSegment(char symbol);
-
 }  // namespace bf6d

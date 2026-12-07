@@ -387,6 +387,30 @@ void TestFitAspect() {
   CHECK(none.w == 0 && none.h == 0);
 }
 
+// A row of choices lights one, the nearest to the value (user, 2026-12-06: "i only want one
+// option to light up when i choose it !"). Editor sizes 1.15, 1.3 and 1.5 all lit at 1.5 when
+// "within half" stood for "chosen".
+void TestOneChoiceIsLit() {
+  const float sizes[] = {0.75f, 0.9f, 1.0f, 1.15f, 1.3f, 1.5f};
+  CHECK(NearestChoice(sizes, 6, 1.5f) == 5);
+  CHECK(NearestChoice(sizes, 6, 1.3f) == 4);
+  CHECK(NearestChoice(sizes, 6, 1.15f) == 3);
+  CHECK(NearestChoice(sizes, 6, 1.0f) == 2);
+  CHECK(NearestChoice(sizes, 6, 0.75f) == 0);
+  CHECK(NearestChoice(sizes, 6, 1.07f) == 2);    // a size typed into the file: the nearest one
+  CHECK(NearestChoice(sizes, 6, 9.0f) == 5);
+  for (const float value : sizes) {
+    int lit = 0;
+    for (int i = 0; i < 6; ++i) lit += NearestChoice(sizes, 6, value) == i ? 1 : 0;
+    CHECK(lit == 1);
+  }
+  const float tones[] = {0, 1, 2};
+  CHECK(NearestChoice(tones, 3, 1.0f) == 1);
+  CHECK(NearestChoice(tones, 3, 2.0f) == 2);
+  CHECK(NearestChoice(tones, 0, 1.0f) == -1);    // no choices, none lit
+  CHECK(NearestChoice(tones, 3, std::nanf("")) == -1);
+}
+
 void TestTabCells() {
   // Camera, Look, World and Actor as the body face sets them at 1080p, about.
   const float words[] = {52, 31, 40, 36};
@@ -509,6 +533,7 @@ int main() {
   TestFittingWithHiddenPanels();
   TestFitAspect();
   TestTabCells();
+  TestOneChoiceIsLit();
   TestPageTabsFitAtAnySize();
   return test::Finish("ui_layout_tests");
 }

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <initializer_list>
 
+#include "core/motion.h"
 #include "imgui_internal.h"
 #include "ui/director_ui.h"
 
@@ -63,16 +64,24 @@ float DirectorUi::DrawMenuBar(ImVec2 pos, float height) {
     ImGui::PopStyleVar(3);
     if (shown) {
       open_now = i;
+      // A menu fades in as it opens, the whole of it: its window is its own draw list.
+      if (menu_shown_ != i) {
+        menu_shown_ = i;
+        menu_in_ = settings_.motion ? 0.0f : 1.0f;
+      }
+      menu_in_ = std::min(1.0f, menu_in_ + (in_ ? std::max(0.0f, in_->dt) : 1.0f) / 0.12f);
       ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(px(18), px(8)));
       ImGui::PushFont(fonts_.body);
       ImGui::Dummy(ImVec2(px(230), 0));   // no narrower than this, so short menus do not look cramped
       DrawMenu(i);
       ImGui::PopFont();
       ImGui::PopStyleVar();
+      if (menu_in_ < 1.0f) Fade(ImGui::GetWindowDrawList(), 0, EaseOut(menu_in_));
       ImGui::EndPopup();
     }
     x += width + px(2);
   }
+  if (open_now < 0) menu_shown_ = -1;
   menu_open_ = open_now;
   return x;
 }
@@ -124,6 +133,7 @@ void DirectorUi::DrawMenu(int menu) {
       MenuAction("toggle-right", "Properties", panels_.right);
       ImGui::Separator();
       MenuAction("guides", "Framing guides", guides_);
+      MenuAction("camera-label", "Camera label", settings_.camera_label);
       MenuAction("aspect");
       ImGui::Separator();
       MenuAction("page-camera", "Camera page", panels_.right && page_ == Page::Camera);

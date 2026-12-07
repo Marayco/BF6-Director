@@ -1214,13 +1214,14 @@ std::string Look(const Tokens& t) {
   return Reply().Bool("ok", true).Raw("knobs", list).Done();
 }
 
-// keys state | keys set <id> <1|2> <key|none> | keys reset <id|all> | keys size <share>: the
-// person's keys and editor size (plugin/keys.h), as Settings shows and changes them. A change is
-// written to the settings file, as one made in Settings is.
+// keys state | keys set <id> <1|2> <key|none> | keys reset <id|all> | keys size <share> |
+// keys label <on|off> | keys animations <on|off>: the person's keys and the editor's settings
+// (plugin/keys.h), as Settings shows and changes them. A change is written to the settings
+// file, as one made in Settings is.
 std::string KeysCommand(const Tokens& t) {
   const std::string usage =
       "usage: keys state | keys set <id> <1|2> <key, e.g. Ctrl+Shift+S, or none> | keys reset <id|all> | "
-      "keys size <0.75 to 1.5>";
+      "keys size <0.75 to 1.5> | keys label <on|off> | keys animations <on|off>";
   Settings settings = keys::Get();
   bool change = true;
   if (t.size() == 5 && t[1] == "set" && (t[3] == "1" || t[3] == "2")) {
@@ -1246,6 +1247,8 @@ std::string KeysCommand(const Tokens& t) {
     float share = 0;
     if (!ParseNumber(t[2], &share) || share < kInterfaceSizeLeast || share > kInterfaceSizeMost) return protocol::Error(usage);
     settings.interface_size = share;
+  } else if (t.size() == 3 && (t[1] == "label" || t[1] == "animations") && (t[2] == "on" || t[2] == "off")) {
+    (t[1] == "label" ? settings.camera_label : settings.motion) = t[2] == "on";
   } else if (t.size() == 2 && t[1] == "state") {
     change = false;
   } else {
@@ -1278,7 +1281,9 @@ std::string KeysCommand(const Tokens& t) {
       .Str("load_problem", keys::LoadProblem())
       .U64("revision", keys::Revision())
       .Bool("capturing", keys::Capturing())
-      .Raw("interface_size", Number(settings.interface_size));
+      .Raw("interface_size", Number(settings.interface_size))
+      .Bool("camera_label", settings.camera_label)
+      .Bool("animations", settings.motion);
   if (!written) reply.Str("not_written", written_error);
   return reply.Raw("bindings", list).Done();
 }

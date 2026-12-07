@@ -18,6 +18,8 @@ constexpr float kInterfaceSizeMost = 1.5f;
 struct Settings {
   Keymap keys;
   float interface_size = 1.0f;
+  bool camera_label = true;   // the camera's name and lens in the corner of the picture
+  bool motion = true;         // the editor's small motions: pages, tabs, switches, menus
 };
 
 // The editor's scale: the one it takes by itself at the window's size (core/ui_layout.h

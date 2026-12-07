@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "core/command_palette.h"
+#include "core/motion.h"
 #include "core/timecode.h"
 #include "core/window_frame.h"
 #include "imgui_internal.h"
@@ -217,6 +218,11 @@ void DirectorUi::BuildActions() {
   add("toggle-right", "Show or hide the properties", "View", ImGuiKey_3, 1, false,
       [this] { panels_.right = !panels_.right; });
   add("guides", "Show or hide framing guides", "View", ImGuiKey_G, 0, false, [this] { guides_ = !guides_; });
+  add("camera-label", "Show or hide the camera label on the picture", "View", ImGuiKey_None, 0, false, [this] {
+    Settings next = settings_;
+    next.camera_label = !next.camera_label;
+    ChangeSettings(next);
+  });
   add("aspect", "Next aspect gate", "View", ImGuiKey_G, 2, false, [this] {
     aspect_ = (aspect_ + 1) % kAspectCount;
     Notify(kAspects[aspect_].ratio > 0 ? std::string("Aspect gate ") + kAspects[aspect_].label
@@ -513,6 +519,30 @@ float DirectorUi::KeyCap(ImDrawList* list, ImVec2 pos, const std::string& text, 
   return width;
 }
 
+float DirectorUi::Eased(ImGuiID id, float target, float seconds) {
+  auto [it, fresh] = motions_.try_emplace(id);
+  Motion& motion = it->second;
+  // A control that was not drawn in the frame before (a page coming back, a window opening)
+  // shows its state at once: only what changes in front of the person moves.
+  const bool steady = !fresh && motion.frame == motion_frame_ - 1;
+  motion.frame = motion_frame_;
+  if (!steady || !settings_.motion) {
+    motion.value = target;
+    return target;
+  }
+  motion.value = Approach(motion.value, target, in_ ? in_->dt : 0.0f, seconds);
+  return motion.value;
+}
+
+void DirectorUi::ForgetOldMotions() {
+  for (auto it = motions_.begin(); it != motions_.end();) {
+    if (motion_frame_ - it->second.frame > 2) {
+      it = motions_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
 void DirectorUi::Tooltip(const std::string& text, const std::string& shortcut) {
   if (GImGui->HoveredIdTimer < 0.45f) return;   // not while the pointer is just passing
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(10), px(7)));
@@ -536,12 +566,17 @@ bool DirectorUi::IconButton(const char* id, Icon icon, ImVec2 pos, float size, c
   const bool clicked = ImGui::InvisibleButton("##button", ImVec2(size, size));
   const bool hovered = ImGui::IsItemHovered();
   const bool held = ImGui::IsItemActive();
+  // The face fades in under the pointer and out after it; a press shows at once.
+  const float lit = Eased(ImGui::GetItemID(), hovered || held ? 1.0f : 0.0f, 0.1f);
   ImDrawList* list = ImGui::GetWindowDrawList();
-  if (hovered || held) {
-    ButtonFace(list, pos, ImVec2(pos.x + size, pos.y + size), px(5), held ? Face::Held : Face::Hover);
+  if (held) {
+    ButtonFace(list, pos, ImVec2(pos.x + size, pos.y + size), px(5), Face::Held);
+  } else if (lit > 0.004f) {
+    const int first = list->VtxBuffer.Size;
+    ButtonFace(list, pos, ImVec2(pos.x + size, pos.y + size), px(5), Face::Hover);
+    Fade(list, first, lit);
   }
-  ImU32 colour = tint ? tint : active ? color::kText : color::kTextDim;
-  if (hovered && !tint) colour = color::kText;
+  const ImU32 colour = tint ? tint : Blend(active ? color::kText : color::kTextDim, color::kText, lit);
   DrawIcon(list, icon, ImVec2(pos.x + size * 0.5f, pos.y + size * 0.5f + (held ? Pixel() : 0.0f)),
            std::round(size * 0.64f), colour);
   if (hovered && !tip.empty()) Tooltip(tip, shortcut);
@@ -575,16 +610,20 @@ float DirectorUi::ButtonGroup(ImVec2 pos, float cell, float height, const GroupB
     const bool clicked = ImGui::InvisibleButton("##cell", ImVec2(cell, height));
     const bool hovered = ImGui::IsItemHovered();
     const bool held = ImGui::IsItemActive();
+    const float lit = Eased(ImGui::GetItemID(), hovered ? 1.0f : 0.0f, 0.1f);
     ImGui::PopID();
     const ImDrawFlags corners = count == 1   ? ImDrawFlags_RoundCornersAll
                                 : i == 0     ? ImDrawFlags_RoundCornersLeft
                                 : i == count - 1 ? ImDrawFlags_RoundCornersRight
                                                  : ImDrawFlags_RoundCornersNone;
     const bool latched = button.on;
-    ButtonFace(list, min, max, px(6), held ? Face::Held : latched ? Face::On : hovered ? Face::Hover : Face::Rest,
-               corners);
+    if (held || latched) {
+      ButtonFace(list, min, max, px(6), held ? Face::Held : Face::On, corners);
+    } else {
+      ButtonFaceLit(list, min, max, px(6), lit, corners);
+    }
     const ImVec2 center(min.x + cell * 0.5f, min.y + height * 0.5f + (held ? seam : 0.0f));
-    const ImU32 colour = !button.enabled ? color::kLineStrong : latched || hovered ? color::kText : Hex(0xC6C6C6);
+    const ImU32 colour = !button.enabled ? color::kLineStrong : latched ? color::kText : Blend(Hex(0xC6C6C6), color::kText, lit);
     DrawIcon(list, button.icon, center, std::round(height * 0.6f), colour);
     if (hovered) Tooltip(action->title, ShortcutText(*action));
     if (clicked && button.enabled) action->run();
@@ -606,6 +645,8 @@ void DirectorUi::RowPlate(ImDrawList* list, ImVec2 min, ImVec2 max, bool selecte
 
 void DirectorUi::Frame(const FrameInput& input) {
   in_ = &input;
+  ++motion_frame_;
+  if ((motion_frame_ & 255) == 0) ForgetOldMotions();
   s_ = input.scale;
   SetPixel(input.scale);
   typing_ = ImGui::GetIO().WantTextInput;
@@ -736,9 +777,11 @@ void DirectorUi::DrawPicture() {
     }
   }
 
-  // Which camera this is and its lens, in the corner of the monitor.
+  // Which camera this is and its lens, in the corner of the monitor; off in Settings > Editor
+  // or the View menu (user, 2026-12-06: "make the ? camera status ? Optional Please!").
   const float chip_height = fonts_.caption->FontSize + px(10);
-  if (const Item* camera = Camera()) {
+  const Item* camera = settings_.camera_label ? Camera() : nullptr;
+  if (camera) {
     char lens[48] = {};
     if (host_->Has(Knob::CameraFov)) {
       std::snprintf(lens, sizeof(lens), "%.0f\xC2\xB0 field of view", static_cast<double>(host_->Get(Knob::CameraFov)));
@@ -1219,9 +1262,11 @@ void DirectorUi::DrawPalette() {
 void DirectorUi::DrawShortcutSheet() {
   if (!shortcuts_open_) return;
   // Groups in the order they first appear in the registry.
+  // Only actions with a key are listed.
+  const auto keyed = [](const Action& action) { return action.chords[0].key != 0 || action.chords[1].key != 0; };
   std::vector<std::string> groups;
   for (const Action& action : actions_) {
-    if (action.key == ImGuiKey_None) continue;
+    if (!keyed(action)) continue;
     if (std::find(groups.begin(), groups.end(), action.group) == groups.end()) groups.push_back(action.group);
   }
   const float column = px(330);
@@ -1234,7 +1279,7 @@ void DirectorUi::DrawShortcutSheet() {
     float column_heights[2] = {0, 0};
     for (size_t g = 0; g < groups.size(); ++g) {
       size_t count = 0;
-      for (const Action& action : actions_) count += action.key != ImGuiKey_None && action.group == groups[g] ? 1 : 0;
+      for (const Action& action : actions_) count += keyed(action) && action.group == groups[g] ? 1 : 0;
       column_heights[g / per_column] += px(36) + row * static_cast<float>(count) + px(10);
     }
     height += std::max(column_heights[0], column_heights[1]) + px(12);
@@ -1269,7 +1314,7 @@ void DirectorUi::DrawShortcutSheet() {
     EtchH(list, x, x + column - px(20), y + px(29));
     y += px(36);
     for (const Action& action : actions_) {
-      if (action.key == ImGuiKey_None || action.group != groups[g]) continue;
+      if (!keyed(action) || action.group != groups[g]) continue;
       const std::string shortcut = ShortcutText(action);
       const float cap = KeyCap(list, ImVec2(0, 0), shortcut, false);
       DrawTextFit(list, fonts_.body, ImVec2(x, y + std::round((row - fonts_.body->FontSize) * 0.5f)),
@@ -1364,4 +1409,3 @@ void DirectorUi::DrawCloseQuestion() {
 }
 
 }  // namespace bf6d::ui
-      
