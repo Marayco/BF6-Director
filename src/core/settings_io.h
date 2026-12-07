@@ -1,0 +1,37 @@
+#pragma once
+
+// The person's settings as a file (Documents\BF6 Director\settings.json): the keys they chose
+// (Settings > Keys) and the size of the editor (Settings > Editor). JSON, so it can be read and
+// mended by hand.
+
+#include <string>
+#include <string_view>
+
+#include "core/keymap.h"
+
+namespace bf6d {
+
+// The size of the editor as a share of the size it takes by itself at the window's size.
+constexpr float kInterfaceSizeLeast = 0.75f;
+constexpr float kInterfaceSizeMost = 1.5f;
+
+struct Settings {
+  Keymap keys;
+  float interface_size = 1.0f;
+};
+
+// The editor's scale: the one it takes by itself at the window's size (core/ui_layout.h
+// AutoScale) times the person's editor size (brought into its range), in steps of 0.05 so that
+// its fonts are built for few scales, and never below 0.6 (words still read) or above 2.5.
+float EditorScale(float automatic, float interface_size);
+
+// The text of settings.json.
+std::string SettingsToText(const Settings& settings);
+
+// Reads such a text into `settings`. False, with a reason a person can act on in *error, when
+// it is not one; *settings is untouched then. What the text does not say stays as it was: a
+// binding it does not name, or names with a key that cannot be read or given to it, keeps its
+// keys; an action it does not know is passed over.
+bool SettingsFromText(std::string_view text, Settings* settings, std::string* error);
+
+}  // namespace bf6d

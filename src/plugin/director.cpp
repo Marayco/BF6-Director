@@ -2,15 +2,28 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "core/camera_track.h"
+#include "core/cast.h"
 #include "core/film.h"
+#include "core/fly_camera.h"
+#include "plugin/actors.h"
+#include "plugin/anim_library.h"
 #include "plugin/fly.h"
+#include "plugin/game_window.h"
+#include "plugin/keys.h"
 #include "plugin/log.h"
+#include "plugin/overlay.h"
 #include "plugin/settings.h"
 #include "plugin/world_time.h"
 #include "xhook/core/memory.hpp"
@@ -21,11 +34,15 @@ namespace {
 using ui::Knob;
 
 constexpr float kPi = 3.14159265358979f;
-constexpr float kGapSeconds = 3.0f;      // where the playhead goes after the last key placed from the flight
+// A key placed from the flight on a frame that has one goes this far after the last key, as
+// in MGSV Director; on a free frame it goes on the playhead.
+constexpr float kKeyStepSeconds = 1.0f;
 constexpr float kLensWithoutOne = 55.0f;
 constexpr float kDefaultSpeed = 6.0f;
 constexpr float kDofFocus = 5.0f;        // metres
 constexpr float kDofBlur = 0.5f;
+constexpr float kChest = 1.2f;           // metres above a soldier's feet: what the camera frames
+constexpr float kFrameDistance = 3.5f;   // metres from the camera to the framed soldier
 
 // A setting of the game that a page of the editor changes. Offsets are into the group's
 // instance in the supported build (build/live/settings-level-full.txt).
@@ -38,11 +55,45 @@ constexpr float kDofBlur = 0.5f;
 // and kept, but with no effect on the picture, and so left out: PostProcess Brightness,
 // Contrast, Saturation (+0x60, +0x50, +0x20), ColorGradingEnable (+0x348),
 // VisualEnvironment SunRotationX/Y (+0x20, +0x28), UI DrawEnable (+0x47).
+//
+// Added the same way later that day: TemporalAAPostSharpeningAmount (the game's 1 gave a
+// detail of 0.024; 0 gave 0.018, 3 gave 0.039); ForceEVCompensation with its switch (+1.5 EV
+// lit two thirds of the pixels, and the game's metering stays at work); ForceBloomScale (the
+// level's own glow measured as an amount of about 0.22: 0 took 0.020 off the mean, 1 added
+// 0.059); ForceVignetteScale (the game's own is exactly 1: 0 lit the corners by 0.09, 1.5
+// darkened them by 0.27); DynamicAOEnable (1.2 percent of the pixels, in corners and under
+// things); ScreenSpaceRaytraceEnable (reflections on wet ground, small);
+// RenderPlaneOverlayEnable (the whole interface: objectives, compass, markers and the dots
+// over friendly soldiers); VisualTerrain DrawEnable (the ground goes, the sky shows through
+// it); EmitterSystem EnableRendering (dust and smoke). Ignored by the game at run time, and
+// so left out: PostProcess Hue, the three channels of Saturation, Contrast and Brightness,
+// LocalExposureEnable, AdaptationTimeEnable, EVClampEnable, ForceFilmGrainColorScale and
+// TextureScale, ForceVignetteColor, ForceChromostereopsisEnable; WorldRender SkyRenderMode,
+// SkyCelestialEnable and GBufferForceAlbedo; Render StaticModelEnable, StaticModelMeshes-
+// Enable, EntityRenderEnable and EdgeModelsEnable; VisualEnvironment SkyRotationPhi;
+// VegetationSystem Enable; MeshScattering Enabled (little); Decal DrawEnable; SyncedBFSettings
+// EnableNameTag, PingMarkersEnabled and NoHud; BFServer EnableAlwaysFog; Mesh ForceLod and
+// ShadowDistanceScale.
+//
+// And later still: Render DisplayMappingVersion, the tone curve (the game's 4; 3 lifted the
+// green and blue means by 0.01 and 0.02 and the detail from 0.024 to 0.027, 0 brightened the
+// picture by 0.014 and flattened it to 0.021); WorldRender FilmicEffectsEnable (off: the
+// middle of the picture stayed, its edges moved and lost their colour fringes, the detail
+// rose from 0.024 to 0.035); WorldRender SkyRenderEnable (off: the sky went black).
+// RimeSettings DrawEnable also hides the whole interface, like RenderPlaneOverlayEnable.
+// Ignored: PostProcess ColorGradingForceUpdateAlways (with Saturation 0 the picture kept its
+// colour); Render DisplayMappingSdrPeakLuma; WorldRender SkyHeightFogEnable, SkyDepthFog-
+// Enable (0.1 percent); ParticipatingMedia VolumetricRenderingEnable. Changed it, but not
+// kept: WorldRender LensDirtEnable and LensFlaresEnable (small), OutdoorKeyLightEnable (the
+// sun's light: the game's exposure chases it for seconds).
 enum class Kind {
   Float,       // a float
+  Int,         // an int, written as the value rounded
   Bool,        // a byte, 0 or 1
   ForceInt,    // an int: 1 forces it on, the game's own value (-1: not forced) is off
   ForceFloat,  // a float the game keeps at -1 when it is not forced; the editor's 0 is the game's own
+  ForceVec,    // `count` floats given one value; -1 each while the game does not force them
+  Shift,       // a float that counts while the byte at `enable` is 1; the editor's 0 is none
 };
 
 struct Field {
@@ -51,21 +102,40 @@ struct Field {
   const char* group;
   uint32_t offset;
   Kind kind;
+  uint8_t count = 1;     // ForceVec: how many floats
+  uint32_t enable = 0;   // Shift: where its switch is
+  float unset = -1.0f;   // ForceVec: what the editor shows while the game does not force it
 };
 
 const Field kFields[] = {
     {Knob::LookBrightness, "brightness", "Render", 0xE4, Kind::Float},     // WorldBrightnessAdjustment
     {Knob::LookFade, "fade", "Render", 0x158, Kind::ForceFloat},          // ForceWorldFadeAmount
+    {Knob::LookSharpness, "sharpness", "WorldRender", 0x3D0, Kind::Float},   // TemporalAAPostSharpeningAmount
+    {Knob::LookTone, "tone", "Render", 0x138, Kind::Int},                      // DisplayMappingVersion
+    {Knob::LookExposureShift, "exposure-shift", "PostProcess", 0x1E0, Kind::Shift, 1, 0x35E},   // ForceEVCompensation
     {Knob::LookExposureFixed, "exposure-fixed", "PostProcess", 0x389, Kind::Bool},
     {Knob::LookExposure, "exposure", "PostProcess", 0x260, Kind::Float},
     {Knob::LookBloom, "bloom", "PostProcess", 0x368, Kind::Bool},
+    {Knob::LookBloomAmount, "bloom-amount", "PostProcess", 0x30, Kind::ForceVec, 3, 0, -1.0f},   // ForceBloomScale
     {Knob::LookVignette, "vignette", "PostProcess", 0x380, Kind::Bool},
+    {Knob::LookVignetteAmount, "vignette-amount", "PostProcess", 0x1C4, Kind::ForceVec, 2, 0, 1.0f},   // ForceVignetteScale
     {Knob::LookGrain, "grain", "PostProcess", 0x364, Kind::Bool},
+    {Knob::LookLens, "lens", "WorldRender", 0x827, Kind::Bool},                // FilmicEffectsEnable
+    {Knob::LookOcclusion, "occlusion", "PostProcess", 0x375, Kind::Bool},     // DynamicAOEnable
+    {Knob::LookReflections, "reflections", "PostProcess", 0x37F, Kind::Bool},  // ScreenSpaceRaytraceEnable
     {Knob::LookDof, "dof", "PostProcess", 0x224, Kind::ForceInt},
     {Knob::LookDofFocus, "dof-focus", "PostProcess", 0x1D8, Kind::Float},
     {Knob::LookDofBlur, "dof-blur", "PostProcess", 0x258, Kind::Float},
+    {Knob::WorldInterface, "interface", "Render", 0x1D7, Kind::Bool},          // RenderPlaneOverlayEnable
+    {Knob::WorldGround, "ground", "VisualTerrain", 0x1A8, Kind::Bool},         // DrawEnable
+    {Knob::WorldParticles, "particles", "EmitterSystem", 0x15A, Kind::Bool},   // EnableRendering
+    {Knob::WorldSky, "sky", "WorldRender", 0x237, Kind::Bool},                 // SkyRenderEnable
 };
 constexpr size_t kFieldCount = sizeof(kFields) / sizeof(kFields[0]);
+
+// What the blank canvas takes away: all switched off together, and the level's soldiers (not
+// the film's actors) hidden with them.
+constexpr Knob kCanvas[] = {Knob::WorldInterface, Knob::WorldGround, Knob::WorldParticles};
 
 // Names of the knobs the plugin reaches itself, for commands.
 struct Named {
@@ -74,16 +144,26 @@ struct Named {
 };
 const Named kOwnKnobs[] = {
     {Knob::CameraFov, "fov"},      {Knob::CameraRoll, "roll"},          {Knob::FlySpeed, "speed"},
-    {Knob::WorldFrozen, "frozen"}, {Knob::WorldSpeed, "world-speed"},
+    {Knob::WorldFrozen, "frozen"}, {Knob::WorldSpeed, "world-speed"},   {Knob::WorldCanvas, "canvas"},
+    {Knob::WorldSoldiers, "soldiers"}, {Knob::WorldOwnSoldier, "own-soldier"},
 };
 
-size_t Size(Kind kind) { return kind == Kind::Bool ? 1 : 4; }
+constexpr size_t kLargestField = 12;   // three floats
+
+size_t Size(const Field& field) {
+  switch (field.kind) {
+    case Kind::Bool: return 1;
+    case Kind::ForceVec: return 4u * field.count;
+    default: return 4;
+  }
+}
 
 // What the plugin changed, so it can be put back.
 struct Saved {
   bool held = false;
   uintptr_t address = 0;
-  uint8_t bytes[4] = {};
+  uint8_t bytes[kLargestField] = {};
+  uint8_t enable = 0;   // Shift: the switch as the game had it
 };
 
 std::mutex g_mutex;   // everything below; taken before any lock of the flight's
@@ -97,10 +177,47 @@ int g_path_camera = 0;
 double g_placed_time = -1;
 float g_game_fov = kLensWithoutOne;
 Saved g_saved[kFieldCount];
-uintptr_t g_instance[kFieldCount];  // the group's instance, as found at the start of the frame
+uintptr_t g_instance[kFieldCount];  // the group's instance, looked up at most a second ago (ReadGame)
+// When the groups were looked up last, and whether a read of a field has failed since: the
+// editor's frames look them up again a second later, or at once after a failed read.
+constexpr auto kFindEvery = std::chrono::seconds(1);
+std::chrono::steady_clock::time_point g_found_at{};
+bool g_find_again = true;
+// The game's values for one frame of the editor, read once at its start (ReadGame). The editor
+// asks for them many times a frame, and each guarded read of the game's memory is a call into
+// the system.
+struct Snapshot {
+  bool read[kFieldCount] = {};     // the field could be read
+  float value[kFieldCount] = {};   // as ReadField gives it
+  fly::State flight;
+  world_time::State time;
+};
+Snapshot g_snap;
+bool g_in_frame = false;           // the editor's frame is being drawn: the host answers from g_snap
 std::atomic<bool> g_typing{false};
 std::atomic<bool> g_fly_request{false};
 float g_monitor[4] = {};
+// Who is drawn (core/cast.h): the person's own soldier is hidden from the start, as a director
+// wants it, and stays hidden from one free camera to the next until the World page says
+// otherwise; the level's soldiers are drawn until the World page hides them; the film's actors
+// are drawn unless hidden on their page.
+Cast g_cast;
+// The soldier each actor of the film was given, by the actor's item id. A lease outlives its
+// item, so that an undo that brings the actor back brings its soldier too, and goes with the
+// document it was made for: a new film, or one opened from a file, starts with none.
+struct Lease {
+  uintptr_t soldier = 0;
+  int number = 0;   // the soldier's number (actors::Actor), for its name
+};
+std::map<int, Lease> g_leases;
+uint64_t g_leases_of = 0;          // the document (Document::serial) they were made for
+float g_picture_aspect = 16.0f / 9.0f;   // the game's picture, width over height, as last drawn
+std::vector<std::string> g_actions;   // the editor's actions asked for by command, run in its next frame
+
+// Not under g_mutex but a lock of its own, taken last: the seconds the flight's ticks could not
+// move the film on because g_mutex was taken, for the next tick that gets it (Tick).
+std::mutex g_owed_mutex;
+float g_owed = 0;
 
 const Field* FieldOf(Knob knob, size_t* index) {
   for (size_t i = 0; i < kFieldCount; ++i) {
@@ -126,55 +243,189 @@ void FindInstances() {
     }
     g_instance[i] = same < i ? g_instance[same] : settings::Find(kFields[i].group);
   }
+  g_found_at = std::chrono::steady_clock::now();
+  g_find_again = false;
 }
 
-bool ReadField(size_t i, float* out) {
-  const Field& field = kFields[i];
-  const uintptr_t address = g_instance[i] ? g_instance[i] + field.offset : 0;
-  if (!address) return false;
+// Looks the group of field `i` up again now, for every field of that group.
+void FindGroup(size_t i) {
+  const uintptr_t instance = g_supported ? settings::Find(kFields[i].group) : 0;
+  for (size_t j = 0; j < kFieldCount; ++j) {
+    if (std::strcmp(kFields[j].group, kFields[i].group) == 0) g_instance[j] = instance;
+  }
+}
+
+// The bytes of a field read for its value: a ForceVec's first float stands for all of them.
+size_t ReadSize(const Field& field) { return field.kind == Kind::Bool ? 1 : 4; }
+
+// A field's value as the editor shows it, from its bytes as read (four, the unread ones 0)
+// and, for a Shift, its switch.
+bool Decode(const Field& field, const uint8_t* bytes, uint8_t enable, float* out) {
+  float real = 0;
+  int32_t whole = 0;
+  std::memcpy(&real, bytes, sizeof(real));
+  std::memcpy(&whole, bytes, sizeof(whole));
   switch (field.kind) {
-    case Kind::Float: {
-      float value = 0;
-      if (!xhook::memory::ReadValue(address, &value) || !std::isfinite(value)) return false;
-      *out = value;
+    case Kind::Float:
+      if (!std::isfinite(real)) return false;
+      *out = real;
       return true;
-    }
-    case Kind::ForceFloat: {
-      float value = 0;
-      if (!xhook::memory::ReadValue(address, &value) || !std::isfinite(value)) return false;
-      *out = value < 0 ? 0.0f : value;
+    case Kind::Int:
+      *out = static_cast<float>(whole);
       return true;
-    }
-    case Kind::Bool: {
-      uint8_t value = 0;
-      if (!xhook::memory::ReadValue(address, &value)) return false;
-      *out = value ? 1.0f : 0.0f;
+    case Kind::ForceFloat:
+      if (!std::isfinite(real)) return false;
+      *out = real < 0 ? 0.0f : real;
       return true;
-    }
-    case Kind::ForceInt: {
-      int32_t value = 0;
-      if (!xhook::memory::ReadValue(address, &value)) return false;
-      *out = value == 1 ? 1.0f : 0.0f;
+    case Kind::Bool:
+      *out = bytes[0] ? 1.0f : 0.0f;
       return true;
-    }
+    case Kind::ForceInt:
+      *out = whole == 1 ? 1.0f : 0.0f;
+      return true;
+    case Kind::ForceVec:
+      if (!std::isfinite(real)) return false;
+      *out = real < 0 ? field.unset : real;
+      return true;
+    case Kind::Shift:
+      if (!enable) {
+        *out = 0.0f;
+        return true;
+      }
+      if (!std::isfinite(real)) return false;
+      *out = real;
+      return true;
   }
   return false;
 }
 
+// One field's value, read from the game now.
+bool ReadField(size_t i, float* out) {
+  const Field& field = kFields[i];
+  if (!g_instance[i]) return false;
+  uint8_t bytes[4] = {};
+  uint8_t enable = 1;
+  // A Shift that is switched off is none, whatever its value: the value is not read then.
+  if (field.kind == Kind::Shift) {
+    if (!xhook::memory::ReadValue(g_instance[i] + field.enable, &enable)) return false;
+    if (!enable) return Decode(field, bytes, enable, out);
+  }
+  if (!xhook::memory::ReadSafe(g_instance[i] + field.offset, bytes, ReadSize(field))) return false;
+  return Decode(field, bytes, enable, out);
+}
+
+// Every field's value into the snapshot, in one guarded read of them all. That read succeeds
+// or fails as a whole; when it fails, each field is read on its own. A field that cannot be
+// read has the groups looked up again in the next frame.
+void ReadFields() {
+  uint8_t bytes[kFieldCount][4] = {};
+  uint8_t enable[kFieldCount] = {};
+  xhook::memory::ReadSpan spans[kFieldCount * 2];
+  size_t count = 0;
+  for (size_t i = 0; i < kFieldCount; ++i) {
+    g_snap.read[i] = false;
+    if (!g_instance[i]) continue;
+    const Field& field = kFields[i];
+    spans[count++] = {g_instance[i] + field.offset, bytes[i], ReadSize(field)};
+    if (field.kind == Kind::Shift) spans[count++] = {g_instance[i] + field.enable, &enable[i], sizeof(enable[i])};
+  }
+  if (count == 0) return;
+  const bool batch = xhook::memory::ReadBatchSafe(spans, count);
+  for (size_t i = 0; i < kFieldCount; ++i) {
+    if (!g_instance[i]) continue;
+    g_snap.read[i] = batch ? Decode(kFields[i], bytes[i], enable[i], &g_snap.value[i]) : ReadField(i, &g_snap.value[i]);
+    if (!g_snap.read[i]) g_find_again = true;
+  }
+}
+
+// What the editor shows of the game, read once for its frame: the settings in one batch, the
+// flight and the world's time once each. The groups are looked up again at most once a
+// second, and in the next frame after a read failed.
+void ReadGame() {
+  if (g_find_again || std::chrono::steady_clock::now() - g_found_at >= kFindEvery) FindInstances();
+  ReadFields();
+  g_snap.flight = fly::Get();
+  g_snap.time = world_time::Get();
+}
+
+// While the editor's frame is drawn, the host answers from the frame's snapshot.
+struct InFrame {
+  InFrame() { g_in_frame = true; }
+  ~InFrame() { g_in_frame = false; }
+  InFrame(const InFrame&) = delete;
+  InFrame& operator=(const InFrame&) = delete;
+};
+
+// A field's value for the editor: as read for the frame while the editor draws, else read now.
+bool FieldValue(size_t i, float* out) {
+  if (!g_in_frame) return ReadField(i, out);
+  if (!g_snap.read[i]) return false;
+  *out = g_snap.value[i];
+  return true;
+}
+
+// The snapshot takes a field the plugin has just written, so the rest of the frame shows it.
+void Reread(size_t i) { g_snap.read[i] = ReadField(i, &g_snap.value[i]); }
+
+// The flight and the world's time as the host tells the editor: as read for the frame while
+// the editor draws, else as they are now.
+fly::State Flight() { return g_in_frame ? g_snap.flight : fly::Get(); }
+world_time::State Time() { return g_in_frame ? g_snap.time : world_time::Get(); }
+
+// Puts the bytes the game had back, if the field is still where they were read.
+void WriteSaved(size_t i, const Saved& saved) {
+  const Field& field = kFields[i];
+  xhook::memory::WriteSafe(saved.address, saved.bytes, Size(field));
+  if (field.kind == Kind::Shift) {
+    xhook::memory::WriteSafe(saved.address - field.offset + field.enable, &saved.enable, sizeof(saved.enable));
+  }
+}
+
 bool WriteField(size_t i, float value) {
   const Field& field = kFields[i];
+  // A write looks its group up again first: the frame's instance may be a second old
+  // (ReadGame), and a group that went with its level must not be written to.
+  FindGroup(i);
   if (!g_instance[i] || !std::isfinite(value)) return false;
   const uintptr_t address = g_instance[i] + field.offset;
   Saved& saved = g_saved[i];
   if (saved.held && saved.address != address) saved.held = false;   // another level: its own values
   if (!saved.held) {
-    if (!xhook::memory::ReadSafe(address, saved.bytes, Size(field.kind))) return false;
+    if (!xhook::memory::ReadSafe(address, saved.bytes, Size(field))) return false;
+    if (field.kind == Kind::Shift && !xhook::memory::ReadValue(g_instance[i] + field.enable, &saved.enable)) return false;
     saved.address = address;
     saved.held = true;
   }
   switch (field.kind) {
+    case Kind::ForceVec: {
+      if (value < 0) {
+        WriteSaved(i, saved);
+        return true;
+      }
+      float values[kLargestField / 4];
+      for (float& v : values) v = value;
+      return xhook::memory::WriteSafe(address, values, Size(field));
+    }
+    case Kind::Shift: {
+      // Next to nothing is none: the game's own switch and value come back.
+      if (std::fabs(value) < 0.05f) {
+        WriteSaved(i, saved);
+        return true;
+      }
+      const uint8_t on = 1;
+      return xhook::memory::WriteSafe(address, &value, sizeof(value)) &&
+             xhook::memory::WriteSafe(g_instance[i] + field.enable, &on, sizeof(on));
+    }
+    default:
+      break;
+  }
+  switch (field.kind) {
     case Kind::Float:
       return xhook::memory::WriteSafe(address, &value, sizeof(value));
+    case Kind::Int: {
+      const int32_t whole = static_cast<int32_t>(std::lround(value));
+      return xhook::memory::WriteSafe(address, &whole, sizeof(whole));
+    }
     case Kind::ForceFloat: {
       // 0 is not forced: whatever the game had.
       float forced = value;
@@ -191,8 +442,9 @@ bool WriteField(size_t i, float value) {
       if (value <= 0.5f && forced == 1) forced = -1;
       return xhook::memory::WriteSafe(address, &forced, sizeof(forced));
     }
+    default:
+      return false;   // written above
   }
-  return false;
 }
 
 // Puts one field back as the game had it, if it is still where it was.
@@ -200,17 +452,132 @@ void RestoreField(size_t i) {
   Saved& saved = g_saved[i];
   if (!saved.held) return;
   const uintptr_t instance = g_supported ? settings::Find(kFields[i].group) : 0;
-  if (instance && instance + kFields[i].offset == saved.address) {
-    xhook::memory::WriteSafe(saved.address, saved.bytes, Size(kFields[i].kind));
-  }
+  if (instance && instance + kFields[i].offset == saved.address) WriteSaved(i, saved);
   saved.held = false;
+}
+
+// The leases of the document in use: none for a document that took the place of the one they
+// were made for.
+void CheckLeases() {
+  const uint64_t serial = g_doc ? g_doc->serial() : 0;
+  if (serial == g_leases_of) return;
+  g_leases.clear();
+  g_leases_of = serial;
+}
+
+// The film's actor with this id, or null when the shot has none.
+const Item* ActorItem(int id) {
+  if (!g_doc) return nullptr;
+  for (const Item& item : g_doc->shot().items) {
+    if (item.id == id && item.kind == ItemKind::Actor) return &item;
+  }
+  return nullptr;
+}
+
+// The film's actor that has this soldier, other than `except`; null when none has.
+const Item* ActorOf(uintptr_t soldier, int except = 0) {
+  for (const auto& [id, lease] : g_leases) {
+    if (lease.soldier != soldier || id == except) continue;
+    if (const Item* item = ActorItem(id)) return item;
+  }
+  return nullptr;
+}
+
+std::string SoldierName(int number) { return "Soldier " + std::to_string(number); }
+
+// What a soldier is to the director and, for an actor, whether its page hides it.
+Role RoleOf(const actors::Actor& soldier, bool* hidden) {
+  *hidden = false;
+  if (soldier.player) return Role::Own;
+  const Item* item = ActorOf(soldier.entity);
+  if (!item) return Role::Level;
+  *hidden = item->hidden;
+  return Role::Actor;
+}
+
+// Each soldier drawn or not as the film and the World page say (core/cast.h). Only while the
+// free camera flies: outside it the person plays, and the level is theirs. A soldier the game
+// keeps out of the picture itself is left so. True when a soldier was written.
+bool ApplyCast(const std::vector<actors::Actor>& all) {
+  if (!g_supported || !fly::Get().flying) return false;
+  CheckLeases();
+  bool wrote = false;
+  for (const actors::Actor& soldier : all) {
+    bool hidden = false;
+    const bool want = WantDrawn(g_cast, RoleOf(soldier, &hidden), hidden);
+    switch (CastFor(want, soldier.visible, soldier.hid)) {
+      case CastWrite::Draw:
+        wrote = actors::SetVisible(soldier.entity, true) || wrote;
+        break;
+      case CastWrite::Hide:
+        wrote = actors::SetVisible(soldier.entity, false) || wrote;
+        break;
+      case CastWrite::None:
+        break;
+    }
+  }
+  return wrote;
+}
+
+void SetLevelHidden(bool hidden) {
+  g_cast.level_hidden = hidden && g_supported;
+  ApplyCast(actors::List());
+}
+
+void SetOwnHidden(bool hidden) {
+  g_cast.own_hidden = hidden;
+  ApplyCast(actors::List());
+}
+
+// Everyone the plugin hid is drawn again, the person's own soldier too: the free camera is
+// left, or the plugin goes. The switch for the person's own soldier keeps its setting for the
+// next free camera, and the actors keep their soldiers.
+void ShowEveryone() {
+  g_cast.level_hidden = false;
+  actors::ShowAll();
+}
+
+// The canvas is on while everything it takes away is off.
+bool CanvasOn() {
+  if (!g_cast.level_hidden) return false;
+  for (const Knob knob : kCanvas) {
+    size_t i = 0;
+    float value = 1;
+    if (!FieldOf(knob, &i) || !FieldValue(i, &value) || value > 0.5f) return false;
+  }
+  return true;
+}
+
+bool CanvasReached() {
+  for (const Knob knob : kCanvas) {
+    size_t i = 0;
+    if (!FieldOf(knob, &i) || !g_instance[i]) return false;
+  }
+  return true;
+}
+
+void SetCanvas(bool on) {
+  for (const Knob knob : kCanvas) {
+    size_t i = 0;
+    if (!FieldOf(knob, &i)) continue;
+    if (on) {
+      WriteField(i, 0.0f);
+    } else {
+      RestoreField(i);
+    }
+    Reread(i);
+  }
+  SetLevelHidden(on);
 }
 
 // Gives a field a value when the game has none in it (below 0).
 void SetIfUnset(Knob knob, float value) {
   size_t i = 0;
   float now = 0;
-  if (FieldOf(knob, &i) && ReadField(i, &now) && now < 0) WriteField(i, value);
+  if (FieldOf(knob, &i) && ReadField(i, &now) && now < 0) {
+    WriteField(i, value);
+    Reread(i);
+  }
 }
 
 void HoldLocked(bool frozen) {
@@ -220,7 +587,7 @@ void HoldLocked(bool frozen) {
 
 // The world's speed as the World page shows it.
 float WorldSpeed() {
-  const world_time::State state = world_time::Get();
+  const world_time::State state = Time();
   if (state.frozen) return state.resume;
   return state.held ? state.scale : state.value;
 }
@@ -271,21 +638,28 @@ void Ensure() {
   if (!g_doc) g_doc = std::make_unique<Document>(GameFilm());
 }
 
+// The game, for the editor. Inside the editor's frame it answers from what was read for the
+// frame (ReadGame), and a change it makes goes into that too; outside, as the game is now.
 class GameHost : public ui::Host {
  public:
   bool Has(Knob knob) const override {
     switch (knob) {
       case Knob::CameraFov: {
-        const fly::State state = fly::Get();
+        const fly::State state = Flight();
         return state.flying && state.fov > 0;
       }
       case Knob::CameraRoll:
-        return fly::Get().flying;
+        return Flight().flying;
       case Knob::FlySpeed:
         return true;
       case Knob::WorldFrozen:
       case Knob::WorldSpeed:
-        return g_supported && world_time::Get().found;
+        return g_supported && Time().found;
+      case Knob::WorldCanvas:
+        return CanvasReached();
+      case Knob::WorldSoldiers:
+      case Knob::WorldOwnSoldier:
+        return g_supported && soldiers_ > 0;   // as listed for this frame
       default: {
         size_t i = 0;
         return FieldOf(knob, &i) && g_instance[i] != 0;
@@ -295,15 +669,18 @@ class GameHost : public ui::Host {
 
   float Get(Knob knob) const override {
     switch (knob) {
-      case Knob::CameraFov: return fly::Get().fov;
-      case Knob::CameraRoll: return fly::Get().roll * 180.0f / kPi;
-      case Knob::FlySpeed: return fly::Get().speed;
-      case Knob::WorldFrozen: return world_time::Get().frozen ? 1.0f : 0.0f;
+      case Knob::CameraFov: return Flight().fov;
+      case Knob::CameraRoll: return Flight().roll * 180.0f / kPi;
+      case Knob::FlySpeed: return Flight().speed;
+      case Knob::WorldFrozen: return Time().frozen ? 1.0f : 0.0f;
       case Knob::WorldSpeed: return WorldSpeed();
+      case Knob::WorldCanvas: return CanvasOn() ? 1.0f : 0.0f;
+      case Knob::WorldSoldiers: return g_cast.level_hidden ? 0.0f : 1.0f;
+      case Knob::WorldOwnSoldier: return g_cast.own_hidden ? 0.0f : 1.0f;
       default: {
         size_t i = 0;
         float value = 0;
-        if (!FieldOf(knob, &i) || !ReadField(i, &value)) return 0.0f;
+        if (!FieldOf(knob, &i) || !FieldValue(i, &value)) return 0.0f;
         // Not set by the game (-1): shown as what switching depth of field on starts from.
         if (knob == Knob::LookDofFocus && value < 0) return kDofFocus;
         if (knob == Knob::LookDofBlur && value < 0) return kDofBlur;
@@ -316,25 +693,42 @@ class GameHost : public ui::Host {
     std::string error;
     switch (knob) {
       case Knob::CameraFov:
-        fly::SetFov(value);
+        // The flight takes the lens on its next step; the frame shows it from now on.
+        if (fly::SetFov(value)) g_snap.flight.fov = StepFlyFov(value, 0);
         return;
       case Knob::CameraRoll: {
-        const fly::State state = fly::Get();
+        const fly::State state = fly::Get();   // where the camera is now, for it to stay there
         if (!state.flying) return;
         const float angles[3] = {state.yaw, state.pitch, value * kPi / 180.0f};
         fly::Place(state.position, angles, 0);
+        g_snap.flight.roll = angles[2];
         return;
       }
       case Knob::FlySpeed:
         fly::SetSpeed(value);
+        if (std::isfinite(value)) g_snap.flight.speed = StepFlySpeed(value, 0);
         return;
       case Knob::WorldFrozen: {
         const bool frozen = value > 0.5f;
         if (frozen ? world_time::Freeze(&error) : world_time::Resume(&error)) HoldLocked(frozen);
+        g_snap.time = world_time::Get();
         return;
       }
       case Knob::WorldSpeed:
         world_time::SetScale(value, &error);
+        g_snap.time = world_time::Get();
+        return;
+      case Knob::WorldCanvas:
+        SetCanvas(value > 0.5f);
+        listed_once_ = false;
+        return;
+      case Knob::WorldSoldiers:
+        SetLevelHidden(value < 0.5f);
+        listed_once_ = false;
+        return;
+      case Knob::WorldOwnSoldier:
+        SetOwnHidden(value < 0.5f);
+        listed_once_ = false;
         return;
       default: {
         size_t i = 0;
@@ -346,6 +740,7 @@ class GameHost : public ui::Host {
           SetIfUnset(Knob::LookDofBlur, kDofBlur);
         }
         WriteField(i, value);
+        Reread(i);
         return;
       }
     }
@@ -355,29 +750,45 @@ class GameHost : public ui::Host {
     std::string error;
     switch (knob) {
       case Knob::CameraFov:
-        fly::SetFov(g_game_fov);
+        if (fly::SetFov(g_game_fov)) g_snap.flight.fov = StepFlyFov(g_game_fov, 0);
         return;
       case Knob::CameraRoll:
         Set(Knob::CameraRoll, 0.0f);
         return;
       case Knob::FlySpeed:
         fly::SetSpeed(kDefaultSpeed);
+        g_snap.flight.speed = StepFlySpeed(kDefaultSpeed, 0);
         return;
       case Knob::WorldFrozen:
       case Knob::WorldSpeed:
         world_time::Restore(&error);
         HoldLocked(false);
+        g_snap.time = world_time::Get();
+        return;
+      case Knob::WorldCanvas:
+        SetCanvas(false);
+        listed_once_ = false;
+        return;
+      case Knob::WorldSoldiers:
+        SetLevelHidden(false);
+        listed_once_ = false;
+        return;
+      case Knob::WorldOwnSoldier:   // the director's own: the person's soldier is not drawn
+        SetOwnHidden(true);
+        listed_once_ = false;
         return;
       default: {
         size_t i = 0;
-        if (FieldOf(knob, &i)) RestoreField(i);
+        if (!FieldOf(knob, &i)) return;
+        RestoreField(i);
+        Reread(i);
         return;
       }
     }
   }
 
   bool View(CameraView* view) const override {
-    const fly::State state = fly::Get();
+    const fly::State state = Flight();
     if (!state.flying) return false;
     FlyPose pose;
     for (int i = 0; i < 3; ++i) pose.position[i] = state.position[i];
@@ -388,16 +799,221 @@ class GameHost : public ui::Host {
     return true;
   }
 
-  bool CanFly() const override { return fly::Get().flying; }
+  bool CanFly() const override { return Flight().flying; }
   // Not here: the editor is drawn inside the present call, and taking it down from there
   // would wait on the very call it is in. The free camera's watcher does it.
   void Fly() override { g_fly_request.store(true); }
+
+  // The film's actors whose soldiers are in the level. Read a few times a second, not on every
+  // frame the game presents; each reading draws the soldiers as the film says, the ones new to
+  // the level too (a person's soldier that came back after a death or a checkpoint is a new one).
+  std::vector<ui::ActorInfo> Actors() const override {
+    const auto now = std::chrono::steady_clock::now();
+    if (listed_once_ && now - listed_at_ < std::chrono::milliseconds(250)) return listed_;
+    listed_at_ = now;
+    listed_once_ = true;
+    listed_.clear();
+    CheckLeases();
+    std::vector<actors::Actor> all = actors::List();
+    if (ApplyCast(all)) all = actors::List();
+    soldiers_ = all.size();
+    const fly::State camera = fly::Get();
+    for (const auto& [item, lease] : g_leases) {
+      if (!ActorItem(item)) continue;
+      const auto soldier = std::find_if(all.begin(), all.end(),
+                                        [&](const actors::Actor& one) { return one.entity == lease.soldier; });
+      if (soldier == all.end()) continue;   // gone from the level: the outliner says so
+      ui::ActorInfo info;
+      info.item = item;
+      info.id = soldier->entity;
+      info.name = SoldierName(soldier->number);
+      info.visible = soldier->visible;
+      for (int i = 0; i < 3; ++i) info.position[i] = soldier->position[i];
+      info.heading = soldier->heading;
+      if (camera.flying) {
+        const float dx = soldier->position[0] - camera.position[0];
+        const float dy = soldier->position[1] - camera.position[1];
+        const float dz = soldier->position[2] - camera.position[2];
+        info.distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+      }
+      listed_.push_back(std::move(info));
+    }
+    return listed_;
+  }
+
+  uint64_t SoldierInView(int item, std::string* name, std::string* error) const override {
+    if (!g_supported) {
+      *error = "Not the supported build of the game";
+      return 0;
+    }
+    CameraView view;
+    if (!View(&view)) {
+      *error = "The free camera is off: there is no picture to take a soldier from";
+      return 0;
+    }
+    CheckLeases();
+    const std::vector<actors::Actor> all = actors::List();
+    std::vector<Candidate> pool;
+    for (const actors::Actor& soldier : all) {
+      // Not the person's own, not another actor's, and not one the game keeps out of the picture.
+      if (soldier.player || ActorOf(soldier.entity, item) || (!soldier.visible && !soldier.hid)) continue;
+      Candidate candidate;
+      candidate.id = soldier.entity;
+      for (int i = 0; i < 3; ++i) candidate.position[i] = soldier.position[i];
+      pool.push_back(candidate);
+    }
+    const uint64_t id = SoldierInTheMiddle(view, g_picture_aspect, pool);
+    if (id == 0) {
+      *error = pool.empty() ? "No soldier of the level is free to take" : "No soldier in the picture: turn the camera to one";
+      return 0;
+    }
+    for (const actors::Actor& soldier : all) {
+      if (soldier.entity == id) *name = SoldierName(soldier.number);
+    }
+    return id;
+  }
+
+  void GiveSoldier(int item, uint64_t id) override {
+    CheckLeases();
+    actors::Actor soldier;
+    if (!ActorItem(item) || !actors::Find(static_cast<uintptr_t>(id), &soldier)) return;
+    // An actor that is gone from the film lets go of this soldier: an undo that brings it back
+    // brings it without one.
+    for (auto lease = g_leases.begin(); lease != g_leases.end();) {
+      lease = lease->second.soldier == soldier.entity && lease->first != item ? g_leases.erase(lease) : std::next(lease);
+    }
+    g_leases[item] = Lease{soldier.entity, soldier.number};
+    Recast();
+  }
+
+  void Recast() override {
+    ApplyCast(actors::List());
+    listed_once_ = false;
+  }
+
+  bool FrameActor(uint64_t id) override {
+    actors::Actor actor;
+    const fly::State camera = fly::Get();
+    if (!camera.flying || !actors::Find(static_cast<uintptr_t>(id), &actor)) return false;
+    // The camera keeps facing the way it does and backs away from the soldier's chest.
+    const float target[3] = {actor.position[0], actor.position[1] + kChest, actor.position[2]};
+    const float forward[3] = {-std::sin(camera.yaw) * std::cos(camera.pitch), std::sin(camera.pitch),
+                              -std::cos(camera.yaw) * std::cos(camera.pitch)};
+    float position[3];
+    for (int i = 0; i < 3; ++i) position[i] = target[i] - forward[i] * kFrameDistance;
+    const float angles[3] = {camera.yaw, camera.pitch, camera.roll};
+    fly::Place(position, angles, 0);
+    listed_once_ = false;   // the distances changed
+    return true;
+  }
+
+  ui::AnimListing Animations(const std::string& filter, size_t most) const override {
+    ui::AnimListing out;
+    const anim_library::Status status = anim_library::Get();
+    out.can_read = status.supported;
+    out.reading = status.scanning;
+    out.progress = status.progress;
+    out.read = status.done;
+    out.total = status.clips;
+    out.generation = status.generation;
+    // Asked only how things stand: with no filter every clip matches, so the count is the
+    // library's own and its list need not be gone through.
+    if (most == 0 && filter.empty()) {
+      out.matching = status.clips;
+      return out;
+    }
+    // The names are the library's copies, made for this answer: they are moved on, not copied.
+    std::vector<anim_library::Clip> clips = anim_library::Find(filter, most, &out.matching);
+    out.shown.reserve(clips.size());
+    for (anim_library::Clip& clip : clips) {
+      ui::AnimInfo info;
+      info.id = clip.asset;
+      info.name = std::move(clip.name);
+      info.frames = clip.frames;
+      info.fps = clip.fps;
+      out.shown.push_back(std::move(info));
+    }
+    return out;
+  }
+
+  void ReadAnimations() override { anim_library::Scan(nullptr); }
+
+  bool HasWindow() const override { return game_window::Found(); }
+  // Requests only. The window belongs to the game's own thread, and the drawing call must
+  // never wait on it; game_window's thread does the waiting.
+  void Window(ui::WindowAct act) override {
+    switch (act) {
+      case ui::WindowAct::Grab:
+        game_window::BeginDrag();
+        return;
+      case ui::WindowAct::Drag:
+        game_window::Drag();
+        return;
+      case ui::WindowAct::Release:
+        game_window::EndDrag();
+        return;
+      case ui::WindowAct::Minimise:
+        game_window::Minimise();
+        return;
+      case ui::WindowAct::Close:
+        game_window::Close();
+        return;
+      case ui::WindowAct::FullScreen:
+        game_window::ToggleFullScreen();
+        return;
+    }
+  }
+
+  void ResizeWindow(int edges) override { game_window::BeginResize(edges); }
+
+  ui::WindowNow WindowState() const override {
+    const game_window::State s = game_window::Get();
+    ui::WindowNow now;
+    now.full_screen = s.full_screen;
+    now.resizing = s.resizing;
+    now.resize_width = s.resize_to.width;
+    now.resize_height = s.resize_to.height;
+    return now;
+  }
+
+  // The person's settings (plugin/keys.h): the keys of Settings > Keys and the editor's size.
+  Settings GetSettings() const override { return keys::Get(); }
+  uint64_t SettingsRevision() const override { return keys::Revision(); }
+  bool SetSettings(const Settings& settings, std::string* error) override { return keys::Set(settings, error); }
+  bool PressedChord(Chord* chord) override { return keys::PollCapture(chord); }
+
+ private:
+  mutable std::vector<ui::ActorInfo> listed_;
+  mutable std::chrono::steady_clock::time_point listed_at_{};
+  mutable bool listed_once_ = false;
+  mutable size_t soldiers_ = 0;   // soldiers in the level, actors or not, as last listed
 };
 
 GameHost g_host;
 
+// The seconds owed to the film so far, and none owed from now on.
+float TakeOwed() {
+  std::lock_guard<std::mutex> owed(g_owed_mutex);
+  const float seconds = g_owed;
+  g_owed = 0;
+  return seconds;
+}
+
+// The flight's step, a few hundred times a second. It never waits for g_mutex, which the
+// editor's frame holds while it is drawn: a tick that finds the lock taken leaves its seconds to
+// the next tick that gets it, so a playing film still comes as far as it would have. A tick
+// that is left out has nothing to place: the film did not move on in it.
 void Tick(float seconds) {
-  std::lock_guard<std::mutex> lock(g_mutex);
+  const int64_t asked = overlay::Now();
+  std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
+  overlay::Took(overlay::Cost::TickWait, asked);
+  if (!lock.owns_lock()) {
+    overlay::TickSkipped();
+    std::lock_guard<std::mutex> owed(g_owed_mutex);
+    g_owed += seconds;
+    return;
+  }
+  seconds += TakeOwed();
   if (!g_doc) return;
   if (g_doc->playing() && !g_held) g_doc->Advance(seconds);
   Apply();
@@ -435,6 +1051,11 @@ void Init(bool supported_build) {
 
 void Shutdown() {
   fly::SetTick(nullptr);
+  // The window's frame goes back and its thread stops, if the stop sequence has not done it
+  // already: no thread of the plugin's may still run when it is unmapped. Not under the
+  // lock: it waits on the game's window thread.
+  game_window::Shutdown();
+  anim_library::Shutdown();   // its thread too
   RestoreLook();
   std::lock_guard<std::mutex> lock(g_mutex);
   g_ui.reset();
@@ -443,6 +1064,7 @@ void Shutdown() {
 void RestoreLook() {
   std::lock_guard<std::mutex> lock(g_mutex);
   for (size_t i = 0; i < kFieldCount; ++i) RestoreField(i);
+  ShowEveryone();   // every soldier the plugin hid is drawn again, the person's own too
 }
 
 void FlightStarted() {
@@ -450,15 +1072,25 @@ void FlightStarted() {
   const fly::State state = fly::Get();
   if (state.fov >= 1.0f) g_game_fov = state.fov;
   g_held = false;
+  TakeOwed();     // seconds a tick left over from an earlier flight are not this one's
   Apply(false);   // the camera starts where it is, not where the film was left
+  ApplyCast(actors::List());   // the person's own soldier goes from the picture, unless its switch is on
 }
 
 void Frame(const ui::Fonts& fonts, const FrameArgs& args) {
+  const int64_t started = overlay::Now();
   std::lock_guard<std::mutex> lock(g_mutex);
   Ensure();
   if (!g_ui) g_ui = std::make_unique<ui::DirectorUi>(g_doc.get(), &g_host);
-  FindInstances();
+  // The game's values are read once for the whole frame, and the editor is answered from them.
+  const int64_t reading = overlay::Now();
+  ReadGame();
+  overlay::Took(overlay::Cost::Reads, reading);
+  const InFrame in_frame;
   g_ui->SetFonts(fonts);
+  // Actions asked for by command run here, where the editor runs its own.
+  for (const std::string& id : g_actions) g_ui->RunAction(id);
+  g_actions.clear();
   ui::FrameInput input;
   input.width = args.width;
   input.height = args.height;
@@ -466,11 +1098,15 @@ void Frame(const ui::Fonts& fonts, const FrameArgs& args) {
   input.dt = args.dt;
   input.picture = args.picture;
   input.picture_aspect = args.picture_aspect;
+  if (std::isfinite(args.picture_aspect) && args.picture_aspect > 0.1f) g_picture_aspect = args.picture_aspect;
   input.connected = true;
-  input.link = fly::Get().flying ? "In the game, the camera held" : "In the game";
-  input.own_clock = !fly::Get().flying;   // while flying, the flight moves the film on
+  input.link = g_snap.flight.flying ? "In the game: hold the right mouse button to fly" : "In the game";
+  input.own_clock = !g_snap.flight.flying;   // while flying, the flight moves the film on
   input.held = g_held;
   g_ui->Frame(input);
+  // The editor, and with it the top bar that stands in for the window's caption, is on the
+  // screen: the window may go without its own frame now.
+  game_window::Drawn();
   g_typing.store(g_ui->typing() || ImGui::GetIO().WantTextInput);
   const Rect& monitor = g_ui->monitor();
   g_monitor[0] = monitor.x;
@@ -478,6 +1114,7 @@ void Frame(const ui::Fonts& fonts, const FrameArgs& args) {
   g_monitor[2] = monitor.w;
   g_monitor[3] = monitor.h;
   Apply();
+  overlay::Took(overlay::Cost::Frame, started);
 }
 
 bool Typing() { return g_typing.load(); }
@@ -490,6 +1127,71 @@ void Monitor(float* x, float* y, float* w, float* h) {
   *y = g_monitor[1];
   *w = g_monitor[2];
   *h = g_monitor[3];
+}
+
+namespace {
+constexpr std::pair<ui::DirectorUi::Page, const char*> kPages[] = {
+    {ui::DirectorUi::Page::Camera, "camera"},
+    {ui::DirectorUi::Page::Look, "look"},
+    {ui::DirectorUi::Page::World, "world"},
+    {ui::DirectorUi::Page::Actor, "actor"},
+};
+}  // namespace
+
+// Only the page is set here: the editor reads it when it draws, under the same lock.
+bool ShowPage(const std::string& name, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  for (const auto& page : kPages) {
+    if (name != page.second) continue;
+    if (!g_ui) {
+      *error = "the editor has not been drawn yet";
+      return false;
+    }
+    g_ui->ShowPage(page.first);
+    return true;
+  }
+  *error = "no such page: camera, look, world or actor";
+  return false;
+}
+
+std::string PageName() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (!g_ui) return {};
+  for (const auto& page : kPages) {
+    if (g_ui->page() == page.first) return page.second;
+  }
+  return {};
+}
+
+bool RunAction(const std::string& id, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (!g_ui) {
+    *error = "the editor has not been drawn yet";
+    return false;
+  }
+  if (!g_ui->HasAction(id)) {
+    *error = "no such action: " + id;
+    return false;
+  }
+  if (g_actions.size() >= 16) {
+    *error = "the editor has not run the last actions yet";
+    return false;
+  }
+  g_actions.push_back(id);
+  return true;
+}
+
+bool BrowserOpen() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  return g_ui && g_ui->browser_open();
+}
+
+std::vector<std::string> PopOuts() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  std::vector<std::string> out;
+  if (!g_ui) return out;
+  for (const Knob knob : g_ui->popouts()) out.push_back(knob == Knob::Count ? "animations" : KnobName(knob));
+  return out;
 }
 
 bool KeyHere(std::string* error) {
@@ -508,12 +1210,14 @@ bool KeyHere(std::string* error) {
   const int id = camera->id;
   Document& doc = *g_doc;
   doc.Stop();
-  doc.KeyCamera(id, view);
   const int fps = std::max(1, doc.film().fps);
-  const Item* keyed = CameraInUse();
-  const int next = keyed ? PlayheadAfterKey(*keyed, doc.playhead(), fps, kGapSeconds) : doc.playhead();
-  if (next >= doc.shot().length) doc.EditShot("Make room for the next key")->length = next + 1;
-  doc.SetPlayhead(next);
+  const int frame = FlightKeyFrame(*camera, doc.playhead(), fps, kKeyStepSeconds);
+  // A key past the end makes the film longer, in the same undo step as the key.
+  constexpr char kGesture[] = "flight-key";
+  if (frame >= doc.shot().length) doc.EditShot("Add key", kGesture)->length = frame + 1;
+  doc.SetPlayhead(frame);
+  doc.KeyCamera(id, view, kGesture);
+  doc.EndGesture();
   Apply();
   return true;
 }
@@ -534,16 +1238,13 @@ bool UnkeyLast(std::string* error) {
   return true;
 }
 
-bool PlayFromStart(std::string* error) {
+bool PlayCinematic(std::string* error) {
   std::lock_guard<std::mutex> lock(g_mutex);
   Ensure();
-  const Item* camera = CameraInUse();
-  if (!camera || camera->keys.empty()) {
-    *error = "the camera has no keys to fly through";
+  if (!g_doc->PlayCinematic()) {
+    *error = "no camera has a path to play: place three keys or more";
     return false;
   }
-  g_doc->SetPlayhead(camera->keys.front());
-  g_doc->Play();
   Apply();
   return true;
 }
@@ -656,6 +1357,7 @@ void Clear() {
 std::vector<KnobState> Knobs() {
   std::lock_guard<std::mutex> lock(g_mutex);
   FindInstances();
+  g_host.Actors();   // what WorldSoldiers is reached through
   std::vector<KnobState> out;
   for (int k = 0; k < static_cast<int>(Knob::Count); ++k) {
     const Knob knob = static_cast<Knob>(k);
@@ -665,6 +1367,8 @@ std::vector<KnobState> Knobs() {
     if (state.reached) state.value = g_host.Get(knob);
     size_t i = 0;
     state.changed = FieldOf(knob, &i) && g_saved[i].held;
+    if (knob == Knob::WorldSoldiers) state.changed = g_cast.level_hidden;
+    if (knob == Knob::WorldOwnSoldier) state.changed = g_cast.own_hidden;
     out.push_back(state);
   }
   return out;
@@ -678,6 +1382,7 @@ bool SetKnob(const std::string& name, float value, std::string* error) {
     return false;
   }
   FindInstances();
+  g_host.Actors();
   if (!g_host.Has(knob)) {
     *error = name + " cannot be reached now";
     return false;
@@ -696,6 +1401,50 @@ bool ResetKnob(const std::string& name, std::string* error) {
   FindInstances();
   g_host.Reset(knob);
   return true;
+}
+
+std::vector<ui::ActorInfo> Actors() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  return g_host.Actors();
+}
+
+bool FrameActor(uint64_t id, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (!g_host.FrameActor(id)) {
+    *error = fly::Get().flying ? "no such soldier in the level" : "not flying: there is no camera to move";
+    return false;
+  }
+  return true;
+}
+
+bool ShowActor(int item, bool visible, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  if (!ActorItem(item)) {
+    *error = "no actor " + std::to_string(item) + " in the film";
+    return false;
+  }
+  g_doc->EditItem(item, visible ? "Show actor" : "Hide actor")->hidden = !visible;
+  g_host.Recast();
+  return true;
+}
+
+std::vector<Soldier> Soldiers() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  CheckLeases();
+  std::vector<Soldier> out;
+  for (const actors::Actor& one : actors::List()) {
+    Soldier soldier;
+    soldier.id = one.entity;
+    soldier.number = one.number;
+    soldier.player = one.player;
+    soldier.visible = one.visible;
+    soldier.hid = one.hid;
+    if (const Item* item = ActorOf(one.entity)) soldier.actor = item->id;
+    for (int i = 0; i < 3; ++i) soldier.position[i] = one.position[i];
+    out.push_back(soldier);
+  }
+  return out;
 }
 
 }  // namespace bf6d::director

@@ -19,12 +19,19 @@
 #include <vector>
 
 #include "backends/imgui_impl_dx12.h"
+#include "core/director_keys.h"
+#include "core/screen_pointer.h"
 #include "core/ui_layout.h"
 #include "imgui.h"
 #include "plugin/commands.h"
 #include "plugin/director.h"
 #include "plugin/fly.h"
+#include "plugin/game_window.h"
+#include "plugin/keys.h"
 #include "plugin/log.h"
+#include "plugin/native_cursor.h"
+#include "plugin/sl_tap.h"
+#include "ui/key_codes.h"
 #include "ui/ui_style.h"
 #include "xhook/core/memory.hpp"
 #include "xhook/core/target.hpp"
@@ -46,8 +53,11 @@ constexpr UINT kPictureSlot = 1;       // the copy of the game's frame
 constexpr size_t kQueueSearchWords = 0x100;   // how far into a swap chain its queue is looked for
 constexpr DWORD kDrainMs = 3000;
 constexpr DWORD kGraceMs = 50;
+// How long the picture's size has to hold still before the interface's scale follows it
+// (FollowScale): a drag of a side passes through many sizes on its way.
+constexpr ULONGLONG kScaleRestMs = 250;
 
-using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
+using PresentFn =HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 using Present1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
 
 template <typename T>
@@ -94,6 +104,10 @@ struct Renderer {
   DXGI_FORMAT picture_format = DXGI_FORMAT_UNKNOWN;
   ui::Fonts fonts;
   float scale = 0;
+  // The picture's size as FollowScale saw it last, and since when it has been that size.
+  UINT sized_width = 0;
+  UINT sized_height = 0;
+  ULONGLONG sized_at = 0;
   // The keyboard, as last read: for edges, and to repeat a held key's character.
   bool down[256] = {};
   double repeat_at[256] = {};
@@ -107,11 +121,27 @@ int g_measure_phase = 0;
 Stats g_measure;
 std::string g_measure_error;
 std::atomic<bool> g_measure_wanted{false};
+// With a measurement, asked for by `frame save`: the frame's pixels too (8 bits a channel,
+// red, green, blue, rows top to bottom), and whether the frame is taken after the editor has
+// been drawn over the game's picture rather than before.
+std::vector<uint8_t> g_measure_pixels;
+std::atomic<bool> g_measure_keep{false};
+std::atomic<bool> g_measure_editor{false};
+// Or, asked for by `frame save <name> depth`: the frame's depth instead of its colour.
+std::atomic<bool> g_measure_depth{false};
+DepthStats g_depth_stats;
 // The brightness of the picture measured last, every fourth pixel of every fourth row, for
 // the next measurement's `change`. Touched on the presenting thread only.
 std::vector<float> g_last_grid;
 uint32_t g_last_width = 0;
 uint32_t g_last_height = 0;
+
+// The editor's pointer as it was in the last frame drawn, for `ui state`.
+enum class PointerMode { Away = 0, Cursor, Flying };
+constexpr const char* kPointerNames[] = {"away", "cursor", "flying"};
+std::atomic<int> g_pointer_mode{0};
+std::atomic<float> g_pointer_x{0.0f};
+std::atomic<float> g_pointer_y{0.0f};
 
 std::mutex g_mutex;   // Show and Shutdown
 std::mutex g_draw;    // the renderer, while a frame is drawn or it is taken apart
@@ -153,6 +183,80 @@ void SetProblem(const std::string& text) {
 
 std::string StatusText(const xhook::Status& status) {
   return std::string(xhook::StatusCodeName(status.code)) + (status.detail.empty() ? "" : " (" + status.detail + ")");
+}
+
+// --- what the editor's work costs -----------------------------------------------------------
+
+// One part's times, kept in windows of a second: the window now running and the one before
+// it, so that a reading taken at any moment covers about the last second.
+struct Clock {
+  int64_t window_at = 0;     // QueryPerformanceCounter's count when the window now running began
+  double sum = 0;            // milliseconds, in the window now running
+  double worst = 0;
+  uint64_t runs = 0;
+  double sum_before = 0;     // in the window before it; nothing when that one is not the last second
+  double worst_before = 0;
+  uint64_t runs_before = 0;
+  double last = 0;
+  uint64_t total = 0;
+};
+
+constexpr size_t kCosts = static_cast<size_t>(Cost::Count);
+std::mutex g_cost_mutex;   // g_costs; taken under any other lock, and never held while taking one
+Clock g_costs[kCosts];
+std::atomic<uint64_t> g_ticks_skipped{0};
+
+int64_t CountsPerSecond() {
+  LARGE_INTEGER frequency{};
+  QueryPerformanceFrequency(&frequency);
+  return frequency.QuadPart > 0 ? frequency.QuadPart : 1;
+}
+
+double Milliseconds(int64_t from, int64_t to) {
+  return static_cast<double>(to - from) * 1000.0 / static_cast<double>(CountsPerSecond());
+}
+
+// Moves a part's clock on to the window `now` is in. The window that ended is kept as the one
+// before when it is the second just gone; after a longer quiet, nothing is.
+void Roll(Clock& part, int64_t now) {
+  const int64_t second = CountsPerSecond();
+  if (part.window_at == 0) part.window_at = now;
+  const int64_t gone = now - part.window_at;
+  if (gone < second) return;
+  const bool adjoining = gone < 2 * second;
+  part.sum_before = adjoining ? part.sum : 0.0;
+  part.worst_before = adjoining ? part.worst : 0.0;
+  part.runs_before = adjoining ? part.runs : 0;
+  part.sum = 0;
+  part.worst = 0;
+  part.runs = 0;
+  part.window_at += gone / second * second;
+}
+
+void AddTime(Cost cost, double ms) {
+  const size_t i = static_cast<size_t>(cost);
+  if (i >= kCosts) return;
+  const int64_t now = Now();
+  std::lock_guard<std::mutex> lock(g_cost_mutex);
+  Clock& part = g_costs[i];
+  Roll(part, now);
+  part.sum += ms;
+  part.worst = std::max(part.worst, ms);
+  ++part.runs;
+  part.last = ms;
+  ++part.total;
+}
+
+// What a part's clock says now. Under g_cost_mutex.
+Timing TimingOf(Clock& part, int64_t now) {
+  Roll(part, now);
+  Timing timing;
+  const uint64_t runs = part.runs + part.runs_before;
+  timing.average_ms = runs ? (part.sum + part.sum_before) / static_cast<double>(runs) : 0.0;
+  timing.worst_ms = std::max(part.worst, part.worst_before);
+  timing.last_ms = part.last;
+  timing.runs = part.total;
+  return timing;
 }
 
 // --- finding the present call ---------------------------------------------------------------
@@ -409,10 +513,13 @@ bool Bind(IDXGISwapChain* swap, const DXGI_SWAP_CHAIN_DESC& desc, std::string* p
   ImGuiIO& io = ImGui::GetIO();
   io.IniFilename = nullptr;   // nothing is written into the host's folder
   io.LogFilename = nullptr;
-  io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+  // The editor's pointer shapes are the system cursor's (plugin/native_cursor.h): Dear ImGui says
+  // which one it wants, and, as with any backend that shows them, windows resize by their edges.
+  io.BackendFlags |= ImGuiBackendFlags_HasMouseCursors;
   io.BackendPlatformName = "bf6director";
   r.texture_size = r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-  r.scale = AutoScale(static_cast<float>(desc.BufferDesc.Height));
+  r.scale = EditorScale(AutoScale(static_cast<float>(desc.BufferDesc.Width), static_cast<float>(desc.BufferDesc.Height)),
+                        keys::InterfaceSize());
   r.fonts = ui::LoadFonts(io, r.scale);
   ui::ApplyStyle(r.scale);
   if (!ImGui_ImplDX12_Init(r.device, static_cast<int>(desc.BufferCount), desc.BufferDesc.Format, r.texture_heap,
@@ -447,17 +554,34 @@ bool Drain(Renderer& r) {
   return WaitForFence(r, r.fence_value, 2000);
 }
 
-// The interface's scale follows the picture's height; the fonts are made again for a new one.
-void FollowScale(Renderer& r) {
-  const float wanted = AutoScale(static_cast<float>(r.height));
-  if (wanted == r.scale) return;
+// The interface's scale follows the picture's size. A new scale makes the fonts and the
+// renderer's device objects again (its shaders, pipeline and font texture), which takes a
+// while, so it waits until the size has held still for kScaleRestMs and no side or title bar
+// of the window is being dragged: a drag across sizes makes them once, where it ends, rather
+// than at every step of the scale it passes. True when they were made.
+bool FollowScale(Renderer& r) {
+  const ULONGLONG now = GetTickCount64();
+  if (r.width != r.sized_width || r.height != r.sized_height) {
+    r.sized_width = r.width;
+    r.sized_height = r.height;
+    r.sized_at = now;
+  }
+  // The person's editor size (Settings > Editor) scales what the window's size asks for.
+  const float wanted = EditorScale(AutoScale(static_cast<float>(r.width), static_cast<float>(r.height)), keys::InterfaceSize());
+  if (wanted == r.scale || now - r.sized_at < kScaleRestMs) return false;
+  const game_window::State window = game_window::Get();
+  if (window.dragging || window.resizing) return false;
   Drain(r);
-  ImGui_ImplDX12_InvalidateDeviceObjects();   // the font texture; made again by the next frame
+  ImGui_ImplDX12_InvalidateDeviceObjects();   // the font texture among them
   ImGuiIO& io = ImGui::GetIO();
   io.Fonts->Clear();
   r.scale = wanted;
   r.fonts = ui::LoadFonts(io, r.scale);
   ui::ApplyStyle(r.scale);
+  // Made here rather than by the next ImGui_ImplDX12_NewFrame, so that the time they take is
+  // all in the scale's timer. Should it fail, ImGui_ImplDX12_NewFrame tries again.
+  ImGui_ImplDX12_CreateDeviceObjects();
+  return true;
 }
 
 // A texture to copy the game's frame into, the same size and format as its buffers, with a
@@ -509,24 +633,6 @@ ImTextureID PictureId(const Renderer& r) {
   return reinterpret_cast<ImTextureID>(handle.ptr);
 }
 
-// Keys that are the free camera's watcher's while the editor is up (Tab, N, the F keys):
-// they are never given to the editor, or one press would do two things. Their characters
-// still type.
-struct KeyMap {
-  int vk;
-  ImGuiKey key;
-};
-const KeyMap kKeyMap[] = {
-    {VK_SPACE, ImGuiKey_Space},       {VK_LEFT, ImGuiKey_LeftArrow},    {VK_RIGHT, ImGuiKey_RightArrow},
-    {VK_UP, ImGuiKey_UpArrow},        {VK_DOWN, ImGuiKey_DownArrow},    {VK_HOME, ImGuiKey_Home},
-    {VK_END, ImGuiKey_End},           {VK_PRIOR, ImGuiKey_PageUp},      {VK_NEXT, ImGuiKey_PageDown},
-    {VK_DELETE, ImGuiKey_Delete},     {VK_BACK, ImGuiKey_Backspace},    {VK_RETURN, ImGuiKey_Enter},
-    {VK_ESCAPE, ImGuiKey_Escape},     {VK_F1, ImGuiKey_F1},             {VK_OEM_4, ImGuiKey_LeftBracket},
-    {VK_OEM_6, ImGuiKey_RightBracket}, {VK_LCONTROL, ImGuiKey_LeftCtrl}, {VK_RCONTROL, ImGuiKey_RightCtrl},
-    {VK_LSHIFT, ImGuiKey_LeftShift},  {VK_RSHIFT, ImGuiKey_RightShift}, {VK_LMENU, ImGuiKey_LeftAlt},
-    {VK_RMENU, ImGuiKey_RightAlt},
-};
-
 bool Down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 
 double Seconds() {
@@ -562,35 +668,97 @@ bool Types(int vk) {
          (vk >= 0xBA && vk <= 0xC0) || (vk >= 0xDB && vk <= 0xDF) || vk == 0xE2;
 }
 
-// The keys read for the editor: the ones that type, and the ones given to it as keys.
-bool Watched(int vk) {
-  if (Types(vk)) return true;
-  for (const KeyMap& map : kKeyMap) {
-    if (map.vk == vk) return true;
+// The keys read for the editor: every key Dear ImGui has a name for (ui/key_codes.h), the
+// modifiers by side, and every key that types.
+struct ReadKeys {
+  bool read[256] = {};
+  ReadKeys() {
+    for (int vk = 1; vk < 256; ++vk) read[vk] = Types(vk) || ui::ImGuiKeyOfVk(vk) != ImGuiKey_None;
+    read[VK_SHIFT] = false;
+    read[VK_CONTROL] = false;
+    read[VK_MENU] = false;
   }
-  return false;
+};
+
+bool Watched(int vk) {
+  static const ReadKeys keys;
+  return vk > 0 && vk < 256 && keys.read[vk];
+}
+
+// Whether a press is kept from the editor. A press the watcher of the director's keys acts on
+// (plugin/keys.h: N, the F keys, or whatever the person chose) is, or one press would do two
+// things; its character still types. In a text field the keys it reads are its own. Tab goes
+// to a text field only: anywhere else Dear ImGui would move the keyboard into one, and Tab does
+// nothing in the editor.
+bool KeptFromEditor(int vk, bool ctrl, bool shift, bool alt, bool text_field) {
+  if (vk == VK_TAB) return !text_field;
+  if (vk >= VK_LSHIFT && vk <= VK_RMENU) return false;
+  if (text_field && TextFieldKey(vk)) return false;
+  Chord chord;
+  chord.key = vk;
+  chord.ctrl = ctrl;
+  chord.shift = shift;
+  chord.alt = alt;
+  return keys::WatcherTakes(chord);
+}
+
+// One of the game's windows is in front.
+bool GameInFront() {
+  const HWND front = GetForegroundWindow();
+  DWORD pid = 0;
+  if (front) GetWindowThreadProcessId(front, &pid);
+  return front && pid == GetCurrentProcessId();
+}
+
+// Where the editor's pointer is this frame, in pixels of the picture. It is the system
+// cursor: while the free camera is on, the game's hold on the cursor is let go of
+// (plugin/game_input.h), so it moves as on the desktop and can leave the window. The game hides
+// it over its window; plugin/native_cursor.h shows it again in the editor's shapes, and where
+// that is not seen to work the pointer is drawn into the frame instead. While the right mouse
+// button flies the camera the cursor is held where it is and hidden; it is there again, in the
+// same place, when the button comes up.
+PointerMode PointerAt(Renderer& r, bool flying, ImVec2* at) {
+  if (!GameInFront()) return PointerMode::Away;
+  if (flying && fly::Steering()) return PointerMode::Flying;
+  POINT point{};
+  RECT client{};
+  PicturePoint picture;
+  if (!r.window || !GetCursorPos(&point) || !ScreenToClient(r.window, &point) || !GetClientRect(r.window, &client) ||
+      !ClientToPicture(point.x, point.y, client.right, client.bottom, r.width, r.height, &picture)) {
+    return PointerMode::Away;
+  }
+  *at = ImVec2(picture.x, picture.y);
+  return PointerMode::Cursor;
+}
+
+// A mouse button (0 left, 1 right, 2 middle). While the flight holds the raw input it is read
+// from there; the system's key state may not see buttons the game's window gets no messages
+// for. With legacy messages on (fly::Legacy) it sees them all, and a button counts as down only
+// while it agrees: a release that went past the flight's raw input then lets go all the same.
+bool ButtonDown(bool raw, int button) {
+  static constexpr int kButtonKeys[3] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON};
+  if (!raw) return Down(kButtonKeys[button]);
+  return fly::ButtonDown(button) && (!fly::Legacy() || Down(kButtonKeys[button]));
 }
 
 // The mouse and the keyboard, read where the frame is drawn: no window procedure of the
-// host is touched, and Dear ImGui hears about them on the one thread it lives on. The
-// pointer is drawn into the frame, because the host hides the system's.
+// host is touched, and Dear ImGui hears about them on the one thread it lives on.
 void ReadInput(Renderer& r, ImGuiIO& io) {
-  POINT point{};
-  RECT client{};
-  const bool front = r.window && GetForegroundWindow() == r.window;
-  if (!front || !GetCursorPos(&point) || !ScreenToClient(r.window, &point) || !GetClientRect(r.window, &client) ||
-      client.right <= 0 || client.bottom <= 0) {
-    // Away from the game: everything is let go of.
+  const fly::State flight = fly::Get();
+  ImVec2 at;
+  const PointerMode mode = PointerAt(r, flight.flying, &at);
+  g_pointer_mode.store(static_cast<int>(mode));
+  if (mode == PointerMode::Cursor) {
+    g_pointer_x.store(at.x);
+    g_pointer_y.store(at.y);
+  }
+  if (mode == PointerMode::Away || mode == PointerMode::Flying) {
+    // Away from the game, or flying the camera: everything is let go of.
     io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
-    for (int b = 0; b < 3; ++b) io.AddMouseButtonEvent(b, false);
-    for (const KeyMap& map : kKeyMap) {
-      if (r.down[map.vk]) io.AddKeyEvent(map.key, false);
-    }
-    for (int vk = 'A'; vk <= 'Z'; ++vk) {
-      if (r.down[vk]) io.AddKeyEvent(static_cast<ImGuiKey>(ImGuiKey_A + (vk - 'A')), false);
-    }
-    for (int vk = '0'; vk <= '9'; ++vk) {
-      if (r.down[vk]) io.AddKeyEvent(static_cast<ImGuiKey>(ImGuiKey_0 + (vk - '0')), false);
+    for (int b = 0; b < 5; ++b) io.AddMouseButtonEvent(b, false);
+    for (int vk = 1; vk < 256; ++vk) {
+      const ImGuiKey key = ui::ImGuiKeyOfVk(vk);
+      if (r.down[vk] && key != ImGuiKey_None) io.AddKeyEvent(key, false);
     }
     io.AddKeyEvent(ImGuiKey_ModCtrl, false);
     io.AddKeyEvent(ImGuiKey_ModShift, false);
@@ -599,14 +767,14 @@ void ReadInput(Renderer& r, ImGuiIO& io) {
     fly::TakeWheel();
     return;
   }
-  // The picture can be a different size from the window it is shown in.
-  io.AddMousePosEvent(static_cast<float>(point.x) * static_cast<float>(r.width) / static_cast<float>(client.right),
-                      static_cast<float>(point.y) * static_cast<float>(r.height) / static_cast<float>(client.bottom));
-  io.AddMouseButtonEvent(0, Down(VK_LBUTTON));
-  io.AddMouseButtonEvent(1, Down(VK_RBUTTON));
-  io.AddMouseButtonEvent(2, Down(VK_MBUTTON));
+  io.AddMousePosEvent(at.x, at.y);
+  const bool raw = flight.flying && flight.input;
+  for (int b = 0; b < 3; ++b) io.AddMouseButtonEvent(b, ButtonDown(raw, b));
   const float wheel = fly::TakeWheel();
   if (wheel != 0) io.AddMouseWheelEvent(0, wheel);
+  // The side buttons, for the editor's actions a person gave them in Settings > Keys.
+  io.AddMouseButtonEvent(3, Down(VK_XBUTTON1));
+  io.AddMouseButtonEvent(4, Down(VK_XBUTTON2));
 
   // One reading of the keyboard, so every key's edge is seen against the same moment.
   bool now[256] = {};
@@ -619,15 +787,15 @@ void ReadInput(Renderer& r, ImGuiIO& io) {
   io.AddKeyEvent(ImGuiKey_ModCtrl, ctrl);
   io.AddKeyEvent(ImGuiKey_ModShift, shift);
   io.AddKeyEvent(ImGuiKey_ModAlt, alt);
-  for (const KeyMap& map : kKeyMap) {
-    if (now[map.vk] != r.down[map.vk]) io.AddKeyEvent(map.key, now[map.vk]);
-  }
-  // Letters and digits are shortcuts too, N aside (see above).
-  for (int vk = 'A'; vk <= 'Z'; ++vk) {
-    if (vk != 'N' && now[vk] != r.down[vk]) io.AddKeyEvent(static_cast<ImGuiKey>(ImGuiKey_A + (vk - 'A')), now[vk]);
-  }
-  for (int vk = '0'; vk <= '9'; ++vk) {
-    if (now[vk] != r.down[vk]) io.AddKeyEvent(static_cast<ImGuiKey>(ImGuiKey_0 + (vk - '0')), now[vk]);
+  // Every key the editor has a name for, a press kept from it aside. A release always goes:
+  // Dear ImGui passes over the release of a key it never saw go down.
+  const bool text_field = io.WantTextInput;
+  for (int vk = 1; vk < 256; ++vk) {
+    if (now[vk] == r.down[vk]) continue;
+    const ImGuiKey key = ui::ImGuiKeyOfVk(vk);
+    if (key == ImGuiKey_None) continue;
+    if (now[vk] && KeptFromEditor(vk, ctrl, shift, alt, text_field)) continue;
+    io.AddKeyEvent(key, now[vk]);
   }
   // Characters, with a repeat of their own for a key held down. None while Ctrl is held
   // without Alt: those are shortcuts.
@@ -676,7 +844,7 @@ double Luma(const double c[3]) { return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 *
 // Reads a copy of the frame: its mean colour, its detail, and how it changed since the last
 // one measured.
 bool Average(const uint8_t* data, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint, DXGI_FORMAT format, Stats* out,
-             std::string* error) {
+             std::vector<uint8_t>* pixels, std::string* error) {
   const UINT width = footprint.Footprint.Width;
   const UINT height = footprint.Footprint.Height;
   double probe[3] = {};
@@ -729,12 +897,29 @@ bool Average(const uint8_t* data, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& foot
   for (int i = 0; i < 3; ++i) out->mean[i] = static_cast<float>(sum[i] / static_cast<double>(count));
   out->detail = static_cast<float>(detail / static_cast<double>(count));
   out->samples = count;
+  if (pixels) {
+    // Every pixel, as the picture's own values: no colour space is converted.
+    pixels->resize(static_cast<size_t>(width) * height * 3);
+    for (UINT y = 0; y < height; ++y) {
+      const uint8_t* row = data + static_cast<size_t>(y) * footprint.Footprint.RowPitch;
+      uint8_t* to = pixels->data() + static_cast<size_t>(y) * width * 3;
+      for (UINT x = 0; x < width; ++x) {
+        double c[3] = {};
+        Pixel(row, x, format, c);
+        for (int i = 0; i < 3; ++i) {
+          const double v = c[i] < 0 ? 0 : (c[i] > 1 ? 1 : c[i]);
+          to[static_cast<size_t>(x) * 3 + i] = static_cast<uint8_t>(v * 255.0 + 0.5);
+        }
+      }
+    }
+  }
   return true;
 }
 
 // Copies the buffer (in COPY_SOURCE) to memory the processor can read, waits for it, and
 // measures it. Runs on the presenting thread, once for each measurement asked for.
-bool MeasureBuffer(Renderer& r, ID3D12Resource* buffer, FrameSlot& slot, Stats* out, std::string* error) {
+bool MeasureBuffer(Renderer& r, ID3D12Resource* buffer, FrameSlot& slot, Stats* out, std::vector<uint8_t>* pixels,
+                   std::string* error) {
   const D3D12_RESOURCE_DESC desc = buffer->GetDesc();
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
   UINT64 total = 0;
@@ -784,7 +969,7 @@ bool MeasureBuffer(Renderer& r, ID3D12Resource* buffer, FrameSlot& slot, Stats* 
       *error = "the copy of the picture cannot be read";
       ok = false;
     } else {
-      ok = Average(static_cast<const uint8_t*>(mapped), footprint, desc.Format, out, error);
+      ok = Average(static_cast<const uint8_t*>(mapped), footprint, desc.Format, out, pixels, error);
       const D3D12_RANGE none{0, 0};
       readback->Unmap(0, &none);
     }
@@ -793,14 +978,233 @@ bool MeasureBuffer(Renderer& r, ID3D12Resource* buffer, FrameSlot& slot, Stats* 
   return ok;
 }
 
-void FinishMeasure(bool ok, const Stats& stats, const std::string& error) {
+void FinishMeasure(bool ok, const Stats& stats, std::vector<uint8_t> pixels, const std::string& error) {
   std::lock_guard<std::mutex> lock(g_measure_mutex);
   if (g_measure_phase != 1) return;
   g_measure = stats;
+  g_measure_pixels = std::move(pixels);
   g_measure_error = error;
   g_measure_phase = ok ? 2 : 3;
   g_measure_wanted.store(false);
   g_measure_done.notify_all();
+}
+
+// --- the frame's depth ----------------------------------------------------------------------
+
+// The distance along the view of a depth value, by the camera's projection (row vectors, as
+// Direct3D and Streamline write it; or its transpose). -1 when the projection is not one.
+float Metres(const sl_tap::Camera& camera, float d) {
+  if (!camera.valid) return -1;
+  const float* m = camera.view_to_clip;
+  const auto one = [](float v) { return std::fabs(std::fabs(v) - 1.0f) < 1e-3f; };
+  float zc = 0, zw = 0, wz = 0, ww = 0;   // clip z = z*zc + wz ... in the right order
+  if (std::fabs(m[3]) < 1e-6f && std::fabs(m[7]) < 1e-6f && one(m[11])) {
+    zc = m[10]; wz = m[14]; zw = m[11]; ww = m[15];       // clip = view * M
+  } else if (std::fabs(m[12]) < 1e-6f && std::fabs(m[13]) < 1e-6f && one(m[14])) {
+    zc = m[10]; wz = m[11]; zw = m[14]; ww = m[15];       // clip = M * view
+  } else {
+    return -1;
+  }
+  // d = (z*zc + wz) / (z*zw + ww), so z = (wz - d*ww) / (d*zw - zc).
+  const float below = d * zw - zc;
+  if (std::fabs(below) < 1e-12f) return FLT_MAX;
+  return std::fabs((wz - d * ww) / below);
+}
+
+// One texel of the depth's first plane, as a value 0 to 1. False for a format not read.
+bool DepthTexel(const uint8_t* row, UINT x, DXGI_FORMAT format, float* out) {
+  switch (format) {
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_D32_FLOAT:
+      std::memcpy(out, row + static_cast<size_t>(x) * 4, 4);
+      return true;
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT: {
+      uint32_t v = 0;
+      std::memcpy(&v, row + static_cast<size_t>(x) * 4, 4);
+      *out = static_cast<float>(v & 0xFFFFFF) / 16777215.0f;
+      return true;
+    }
+    case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_D16_UNORM: {
+      uint16_t v = 0;
+      std::memcpy(&v, row + static_cast<size_t>(x) * 2, 2);
+      *out = static_cast<float>(v) / 65535.0f;
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+// Copies the tagged depth's first plane to memory the processor can read, in the state the
+// game tagged it in and back, on the queue the frame is presented with, before it is
+// presented: while the game says the depth holds. Then measures it.
+bool CopyDepth(Renderer& r, ID3D12Resource* depth, const sl_tap::Tag& tag, const sl_tap::Camera& camera, FrameSlot& slot,
+               DepthStats* out, std::vector<uint8_t>* pixels, std::string* error) {
+  const D3D12_RESOURCE_DESC desc = depth->GetDesc();
+  if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1) {
+    *error = "the tagged depth is not a plain 2D texture";
+    return false;
+  }
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+  UINT64 total = 0;
+  r.device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, &total);
+  float probe = 0;
+  const uint8_t zero[4] = {};
+  if (!total || !DepthTexel(zero, 0, footprint.Footprint.Format, &probe)) {
+    *error = "the depth's format " + std::to_string(static_cast<int>(desc.Format)) + " is not read";
+    return false;
+  }
+  D3D12_HEAP_PROPERTIES heap{};
+  heap.Type = D3D12_HEAP_TYPE_READBACK;
+  D3D12_RESOURCE_DESC bytes{};
+  bytes.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  bytes.Width = total;
+  bytes.Height = 1;
+  bytes.DepthOrArraySize = 1;
+  bytes.MipLevels = 1;
+  bytes.SampleDesc.Count = 1;
+  bytes.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  ID3D12Resource* readback = nullptr;
+  if (FAILED(r.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bytes, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                               IID_PPV_ARGS(&readback)))) {
+    *error = "Direct3D 12 gives no memory to read the depth back into";
+    return false;
+  }
+  const auto tagged = static_cast<D3D12_RESOURCE_STATES>(tag.state);
+  bool ok = false;
+  if (SUCCEEDED(slot.allocator->Reset()) && SUCCEEDED(r.list->Reset(slot.allocator, nullptr))) {
+    if (tagged != D3D12_RESOURCE_STATE_COPY_SOURCE) Transition(r.list, depth, tagged, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_TEXTURE_COPY_LOCATION to{};
+    to.pResource = readback;
+    to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    to.PlacedFootprint = footprint;
+    D3D12_TEXTURE_COPY_LOCATION from{};
+    from.pResource = depth;
+    from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    from.SubresourceIndex = 0;
+    r.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    if (tagged != D3D12_RESOURCE_STATE_COPY_SOURCE) Transition(r.list, depth, D3D12_RESOURCE_STATE_COPY_SOURCE, tagged);
+    if (SUCCEEDED(r.list->Close())) {
+      ID3D12CommandList* lists[] = {r.list};
+      r.queue->ExecuteCommandLists(1, lists);
+      ok = Drain(r);
+      slot.fence_value = r.fence_value;
+    }
+  }
+  void* mapped = nullptr;
+  const D3D12_RANGE range{0, static_cast<SIZE_T>(total)};
+  if (!ok) {
+    *error = "the depth could not be copied";
+  } else if (FAILED(readback->Map(0, &range, &mapped))) {
+    *error = "the copy of the depth cannot be read";
+    ok = false;
+  }
+  if (ok) {
+    const uint8_t* data = static_cast<const uint8_t*>(mapped);
+    const DXGI_FORMAT format = footprint.Footprint.Format;
+    const UINT full_w = footprint.Footprint.Width;
+    const UINT full_h = footprint.Footprint.Height;
+    UINT x0 = std::min<UINT>(tag.extent[1], full_w - 1);
+    UINT y0 = std::min<UINT>(tag.extent[0], full_h - 1);
+    UINT w = tag.extent[2] ? std::min<UINT>(tag.extent[2], full_w - x0) : full_w - x0;
+    UINT h = tag.extent[3] ? std::min<UINT>(tag.extent[3], full_h - y0) : full_h - y0;
+    const auto at = [&](UINT x, UINT y) {
+      float v = 0;
+      DepthTexel(data + static_cast<size_t>(y0 + y) * footprint.Footprint.RowPitch, x0 + x, format, &v);
+      return v;
+    };
+    float low = FLT_MAX, high = -FLT_MAX;
+    uint64_t zeros = 0, ones = 0;
+    for (UINT y = 0; y < h; ++y) {
+      for (UINT x = 0; x < w; ++x) {
+        const float v = at(x, y);
+        low = std::min(low, v);
+        high = std::max(high, v);
+        if (v == 0.0f) ++zeros;
+        if (v == 1.0f) ++ones;
+      }
+    }
+    const double count = static_cast<double>(w) * h;
+    out->width = w;
+    out->height = h;
+    out->resource_width = desc.Width;
+    out->resource_height = desc.Height;
+    out->format = static_cast<uint32_t>(desc.Format);
+    out->state = tag.state;
+    out->lifecycle = tag.lifecycle;
+    out->frame = tag.frame;
+    out->min = low;
+    out->max = high;
+    out->centre = at(w / 2, h / 2);
+    out->zero_share = static_cast<float>(zeros / count);
+    out->one_share = static_cast<float>(ones / count);
+    out->near_plane = camera.near_plane;
+    out->far_plane = camera.far_plane;
+    out->inverted = camera.depth_inverted;
+    out->centre_metres = Metres(camera, out->centre);
+    if (pixels) {
+      // Near is light and far dark, on a scale of the log of the distance from 0.3 m to 2 km;
+      // without a camera, the raw values from the lowest to the highest.
+      pixels->resize(static_cast<size_t>(w) * h * 3);
+      const bool metres = out->centre_metres >= 0;
+      const double span = std::log(2000.0 / 0.3);
+      for (UINT y = 0; y < h; ++y) {
+        for (UINT x = 0; x < w; ++x) {
+          const float v = at(x, y);
+          double level = 0;
+          if (metres) {
+            const float z = Metres(camera, v);
+            level = z >= FLT_MAX || z <= 0 ? 0.0 : 1.0 - std::log(std::max(0.3, static_cast<double>(z)) / 0.3) / span;
+          } else if (high > low) {
+            level = (v - low) / (high - low);
+          }
+          const uint8_t grey = static_cast<uint8_t>(std::max(0.0, std::min(1.0, level)) * 255.0 + 0.5);
+          uint8_t* to = pixels->data() + (static_cast<size_t>(y) * w + x) * 3;
+          to[0] = to[1] = to[2] = grey;
+        }
+      }
+    }
+    const D3D12_RANGE none{0, 0};
+    readback->Unmap(0, &none);
+  }
+  readback->Release();
+  return ok;
+}
+
+void TakeDepthMeasure(Renderer& r, FrameSlot& slot) {
+  sl_tap::Tag tag;
+  sl_tap::Camera camera;
+  std::vector<uint8_t> pixels;
+  std::string error;
+  DepthStats stats;
+  bool ok = false;
+  if (!sl_tap::TakeDepth(&tag, &camera, 250)) {
+    error = "no depth was tagged in the last 250 ms (is the tap on, with DLSS or DLAA chosen in the game?)";
+  } else {
+    ok = CopyDepth(r, static_cast<ID3D12Resource*>(tag.resource), tag, camera, slot, &stats,
+                   g_measure_keep.load(std::memory_order_acquire) ? &pixels : nullptr, &error);
+    static_cast<ID3D12Resource*>(tag.resource)->Release();
+  }
+  g_depth_stats = stats;
+  Stats size;
+  size.width = stats.width;
+  size.height = stats.height;
+  FinishMeasure(ok, size, std::move(pixels), error);
+}
+
+// Measures the buffer as it is now and hands the result to the command waiting for it.
+void TakeMeasure(Renderer& r, ID3D12Resource* buffer, FrameSlot& slot) {
+  Stats stats;
+  std::string error;
+  std::vector<uint8_t> pixels;
+  const bool keep = g_measure_keep.load(std::memory_order_acquire);
+  const bool ok = MeasureBuffer(r, buffer, slot, &stats, keep ? &pixels : nullptr, &error);
+  FinishMeasure(ok, stats, std::move(pixels), error);
 }
 
 bool DrawFrame(IDXGISwapChain* swap) {
@@ -815,13 +1219,16 @@ bool DrawFrame(IDXGISwapChain* swap) {
   ID3D12Resource* buffer = nullptr;
   if (FAILED(swap->GetBuffer(index, IID_PPV_ARGS(&buffer)))) return false;
 
-  // A measurement goes first: it reads the game's frame alone.
-  if (g_measure_wanted.load(std::memory_order_acquire)) {
-    Stats stats;
-    std::string error;
-    const bool ok = MeasureBuffer(r, buffer, slot, &stats, &error);
-    FinishMeasure(ok, stats, error);
+  // A measurement goes first: it reads the game's frame alone. One asked for with the editor
+  // in it waits until the editor has been drawn (when the editor is up at all).
+  bool measure = g_measure_wanted.load(std::memory_order_acquire);
+  if (measure && g_measure_depth.load(std::memory_order_acquire)) {
+    TakeDepthMeasure(r, slot);
+    measure = false;
   }
+  const bool after_editor =
+      measure && g_measure_editor.load(std::memory_order_acquire) && g_visible.load(std::memory_order_acquire);
+  if (measure && !after_editor) TakeMeasure(r, buffer, slot);
   if (!g_visible.load(std::memory_order_acquire)) {
     buffer->Release();
     return true;
@@ -833,12 +1240,17 @@ bool DrawFrame(IDXGISwapChain* swap) {
   QueryPerformanceFrequency(&frequency);
   const float dt = static_cast<float>(now.QuadPart - r.last_time.QuadPart) / static_cast<float>(frequency.QuadPart);
   r.last_time = now;
-  FollowScale(r);
+  const int64_t scaling = Now();
+  if (FollowScale(r)) Took(Cost::Scale, scaling);
   const bool picture = EnsurePicture(r, buffer);
   ImGuiIO& io = ImGui::GetIO();
   io.DisplaySize = ImVec2(static_cast<float>(r.width), static_cast<float>(r.height));
   io.DeltaTime = dt > 0.0001f ? (dt < 1.0f ? dt : 1.0f) : 0.0001f;
-  io.MouseDrawCursor = true;
+  // The system's own cursor shows the editor's shapes over the picture (plugin/native_cursor.h).
+  // Whenever it is not seen to, the editor draws its pointer into the frame instead, at the
+  // system cursor's size (1.5 was found too big, 2026-12-06).
+  io.MouseDrawCursor = !native_cursor::Showing();
+  ImGui::GetStyle().MouseCursorScale = 1.0f;
   ReadInput(r, io);
   ImGui_ImplDX12_NewFrame();
   ImGui::NewFrame();
@@ -850,7 +1262,16 @@ bool DrawFrame(IDXGISwapChain* swap) {
   args.picture = picture ? PictureId(r) : nullptr;
   args.picture_aspect = r.height ? static_cast<float>(r.width) / static_cast<float>(r.height) : 16.0f / 9.0f;
   director::Frame(r.fonts, args);
+  // The shape for the system's cursor: none while the right button flies the camera, an arrow
+  // while the pointer is away from the picture, otherwise the one the editor wants. Posted to
+  // the window's thread only when it changes; nothing here waits.
+  const PointerMode pointer = static_cast<PointerMode>(g_pointer_mode.load());
+  native_cursor::Want(pointer == PointerMode::Flying ? ImGuiMouseCursor_None
+                      : pointer == PointerMode::Away ? ImGuiMouseCursor_Arrow
+                                                     : ImGui::GetMouseCursor());
+  const int64_t rendering = Now();
   ImGui::Render();
+  double render_ms = Milliseconds(rendering, Now());
 
   bool drawn = false;
   if (SUCCEEDED(slot.allocator->Reset()) && SUCCEEDED(r.list->Reset(slot.allocator, nullptr))) {
@@ -869,7 +1290,9 @@ bool DrawFrame(IDXGISwapChain* swap) {
     }
     r.list->OMSetRenderTargets(1, &target, FALSE, nullptr);
     r.list->SetDescriptorHeaps(1, &r.texture_heap);
+    const int64_t recording = Now();
     ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), r.list);
+    render_ms += Milliseconds(recording, Now());
     Transition(r.list, buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
     if (picture) Transition(r.list, r.picture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     if (SUCCEEDED(r.list->Close())) {
@@ -879,6 +1302,15 @@ bool DrawFrame(IDXGISwapChain* swap) {
       r.queue->Signal(r.fence, r.fence_value);
       slot.fence_value = r.fence_value;
       drawn = true;
+    }
+  }
+  AddTime(Cost::Render, render_ms);
+  if (after_editor) {
+    // The editor's drawing has to be done before its frame is copied out.
+    if (drawn && Drain(r)) {
+      TakeMeasure(r, buffer, slot);
+    } else {
+      FinishMeasure(false, Stats{}, {}, "the editor was not drawn into that frame");
     }
   }
   buffer->Release();
@@ -1077,11 +1509,17 @@ bool Show(bool visible, std::string* error) {
     if (!InstallHooks(error)) return false;
   }
   if (visible != g_visible.load()) log::Line(visible ? "interface: shown" : "interface: hidden");
+  if (!visible) g_pointer_mode.store(static_cast<int>(PointerMode::Away));
   g_visible.store(visible, std::memory_order_release);
+  // While the editor is up the game's window has no frame of its own: the top bar stands in
+  // for its caption (plugin/game_window.h). A request only; nothing here waits on the window.
+  game_window::Want(visible);
   return true;
 }
 
-bool Measure(Stats* out, std::string* error) {
+namespace {
+
+bool MeasureNext(Stats* out, std::string* error, std::vector<uint8_t>* pixels, bool with_editor, bool depth) {
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_hooked.load()) {
@@ -1098,6 +1536,10 @@ bool Measure(Stats* out, std::string* error) {
     return false;
   }
   g_measure_phase = 1;
+  g_measure_pixels.clear();
+  g_measure_keep.store(pixels != nullptr, std::memory_order_release);
+  g_measure_editor.store(with_editor, std::memory_order_release);
+  g_measure_depth.store(depth, std::memory_order_release);
   g_measure_wanted.store(true, std::memory_order_release);
   const bool answered = g_measure_done.wait_for(lock, std::chrono::milliseconds(3000), [] { return g_measure_phase != 1; });
   const int phase = g_measure_phase;
@@ -1112,8 +1554,35 @@ bool Measure(Stats* out, std::string* error) {
     return false;
   }
   *out = g_measure;
+  if (pixels) *pixels = std::move(g_measure_pixels);
+  g_measure_pixels.clear();
   return true;
 }
+
+}  // namespace
+
+bool Measure(Stats* out, std::string* error, std::vector<uint8_t>* pixels, bool with_editor) {
+  return MeasureNext(out, error, pixels, with_editor, false);
+}
+
+bool MeasureDepth(DepthStats* out, std::string* error, std::vector<uint8_t>* pixels) {
+  Stats size;
+  if (!MeasureNext(&size, error, pixels, false, true)) return false;
+  // Written on the presenting thread before the measurement was handed over.
+  std::lock_guard<std::mutex> lock(g_measure_mutex);
+  *out = g_depth_stats;
+  return true;
+}
+
+int64_t Now() {
+  LARGE_INTEGER now{};
+  QueryPerformanceCounter(&now);
+  return now.QuadPart;
+}
+
+void Took(Cost cost, int64_t since) { AddTime(cost, Milliseconds(since, Now())); }
+
+void TickSkipped() { g_ticks_skipped.fetch_add(1, std::memory_order_relaxed); }
 
 State Get() {
   State state;
@@ -1130,7 +1599,22 @@ State Get() {
   state.buffers = g_buffers.load();
   state.format = g_format.load();
   state.thread = g_thread.load();
+  {
+    // Not held while the director's lock is taken below: the director notes its times under it.
+    std::lock_guard<std::mutex> lock(g_cost_mutex);
+    const int64_t now = Now();
+    state.frame = TimingOf(g_costs[static_cast<size_t>(Cost::Frame)], now);
+    state.reads = TimingOf(g_costs[static_cast<size_t>(Cost::Reads)], now);
+    state.render = TimingOf(g_costs[static_cast<size_t>(Cost::Render)], now);
+    state.tick_wait = TimingOf(g_costs[static_cast<size_t>(Cost::TickWait)], now);
+    state.scale = TimingOf(g_costs[static_cast<size_t>(Cost::Scale)], now);
+  }
+  state.ticks_skipped = g_ticks_skipped.load();
   director::Monitor(&state.monitor[0], &state.monitor[1], &state.monitor[2], &state.monitor[3]);
+  const int mode = g_pointer_mode.load();
+  state.pointer = mode >= 0 && mode < static_cast<int>(std::size(kPointerNames)) ? kPointerNames[mode] : "away";
+  state.pointer_at[0] = g_pointer_x.load();
+  state.pointer_at[1] = g_pointer_y.load();
   std::lock_guard<std::mutex> lock(g_text);
   state.problem = g_problem;
   return state;

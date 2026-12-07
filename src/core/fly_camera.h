@@ -49,4 +49,13 @@ float StepFlyFov(float degrees, float notches);
 // How much slower the mouse turns the view at this field of view than at the usual one.
 float FlyLookScale(float degrees);
 
+// Who a step's mouse and keys are for, as in MGSV Director: the camera flies while the right
+// mouse button is held; otherwise, while the editor is up, the mouse and the wheel are its
+// own (its pointer is the system cursor).
+struct FlyRoute {
+  bool steer = false;   // the keys and the mouse fly the camera, and the cursor is held still
+  bool lens = false;    // the wheel zooms and plus and minus change the speed
+};
+FlyRoute RouteFlyInput(bool in_front, bool right_held, bool editor);
+
 }  // namespace bf6d

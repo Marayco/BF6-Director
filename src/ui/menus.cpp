@@ -1,0 +1,188 @@
+// The menus at the left of the top bar: File, Edit, View, Timeline, Effects, Settings, Help.
+// Every item is an action of the registry (director_ui.cpp BuildActions), so a menu, the
+// palette, the shortcut sheet and the keys always agree on what a thing is called and does.
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <initializer_list>
+
+#include "imgui_internal.h"
+#include "ui/director_ui.h"
+
+namespace bf6d::ui {
+namespace {
+
+constexpr const char* kMenus[] = {"File", "Edit", "View", "Timeline", "Effects", "Settings", "Help"};
+constexpr int kMenuCount = static_cast<int>(sizeof(kMenus) / sizeof(kMenus[0]));
+
+}  // namespace
+
+float DirectorUi::DrawMenuBar(ImVec2 pos, float height) {
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  float x = pos.x;
+  int open_now = -1;
+  for (int i = 0; i < kMenuCount; ++i) {
+    const char* name = kMenus[i];
+    const float width = TextWidth(fonts_.body, name) + px(18);
+    const ImVec2 min(x, pos.y);
+    const ImVec2 max(x + width, pos.y + height);
+    char popup[32];
+    std::snprintf(popup, sizeof(popup), "##menu-%s", name);
+    ImGui::SetCursorScreenPos(min);
+    ImGui::PushID(i);
+    const bool clicked = ImGui::InvisibleButton("##menu", ImVec2(width, height));
+    const bool pressed = ImGui::IsItemActivated();
+    // While a menu is open the bar's other items are behind it; the pointer sliding along the
+    // bar opens the menu it is over, as in any program.
+    const bool over = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByPopup);
+    ImGui::PopID();
+    // A press on the open menu's own name closes it (the press outside it already has) and
+    // the click that follows must not open it again.
+    if (pressed && menu_open_ == i) menu_closing_ = i;
+    if (clicked) {
+      if (menu_closing_ == i) {
+        menu_closing_ = -1;
+      } else {
+        ImGui::OpenPopup(popup);
+      }
+    } else if (over && menu_open_ >= 0 && menu_open_ != i) {
+      ImGui::OpenPopup(popup);
+    }
+    const bool open = ImGui::IsPopupOpen(popup);
+    if (open || over) ButtonFace(list, min, max, px(5), open ? Face::Held : Face::Hover);
+    list->AddText(fonts_.body, fonts_.body->FontSize,
+                  ImVec2(min.x + px(9), std::round(min.y + (height - fonts_.body->FontSize) * 0.5f)),
+                  open || over ? color::kText : Hex(0xD0D0D0), name);
+
+    ImGui::SetNextWindowPos(ImVec2(min.x, max.y + px(4)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(6), px(6)));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(px(10), px(4)));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, px(7));
+    const bool shown = ImGui::BeginPopup(popup);
+    ImGui::PopStyleVar(3);
+    if (shown) {
+      open_now = i;
+      ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(px(18), px(8)));
+      ImGui::PushFont(fonts_.body);
+      ImGui::Dummy(ImVec2(px(230), 0));   // no narrower than this, so short menus do not look cramped
+      DrawMenu(i);
+      ImGui::PopFont();
+      ImGui::PopStyleVar();
+      ImGui::EndPopup();
+    }
+    x += width + px(2);
+  }
+  menu_open_ = open_now;
+  return x;
+}
+
+bool DirectorUi::MenuAction(const char* id, const char* label, bool checked, bool enabled) {
+  const Action* action = FindAction(id);
+  if (!action) return false;
+  const std::string shortcut = ShortcutText(*action);
+  const bool chosen = ImGui::MenuItem(label ? label : action->title.c_str(), shortcut.empty() ? nullptr : shortcut.c_str(),
+                                      checked, enabled);
+  if (chosen) action->run();
+  return chosen;
+}
+
+void DirectorUi::DrawMenu(int menu) {
+  switch (menu) {
+    case 0: {   // File
+      MenuAction("new-film");
+      MenuAction("open-film", "Open a film...");
+      MenuAction("save-film");
+      MenuAction("save-film-as", "Save the film as...");
+      ImGui::Separator();
+      MenuAction("show-films");
+      if (host_->HasWindow()) {
+        ImGui::Separator();
+        MenuAction("close-game");
+      }
+      break;
+    }
+    case 1: {   // Edit
+      const std::string undo = doc_->CanUndo() ? "Undo " + doc_->UndoLabel() : std::string("Undo");
+      const std::string redo = doc_->CanRedo() ? "Redo " + doc_->RedoLabel() : std::string("Redo");
+      MenuAction("undo", undo.c_str(), false, doc_->CanUndo());
+      MenuAction("redo", redo.c_str(), false, doc_->CanRedo());
+      ImGui::Separator();
+      const int state = KeyState();
+      MenuAction("key", state == 3 ? "Remove the key at the playhead" : state == 2 ? "Update the key at the playhead"
+                                                                                  : "Key the camera at the playhead",
+                 false, state != 0);
+      MenuAction("unkey", nullptr, false, state >= 2);
+      ImGui::Separator();
+      MenuAction("add-camera");
+      MenuAction("remove-camera");
+      break;
+    }
+    case 2: {   // View
+      MenuAction("toggle-left", "Outliner", panels_.left);
+      MenuAction("toggle-timeline", "Timeline", panels_.timeline);
+      MenuAction("toggle-right", "Properties", panels_.right);
+      ImGui::Separator();
+      MenuAction("guides", "Framing guides", guides_);
+      MenuAction("aspect");
+      ImGui::Separator();
+      MenuAction("page-camera", "Camera page", panels_.right && page_ == Page::Camera);
+      MenuAction("page-look", "Look page", panels_.right && page_ == Page::Look);
+      MenuAction("page-world", "World page", panels_.right && page_ == Page::World);
+      MenuAction("page-actor", "Actor page", panels_.right && page_ == Page::Actor);
+      if (host_->HasWindow()) {
+        ImGui::Separator();
+        MenuAction("full-screen", "Full screen", window_.full_screen);
+      }
+      break;
+    }
+    case 3: {   // Timeline
+      const bool cine = CinematicCamera(doc_->shot(), doc_->selected_id()) != nullptr;
+      MenuAction("cinematic", doc_->playing() ? "Stop playing" : "Play cinematic", false, cine || doc_->playing());
+      MenuAction("play", doc_->playing() ? "Pause" : "Play");
+      ImGui::Separator();
+      MenuAction("to-start");
+      MenuAction("to-end");
+      MenuAction("prev-key");
+      MenuAction("next-key");
+      MenuAction("step-back");
+      MenuAction("step-forward");
+      ImGui::Separator();
+      const bool frozen = host_->Has(Knob::WorldFrozen) && host_->Get(Knob::WorldFrozen) > 0.5f;
+      MenuAction("freeze", "World frozen", frozen, host_->Has(Knob::WorldFrozen));
+      break;
+    }
+    case 4: {   // Effects
+      MenuAction("look-game", "Look: the game's own");
+      MenuAction("look-natural", "Look: natural");
+      MenuAction("look-film", "Look: film");
+      ImGui::Separator();
+      for (const char* id : {"exposure-settings", "dof-settings", "bloom-settings", "vignette-settings"}) {
+        const Action* action = FindAction(id);
+        if (!action) continue;
+        const std::string label = action->title + "...";
+        MenuAction(id, label.c_str());
+      }
+      ImGui::Separator();
+      const bool canvas = host_->Has(Knob::WorldCanvas) && host_->Get(Knob::WorldCanvas) > 0.5f;
+      const bool interface = host_->Has(Knob::WorldInterface) && host_->Get(Knob::WorldInterface) > 0.5f;
+      MenuAction("canvas", "Blank canvas", canvas, host_->Has(Knob::WorldCanvas));
+      MenuAction("interface", "The game's interface", interface, host_->Has(Knob::WorldInterface));
+      break;
+    }
+    case 5: {   // Settings
+      MenuAction("settings-keys", "Keys...");
+      MenuAction("settings", "Settings...");
+      break;
+    }
+    case 6: {   // Help
+      MenuAction("shortcuts", "Keyboard shortcuts");
+      MenuAction("palette", "Search actions");
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+}  // namespace bf6d::ui

@@ -77,23 +77,22 @@ void TestKeysWithoutViewsAreLeftOut() {
   CHECK(PathOf(camera, 0).size() == 1);               // and a frame rate of nothing does not divide
 }
 
-void TestWhereThePlayheadGoesAfterAKey() {
+void TestWhereAKeyFromTheFlightGoes() {
   Item camera = Camera();
+  // A camera without keys: the key goes where the playhead is.
+  CHECK(FlightKeyFrame(camera, 42, 60, 1.0f) == 42);
   camera.keys = {0, 180};
   camera.views.resize(2);
-  // A key placed at the end of the path: the playhead moves one gap on, ready for the next.
-  CHECK(PlayheadAfterKey(camera, 180, 60, 3.0f) == 360);
-  // A key placed among the others stays where it was put.
-  CHECK(PlayheadAfterKey(camera, 0, 60, 3.0f) == 0);
-  camera.keys = {0, 90, 180};
-  camera.views.resize(3);
-  CHECK(PlayheadAfterKey(camera, 90, 60, 3.0f) == 90);
-  // The first key of a path counts as its end.
-  Item fresh = Camera();
-  fresh.keys = {45};
-  fresh.views.resize(1);
-  CHECK(PlayheadAfterKey(fresh, 45, 30, 2.0f) == 105);
-  CHECK(PlayheadAfterKey(fresh, 45, 0, 2.0f) == 45);  // no frame rate: nowhere to go
+  // A frame without a key, before, between or after the keys: there, and nowhere else.
+  CHECK(FlightKeyFrame(camera, 90, 60, 1.0f) == 90);
+  CHECK(FlightKeyFrame(camera, 300, 60, 1.0f) == 300);
+  CHECK(FlightKeyFrame(camera, 181, 60, 1.0f) == 181);
+  // A frame that has a key already: one step after the last key, so that keys placed again
+  // and again from the flight make a path, a step apart.
+  CHECK(FlightKeyFrame(camera, 180, 60, 1.0f) == 240);
+  CHECK(FlightKeyFrame(camera, 0, 60, 1.0f) == 240);
+  CHECK(FlightKeyFrame(camera, 0, 30, 2.0f) == 240);   // 180 and two seconds at 30
+  CHECK(FlightKeyFrame(camera, 0, 0, 1.0f) == 0);      // no frame rate: no step, the key there is seen anew
 }
 
 }  // namespace
@@ -103,6 +102,6 @@ int main() {
   TestTheKeysOfACameraAreItsPath();
   TestACameraWithoutKeysHasNoPath();
   TestKeysWithoutViewsAreLeftOut();
-  TestWhereThePlayheadGoesAfterAKey();
+  TestWhereAKeyFromTheFlightGoes();
   return test::Finish("camera_track_tests");
 }

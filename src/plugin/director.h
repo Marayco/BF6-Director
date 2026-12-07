@@ -9,7 +9,9 @@
 //
 // The editor (ui/director_ui.h) is drawn on the thread that presents the game's frames. Its
 // Look and World pages change the game's settings directly; the game's own values are kept
-// and put back when the free camera is left and when the plugin goes.
+// and put back when the free camera is left and when the plugin goes. Its top bar is the
+// game window's title bar (plugin/game_window.h): it moves, minimises and closes the window
+// by request only, since the drawing thread must never wait on the window's thread.
 //
 // Every function here may be called from any thread.
 
@@ -22,8 +24,9 @@
 namespace bf6d::director {
 
 void Init(bool supported_build);
-// Puts the game's own settings back and stops playing the camera. Call after the flight
-// and the interface have stopped.
+// Puts the game's own settings and the window's frame back and stops playing the camera.
+// Call after the flight and the interface have stopped. The window's thread is stopped here
+// too if the stop sequence has not already done so (game_window::Shutdown).
 void Shutdown();
 // The game's own settings back, as when the free camera is left.
 void RestoreLook();
@@ -46,11 +49,26 @@ bool Typing();
 bool TakeFlyRequest();
 // Where the editor showed the game's picture last, in the picture's pixels.
 void Monitor(float* x, float* y, float* w, float* h);
+// The page of the editor's Properties panel: "camera", "look", "world" or "actor". A new one
+// shows from the editor's next frame on. "" while the editor has not been drawn.
+bool ShowPage(const std::string& name, std::string* error);
+std::string PageName();
+// Runs one of the editor's actions (as its palette names them by id: "animations", "canvas",
+// "key"...) in the editor's next frame, as a click on its button would.
+bool RunAction(const std::string& id, std::string* error);
+// The animation browser is open over the editor.
+bool BrowserOpen();
+// The editor's windows of their own that are open, the one in front last: "animations" for
+// the browser, else the name of the effect whose settings it holds ("dof", "bloom"...).
+std::vector<std::string> PopOuts();
 
 // The director's keys while flying.
-bool KeyHere(std::string* error);     // middle mouse: key the camera at the playhead, then move on
+// Middle mouse: keys the camera on the playhead, or, when that frame has a key, one second
+// after the last key (core/camera_track.h FlightKeyFrame); the playhead goes with the key.
+bool KeyHere(std::string* error);
 bool UnkeyLast(std::string* error);   // L: take the camera's last key away
-bool PlayFromStart(std::string* error);
+// F3, and the editor's Play cinematic: the camera's path once, first key to last.
+bool PlayCinematic(std::string* error);
 void Stop();
 // N: the world stops and goes, and a playing film waits for it.
 void HoldWithWorld(bool frozen);
@@ -86,5 +104,25 @@ struct KnobState {
 std::vector<KnobState> Knobs();
 bool SetKnob(const std::string& name, float value, std::string* error);
 bool ResetKnob(const std::string& name, std::string* error);
+
+// The film's actors whose soldiers are in the level, as the editor's outliner shows them, and
+// the camera brought to one of them (by its soldier's id).
+std::vector<ui::ActorInfo> Actors();
+bool FrameActor(uint64_t id, std::string* error);
+// Draws an actor or stops drawing it, as its page does: the actor's item is shown or hidden (an
+// undo step), and its soldier with it.
+bool ShowActor(int item, bool visible, std::string* error);
+
+// Every soldier of the level, and what the director makes of it, for commands.
+struct Soldier {
+  uint64_t id = 0;
+  int number = 0;           // 0 for the person's own
+  bool player = false;      // the person's own
+  bool visible = true;      // drawn now
+  bool hid = false;         // not drawn because the plugin hid it
+  int actor = 0;            // the film's actor it was given to; 0: none
+  float position[3] = {};   // its feet
+};
+std::vector<Soldier> Soldiers();
 
 }  // namespace bf6d::director

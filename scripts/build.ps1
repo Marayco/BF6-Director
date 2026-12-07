@@ -125,7 +125,7 @@ if ($wantPlugin) {
   $xinc = "/I`"$XHookRoot\include`" /I`"$XHookRoot\third_party\zydis\amalgamated-dist`" /DZYDIS_STATIC_BUILD /DZYCORE_STATIC_BUILD"
   $cmds += "cl $common $inc $iinc $xinc $(Quote $src) /Fo`"$($dirs.plugin)\\`" || exit /b 1"
   # /MAP: a crash dump's plugin offsets can be named from bf6director.map.
-  $cmds += "link /nologo /DLL /MAP $(Quote $obj) $(Quote $uiObj) $(Quote $imguiObj) $(Quote $coreObj) `"$xhookLib`" kernel32.lib user32.lib psapi.lib advapi32.lib d3d12.lib dxgi.lib dxguid.lib d3dcompiler.lib imm32.lib /OUT:`"$($dirs.outPlugin)\bf6director.dll`" /IMPLIB:`"$($dirs.plugin)\bf6director.lib`" || exit /b 1"
+  $cmds += "link /nologo /DLL /MAP $(Quote $obj) $(Quote $uiObj) $(Quote $imguiObj) $(Quote $coreObj) `"$xhookLib`" kernel32.lib user32.lib psapi.lib advapi32.lib d3d12.lib dxgi.lib dxguid.lib d3dcompiler.lib imm32.lib shell32.lib ole32.lib uuid.lib /OUT:`"$($dirs.outPlugin)\bf6director.dll`" /IMPLIB:`"$($dirs.plugin)\bf6director.lib`" || exit /b 1"
 }
 
 if ($wantTool) {
@@ -140,7 +140,7 @@ if ($wantUi) {
   $labSrc = Sources 'tools\ui-lab'
   $labObj = Objects $dirs.lab $labSrc
   $cmds += "cl $common $inc $iinc $(Quote $labSrc) /Fo`"$($dirs.lab)\\`" || exit /b 1"
-  $cmds += "link /nologo $(Quote $labObj) $(Quote $uiObj) $(Quote $imguiObj) $(Quote $coreObj) kernel32.lib user32.lib gdi32.lib ole32.lib windowscodecs.lib d3d11.lib dxgi.lib d3dcompiler.lib dwmapi.lib imm32.lib /OUT:`"$($dirs.outUi)\bf6-ui-lab.exe`" || exit /b 1"
+  $cmds += "link /nologo $(Quote $labObj) $(Quote $uiObj) $(Quote $imguiObj) $(Quote $coreObj) kernel32.lib user32.lib gdi32.lib ole32.lib windowscodecs.lib d3d11.lib dxgi.lib d3dcompiler.lib dwmapi.lib imm32.lib shell32.lib uuid.lib /OUT:`"$($dirs.outUi)\bf6-ui-lab.exe`" || exit /b 1"
 }
 
 $testExes = @()

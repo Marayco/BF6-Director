@@ -1,5 +1,6 @@
 #include "plugin/world_time.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -16,6 +17,9 @@ namespace {
 constexpr char kGroup[] = "SimulationTime";
 constexpr uintptr_t kTimeScaleOffset = 0x20;          // float in the group's instance
 constexpr float kSaneLimit = 100.0f;
+// How long Get reads the time scale where it found it before it looks it up again: the editor
+// asks on every frame, and a look-up is several guarded reads.
+constexpr auto kLookAgain = std::chrono::seconds(1);
 
 std::mutex g_mutex;
 bool g_supported = false;
@@ -24,6 +28,11 @@ bool g_held = false;         // the plugin has written the scale at g_address
 uintptr_t g_address = 0;
 float g_game = 1.0f;         // what was there before the plugin's first write
 TimeControl g_time;
+// Where the time scale was found last, and when, for Get. It is read there again until a read
+// fails or kLookAgain has gone by. Writes look it up afresh (Locate): an address kept from
+// before may belong to a level that has gone.
+uintptr_t g_kept = 0;
+std::chrono::steady_clock::time_point g_kept_at{};
 
 bool ReadScale(uintptr_t address, float* out) {
   float value = 0;
@@ -33,20 +42,34 @@ bool ReadScale(uintptr_t address, float* out) {
   return true;
 }
 
-// Where the time scale is now, or 0 with the reason.
+// Where the time scale is now, or 0 with the reason (when `error` is not null).
 uintptr_t Locate(std::string* error) {
   if (g_told) return g_told;
   if (!g_supported) {
-    *error = "no time scale known here: say where it is with time use <address>";
+    if (error) *error = "no time scale known here: say where it is with time use <address>";
     return 0;
   }
   const uintptr_t instance = settings::Find(kGroup);
   float value = 0;
   if (!instance || !ReadScale(instance + kTimeScaleOffset, &value)) {
-    *error = "the game's time settings were not found";
+    if (error) *error = "the game's time settings were not found";
     return 0;
   }
   return instance + kTimeScaleOffset;
+}
+
+// Where the time scale is, for reading it, and what is there now: where it was found last
+// while that still reads as a time scale and is less than kLookAgain old, else looked up
+// again. 0 when there is none.
+uintptr_t Kept(float* value) {
+  const auto now = std::chrono::steady_clock::now();
+  if (g_kept && now - g_kept_at < kLookAgain && ReadScale(g_kept, value)) return g_kept;
+  g_kept = 0;
+  const uintptr_t address = Locate(nullptr);
+  if (!address || !ReadScale(address, value)) return 0;
+  g_kept = address;
+  g_kept_at = now;
+  return address;
 }
 
 // The control as the host's own value has it.
@@ -84,6 +107,9 @@ bool Apply(Change change, std::string* error) {
   g_game = game;
   g_address = address;
   g_held = true;
+  // Get reads the scale where it was just written.
+  g_kept = address;
+  g_kept_at = std::chrono::steady_clock::now();
   return true;
 }
 
@@ -91,9 +117,8 @@ bool RestoreLocked(std::string* error) {
   if (!g_held) return true;
   g_held = false;
   g_time = TimeControl{};
-  std::string ignored;
   // A scale that is no longer where it was went away with its world: nothing to put back.
-  if (Locate(&ignored) != g_address) return true;
+  if (Locate(nullptr) != g_address) return true;
   if (!xhook::memory::WriteSafe(g_address, &g_game, sizeof(g_game))) {
     *error = "the time scale cannot be written";
     return false;
@@ -123,6 +148,7 @@ bool Use(uintptr_t address, std::string* error) {
   }
   if (!RestoreLocked(error)) return false;
   g_told = address;
+  g_kept = 0;
   return true;
 }
 
@@ -150,9 +176,8 @@ bool Restore(std::string* error) {
 State Get() {
   std::lock_guard<std::mutex> lock(g_mutex);
   State state;
-  std::string ignored;
-  const uintptr_t address = Locate(&ignored);
-  if (!address || !ReadScale(address, &state.value)) return state;
+  const uintptr_t address = Kept(&state.value);
+  if (!address) return state;
   state.found = true;
   state.address = address;
   const bool held = g_held && g_address == address;

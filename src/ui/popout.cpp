@@ -1,0 +1,89 @@
+// Windows of their own over the workspace, like the controls of an effect in a compositor.
+
+#include <algorithm>
+#include <cmath>
+
+#include "ui/director_ui.h"
+
+namespace bf6d::ui {
+
+bool DirectorUi::BeginPopOut(const char* id, const char* title, ImVec2 first_size, ImVec2 smallest, bool* open,
+                             bool focus, Rect* content, const ImVec2* anchor) {
+  const ImVec2 first(std::min(first_size.x, in_->width), std::min(first_size.y, in_->height));
+  ImGui::SetNextWindowSize(first, ImGuiCond_FirstUseEver);
+  if (anchor) {
+    // Each time it opens, beside what opened it, and wholly on the screen.
+    const float x = std::max(0.0f, std::min(anchor->x, in_->width) - first.x);
+    const float y = std::max(0.0f, std::min(anchor->y, in_->height - first.y));
+    ImGui::SetNextWindowPos(ImVec2(x, y), ImGuiCond_Appearing);
+  } else {
+    // The first time it opens it stands over the middle of the picture; after that, where the
+    // person left it, at the size they gave it.
+    const Rect& picture = layout_.picture;
+    ImGui::SetNextWindowPos(ImVec2(picture.x + picture.w * 0.5f, picture.y + picture.h * 0.5f), ImGuiCond_FirstUseEver,
+                            ImVec2(0.5f, 0.5f));
+  }
+  ImGui::SetNextWindowSizeConstraints(smallest, ImVec2(std::max(smallest.x, in_->width), std::max(smallest.y, in_->height)));
+  if (focus) ImGui::SetNextWindowFocus();
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1, 1));
+  // Its grip is drawn here, not by Dear ImGui: Dear ImGui only keeps the place to grab.
+  for (const ImGuiCol slot : {ImGuiCol_ResizeGrip, ImGuiCol_ResizeGripHovered, ImGuiCol_ResizeGripActive}) {
+    ImGui::PushStyleColor(slot, ImVec4(0, 0, 0, 0));
+  }
+  ImGui::Begin(id, nullptr,
+               ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar |
+                   ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground);
+  ImGui::PopStyleColor(3);
+  ImGui::PopStyleVar(3);
+  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
+
+  const ImVec2 pos = ImGui::GetWindowPos();
+  const ImVec2 size = ImGui::GetWindowSize();
+  const ImVec2 min = pos;
+  const ImVec2 max(pos.x + size.x, pos.y + size.y);
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  // It floats: its shadow falls on the workspace around it.
+  list->PushClipRect(ImVec2(0, 0), ImVec2(in_->width, in_->height), false);
+  SoftShadowOutside(list, min, max, px(11), px(30), 205);
+  list->PopClipRect();
+  Raised(list, min, max, px(11), Hex(0x2E2E2E), Hex(0x232323));
+
+  // The title strip: what it is, and the way to close it.
+  const float strip = px(46);
+  list->AddText(fonts_.title, fonts_.title->FontSize, ImVec2(min.x + px(16), min.y + std::round((strip - fonts_.title->FontSize) * 0.5f)),
+                color::kText, title);
+  if (IconButton("##close", Icon::Close, ImVec2(max.x - px(40), min.y + std::round((strip - px(28)) * 0.5f)), px(28),
+                 "Close", "Esc")) {
+    *open = false;
+  }
+  EtchH(list, min.x + px(12), max.x - px(12), min.y + strip);
+
+  // The grip it is sized by, in its lower right corner.
+  const ImVec2 corner(max.x - px(5), max.y - px(5));
+  const ImU32 grip = WithAlpha(color::kTextFaint, 150);
+  for (int i = 1; i <= 3; ++i) {
+    const float reach = px(4.0f * static_cast<float>(i));
+    list->AddLine(ImVec2(corner.x - reach, corner.y), ImVec2(corner.x, corner.y - reach), grip, std::max(1.0f, Pixel()));
+  }
+
+  content->x = min.x + px(14);
+  content->y = min.y + strip + px(10);
+  content->w = size.x - px(28);
+  content->h = size.y - strip - px(24);
+  return content->w > 0 && content->h > 0;
+}
+
+void DirectorUi::EndPopOut() {
+  ImGui::PopStyleVar();
+  ImGui::End();
+}
+
+void DirectorUi::NotePopOut(Knob which, bool open) {
+  const auto at = std::find(popouts_.begin(), popouts_.end(), which);
+  if (at != popouts_.end()) popouts_.erase(at);
+  if (open) popouts_.push_back(which);
+}
+
+}  // namespace bf6d::ui

@@ -1,0 +1,351 @@
+#include "core/film_io.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdio>
+#include <limits>
+#include <set>
+#include <utility>
+#include <vector>
+
+#include "core/json.h"
+
+namespace bf6d {
+namespace {
+
+using json::Value;
+
+constexpr const char* kFormat = "bf6-director-film";
+constexpr int kVersion = 1;
+constexpr int kDefaultFps = 60;   // the game's rate, as GameFilm has it
+constexpr int kMostFps = 240;
+
+const std::vector<Value> kNoValues;
+
+const char* KindName(ItemKind kind) {
+  if (kind == ItemKind::Vehicle) return "vehicle";
+  if (kind == ItemKind::Camera) return "camera";
+  if (kind == ItemKind::World) return "world";
+  return "actor";
+}
+
+bool KindFromName(const std::string& name, ItemKind* kind) {
+  for (const ItemKind known : {ItemKind::Actor, ItemKind::Vehicle, ItemKind::Camera, ItemKind::World}) {
+    if (name == KindName(known)) {
+      *kind = known;
+      return true;
+    }
+  }
+  return false;
+}
+
+// Writing.
+
+Value Numbers(const float* values, size_t count) {
+  Value list = Value::Array();
+  for (size_t i = 0; i < count; ++i) list.Push(Value::Number(values[i]));
+  return list;
+}
+
+Value ViewValue(const CameraView& view) {
+  Value out = Value::Object();
+  out.Set("position", Numbers(view.position, 3));
+  out.Set("yaw", Value::Number(view.yaw));
+  out.Set("pitch", Value::Number(view.pitch));
+  out.Set("roll", Value::Number(view.roll));
+  out.Set("fov", Value::Number(view.fov));
+  return out;
+}
+
+Value ItemValue(const Item& item) {
+  Value out = Value::Object();
+  out.Set("id", Value::Number(item.id));
+  out.Set("kind", Value::String(KindName(item.kind)));
+  out.Set("name", Value::String(item.name));
+  out.Set("detail", Value::String(item.detail));
+  out.Set("tape", Value::Number(item.tape));
+  out.Set("hidden", Value::Bool(item.hidden));
+  out.Set("locked", Value::Bool(item.locked));
+  Value keys = Value::Array();
+  for (const int key : item.keys) keys.Push(Value::Number(key));
+  out.Set("keys", std::move(keys));
+  Value views = Value::Array();
+  for (const CameraView& view : item.views) views.Push(ViewValue(view));
+  out.Set("views", std::move(views));
+  Value clips = Value::Array();
+  for (const Clip& clip : item.clips) {
+    Value entry = Value::Object();
+    entry.Set("start", Value::Number(clip.start));
+    entry.Set("length", Value::Number(clip.length));
+    entry.Set("label", Value::String(clip.label));
+    clips.Push(std::move(entry));
+  }
+  out.Set("clips", std::move(clips));
+  out.Set("position", Numbers(item.position, 3));
+  out.Set("heading", Value::Number(item.heading));
+  out.Set("animation", Value::String(item.animation));
+  out.Set("speed", Value::Number(item.speed));
+  out.Set("focal_mm", Value::Number(item.focal_mm));
+  out.Set("aperture", Value::Number(item.aperture));
+  out.Set("focus_m", Value::Number(item.focus_m));
+  out.Set("shake", Value::Number(item.shake));
+  out.Set("time_of_day", Value::Number(item.time_of_day));
+  out.Set("fog", Value::Number(item.fog));
+  out.Set("time_scale", Value::Number(item.time_scale));
+  out.Set("hud", Value::Bool(item.hud));
+  return out;
+}
+
+Value ShotValue(const Shot& shot) {
+  Value out = Value::Object();
+  out.Set("id", Value::Number(shot.id));
+  out.Set("name", Value::String(shot.name));
+  out.Set("length", Value::Number(shot.length));
+  out.Set("note", Value::String(shot.note));
+  Value entries = Value::Array();
+  for (const Item& item : shot.items) entries.Push(ItemValue(item));
+  out.Set("items", std::move(entries));
+  return out;
+}
+
+// Reading.
+
+// A number for a float field: `fallback` when it is not a number, or not one a float can hold.
+// Null is how the writer gives a number that was not finite.
+float ToFloat(const Value* value, float fallback) {
+  if (!value || !value->is_number()) return fallback;
+  const double number = value->as_number();
+  constexpr float kMost = std::numeric_limits<float>::max();
+  if (std::fabs(number) <= static_cast<double>(kMost)) return static_cast<float>(number);
+  // The largest float, written with nine digits, reads back a hair past it. Up to where a float
+  // would round to infinity, the number is that float; beyond, it is no float at all.
+  const double rounds_to_infinity = std::ldexp(1.0, 128) - std::ldexp(1.0, 103);
+  if (std::fabs(number) < rounds_to_infinity) return number < 0 ? -kMost : kMost;
+  return fallback;
+}
+
+float FloatField(const Value& object, std::string_view key, float fallback) {
+  return ToFloat(object.Find(key), fallback);
+}
+
+int IntField(const Value& object, std::string_view key, int fallback) {
+  const Value* value = object.Find(key);
+  return value ? value->as_int(fallback) : fallback;
+}
+
+bool BoolField(const Value& object, std::string_view key, bool fallback) {
+  const Value* value = object.Find(key);
+  return value ? value->as_bool(fallback) : fallback;
+}
+
+std::string TextField(const Value& object, std::string_view key) {
+  const Value* value = object.Find(key);
+  return value ? value->as_string() : std::string();
+}
+
+// The items of a field that is an array; none when it is missing or something else.
+const std::vector<Value>& ListField(const Value& object, std::string_view key) {
+  const Value* value = object.Find(key);
+  return value ? value->items() : kNoValues;
+}
+
+// [x, y, z]: a part that is missing, or not a number a float can hold, is 0.
+void ReadXyz(const Value& object, std::string_view key, float* xyz) {
+  const std::vector<Value>& parts = ListField(object, key);
+  for (size_t i = 0; i < 3; ++i) xyz[i] = i < parts.size() ? ToFloat(&parts[i], 0.0f) : 0.0f;
+}
+
+CameraView ReadView(const Value& object) {
+  const CameraView defaults{};
+  CameraView view;
+  ReadXyz(object, "position", view.position);
+  view.yaw = FloatField(object, "yaw", defaults.yaw);
+  view.pitch = FloatField(object, "pitch", defaults.pitch);
+  view.roll = FloatField(object, "roll", defaults.roll);
+  view.fov = FloatField(object, "fov", defaults.fov);
+  return view;
+}
+
+Clip ReadClip(const Value& object) {
+  const Clip defaults{};
+  Clip clip;
+  clip.start = IntField(object, "start", defaults.start);
+  clip.length = IntField(object, "length", defaults.length);
+  clip.label = TextField(object, "label");
+  return clip;
+}
+
+// An item's keys: in order of frame, one a frame, none before frame 0. A camera's keys keep the
+// views they came with, the n-th view of the file with the n-th key; a key without a view gets a
+// default one, and a view without a key goes. Of two keys on one frame, the later in the file wins.
+void ReadKeys(const Value& object, Item* item) {
+  struct Key {
+    int frame;
+    CameraView view;
+  };
+  const bool camera = item->kind == ItemKind::Camera;
+  const std::vector<Value>& frames = ListField(object, "keys");
+  const std::vector<Value>& views = ListField(object, "views");
+  std::vector<Key> found;
+  for (size_t i = 0; i < frames.size(); ++i) {
+    // A key that is not a frame a shot can have goes, and its view with it. The largest int is
+    // left out too: the shot it would need is a frame longer than an int can count.
+    const int frame = frames[i].as_int(-1);
+    if (frame < 0 || frame == std::numeric_limits<int>::max()) continue;
+    Key key{frame, CameraView{}};
+    if (camera && i < views.size()) key.view = ReadView(views[i]);
+    found.push_back(key);
+  }
+  std::stable_sort(found.begin(), found.end(), [](const Key& a, const Key& b) { return a.frame < b.frame; });
+  item->keys.clear();
+  item->views.clear();
+  for (const Key& key : found) {
+    if (!item->keys.empty() && item->keys.back() == key.frame) {
+      if (camera) item->views.back() = key.view;
+      continue;
+    }
+    item->keys.push_back(key.frame);
+    if (camera) item->views.push_back(key.view);
+  }
+}
+
+// Everything of an item but its kind, which the caller has read already: the keys depend on it.
+void ReadItem(const Value& object, Item* item) {
+  const Item defaults{};
+  item->id = IntField(object, "id", defaults.id);
+  item->name = TextField(object, "name");
+  item->detail = TextField(object, "detail");
+  item->tape = IntField(object, "tape", defaults.tape);
+  item->hidden = BoolField(object, "hidden", defaults.hidden);
+  item->locked = BoolField(object, "locked", defaults.locked);
+  ReadKeys(object, item);
+  for (const Value& clip : ListField(object, "clips")) {
+    if (clip.is_object()) item->clips.push_back(ReadClip(clip));
+  }
+  ReadXyz(object, "position", item->position);
+  item->heading = FloatField(object, "heading", defaults.heading);
+  item->animation = TextField(object, "animation");
+  item->speed = FloatField(object, "speed", defaults.speed);
+  item->focal_mm = FloatField(object, "focal_mm", defaults.focal_mm);
+  item->aperture = FloatField(object, "aperture", defaults.aperture);
+  item->focus_m = FloatField(object, "focus_m", defaults.focus_m);
+  item->shake = FloatField(object, "shake", defaults.shake);
+  item->time_of_day = FloatField(object, "time_of_day", defaults.time_of_day);
+  item->fog = FloatField(object, "fog", defaults.fog);
+  item->time_scale = FloatField(object, "time_scale", defaults.time_scale);
+  item->hud = BoolField(object, "hud", defaults.hud);
+}
+
+// Ids are how the editor tells shots and items apart, so each must be positive and the film's
+// only one. The first to have an id keeps it; the others, in the order they come, get new ones
+// above the largest in the file, or, once those would run past the largest int, the lowest free.
+void GiveIds(Film* film) {
+  std::set<int> in_file;
+  for (const Shot& shot : film->shots) {
+    if (shot.id > 0) in_file.insert(shot.id);
+    for (const Item& item : shot.items) {
+      if (item.id > 0) in_file.insert(item.id);
+    }
+  }
+  long long next = in_file.empty() ? 1 : static_cast<long long>(*in_file.rbegin()) + 1;
+  int lowest = 1;
+  std::set<int> given;
+  const auto give = [&](int* id) {
+    if (*id > 0 && given.insert(*id).second) return;
+    if (next <= std::numeric_limits<int>::max()) {
+      *id = static_cast<int>(next++);
+    } else {
+      while (in_file.count(lowest) != 0 || given.count(lowest) != 0) ++lowest;
+      *id = lowest;
+    }
+    given.insert(*id);
+  };
+  for (Shot& shot : film->shots) {
+    give(&shot.id);
+    for (Item& item : shot.items) give(&item.id);
+  }
+}
+
+// A value as a message names it: text in quotes, a list or an object by what it is, anything else
+// as JSON writes it.
+std::string Describe(const Value& value) {
+  if (value.is_string()) return "\"" + value.as_string() + "\"";
+  if (value.is_array()) return "a list";
+  if (value.is_object()) return "an object";
+  std::string text = json::Write(value);
+  if (!text.empty() && text.back() == '\n') text.pop_back();
+  return text;
+}
+
+std::string NumberText(double number) {
+  char text[32];
+  std::snprintf(text, sizeof(text), "%.9g", number);
+  return text;
+}
+
+bool Refuse(std::string* error, const std::string& reason) {
+  if (error) *error = reason;
+  return false;
+}
+
+}  // namespace
+
+std::string FilmToText(const Film& film) {
+  Value root = Value::Object();
+  root.Set("format", Value::String(kFormat));
+  root.Set("version", Value::Number(kVersion));
+  root.Set("title", Value::String(film.title));
+  root.Set("fps", Value::Number(film.fps));
+  Value shots = Value::Array();
+  for (const Shot& shot : film.shots) shots.Push(ShotValue(shot));
+  root.Set("shots", std::move(shots));
+  return json::Write(root);
+}
+
+bool FilmFromText(std::string_view text, Film* film, std::string* error) {
+  Value root;
+  std::string reason;
+  if (!json::Parse(text, &root, &reason)) return Refuse(error, "not a BF6 Director film (" + reason + ")");
+  const Value* format = root.Find("format");
+  if (!format || format->as_string() != kFormat) return Refuse(error, "not a BF6 Director film");
+  if (const Value* version = root.Find("version"); version && version->as_number(kVersion) > kVersion) {
+    return Refuse(error, "made by a newer BF6 Director (format version " + NumberText(version->as_number()) + ")");
+  }
+  const std::vector<Value>& shot_values = ListField(root, "shots");
+  if (shot_values.empty()) return Refuse(error, "the film has no shots");
+
+  Film result;
+  result.title = TextField(root, "title");
+  result.fps = std::clamp(IntField(root, "fps", kDefaultFps), 1, kMostFps);
+  for (size_t s = 0; s < shot_values.size(); ++s) {
+    const Value& shot_value = shot_values[s];
+    const std::string where = "shot " + std::to_string(s + 1);
+    if (!shot_value.is_object()) return Refuse(error, where + " is not an object");
+    Shot shot;
+    shot.id = IntField(shot_value, "id", 0);
+    shot.name = TextField(shot_value, "name");
+    shot.length = std::max(1, IntField(shot_value, "length", Shot().length));
+    shot.note = TextField(shot_value, "note");
+    const std::vector<Value>& item_values = ListField(shot_value, "items");
+    for (size_t i = 0; i < item_values.size(); ++i) {
+      const Value& item_value = item_values[i];
+      const std::string number = std::to_string(i + 1);
+      if (!item_value.is_object()) return Refuse(error, "item " + number + " of " + where + " is not an object");
+      Item item;
+      if (const Value* kind = item_value.Find("kind"); kind && !KindFromName(kind->as_string(), &item.kind)) {
+        return Refuse(error, "unknown item kind " + Describe(*kind) + " (" + where + ", item " + number + ")");
+      }
+      ReadItem(item_value, &item);
+      // Every key is a frame of its shot: one at or past the end makes the shot longer.
+      if (!item.keys.empty() && item.keys.back() >= shot.length) shot.length = item.keys.back() + 1;
+      shot.items.push_back(std::move(item));
+    }
+    result.shots.push_back(std::move(shot));
+  }
+  GiveIds(&result);
+  if (film) *film = std::move(result);
+  return true;
+}
+
+}  // namespace bf6d

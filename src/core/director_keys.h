@@ -1,14 +1,19 @@
 #pragma once
 
-// The director's keys: which key does what while the free camera is on. The flight keys
-// (W A S D and the rest, see core/fly_camera.h) are not here; they are held, these are
-// pressed.
+// The director's keys: what a press does while the free camera is on. Which key is which is
+// the person's to choose (Settings > Keys, core/keymap.h). The defaults are MGSV Director's: N
+// pauses and unpauses, Left and Right change the speed of time while flying, the middle mouse
+// button with the right one held places a camera-path key, L takes the last one away, F3
+// plays the cinematic, F4 stops it, F2 (and F8) starts the free camera if it is not on already
+// (there is no going back to first person for now). F7 is this project's own: it switches
+// whose eyes the game takes for the player's (plugin/free_camera.h).
 //
-// The keys are MGSV Director's: N pauses and unpauses, Left and Right change the speed of
-// time, the middle mouse button places a camera-path key, L takes the last one away, F3
-// plays the path, F4 stops it, F2 toggles the free camera, Tab brings up the editor and the
-// pointer. F8 toggles the free camera too. F7 is this project's own: it switches whose eyes
-// the game takes for the player's (plugin/free_camera.h).
+// The keys held to fly (W A S D and the rest) and the flight's own presses (level, speed) are
+// read by the flight (plugin/fly.cpp); the editor's keys by the editor.
+
+#include <string_view>
+
+#include "core/keymap.h"
 
 namespace bf6d {
 
@@ -23,14 +28,36 @@ enum class DirectorAction {
   PlayPath,
   StopPath,
   ToggleEyes,
-  ToggleEditor,
+  ToggleEditor,   // no key has it (Tab did until 0.9.1)
 };
 
-// What a press of this virtual key (as Windows numbers them) does.
-DirectorAction DirectorActionForKey(int virtual_key);
+// What a binding of the keymap does for the watcher of the director's keys; None for one the
+// watcher does not act on (the flight's own, the editor's).
+DirectorAction DirectorActionForBinding(std::string_view id);
 
-// Every key that does something, for a caller that polls the keyboard.
-inline constexpr int kDirectorKeys[] = {0x04, 0x09, 0x25, 0x27, 0x4C, 0x4E, 0x71, 0x72, 0x73, 0x76, 0x77};
-inline constexpr int kDirectorKeyCount = static_cast<int>(sizeof(kDirectorKeys) / sizeof(kDirectorKeys[0]));
+// Whose a press is: the binding it matches among those live where it was pressed (Director
+// bindings anywhere; Flight ones while `flying`, the right mouse button held, or with no
+// `editor` up; Editor ones over the editor when not flying). A binding with exactly the
+// modifiers held comes first; failing that, one without modifiers whose key it is, so that a
+// modifier held to fly (Ctrl down, Shift faster, Alt slower) does not stop a key from acting.
+// The keys held to fly are never a press's. Null when the press is no one's.
+const KeyBinding* BindingForPress(const Keymap& keys, const Chord& pressed, bool flying, bool editor);
+
+// What a press does for the watcher of the director's keys: the action of BindingForPress's
+// binding, None when that is not one of the watcher's.
+DirectorAction DirectorActionForChord(const Keymap& keys, const Chord& pressed, bool flying, bool editor);
+
+// Whether a press acts now. `editor`: the editor is up; `typing`: one of its text fields has
+// the keyboard; `right_held`: the right mouse button is down, flying the camera. Over the
+// editor the flight's presses wait for the right button: the editor's own keys (the arrows
+// step the playhead) are the editor's.
+bool DirectorKeyActs(DirectorAction action, bool editor, bool typing, bool right_held);
+
+// Whether a text field reads the key: a letter, a digit, a mark, Space, the number pad, or a key
+// that moves in or edits the text (Backspace, Delete, Enter, Tab, the arrows, Home, End, Page Up
+// and Down, Insert). While one of the editor's text fields has the keyboard, a press of such a
+// key is the field's whatever it is bound to and whatever modifiers are held (Ctrl+A, Ctrl+Z and
+// Ctrl+Left are the field's too).
+bool TextFieldKey(int key);
 
 }  // namespace bf6d

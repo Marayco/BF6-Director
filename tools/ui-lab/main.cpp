@@ -5,8 +5,10 @@
 //                             [--backdrop picture.png] [--hover x,y]
 //                                                render one frame off screen to a PNG
 //
-// States for --shot: camera (default), onkey, update, look, world, frozen, playing, palette,
-// shortcuts, clean, collapsed, empty, toast.
+// States for --shot: camera (default), onkey, update, look, look-dof (depth of field's own
+// window open), look-settings (two effects' windows), world, actor, browser (the animation
+// browser in a folder with a clip chosen), browser-all, frozen, playing, palette, shortcuts,
+// clean, collapsed, empty, toast.
 //
 // The picture is a stand-in (a drawn dawn street, or --backdrop). Nothing here talks to the
 // game; the lab exists so the interface can be built, looked at and judged on its own.
@@ -16,6 +18,7 @@
 #include <d3d11.h>
 #include <wincodec.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -24,7 +27,11 @@
 
 #include "backends/imgui_impl_dx11.h"
 #include "backends/imgui_impl_win32.h"
+#include "core/anim_names.h"
+#include "core/chord_reader.h"
 #include "core/film.h"
+#include "core/keymap.h"
+#include "core/settings_io.h"
 #include "core/ui_layout.h"
 #include "imgui.h"
 #include "ui/director_ui.h"
@@ -47,7 +54,7 @@ struct Options {
   std::string state = "camera";
   int width = 1920;
   int height = 1080;
-  float scale = 0;         // 0: from the window height
+  float scale = 0;         // 0: from the window size, as the plugin picks it
   bool hover = false;
   float hover_x = 0;
   float hover_y = 0;
@@ -317,20 +324,144 @@ class LabHost : public ui::Host {
  public:
   LabHost() {
     const float defaults[] = {55.0f, 0.0f, 6.0f,                      // fov, roll, fly speed
-                              0.0f, 0.0f, 0.0f, 0.0f,                 // brightness, fade, exposure
-                              1.0f, 1.0f, 1.0f,                       // bloom, vignette, grain
+                              0.0f, 0.0f, 1.0f, 4.0f,                 // brightness, fade, sharpness, tone
+                              0.0f, 0.0f, 0.0f,                       // exposure shift, fixed, exposure
+                              1.0f, -1.0f, 1.0f, 1.0f, 1.0f, 1.0f,    // bloom and its amount, vignette and its, grain, lens
+                              1.0f, 1.0f,                             // occlusion, reflections
                               0.0f, 12.0f, 0.5f,                      // depth of field
-                              0.0f, 1.0f};                            // frozen, speed
+                              0.0f, 1.0f,                             // frozen, speed
+                              1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f,     // interface, canvas, ground, particles, sky, soldiers
+                              0.0f};                                  // the person's own soldier: hidden, as the director starts
     static_assert(sizeof(defaults) / sizeof(defaults[0]) == static_cast<size_t>(ui::Knob::Count), "one default a knob");
     for (size_t i = 0; i < kCount; ++i) defaults_[i] = values_[i] = defaults[i];
     view_.position[0] = 12.0f;
     view_.position[1] = 1.7f;
     view_.position[2] = -4.0f;
+    // A few soldiers of a level, nearest the middle of the picture first: the director takes
+    // them into the film as actors.
+    const float distances[] = {6.8f, 9.1f, 12.4f, 15.7f, 33.0f};
+    for (int i = 0; i < 5; ++i) {
+      ui::ActorInfo soldier;
+      soldier.id = 0x1001 + static_cast<uint64_t>(i);
+      soldier.name = "Soldier " + std::to_string(i + 1);
+      soldier.position[0] = -965.1f + static_cast<float>(i) * 2.0f;
+      soldier.position[1] = 199.1f;
+      soldier.position[2] = 174.5f + static_cast<float>(i);
+      soldier.heading = 0.4f * static_cast<float>(i);
+      soldier.distance = distances[i];
+      soldiers_.push_back(soldier);
+    }
+    // Clips as a level lists them: made-up names in the shape of the game's paths
+    // (Animations/<project>/Assets/...), and a few cinematics at 30 frames a second.
+    const struct {
+      const char* name;
+      float frames;
+      float fps;
+    } clips[] = {
+        {"Animations/Glacier/Assets/1P/Common/2HGadget/Loco/A_1P_2HGadget_Prone_Crawl_Right_01", 48, 60},
+        {"Animations/Glacier/Assets/1P/Common/2HGadget/Loco/A_1P_2HGadget_Prone_Idle_01", 6, 60},
+        {"Animations/Glacier/Assets/1P/Common/LMG/Loco/A_1P_LMG_Prone_Crawl_Bwd_01", 52, 60},
+        {"Animations/Glacier/Assets/1P/Common/Pistol/Loco/A_1P_Pistol_Stand_Start_Sprint_01", 138, 60},
+        {"Animations/Glacier/Assets/1P/Weapons/Rifles/HK433/A_1P_HK433_Stand_Reload_01", 150, 60},
+        {"Animations/Glacier/Assets/3P/Idle/A_3P_Crouch_Idle_01", 120, 30},
+        {"Animations/Glacier/Assets/3P/Idle/A_3P_Stand_Idle_01", 188, 30},
+        {"Animations/Glacier/Assets/3P/Idle/A_3P_Stand_Idle_Relaxed_01", 240, 30},
+        {"Animations/Glacier/Assets/3P/Locomotion/Crouch/A_3P_Crouch_Walk_Fwd_01", 36, 30},
+        {"Animations/Glacier/Assets/3P/Locomotion/Stand/A_3P_Stand_Run_Fwd_01", 24, 30},
+        {"Animations/Glacier/Assets/3P/Locomotion/Stand/A_3P_Stand_Sprint_Fwd_01", 20, 30},
+        {"Animations/Glacier/Assets/3P/Locomotion/Stand/A_3P_Stand_Walk_Fwd_01", 32, 30},
+        {"Animations/Glacier/Assets/3P/Traversal/Climb/A_3P_Climb_Ledge_01", 150, 30},
+        {"Animations/Glacier/Assets/3P/Traversal/Vault/A_3P_Vault_High_01", 62, 30},
+        {"Animations/Glacier/Assets/3P/Traversal/Vault/A_3P_Vault_Low_01", 45, 30},
+        {"Animations/Glacier/Assets/3P/Gestures/A_3P_Gesture_Halt_01", 54, 30},
+        {"Animations/Glacier/Assets/3P/Gestures/A_3P_Gesture_Point_01", 48, 30},
+        {"Animations/Glacier/Assets/3P/Gestures/A_3P_Gesture_Wave_01", 70, 30},
+        {"Animations/Glacier/Assets/3P/Weapons/Pistols/M17/A_3P_M17_Stand_Draw_01", 28, 30},
+        {"Animations/Glacier/Assets/3P/Weapons/Pistols/M17/A_3P_M17_Stand_Reload_01", 64, 30},
+        {"Animations/Glacier/Assets/3P/Weapons/Rifles/HK433/A_3P_HK433_Crouch_Reload_01", 92, 30},
+        {"Animations/Glacier/Assets/3P/Weapons/Rifles/HK433/A_3P_HK433_Stand_Reload_01", 96, 30},
+        {"Animations/Glacier/Assets/3P/Weapons/Rifles/HK433/A_3P_HK433_Stand_ReloadEmpty_01", 118.8f, 30},
+        {"Animations/Glacier/Assets/3P/Weapons/Rifles/M4A1/A_3P_M4A1_Stand_Reload_01", 90, 30},
+        {"Animations/Glacier/Assets/Campaign/Cinematics/m01/C_m01_Briefing_Commander_01", 1820, 30},
+        {"Animations/Glacier/Assets/Campaign/Cinematics/m01/C_m01_Intro_Soldier_A_01", 960, 30},
+        {"Animations/Glacier/Assets/Campaign/Cinematics/m01/C_m01_Intro_Soldier_B_01", 960, 30},
+        {"Animations/Glacier/Assets/Campaign/Cinematics/m02/C_m02_Breach_Door_01", 410, 30},
+        {"Animations/Kingston/Assets/Cinematic/RTC/Conquest/RTC_Insertion_01", 600, 30},
+        {"Animations/Glacier/Assets/Vehicles/Air/Parachute/A_3P_Parachute_Deploy_01", 60, 30},
+        {"Animations/Glacier/Assets/Vehicles/Air/Parachute/A_3P_Parachute_Idle_01", 188, 30},
+        {"Animations/Glacier/Assets/Props/Door/A_Door_Open_Push_01", 0, 0},
+    };
+    for (size_t i = 0; i < sizeof(clips) / sizeof(clips[0]); ++i) {
+      ui::AnimInfo clip;
+      clip.id = 0x2000 + i;
+      clip.name = clips[i].name;
+      clip.frames = clips[i].frames;
+      clip.fps = clips[i].fps;
+      clips_.push_back(clip);
+    }
+    std::sort(clips_.begin(), clips_.end(), [](const ui::AnimInfo& a, const ui::AnimInfo& b) { return a.name < b.name; });
   }
   bool Has(ui::Knob) const override { return true; }
   float Get(ui::Knob knob) const override { return values_[Index(knob)]; }
   void Set(ui::Knob knob, float value) override { values_[Index(knob)] = value; }
   void Reset(ui::Knob knob) override { values_[Index(knob)] = defaults_[Index(knob)]; }
+  // The clip whose name ends in `end`, for staging a picture; 0 if none does.
+  uint64_t ClipEndingIn(const std::string& end) const {
+    for (const ui::AnimInfo& clip : clips_) {
+      if (clip.name.size() >= end.size() && clip.name.compare(clip.name.size() - end.size(), end.size(), end) == 0) return clip.id;
+    }
+    return 0;
+  }
+  // The film's actors and their soldiers, as the plugin gives them: an actor the film hides is
+  // not drawn.
+  std::vector<ui::ActorInfo> Actors() const override {
+    std::vector<ui::ActorInfo> out;
+    if (!film_) return out;
+    for (const Item& item : film_->shot().items) {
+      const auto lease = leases_.find(item.id);
+      if (item.kind != ItemKind::Actor || lease == leases_.end()) continue;
+      for (const ui::ActorInfo& soldier : soldiers_) {
+        if (soldier.id != lease->second) continue;
+        ui::ActorInfo actor = soldier;
+        actor.item = item.id;
+        actor.visible = !item.hidden;
+        out.push_back(actor);
+      }
+    }
+    return out;
+  }
+  // The nearest soldier no other actor has: the lab's picture has them all in the middle.
+  uint64_t SoldierInView(int item, std::string* name, std::string* error) const override {
+    for (const ui::ActorInfo& soldier : soldiers_) {
+      bool taken = false;
+      for (const auto& [other, id] : leases_) taken = taken || (other != item && id == soldier.id && Exists(other));
+      if (taken) continue;
+      *name = soldier.name;
+      return soldier.id;
+    }
+    *error = "No soldier of the level is free to take";
+    return 0;
+  }
+  void GiveSoldier(int item, uint64_t soldier) override { leases_[item] = soldier; }
+  bool FrameActor(uint64_t id) override {
+    for (const ui::ActorInfo& soldier : soldiers_) {
+      if (soldier.id == id) return true;
+    }
+    return false;
+  }
+  const Document* film_ = nullptr;
+  ui::AnimListing Animations(const std::string& filter, size_t most) const override {
+    ui::AnimListing out;
+    out.can_read = true;
+    out.read = true;
+    out.total = clips_.size();
+    for (const ui::AnimInfo& clip : clips_) {
+      if (!ClipMatches(clip.name, filter)) continue;
+      ++out.matching;
+      if (out.shown.size() < most) out.shown.push_back(clip);
+    }
+    return out;
+  }
   bool View(CameraView* view) const override {
     *view = view_;
     view->fov = values_[Index(ui::Knob::CameraFov)];
@@ -338,6 +469,39 @@ class LabHost : public ui::Host {
   }
   bool CanFly() const override { return true; }
   void Fly() override { fly_ = true; }
+  // The game's window, as the "window" state pretends: the title bar's buttons are there, and
+  // a corner is being dragged.
+  bool HasWindow() const override { return window_; }
+  ui::WindowNow WindowState() const override { return window_now_; }
+  bool window_ = false;
+  ui::WindowNow window_now_;
+
+  // The person's settings, kept for the lab's run only (the plugin keeps them in a file).
+  Settings GetSettings() const override { return settings_; }
+  float interface_size() const { return settings_.interface_size; }
+  uint64_t SettingsRevision() const override { return settings_revision_; }
+  bool SetSettings(const Settings& settings, std::string*) override {
+    settings_ = settings;
+    ++settings_revision_;
+    return true;
+  }
+  // Settings > Keys waiting for a key: read from the keyboard while the lab is in front, as the
+  // plugin does while the game is. A wait not polled for a while starts again.
+  bool PressedChord(Chord* chord) override {
+    const ULONGLONG now = GetTickCount64();
+    if (now - last_poll_ > 400) reader_.Reset();
+    last_poll_ = now;
+    DWORD pid = 0;
+    const HWND front = GetForegroundWindow();
+    if (front) GetWindowThreadProcessId(front, &pid);
+    if (pid != GetCurrentProcessId()) {
+      reader_.Reset();
+      return false;
+    }
+    bool down[256] = {};
+    for (int key = 1; key < 256; ++key) down[key] = (GetAsyncKeyState(key) & 0x8000) != 0;
+    return reader_.Feed(down, chord);
+  }
 
   // The lab has nothing to fly: a request to fly shows the picture alone instead.
   bool TakeFly() {
@@ -350,9 +514,23 @@ class LabHost : public ui::Host {
  private:
   static constexpr size_t kCount = static_cast<size_t>(ui::Knob::Count);
   static size_t Index(ui::Knob knob) { return static_cast<size_t>(knob); }
+  bool Exists(int item) const {
+    if (!film_) return false;
+    for (const Item& one : film_->shot().items) {
+      if (one.id == item && one.kind == ItemKind::Actor) return true;
+    }
+    return false;
+  }
   float values_[kCount] = {};
   float defaults_[kCount] = {};
   bool fly_ = false;
+  std::vector<ui::ActorInfo> soldiers_;   // the level's, with no actor's item
+  std::map<int, uint64_t> leases_;        // the film's actor item -> its soldier
+  std::vector<ui::AnimInfo> clips_;
+  Settings settings_;
+  uint64_t settings_revision_ = 1;
+  ChordReader reader_;
+  ULONGLONG last_poll_ = 0;
 };
 
 // The game's film with a few keys on its camera and a second camera, as after some work.
@@ -391,9 +569,41 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
   if (state == "onkey") doc->SetPlayhead(150);
   if (state == "look") editor->ShowPage(ui::DirectorUi::Page::Look);
   if (state == "world") editor->ShowPage(ui::DirectorUi::Page::World);
+  if (state == "actor") editor->ShowPage(ui::DirectorUi::Page::Actor);
+  if (state == "browser") {
+    editor->ShowPage(ui::DirectorUi::Page::Actor);
+    editor->OpenBrowser("3P/Weapons/Rifles", host->ClipEndingIn("A_3P_HK433_Stand_ReloadEmpty_01"));
+  }
+  if (state == "browser-all") {
+    editor->ShowPage(ui::DirectorUi::Page::Actor);
+    editor->OpenBrowser();
+  }
+  if (state == "look-dof") {
+    // Depth of field switched on and its window open beside the page, as from its row's button.
+    editor->ShowPage(ui::DirectorUi::Page::Look);
+    host->Set(ui::Knob::LookDof, 1.0f);
+    editor->OpenSettings(ui::Knob::LookDof);
+  }
+  if (state == "look-settings") {
+    // Two effects' windows open at once; bloom's was opened last, so it is in front.
+    editor->ShowPage(ui::DirectorUi::Page::Look);
+    host->Set(ui::Knob::LookExposureFixed, 1.0f);
+    editor->OpenSettings(ui::Knob::LookExposureFixed);
+    editor->OpenSettings(ui::Knob::LookBloom);
+  }
   if (state == "frozen") {
     editor->ShowPage(ui::DirectorUi::Page::World);
     host->Set(ui::Knob::WorldFrozen, 1.0f);
+  }
+  if (state == "window" || state == "window-resizing") {
+    // In the game: the editor is the window, with its own buttons; the second state shows a
+    // corner being dragged to 1600 x 900.
+    host->window_ = true;
+    if (state == "window-resizing") {
+      host->window_now_.resizing = true;
+      host->window_now_.resize_width = 1600;
+      host->window_now_.resize_height = 900;
+    }
   }
   if (state == "playing") {
     doc->SetPlayhead(60);
@@ -401,6 +611,23 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
   }
   if (state == "palette") editor->OpenPalette("key");
   if (state == "shortcuts") editor->ShowShortcuts(true);
+  if (state == "settings" || state == "settings-capture" || state == "settings-changed") {
+    if (state == "settings-changed") {
+      // P pauses in place of N, and F5 plays the cinematic as well as F3.
+      Settings settings = host->GetSettings();
+      Chord pause;
+      pause.key = 'P';
+      settings.keys.Set("freeze", 0, pause);
+      Chord play;
+      play.key = 0x74;
+      settings.keys.Set("cinematic", 1, play);
+      std::string ignored;
+      host->SetSettings(settings, &ignored);
+    }
+    editor->OpenSettingsWindow(ui::DirectorUi::SettingsPage::Keys);
+    if (state == "settings-capture") editor->CaptureKey("freeze", 0);
+  }
+  if (state == "settings-editor") editor->OpenSettingsWindow(ui::DirectorUi::SettingsPage::Editor);
   if (state == "clean") editor->panels().clean = true;
   if (state == "collapsed") {
     editor->panels().left = false;
@@ -446,7 +673,8 @@ int wmain(int argc, wchar_t** argv) {
     std::fprintf(stderr,
                  "usage: bf6-ui-lab [--shot out.png] [--size WxH] [--scale S] [--state name]\n"
                  "                  [--backdrop picture.png] [--hover x,y]\n"
-                 "states: camera onkey update look world frozen playing palette shortcuts clean collapsed empty toast\n");
+                 "states: camera onkey update look look-dof look-settings world actor browser browser-all\n"
+                 "        frozen window window-resizing playing palette shortcuts clean collapsed empty toast\n");
     return 2;
   }
   const bool offscreen = !options.shot.empty();
@@ -501,7 +729,19 @@ int wmain(int argc, wchar_t** argv) {
     input.scale = scale;
     input.dt = dt;
     input.picture = static_cast<ImTextureID>(g_gpu.picture);
-    input.picture_aspect = g_gpu.picture_aspect;
+    // The game's frame has the shape of the game's window, so the stand-in takes the lab
+    // window's: its middle, cut to that shape, never stretched.
+    const float window_aspect = height > 0 ? width / height : 16.0f / 9.0f;
+    input.picture_aspect = window_aspect;
+    if (g_gpu.picture_aspect > window_aspect) {
+      const float keep = window_aspect / g_gpu.picture_aspect;
+      input.picture_uv0.x = (1.0f - keep) * 0.5f;
+      input.picture_uv1.x = 1.0f - input.picture_uv0.x;
+    } else if (g_gpu.picture_aspect > 0) {
+      const float keep = g_gpu.picture_aspect / window_aspect;
+      input.picture_uv0.y = (1.0f - keep) * 0.5f;
+      input.picture_uv1.y = 1.0f - input.picture_uv0.y;
+    }
     input.connected = false;
     input.link = "Stand-in picture, not the game";
     editor.Frame(input);
@@ -516,7 +756,7 @@ int wmain(int argc, wchar_t** argv) {
   if (offscreen) {
     const float width = static_cast<float>(options.width);
     const float height = static_cast<float>(options.height);
-    set_scale(options.scale > 0 ? options.scale : AutoScale(height));
+    set_scale(options.scale > 0 ? options.scale : EditorScale(AutoScale(width, height), host.interface_size()));
     ApplyState(options.state, &document, &host, &editor);
     // A few frames: scroll regions and popups take one to measure themselves.
     for (int i = 0; i < 6; ++i) {
@@ -591,7 +831,7 @@ int wmain(int argc, wchar_t** argv) {
       Sleep(50);
       continue;
     }
-    set_scale(options.scale > 0 ? options.scale : AutoScale(height));
+    set_scale(options.scale > 0 ? options.scale : EditorScale(AutoScale(width, height), host.interface_size()));
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();

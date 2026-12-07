@@ -1,6 +1,7 @@
 #include "core/film.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <utility>
 
@@ -187,6 +188,8 @@ bool SameView(const CameraView& a, const CameraView& b) {
 }
 
 Document::Document(Film film) {
+  static std::atomic<uint64_t> made{0};
+  serial_ = ++made;
   state_.film = std::move(film);
   if (state_.film.shots.empty()) {
     Shot shot;
@@ -250,14 +253,33 @@ void Document::SetPlayhead(int frame) {
 void Document::Play() {
   if (playhead_ >= shot().length - 1) playhead_ = 0;
   fraction_ = 0;
+  stop_at_ = -1;
   playing_ = true;
+}
+
+void Document::PlayRange(int first, int last) {
+  SetPlayhead(first);
+  stop_at_ = std::max(playhead_, last);
+  playing_ = true;
+}
+
+bool Document::PlayCinematic() {
+  const Item* camera = CinematicCamera(shot(), state_.selected);
+  if (!camera) return false;
+  const int first = camera->keys.front();
+  const int last = camera->keys.back();
+  Select(camera->id);
+  PlayRange(first, last);
+  return true;
 }
 
 void Document::Stop() { playing_ = false; }
 
 void Document::Advance(float seconds) {
   if (!playing_ || !(seconds > 0.0f)) return;
-  const int last = shot().length - 1;
+  int last = shot().length - 1;
+  // A stretch ends on its own last frame, unless the playhead was moved on past it.
+  if (stop_at_ >= 0 && playhead_ <= stop_at_) last = std::min(last, stop_at_);
   const double now = time() + static_cast<double>(seconds) * std::max(1, state_.film.fps);
   if (now >= static_cast<double>(last)) {
     playhead_ = last;
@@ -424,11 +446,11 @@ bool Document::ToggleKey() {
   return true;
 }
 
-bool Document::KeyCamera(int item_id, const CameraView& view) {
+bool Document::KeyCamera(int item_id, const CameraView& view, std::string_view gesture) {
   const Item* current = FindItem(item_id);
   if (!current || current->kind != ItemKind::Camera) return false;
   const bool present = std::binary_search(current->keys.begin(), current->keys.end(), playhead_);
-  BeginEdit(present ? "Update key" : "Add key", {});
+  BeginEdit(present ? "Update key" : "Add key", gesture);
   Item* item = FindItem(item_id);
   const auto at = std::lower_bound(item->keys.begin(), item->keys.end(), playhead_);
   const auto index = at - item->keys.begin();
@@ -517,6 +539,18 @@ const Item* ViewCamera(const Shot& shot, int preferred_id) {
     if (!first) first = &item;
   }
   return first;
+}
+
+const Item* CinematicCamera(const Shot& shot, int selected_id) {
+  const auto has_path = [](const Item& item) {
+    return item.kind == ItemKind::Camera && !item.hidden && item.keys.size() >= kCinematicKeys;
+  };
+  // The selection, when it is a camera, is the camera seen through.
+  if (const Item* seen = ViewCamera(shot, selected_id); seen && has_path(*seen)) return seen;
+  for (const Item& item : shot.items) {
+    if (has_path(item)) return &item;
+  }
+  return nullptr;
 }
 
 }  // namespace bf6d

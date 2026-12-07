@@ -12,12 +12,19 @@
 
 #include "core/game_build.h"
 #include "plugin/commands.h"
+#include "plugin/actors.h"
+#include "plugin/anim_library.h"
 #include "plugin/director.h"
 #include "plugin/free_camera.h"
+#include "plugin/game_input.h"
+#include "plugin/game_window.h"
+#include "plugin/keys.h"
 #include "plugin/log.h"
 #include "plugin/overlay.h"
 #include "plugin/pipe_server.h"
 #include "plugin/safe_point.h"
+#include "plugin/sl_tap.h"
+#include "plugin/tweaks.h"
 #include "plugin/vtable_probe.h"
 #include "plugin/world_time.h"
 
@@ -67,8 +74,17 @@ DWORD WINAPI Worker(LPVOID) {
               context.build->version, static_cast<unsigned long long>(context.exe.base));
   }
 
+  // The person's keys and editor size first: the watcher, the flight and the editor read them.
+  keys::Load();
   world_time::Init(context.build != nullptr);
+  tweaks::Init(context.build != nullptr);
+  actors::Init(context.build != nullptr);
+  anim_library::Init(context.build != nullptr);
+  sl_tap::Init(context.build != nullptr);
   director::Init(context.build != nullptr);
+  // Before the free camera: it comes on by itself within moments, and its first Block puts
+  // the input hooks in.
+  game_input::Init(context.build != nullptr);
   free_camera::Init(context.build != nullptr);
   const bool served = RunPipeServer(context.pid, [&context](const std::string& line, bool* stop) {
     return Execute(context, line, stop);
@@ -79,12 +95,21 @@ DWORD WINAPI Worker(LPVOID) {
   // mouse and keyboard go back to the host. Then the world gets its own speed back.
   // The interface goes before any of that: the host's present call gets its own bytes back.
   // The director puts the game's look back once nothing draws or flies any more.
+  // The window gets its own frame back once nothing draws the editor's top bar; its thread
+  // waits on the game's window thread, and if that does not answer this copy stays mapped.
+  // The game's own reads of the mouse and keyboard come back before the table probes go: a
+  // copy swapped in after this one puts its input hooks in only once its own probes are in.
+  // The game's table of Streamline calls gets its own entries back once nothing draws.
   const bool picture_clean = overlay::Shutdown();
+  const bool tap_clean = sl_tap::Stop();
+  const bool window_clean = game_window::Shutdown();
   free_camera::Shutdown();
+  const bool input_clean = game_input::Shutdown();
+  tweaks::RestoreAll();
   director::Shutdown();
   world_time::Shutdown();
   const bool tables_clean = vtable_probe::RemoveAll();
-  if (!safe_point::RemoveAll() || !tables_clean || !picture_clean) {
+  if (!safe_point::RemoveAll() || !tables_clean || !picture_clean || !tap_clean || !window_clean || !input_clean) {
     log::Line("a probe could not be removed: staying mapped, no longer serving");
     log::Close();
     ExitThread(0);
