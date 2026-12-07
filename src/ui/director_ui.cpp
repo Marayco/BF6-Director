@@ -139,6 +139,13 @@ void DirectorUi::BuildActions() {
   });
   add("add-actor", "Add the soldier in the middle of the picture as an actor", "Actor", ImGuiKey_None, 0, false,
       [this] { AddActor(); });
+  add("rotate-actors", "Move or turn the picked actors in the picture", "Actor", ImGuiKey_R, 0, false, [this] {
+    if (ImGui::IsMouseDown(ImGuiMouseButton_Right)) return;   // flying: R levels the camera
+    if (dragging_) return;                                       // not halfway through a drag
+    turning_ = !turning_;
+    Notify(turning_ ? "Turning: drag an actor sideways to turn the picked ones. R moves them again."
+                    : "Moving: drag an actor to move the picked ones.");
+  });
 
   add("freeze", "Freeze or unfreeze the world", "World", ImGuiKey_N, 0, false, [this] {
     if (!host_->Has(Knob::WorldFrozen)) {
@@ -526,19 +533,6 @@ bool DirectorUi::ActorHeading(const Item& item, float* out) const {
   return true;
 }
 
-void DirectorUi::PlaceActor(int item_id) {
-  CameraView view;
-  if (!host_->View(&view)) {
-    Notify("Turn the free camera on first: there is no picture to place it in.", 2);
-    return;
-  }
-  for (const Item& item : doc_->shot().items) {
-    if (item.id != item_id) continue;
-    placing_ = item_id;
-    Notify("Click in the picture where " + item.name + " stands. Esc gives up.");
-  }
-}
-
 void DirectorUi::DrawActorsInPicture() {
   // Picks of actors that are gone (removed, or undone) are dropped.
   for (auto it = picks_.begin(); it != picks_.end();) {
@@ -548,7 +542,6 @@ void DirectorUi::DrawActorsInPicture() {
   }
   CameraView view;
   if (monitor_.w <= 0 || monitor_.h <= 0 || !host_->View(&view)) {
-    placing_ = 0;
     if (dragging_) doc_->EndGesture();
     dragging_ = false;
     return;
@@ -641,50 +634,6 @@ void DirectorUi::DrawActorsInPicture() {
   const float v = (io.MousePos.y - monitor_.y) / monitor_.h;
   const bool flying = ImGui::IsMouseDown(ImGuiMouseButton_Right);
 
-  if (placing_) {
-    const Item* item = nullptr;
-    for (const Item& one : doc_->shot().items) {
-      if (one.id == placing_ && one.kind == ItemKind::Actor) item = &one;
-    }
-    if (!item) {
-      placing_ = 0;
-    } else {
-      // The ground the actor is put on: as high as he stands, else as the others do, else 1.7 m
-      // below the camera.
-      float height = view.position[1] - 1.7f;
-      float feet[3];
-      if (ActorFeet(*item, feet)) {
-        height = feet[1];
-      } else if (!actors_.empty()) {
-        height = actors_.front().position[1];
-      }
-      float ground[3];
-      const bool on_ground = hovered && GroundAt(view, aspect, u, v, height, kFarthest, ground);
-      if (on_ground) {
-        ImVec2 centre;
-        if (at(ground, &centre)) {
-          list->AddCircle(centre, px(9), color::Accent(), 24, px(2));
-          list->AddLine(ImVec2(centre.x, centre.y - px(26)), ImVec2(centre.x, centre.y - px(9)), color::Accent(), px(2));
-        }
-      }
-      if (hovered) Tooltip("Click where " + item->name + " stands", "Esc");
-      if (hovered && !flying && ImGui::IsItemActivated()) {
-        if (on_ground) {
-          const int id = placing_;
-          const std::string name = item->name;
-          placing_ = 0;
-          MarkActor(id, ground, "Place actor");
-          PickActor(id, false);
-          Notify(name + " stands there now.", 1);
-        } else {
-          Notify("Click on the ground, below the horizon.", 2);
-        }
-      }
-    }
-    list->PopClipRect();
-    return;
-  }
-
   if (ImGui::IsItemActivated() && !flying) {
     const uint64_t hit = SoldierAt(view, aspect, u, v, candidates, kReach);
     const bool ctrl = io.KeyCtrl;
@@ -697,16 +646,24 @@ void DirectorUi::DrawActorsInPicture() {
       for (const Item& one : doc_->shot().items) {
         if (one.id == id) item = &one;
       }
-      // A drag moves the picked actors along the ground at the height of the one grabbed.
-      if (picks_.count(id) && item && ActorFeet(*item, feet) && GroundAt(view, aspect, u, v, feet[1], kFarthest, origin)) {
+      // A drag moves the picked actors along the ground at the height of the one grabbed, or, while
+      // turning (R), turns each of them by as much as the pointer goes sideways.
+      const bool grabbed = picks_.count(id) && item && ActorFeet(*item, feet) &&
+                           (turning_ || GroundAt(view, aspect, u, v, feet[1], kFarthest, origin));
+      if (grabbed) {
         drag_from_.clear();
         for (const Item& one : doc_->shot().items) {
           DragFrom from;
           from.id = one.id;
-          if (!picks_.count(one.id) || !ActorFeet(one, from.position)) continue;
+          float radians = 0;
+          if (!picks_.count(one.id) || !ActorFeet(one, from.position) || !ActorHeading(one, &radians)) continue;
+          from.degrees = radians * 180.0f / 3.14159265f;
           drag_from_.push_back(from);
         }
-        for (int i = 0; i < 3; ++i) drag_origin_[i] = origin[i];
+        if (!turning_) {
+          for (int i = 0; i < 3; ++i) drag_origin_[i] = origin[i];
+        }
+        drag_x_ = io.MousePos.x;
         dragging_ = true;
         drag_moved_ = false;
       }
@@ -714,7 +671,14 @@ void DirectorUi::DrawActorsInPicture() {
       picks_.clear();
     }
   }
-  if (dragging_ && ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, px(3))) {
+  if (dragging_ && turning_ && ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, px(3))) {
+    // Half a degree a point of the pointer, to the right turns clockwise seen from above.
+    const float turn = -(io.MousePos.x - drag_x_) / s_ * 0.5f;
+    const char* label = drag_from_.size() > 1 ? "Turn actors" : "Turn actor";
+    for (const DragFrom& from : drag_from_) FaceActor(from.id, from.degrees + turn, label, "turn-actors");
+    drag_moved_ = true;
+  }
+  if (dragging_ && !turning_ && ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, px(3))) {
     float now[3];
     if (GroundAt(view, aspect, u, v, drag_origin_[1], kFarthest, now)) {
       const float dx = now[0] - drag_origin_[0];
@@ -734,11 +698,24 @@ void DirectorUi::DrawActorsInPicture() {
   if (hovered && !dragging_ && !flying) {
     const uint64_t over = SoldierAt(view, aspect, u, v, candidates, kReach);
     if (over) {
-      ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+      ImGui::SetMouseCursor(turning_ ? ImGuiMouseCursor_ResizeEW : ImGuiMouseCursor_Hand);
       for (const Item& item : doc_->shot().items) {
-        if (item.id == static_cast<int>(over)) Tooltip(item.name + ": drag to move, Ctrl+click to pick more", {});
+        if (item.id != static_cast<int>(over)) continue;
+        Tooltip(item.name + (turning_ ? ": drag sideways to turn, Ctrl+click to pick more" : ": drag to move, Ctrl+click to pick more"),
+                {});
       }
     }
+  }
+  if (dragging_ && turning_) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+  // While R turns the actors, a chip in the picture's corner says so.
+  if (turning_ && !candidates.empty()) {
+    const std::string text = "Turning (R to move)";
+    const float width = TextWidth(fonts_.caption, text) + px(14);
+    const ImVec2 chip_min(monitor_.x + px(10), monitor_.y + monitor_.h - fonts_.caption->FontSize - px(18));
+    const ImVec2 chip_max(chip_min.x + width, chip_min.y + fonts_.caption->FontSize + px(8));
+    Glass(list, chip_min, chip_max, px(4), 200);
+    list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(chip_min.x + px(7), chip_min.y + px(4)), color::Accent(),
+                  text.c_str());
   }
   list->PopClipRect();
 }
@@ -775,10 +752,7 @@ void DirectorUi::Advance(float dt) {
 void DirectorUi::HandleShortcuts() {
   ImGuiIO& io = ImGui::GetIO();
   if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-    if (placing_) {
-      placing_ = 0;
-      Notify("Not placed.");
-    } else if (close_question_) {
+    if (close_question_) {
       close_question_ = false;
     } else if (unsaved_question_) {
       unsaved_question_ = false;
@@ -808,6 +782,9 @@ void DirectorUi::HandleShortcuts() {
       NotePopOut(front, false);
     } else if (panels_.clean) {
       panels_.clean = false;
+    } else if (turning_ && !dragging_) {
+      turning_ = false;
+      Notify("Moving: drag an actor to move the picked ones.");
     }
     return;
   }

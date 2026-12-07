@@ -364,7 +364,6 @@ class DirectorUi {
   void DrawFacing(const Item& item, const std::string& name);
   // The heading an actor is drawn and kept with: its facing once set, else its soldier's. Radians.
   bool ActorHeading(const Item& item, float* out) const;
-  void PlaceActor(int item_id);   // waits for a click in the picture
   void ExportStill();
 
   // menus.cpp: the menus at the left of the top bar. DrawMenuBar returns where they end.
@@ -590,16 +589,18 @@ class DirectorUi {
   void DrawMark(int item_id, const std::string& name, const ActorInfo* here);
   bool actors_open_ = true;            // the outliner lists them
   std::set<int> picks_;                // the actors picked (in the picture or the outliner); actor_ among them
-  int placing_ = 0;                    // the actor Place waits to put down; 0 none
+  bool turning_ = false;               // R: a drag in the picture turns the picked actors instead of moving them
   std::vector<SoldierChoice> castable_; // the Played-by list, as the host gave it when it opened
   struct DragFrom {
     int id;
     float position[3];
+    float degrees;                     // its facing when the drag started
   };
   std::vector<DragFrom> drag_from_;    // the picked actors where a drag in the picture found them
   bool dragging_ = false;
   bool drag_moved_ = false;
   float drag_origin_[3] = {};          // the point of the ground the drag started on
+  float drag_x_ = 0;                   // where the pointer was when a turning drag started
   uint64_t still_serial_ = 0;          // the last still whose outcome has been shown
 
   AnimListing anims_;                  // as the host last gave it: every clip while the browser is open

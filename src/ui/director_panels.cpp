@@ -1138,7 +1138,7 @@ void DirectorUi::DrawMark(int item_id, const std::string& name, const ActorInfo*
   Section("Mark", false);
   {
     const ImVec2 at = ImGui::GetCursorScreenPos();
-    const std::string text = "Drag " + name + " in the picture, or change the numbers. It stays where it is put.";
+    const std::string text = "Drag " + name + " in the picture to move it; R switches the drag to turning. It stays where it is put.";
     Note(fonts_.caption, at.x, at.y, row_width_, text.c_str());
     ImGui::Dummy(ImVec2(row_width_, px(6)));
   }
@@ -1178,43 +1178,16 @@ void DirectorUi::DrawMark(int item_id, const std::string& name, const ActorInfo*
     ImGui::Dummy(ImVec2(row_width_, 0));
     DrawFacing(*item, name);
   }
-  {
-    const ImVec2 at = ImGui::GetCursorScreenPos();
-    const bool waiting = placing_ == item_id;
-    if (TextButton("##place", waiting ? "Click in the picture..." : "Place in the picture", ImVec2(at.x, at.y + px(4)),
-                   ImVec2(at.x + row_width_, at.y + px(34)), "The next click in the picture puts " + name + " there")) {
-      if (waiting) {
-        placing_ = 0;
-      } else {
-        PlaceActor(item_id);
-      }
-    }
-    ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(42)));
-    ImGui::Dummy(ImVec2(row_width_, 0));
-  }
-  if (here) {
-    InfoRow("Distance", here->distance < 0 ? std::string("-") : Distance(here->distance));
-    const ImVec2 button_at = ImGui::GetCursorScreenPos();
-    if (TextButton("##frame", "Bring the camera to it", ImVec2(button_at.x, button_at.y + px(4)),
-                   ImVec2(button_at.x + row_width_, button_at.y + px(34)),
-                   "Moves the camera, facing the same way, until the soldier stands in the middle of the picture")) {
-      if (!host_->FrameActor(here->id)) Notify("The camera cannot be brought to " + name + " now.", 2);
-    }
-    ImGui::SetCursorScreenPos(ImVec2(button_at.x, button_at.y + px(42)));
-    ImGui::Dummy(ImVec2(row_width_, 0));
-  }
+  if (here) InfoRow("Distance", here->distance < 0 ? std::string("-") : Distance(here->distance));
 }
-// The actor's facing: a field of degrees dragged sideways (or typed), and a turn toward the camera.
+// The actor's facing: a field of degrees dragged sideways, or typed. R turns actors in the picture.
 void DirectorUi::DrawFacing(const Item& item, const std::string& name) {
   float radians = 0;
   if (!ActorHeading(item, &radians)) return;
   float degrees = std::fmod(radians * 180.0f / 3.14159265f, 360.0f);
   if (degrees < 0) degrees += 360.0f;
   const ImVec2 at = ImGui::GetCursorScreenPos();
-  const float gap = px(6);
-  const char* face_label = "Face the camera";
-  const float button = std::min(std::floor(row_width_ * 0.6f), std::ceil(TextWidth(fonts_.body, face_label) + px(24)));
-  const float field = row_width_ - gap - button;
+  const float field = row_width_;
   ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, px(5));
   ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(px(8), std::round((px(28) - fonts_.body->FontSize) * 0.5f)));
   ImGui::PushStyleColor(ImGuiCol_FrameBg, color::kInset);
@@ -1233,18 +1206,6 @@ void DirectorUi::DrawFacing(const Item& item, const std::string& name) {
   std::snprintf(gesture, sizeof(gesture), "face-%d", item.id);
   if (changed) FaceActor(item.id, degrees, "Turn actor", gesture);
   if (done) doc_->EndGesture();
-  const ImVec2 button_min(at.x + field + gap, at.y);
-  if (TextButton("##face-camera", face_label, button_min, ImVec2(button_min.x + button, at.y + px(28)),
-                 "Turns " + name + " toward the camera")) {
-    CameraView view;
-    float feet[3];
-    if (host_->View(&view) && ActorFeet(item, feet)) {
-      const float toward = FacingToward(feet, view.position) * 180.0f / 3.14159265f;
-      FaceActor(item.id, toward, "Turn actor to the camera");
-    } else {
-      Notify("Turn the free camera on first: there is no camera to face.", 2);
-    }
-  }
   ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(34)));
   ImGui::Dummy(ImVec2(row_width_, 0));
 }

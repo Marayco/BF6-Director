@@ -322,6 +322,14 @@ void TestAHeldBindingMatchesOnTheKeyAlone() {
   CHECK(!keymap.Matches("level", Key('R', false, true)));           // level is pressed, not held
 }
 
+void TestRTurnsActorsInTheEditorAndLevelsTheCameraInFlight() {
+  const Keymap keymap;
+  CHECK(keymap.Get("rotate-actors") == Key('R'));
+  const KeyBinding* rotate = keymap.Find("rotate-actors");
+  CHECK(rotate != nullptr && rotate->scope == KeyScope::Editor && !rotate->held);
+  CHECK(keymap.Get("level") == Key('R'));            // flying, R still levels the camera
+}
+
 void TestSetGivesASlotAChord() {
   Keymap keymap;
   std::string taken = "junk";
@@ -526,7 +534,7 @@ void TestTheRevisionMovesOnlyWhenSomethingChanges() {
 
 void TestTheDefaultsAreMgsvDirectorsBinds() {
   const std::vector<KeyBinding>& defaults = DefaultBindings();
-  CHECK(defaults.size() == 47);
+  CHECK(defaults.size() == 48);
   if (defaults.empty()) return;
   CHECK(defaults.front().id == "free-camera" && defaults.back().id == "full-screen");
   const Keymap keymap;
@@ -632,6 +640,7 @@ int main() {
   TestABindingIsFoundByItsId();
   TestAPressMatchesWithTheSameModifiers();
   TestAHeldBindingMatchesOnTheKeyAlone();
+  TestRTurnsActorsInTheEditorAndLevelsTheCameraInFlight();
   TestSetGivesASlotAChord();
   TestSettingAChordTheOtherSlotHasMovesIt();
   TestSetTakesTheChordFromABindingItMeets();
