@@ -66,4 +66,15 @@ uint64_t SoldierAt(const CameraView& view, float aspect, float u, float v, const
 // stands. Those that warp him to a post of their own, or to the map's origin, do not.
 bool CueStaysInPlace(std::string_view name);
 
+// An actor's facing. A heading is in radians about the vertical axis, as actors::Actor::heading and
+// the free camera count it: a soldier at heading h looks along (-sin h, 0, -cos h).
+// The game keeps a soldier's facing as a turn about the vertical axis in his motion machine's
+// stored transform (x, y, z, w); HeadingRotation gives that turn for a heading, and
+// HeadingOfRotation reads one back (q and -q alike).
+void HeadingRotation(float heading, float q[4]);
+float HeadingOfRotation(const float q[4]);
+// The heading that faces `to` from `from` (the heights are ignored).
+float FacingToward(const float from[3], const float to[3]);
+// How far apart two headings are, the short way round: 0 to pi.
+float HeadingApart(float a, float b);
 }  // namespace bf6d

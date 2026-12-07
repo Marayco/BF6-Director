@@ -125,6 +125,8 @@ bool FrameActor(uint64_t id, std::string* error);
 bool ShowActor(int item, bool visible, std::string* error);
 // Gives the film's actor item a mark at position (one undo step), or takes its mark away (null).
 bool MarkActor(int item, const float* position, std::string* error);
+// Gives it a facing (degrees, Item::heading), kept with its mark (one undo step).
+bool FaceActor(int item, float degrees, std::string* error);
 
 // Every soldier of the level, and what the director makes of it, for commands.
 struct Soldier {

@@ -694,6 +694,8 @@ void KeepMarks() {
       stage::Keep keep;
       keep.client_soldier = lease.soldier;
       for (int i = 0; i < 3; ++i) keep.position[i] = item->position[i];
+      keep.faced = item->faced;
+      keep.heading = item->heading * 3.14159265f / 180.0f;
       marks.push_back(keep);
     }
   }
@@ -1862,6 +1864,26 @@ bool MarkActor(int item, const float* position, std::string* error) {
     for (int i = 0; i < 3; ++i) edited->position[i] = position[i];
   }
   edited->marked = position != nullptr;
+  KeepMarks();
+  return true;
+}
+
+bool FaceActor(int item, float degrees, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  if (!ActorItem(item)) {
+    *error = "no actor " + std::to_string(item) + " in the film";
+    return false;
+  }
+  if (!std::isfinite(degrees)) {
+    *error = "not a heading";
+    return false;
+  }
+  degrees = std::fmod(degrees, 360.0f);
+  if (degrees < 0) degrees += 360.0f;
+  Item* edited = g_doc->EditItem(item, "Turn actor");
+  edited->heading = degrees;
+  edited->faced = true;
   KeepMarks();
   return true;
 }

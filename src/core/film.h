@@ -50,7 +50,8 @@ struct Item {
   // An actor's position is its mark: the host keeps its soldier standing there. Until it is placed,
   // an actor has none.
   bool marked = false;
-  float heading = 0;         // degrees
+  float heading = 0;         // degrees; an actor's facing, kept by the host once aced, as its mark is
+  bool faced = false;
   std::string animation;
   float speed = 1.0f;
 

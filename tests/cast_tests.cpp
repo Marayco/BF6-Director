@@ -1,3 +1,4 @@
+#include <cmath>
 #include <vector>
 
 #include "check.h"
@@ -5,6 +6,8 @@
 #include "core/film.h"
 
 using namespace bf6d;
+
+#define CHECK_NEAR(a, b, eps) CHECK(std::fabs((a) - (b)) <= (eps))
 
 namespace {
 
@@ -225,10 +228,51 @@ void TestACueThatWarpsItsSoldierIsNotOffered() {
   CHECK(!CueStaysInPlace("player"));
   CHECK(!CueStaysInPlace(""));
 }
+// An actor's facing is his motion machine's stored rotation, a turn about the vertical axis
+// (measured live 2026-12-07: a soldier the client showed at heading 11.3 degrees had the rotation
+// (0, 0.9952, 0, -0.0975); written as (0, 0.6348, 0, -0.7727) he turned to 101.1 and stayed).
+void TestAHeadingIsTheRotationTheGameKeeps() {
+  constexpr float kDegree = 3.14159265f / 180.0f;
+  float q[4];
+  HeadingRotation(11.3f * kDegree, q);
+  const float sign = q[3] < 0 ? 1.0f : -1.0f;   // q and -q are the same turn
+  CHECK_NEAR(q[0], 0.0f, 1e-6f);
+  CHECK_NEAR(q[1] * sign, 0.9952f, 2e-3f);   // the heading was read to 0.1 degree
+  CHECK_NEAR(q[2], 0.0f, 1e-6f);
+  CHECK_NEAR(q[3] * sign, -0.0975f, 2e-3f);
+  const float turned[4] = {0.0f, 0.6348f, 0.0f, -0.7727f};
+  CHECK_NEAR(HeadingOfRotation(turned), 101.1f * kDegree, 2e-3f);
+  const float negated[4] = {0.0f, -0.6348f, 0.0f, 0.7727f};
+  CHECK_NEAR(HeadingOfRotation(negated), 101.1f * kDegree, 2e-3f);
+  for (float h : {-3.0f, -1.0f, 0.0f, 0.5f, 2.0f, 3.1f}) {
+    HeadingRotation(h, q);
+    CHECK_NEAR(HeadingApart(HeadingOfRotation(q), h), 0.0f, 1e-5f);
+  }
+}
 
+// Facing a point: a soldier's forward is (-sin h, 0, -cos h).
+void TestAnActorCanBeTurnedTowardAPoint() {
+  const float at[3] = {10.0f, 200.0f, 10.0f};
+  const float ahead[3] = {10.0f, 205.0f, 0.0f};   // straight down -z: heading 0, whatever the height
+  CHECK_NEAR(FacingToward(at, ahead), 0.0f, 1e-6f);
+  const float left[3] = {0.0f, 200.0f, 10.0f};    // down -x: forward (-1, 0, 0), heading +pi/2
+  CHECK_NEAR(FacingToward(at, left), 3.14159265f / 2, 1e-6f);
+}
+
+// The keeper turns an actor back only when he has strayed from his facing, whichever way round.
+void TestHeadingsAreComparedTheShortWayRound() {
+  CHECK_NEAR(HeadingApart(3.1f, -3.1f), 2 * 3.14159265f - 6.2f, 1e-5f);
+  CHECK_NEAR(HeadingApart(-3.1f, 3.1f), 2 * 3.14159265f - 6.2f, 1e-5f);
+  CHECK_NEAR(HeadingApart(0.25f, 0.0f), 0.25f, 1e-6f);
+  CHECK_NEAR(HeadingApart(0.0f, 0.25f), 0.25f, 1e-6f);
+  CHECK_NEAR(HeadingApart(10.0f, 10.0f - 4 * 3.14159265f), 0.0f, 1e-4f);
+}
 }  // namespace
 
 int main() {
+  TestAHeadingIsTheRotationTheGameKeeps();
+  TestAnActorCanBeTurnedTowardAPoint();
+  TestHeadingsAreComparedTheShortWayRound();
   TestACueThatWarpsItsSoldierIsNotOffered();
   TestAPointShowsWhereTheLensPutsIt();
   TestTheRollTurnsThePicture();

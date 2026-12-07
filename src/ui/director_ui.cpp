@@ -416,6 +416,11 @@ void DirectorUi::AddActor() {
     if (Item* item = doc_->EditItem(id, "Add actor", gesture)) {
       for (int i = 0; i < 3; ++i) item->position[i] = info->position[i];
       item->marked = true;
+      // And it keeps the way its soldier faces, until turned.
+      float degrees = std::fmod(info->heading * 180.0f / 3.14159265f, 360.0f);
+      if (degrees < 0) degrees += 360.0f;
+      item->heading = degrees;
+      item->faced = true;
     }
     host_->MarksChanged();
   }
@@ -499,6 +504,28 @@ void DirectorUi::MarkActor(int item_id, const float position[3], const char* lab
   host_->MarksChanged();
 }
 
+void DirectorUi::FaceActor(int item_id, float degrees, const char* label, const char* gesture) {
+  if (!std::isfinite(degrees)) return;
+  Item* item = doc_->EditItem(item_id, label, gesture);
+  if (!item) return;
+  degrees = std::fmod(degrees, 360.0f);
+  if (degrees < 0) degrees += 360.0f;
+  item->heading = degrees;
+  item->faced = true;
+  host_->MarksChanged();
+}
+
+bool DirectorUi::ActorHeading(const Item& item, float* out) const {
+  if (item.faced) {
+    *out = item.heading * 3.14159265f / 180.0f;
+    return true;
+  }
+  const ActorInfo* info = ActorInfoOf(item.id);
+  if (!info) return false;
+  *out = info->heading;
+  return true;
+}
+
 void DirectorUi::PlaceActor(int item_id) {
   CameraView view;
   if (!host_->View(&view)) {
@@ -579,6 +606,18 @@ void DirectorUi::DrawActorsInPicture() {
     }
     list->AddPolyline(points, kSegments, IM_COL32(0, 0, 0, 110), ImDrawFlags_Closed, px(picked ? 4.0f : 3.0f));
     list->AddPolyline(points, kSegments, colour, ImDrawFlags_Closed, px(picked ? 2.0f : 1.25f));
+    // The way the actor faces: a tick from the ring outwards (forward is (-sin h, 0, -cos h)).
+    float heading = 0;
+    if (ActorHeading(item, &heading)) {
+      const float fx = -std::sin(heading), fz = -std::cos(heading);
+      const float inner[3] = {feet[0] + fx * 0.45f, feet[1], feet[2] + fz * 0.45f};
+      const float outer[3] = {feet[0] + fx * 0.85f, feet[1], feet[2] + fz * 0.85f};
+      ImVec2 from, to;
+      if (at(inner, &from) && at(outer, &to)) {
+        list->AddLine(from, to, IM_COL32(0, 0, 0, 110), px(picked ? 4.0f : 3.0f));
+        list->AddLine(from, to, colour, px(picked ? 2.0f : 1.25f));
+      }
+    }
     if (picked) {
       const float head[3] = {feet[0], feet[1] + 2.0f, feet[2]};
       ImVec2 top;

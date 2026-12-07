@@ -359,6 +359,11 @@ class DirectorUi {
   bool ActorFeet(const Item& item, float out[3]) const;
   // Gives the actor a mark there (one undo step, or part of the gesture's).
   void MarkActor(int item_id, const float position[3], const char* label, const char* gesture = "");
+  // Sets an actor's facing (degrees, Item::heading), which the host then keeps.
+  void FaceActor(int item_id, float degrees, const char* label, const char* gesture = "");
+  void DrawFacing(const Item& item, const std::string& name);
+  // The heading an actor is drawn and kept with: its facing once set, else its soldier's. Radians.
+  bool ActorHeading(const Item& item, float* out) const;
   void PlaceActor(int item_id);   // waits for a click in the picture
   void ExportStill();
 

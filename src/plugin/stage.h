@@ -18,7 +18,9 @@
 //     the whole table (618 entries): one cut at 48 crashed the game at slot 62.
 //   - Mark: the server soldier's slot 128, 0x14502C0D0(soldier, &LinearTransform, 0), moves him.
 //     Server and client agreed within 2 mm; dropped 1.4 m above the floor he fell to it. The
-//     rotation in the transform is ignored: he keeps his heading (not solved).
+//     rotation in the transform is ignored: he keeps his heading.
+//   - Face: his facing is a transform his motion machine keeps and turns by the animation every
+//     tick. Its rotation, written once, turned a soldier 90 degrees, and he kept it (see Face).
 //   - Cue: the player's slot 7, 0x143CCBB30(player, state, params, 0), plays a MotionMachine
 //     external state; the states come from the level's PlayMotionMachineExternalStateEntity
 //     objects (table 0x1488B2298; data [+0x38], state [data+0xA8], params data+0x20). A squad
@@ -70,8 +72,10 @@ uintptr_t ServerOf(uintptr_t client_soldier);
 bool Mark(uintptr_t client_soldier, const float position[3], std::string* error);
 // As Mark, turned to heading (radians, as actors::Actor::heading counts it).
 bool MarkFacing(uintptr_t client_soldier, const float position[3], float heading, std::string* error);
-// Calls the game's own facing setter (server soldier 0x14502F090(soldier, yaw, pitch)) on his
-// brain's update, turning him to heading (actors::Actor::heading's sense).
+// Turns him to heading (radians, actors::Actor::heading's sense): writes the rotation of his motion
+// machine's own transform (core/cast HeadingRotation) on his brain's update. Writing the game's
+// other copies of his facing, or calling its facing setter (0x14502F090), does not hold: they are
+// all recomputed from this one every tick.
 bool Face(uintptr_t client_soldier, float heading, std::string* error);
 // For research: his server soldier, brain and motion machine player, 0 where not found.
 struct Parts {
@@ -106,11 +110,16 @@ Outcome LastOutcome();
 struct Keep {
   uintptr_t client_soldier = 0;
   float position[3] = {0, 0, 0};   // his feet; he is put a little above it and falls onto the ground
+  // With a facing, he is turned to it when it changes, after a move, and when he has turned
+  // more than 3 degrees away from it.
+  bool faced = false;
+  float heading = 0;               // radians
 };
 void KeepMarks(const std::vector<Keep>& marks);
 struct Kept {
   size_t marks = 0;      // soldiers being kept
   uint64_t moves = 0;    // moves made since the plugin came
+  uint64_t turns = 0;    // turns made since the plugin came
   uint64_t failures = 0;
   std::string error;     // the last move's that failed
 };

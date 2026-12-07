@@ -192,4 +192,32 @@ bool CueStaysInPlace(std::string_view name) {
   return true;
 }
 
+namespace {
+constexpr float kPi = 3.14159265358979f;
+
+// Into (-pi, pi].
+float Wrapped(float angle) {
+  angle = std::fmod(angle, 2 * kPi);
+  if (angle > kPi) angle -= 2 * kPi;
+  if (angle <= -kPi) angle += 2 * kPi;
+  return angle;
+}
+}  // namespace
+
+// Measured: the stored turn is half a turn past the heading the client shows.
+void HeadingRotation(float heading, float q[4]) {
+  const float half = (heading + kPi) * 0.5f;
+  q[0] = 0;
+  q[1] = std::sin(half);
+  q[2] = 0;
+  q[3] = std::cos(half);
+}
+
+float HeadingOfRotation(const float q[4]) { return Wrapped(2 * std::atan2(q[1], q[3]) - kPi); }
+
+float FacingToward(const float from[3], const float to[3]) {
+  return std::atan2(-(to[0] - from[0]), -(to[2] - from[2]));
+}
+
+float HeadingApart(float a, float b) { return std::fabs(Wrapped(a - b)); }
 }  // namespace bf6d

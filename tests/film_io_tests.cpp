@@ -44,7 +44,7 @@ bool Same(const Item& a, const Item& b) {
   for (int i = 0; i < 3; ++i) {
     if (!Exact(a.position[i], b.position[i])) return false;
   }
-  return a.marked == b.marked && Exact(a.heading, b.heading) && Exact(a.speed, b.speed) && Exact(a.focal_mm, b.focal_mm) &&
+  return a.marked == b.marked && Exact(a.heading, b.heading) && a.faced == b.faced && Exact(a.speed, b.speed) && Exact(a.focal_mm, b.focal_mm) &&
          Exact(a.aperture, b.aperture) && Exact(a.focus_m, b.focus_m) && Exact(a.shake, b.shake) &&
          Exact(a.time_of_day, b.time_of_day) && Exact(a.fog, b.fog) && Exact(a.time_scale, b.time_scale);
 }
@@ -128,6 +128,7 @@ Film Sample() {
   lead.position[2] = -3.0f;
   lead.marked = true;
   lead.heading = 85.0f;
+  lead.faced = true;
   lead.animation = "Animations/Glacier/Assets/3P/A_3P_Stand_Walk_01";
   lead.speed = 1.25f;
 
@@ -249,6 +250,7 @@ void TestTheFileAsWritten() {
       "          \"position\": [0, 0, 0],\n"
       "          \"marked\": false,\n"
       "          \"heading\": 0,\n"
+      "          \"faced\": false,\n"
       "          \"animation\": \"\",\n"
       "          \"speed\": 1,\n"
       "          \"focal_mm\": 35,\n"
@@ -452,7 +454,7 @@ void TestMissingFieldsAreDefaults() {
         camera.clips.empty());
   CHECK(camera.keys == std::vector<int>({0}) && camera.views.size() == 1 && Same(camera.views[0], CameraView{}));
   CHECK(Exact(camera.position[0], 0.0f) && Exact(camera.position[1], 0.0f) && Exact(camera.position[2], 0.0f));
-  CHECK(!camera.marked && Exact(camera.heading, defaults.heading) && camera.animation.empty() && Exact(camera.speed, defaults.speed));
+  CHECK(!camera.marked && Exact(camera.heading, defaults.heading) && !camera.faced && camera.animation.empty() && Exact(camera.speed, defaults.speed));
   CHECK(Exact(camera.focal_mm, defaults.focal_mm) && Exact(camera.aperture, defaults.aperture) &&
         Exact(camera.focus_m, defaults.focus_m) && Exact(camera.shake, defaults.shake));
   CHECK(Exact(camera.time_of_day, defaults.time_of_day) && Exact(camera.fog, defaults.fog) &&

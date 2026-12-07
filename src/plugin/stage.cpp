@@ -1,6 +1,7 @@
 #include "plugin/stage.h"
 
 #include <windows.h>
+#include <xmmintrin.h>
 
 #include <algorithm>
 #include <atomic>
@@ -30,7 +31,7 @@ constexpr uintptr_t kBrain = 0x148648008;              // the AI brain component
 constexpr uintptr_t kServerMmComponent = 0x1488B3218;  // ServerMotionMachineComponent
 constexpr uintptr_t kMmPlayer = 0x1488B3AC0;           // its player (the mailbox)
 constexpr uintptr_t kTeleport = 0x14502C0D0;           // server soldier slot 128
-constexpr uintptr_t kSetFacing = 0x14502F090;          // (soldier, yaw, pitch): body, aim and the replicated yaw
+constexpr uintptr_t kMmBody = 0x1488B3528;             // the motion machine's body, server soldier [+0x208]
 constexpr uintptr_t kPlay = 0x143CCBB30;               // player slot 7
 constexpr uintptr_t kBrainOnEvent = 0x1437AA230;       // brain slot 5
 constexpr uintptr_t kEntityEvent = 0x148588E40;
@@ -42,6 +43,7 @@ constexpr uint32_t kCallTimeoutMs = 3000;
 constexpr uintptr_t kOwnerOffset = 0x17B0;  // brain and MM component +0x18 = soldier + this
 constexpr uintptr_t kPlayerFromComponent = 0x6230;
 constexpr float kPairDistance = 0.5f;
+constexpr int kTurnAttempts = 8;
 
 std::atomic<bool> g_supported{false};
 std::mutex g_mutex;
@@ -304,8 +306,7 @@ uintptr_t ServerOf(uintptr_t client_soldier) {
 namespace {
 
 // Mark, said in the log or not: the keeper of the marks moves a dragged soldier many times a second.
-// The heading is his own (as the client shows him) unless one is given: the transform carries a turn,
-// and a soldier whose AI does not turn him back keeps it.
+// The move keeps his facing; with a heading he is turned to it as well (Face).
 bool MarkAt(uintptr_t client_soldier, const float position[3], std::string* error, bool logged,
             const float* heading = nullptr) {
   Cast cast;
@@ -340,8 +341,10 @@ bool MarkAt(uintptr_t client_soldier, const float position[3], std::string* erro
   const float transform[16] = {-c, 0, s, 0, 0, 1, 0, 0, -s, 0, -c, 0, position[0], position[1], position[2], 1};
   std::memcpy(reinterpret_cast<void*>(block), transform, sizeof(transform));
   const uint64_t args[4] = {cast.soldier, block, 0, 0};
-  const bool ok = OnBrain(cast.brain, kTeleport, args, error);
+  bool ok = OnBrain(cast.brain, kTeleport, args, error);
   scratch_memory::Free(block);
+  // The move keeps his facing whatever the transform says; a heading given is set apart.
+  if (ok && heading) ok = Face(client_soldier, h, error);
   if (ok && logged) {
     log::Line("stage: marked %p at %.2f %.2f %.2f", reinterpret_cast<void*>(cast.soldier), position[0], position[1], position[2]);
   }
@@ -359,16 +362,70 @@ bool MarkFacing(uintptr_t client_soldier, const float position[3], float heading
 }
 
 namespace {
-// Called on the brain's update with the floats' bits in integer registers; passes them on in the
-// xmm registers the setter reads them from.
-uint64_t FacingThunk(uint64_t soldier, uint64_t yaw_bits, uint64_t pitch_bits, uint64_t function) {
-  float yaw = 0, pitch = 0;
-  const uint32_t y = static_cast<uint32_t>(yaw_bits), p = static_cast<uint32_t>(pitch_bits);
-  std::memcpy(&yaw, &y, 4);
-  std::memcpy(&pitch, &p, 4);
-  reinterpret_cast<void (*)(uint64_t, float, float)>(function)(soldier, yaw, pitch);
-  return 0;
+
+// Where the game keeps his facing (decompiled 2026-12-07): every tick his motion machine's
+// evaluation (0x143C27480) starts from a transform parameter of its own, turns it by the
+// animation's root motion and writes it back; the facing the game shows follows it. The parameter:
+// the body [soldier+0x208] (table kMmBody), its parameter map [body+0x1E58], the id at map+0x134
+// with its flags at +0x136 and bank at +0x137. Its value sits in the motion machine's data, root
+// [body+0x17B0], in one of four frame buffers (6192 bytes apart from root+0x6178, which one at
+// root+0xAC88; or one fixed one at +0x4890 past it while body+0x13A5 is set): through the parameter
+// object [[ctx0 + bank + 0x200] + 8 * id] its bank number (+0x20) and slot (+0x28) in ctx[2 + bank
+// number], whose +0x50 holds 32-byte slots (position, then the rotation x y z w) and +0xA0 the bits
+// of those that are set. Returns the rotation's address, after checking that the slot holds a turn
+// about the vertical axis and stands where he does.
+uintptr_t RotationSlot(uintptr_t soldier, std::string* error) {
+  const auto refuse = [error](const char* why) {
+    *error = std::string("his facing was not found (") + why + ")";
+    return uintptr_t{0};
+  };
+  const uintptr_t body = Word(soldier + 0x208);
+  if (!body || vtable_probe::TableOf(body) != kMmBody) return refuse("no motion machine body");
+  const uintptr_t map = Word(body + 0x1E58);
+  uint16_t id = 0xFFFF, flags = 0;
+  if (!map || !Read(map + 0x134, &id) || !Read(map + 0x136, &flags) || id == 0xFFFF) return refuse("no transform");
+  if ((flags & 6) == 0) return refuse("a transform of another kind");
+  const uintptr_t root = Word(body + 0x17B0);
+  uint8_t fixed = 0;
+  int32_t frame = 0;
+  if (!root || !Read(body + 0x13A5, &fixed) || !Read(root + 0xAC88, &frame)) return refuse("no data");
+  if (!fixed && (frame < 0 || frame > 3)) return refuse("no frame");
+  const uintptr_t ctx = root + 0x6178 + (fixed ? 0x4890 : 0x1830 * static_cast<uintptr_t>(frame));
+  const uint8_t bank = static_cast<uint8_t>(flags >> 8);
+  const uintptr_t banks[3] = {0x210, 0x420, 0};   // as the game reads it: 1 -> +0x420, 2 -> +0, else +0x210
+  const uintptr_t object = Word(Word(Word(ctx) + banks[bank == 1 ? 1 : bank == 2 ? 2 : 0] + 0x200) + 8 * id);
+  int32_t number = -1;
+  uint32_t slot_id = 0xFFFF;
+  if (!object || !Read(object + 0x20, &number) || !Read(object + 0x28, &slot_id)) return refuse("no parameter");
+  if (number < 0 || number > 2 || slot_id >= 0x10000) return refuse("no slot");
+  const uintptr_t store = Word(ctx + 0x10 + 8 * static_cast<uintptr_t>(number));
+  const uintptr_t slots = Word(store + 0x50), bits = Word(store + 0xA0);
+  uint8_t set = 0;
+  if (!slots || !bits || !Read(bits + (slot_id >> 3), &set) || !((set >> (slot_id & 7)) & 1)) return refuse("not set");
+  float value[8];
+  if (!xhook::memory::ReadSafe(slots + 32 * static_cast<uintptr_t>(slot_id), value, sizeof(value))) return refuse("unreadable");
+  float at[3];
+  if (!ServerPosition(soldier, at)) return refuse("no position");
+  const float dx = value[0] - at[0], dy = value[1] - at[1], dz = value[2] - at[2];
+  const float length = value[4] * value[4] + value[5] * value[5] + value[6] * value[6] + value[7] * value[7];
+  if (dx * dx + dy * dy + dz * dz > 4.0f) return refuse("it stands elsewhere");
+  if (std::fabs(length - 1) > 0.01f || std::fabs(value[4]) > 0.05f || std::fabs(value[6]) > 0.05f) {
+    return refuse("not a turn about the vertical");
+  }
+  return slots + 32 * static_cast<uintptr_t>(slot_id) + 16;
 }
+
+// The new turn in one aligned 16-byte store, so the game never reads half of it.
+bool StoreTurn(uintptr_t rotation, const float q[4]) {
+  if (rotation % 16 != 0) return false;
+  __try {
+    _mm_store_ps(reinterpret_cast<float*>(rotation), _mm_loadu_ps(q));
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+}
+
 }  // namespace
 
 bool Face(uintptr_t client_soldier, float heading, std::string* error) {
@@ -378,14 +435,27 @@ bool Face(uintptr_t client_soldier, float heading, std::string* error) {
     *error = "not a heading";
     return false;
   }
-  // The replicated yaw reads pi - heading (measured: 0.632 for a heading of 2.510).
-  const float yaw = 3.14159265f - heading;
-  const float pitch = 0;
-  uint32_t y = 0, p = 0;
-  std::memcpy(&y, &yaw, 4);
-  std::memcpy(&p, &pitch, 4);
-  const uint64_t args[4] = {cast.soldier, y, p, kSetFacing};
-  return OnBrain(cast.brain, reinterpret_cast<uintptr_t>(&FacingThunk), args, error);
+  float q[4];
+  HeadingRotation(heading, q);
+  // Each tick the game copies its parameters between banks twice before the evaluation reads
+  // them (0x143C8B170), and a turn written before a copy is lost (measured live: written from his
+  // brain's update it was lost every time; from another thread it held). So the turn is written
+  // from here, read back after a few ticks, and written again until it holds.
+  for (int attempt = 0; attempt < kTurnAttempts; ++attempt) {
+    const uintptr_t rotation = RotationSlot(cast.soldier, error);
+    if (!rotation) return false;
+    if (!StoreTurn(rotation, q)) {
+      *error = "his facing could not be written";
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    float now[4];
+    if (xhook::memory::ReadSafe(rotation, now, sizeof(now)) && HeadingApart(HeadingOfRotation(now), heading) < 0.03f) {
+      return true;
+    }
+  }
+  *error = "the game turned him back each time";
+  return false;
 }
 
 Parts PartsOf(uintptr_t client_soldier) {
@@ -513,6 +583,8 @@ namespace {
 constexpr float kStray = 0.4f;     // metres off his mark, along the ground, before he is put back
 constexpr float kMoved = 0.02f;    // metres a mark moves before he is moved with it
 constexpr float kLift = 0.3f;      // metres above his mark he is put, to fall onto the ground
+constexpr float kTurned = 0.005f;      // radians a mark's facing turns before he is turned with it
+constexpr float kTurnedAway = 0.05f;   // radians he turns away from it (3 degrees) before he is turned back
 constexpr auto kPatience = std::chrono::milliseconds(1500);   // between putting one soldier back
 constexpr auto kRescan = std::chrono::seconds(15);
 
@@ -526,7 +598,35 @@ struct Held {
   float sent[3] = {0, 0, 0};   // the mark he was last put on
   bool ever = false;
   std::chrono::steady_clock::time_point at{};
+  float turned = 0;            // the heading he was last turned to
+  bool ever_turned = false;
+  std::chrono::steady_clock::time_point turned_at{};
 };
+
+// Turns a kept soldier to his mark's facing when it changed, or when he has turned away from it
+// (a cue may turn him). True when a turn was tried.
+bool Turn(const Keep& mark, Held* h, std::chrono::steady_clock::time_point now) {
+  bool turn = !h->ever_turned || HeadingApart(mark.heading, h->turned) > kTurned;
+  if (!turn && now - h->turned_at > kPatience) {
+    actors::Actor actor;
+    turn = actors::Find(mark.client_soldier, &actor) && HeadingApart(actor.heading, mark.heading) > kTurnedAway;
+  }
+  if (!turn) return false;
+  std::string error;
+  const bool ok = Face(mark.client_soldier, mark.heading, &error);
+  h->turned = mark.heading;
+  h->ever_turned = true;
+  h->turned_at = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lock(g_keep_mutex);
+  if (ok) {
+    ++g_kept.turns;
+  } else {
+    ++g_kept.failures;
+    g_kept.error = error;
+    log::Line("stage: keeping a facing: %s", error.c_str());
+  }
+  return true;
+}
 
 float Apart(const float a[3], const float b[3]) {
   const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
@@ -566,12 +666,16 @@ void KeepLoop() {
             move = std::sqrt(dx * dx + dz * dz) > kStray;
           }
         }
-        if (!move) continue;
+        if (!move) {
+          if (mark.faced && Turn(mark, &h, now)) busy = true;
+          continue;
+        }
         const float lifted[3] = {mark.position[0], mark.position[1] + kLift, mark.position[2]};
         std::string error;
         const bool ok = MarkAt(mark.client_soldier, lifted, &error, false);
         for (int i = 0; i < 3; ++i) h.sent[i] = mark.position[i];
         h.ever = true;
+        h.ever_turned = false;   // turned again on the next pass
         h.at = std::chrono::steady_clock::now();
         busy = true;
         std::lock_guard<std::mutex> lock(g_keep_mutex);

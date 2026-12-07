@@ -1438,6 +1438,7 @@ std::string StageCommand(const Tokens& t) {
         .Bool("ok", true)
         .U64("kept", k.marks)
         .U64("moves", k.moves)
+        .U64("turns", k.turns)
         .U64("failures", k.failures)
         .Str("keep_error", k.error)
         .Bool("scanning", s.scanning)
@@ -1507,7 +1508,7 @@ std::string StageCommand(const Tokens& t) {
 std::string Actor(const Tokens& t) {
   const std::string usage =
       "usage: actor list | actor soldiers | actor frame <soldier id> | actor show <actor> | actor hide <actor> | "
-      "actor mark <actor> <x> <y> <z> | actor free <actor>";
+      "actor mark <actor> <x> <y> <z> | actor face <actor> <degrees> | actor free <actor>";
   std::string error;
   if (t.size() == 3 && t[1] == "frame") {
     uint64_t id = 0;
@@ -1531,6 +1532,16 @@ std::string Actor(const Tokens& t) {
       if (!ParseNumber(t[3 + i], &position[i])) return protocol::Error(usage);
     }
     if (!director::MarkActor(static_cast<int>(item), position, &error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Done();
+  }
+  // The actor's facing (Item::heading, degrees as the Actor page shows it), kept as the mark is.
+  if (t.size() == 4 && t[1] == "face") {
+    uint64_t item = 0;
+    float degrees = 0;
+    if (!protocol::ParseU64(t[2], &item) || item > 0x7FFFFFFF || !ParseNumber(t[3], &degrees)) {
+      return protocol::Error(usage);
+    }
+    if (!director::FaceActor(static_cast<int>(item), degrees, &error)) return protocol::Error(error);
     return Reply().Bool("ok", true).Done();
   }
   if (t.size() == 3 && t[1] == "free") {

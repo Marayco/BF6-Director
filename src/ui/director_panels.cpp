@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "core/anim_names.h"
+#include "core/cast.h"
 #include "core/motion.h"
 #include "core/timecode.h"
 #include "imgui_internal.h"
@@ -1175,6 +1176,7 @@ void DirectorUi::DrawMark(int item_id, const std::string& name, const ActorInfo*
     if (done) doc_->EndGesture();
     ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(34)));
     ImGui::Dummy(ImVec2(row_width_, 0));
+    DrawFacing(*item, name);
   }
   {
     const ImVec2 at = ImGui::GetCursorScreenPos();
@@ -1202,6 +1204,51 @@ void DirectorUi::DrawMark(int item_id, const std::string& name, const ActorInfo*
     ImGui::Dummy(ImVec2(row_width_, 0));
   }
 }
+// The actor's facing: a field of degrees dragged sideways (or typed), and a turn toward the camera.
+void DirectorUi::DrawFacing(const Item& item, const std::string& name) {
+  float radians = 0;
+  if (!ActorHeading(item, &radians)) return;
+  float degrees = std::fmod(radians * 180.0f / 3.14159265f, 360.0f);
+  if (degrees < 0) degrees += 360.0f;
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  const float gap = px(6);
+  const char* face_label = "Face the camera";
+  const float button = std::min(std::floor(row_width_ * 0.6f), std::ceil(TextWidth(fonts_.body, face_label) + px(24)));
+  const float field = row_width_ - gap - button;
+  ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, px(5));
+  ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(px(8), std::round((px(28) - fonts_.body->FontSize) * 0.5f)));
+  ImGui::PushStyleColor(ImGuiCol_FrameBg, color::kInset);
+  ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, color::kInsetHover);
+  ImGui::PushStyleColor(ImGuiCol_FrameBgActive, color::kInsetHover);
+  ImGui::PushFont(fonts_.body);
+  ImGui::SetCursorScreenPos(at);
+  ImGui::SetNextItemWidth(field);
+  const bool changed = ImGui::DragFloat("##facing", &degrees, 0.5f, 0.0f, 0.0f, "Facing %.0f\xC2\xB0");
+  const bool done = ImGui::IsItemDeactivatedAfterEdit();
+  if (ImGui::IsItemHovered() && !ImGui::IsItemActive()) Tooltip("Drag sideways to turn " + name + ", or double-click to type", {});
+  ImGui::PopFont();
+  ImGui::PopStyleColor(3);
+  ImGui::PopStyleVar(2);
+  char gesture[32];
+  std::snprintf(gesture, sizeof(gesture), "face-%d", item.id);
+  if (changed) FaceActor(item.id, degrees, "Turn actor", gesture);
+  if (done) doc_->EndGesture();
+  const ImVec2 button_min(at.x + field + gap, at.y);
+  if (TextButton("##face-camera", face_label, button_min, ImVec2(button_min.x + button, at.y + px(28)),
+                 "Turns " + name + " toward the camera")) {
+    CameraView view;
+    float feet[3];
+    if (host_->View(&view) && ActorFeet(item, feet)) {
+      const float toward = FacingToward(feet, view.position) * 180.0f / 3.14159265f;
+      FaceActor(item.id, toward, "Turn actor to the camera");
+    } else {
+      Notify("Turn the free camera on first: there is no camera to face.", 2);
+    }
+  }
+  ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(34)));
+  ImGui::Dummy(ImVec2(row_width_, 0));
+}
+
 // The stage, on the Actor page: the level's ready-made performances (cues) played on the actor's
 // soldier, through the game's own code.
 void DirectorUi::DrawStage(uint64_t soldier, const std::string& name) {
