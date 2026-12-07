@@ -31,6 +31,7 @@
 #include "core/anim_names.h"
 #include "core/film.h"
 #include "core/keymap.h"
+#include "core/motion.h"
 #include "core/settings_io.h"
 #include "core/ui_layout.h"
 #include "imgui.h"
@@ -58,6 +59,12 @@ enum class Knob {
   LookVignette,       // switch
   LookVignetteAmount, // 1 is the game's own, 0 none, 2 twice as dark
   LookGrain,          // switch
+  LookGrainAmount,    // how strong the grain is: 0 none, about 3 the level's own; below 0: the level's own
+  LookGrainSize,      // how coarse, 1 about the level's own, 2 twice as coarse; below 0: the level's own
+  LookGrainSaturation,// percent: 0 grey grain, as the level has it, to 100 the colour below at full strength
+  LookGrainHue,       // degrees: the grain's colour, as a hue (core/grain_tint.h)
+  LookGrainMoving,    // switch: a new grain every frame, as on film; off, one pattern holds still
+  LookGrainSoft,      // switch: the grain smoothed, as the level has it; off, crisp to the pixel
   LookLens,           // switch: the game's lens bends the picture and fringes its edges with colour
   LookOcclusion,      // switch: ambient occlusion, the shade in corners and under things
   LookReflections,    // switch: screen-space reflections
@@ -94,12 +101,12 @@ enum class WindowAct {
   Release,
   Minimise,
   Close,      // the game closes: asked only after the editor has asked the person
-  FullScreen, // the picture fills the screen, or goes back to its size before
+  FullScreen, // the picture fills the screen up to the taskbar, or goes back to its size before
 };
 
 // The host's window as the editor shows it.
 struct WindowNow {
-  bool full_screen = false;   // the picture covers the screen
+  bool full_screen = false;   // the picture fills the screen (up to the taskbar)
   bool resizing = false;      // a side or a corner is being dragged
   int resize_width = 0;       // while it is: the size the picture is being given
   int resize_height = 0;
@@ -371,10 +378,17 @@ class DirectorUi {
                   const std::string& shortcut, bool active = false, ImU32 tint = 0);
   bool ActionButton(const char* action_id, Icon icon, ImVec2 pos, float size, bool active = false,
                     ImU32 tint = 0);
-  float ButtonGroup(ImVec2 pos, float cell, float height, const GroupButton* buttons, int count);
+  // `shallow`: a short shadow, for a group inside the thin top bar, whose lower edge the usual
+  // one would reach.
+  float ButtonGroup(ImVec2 pos, float cell, float height, const GroupButton* buttons, int count,
+                    bool shallow = false);
   void RowPlate(ImDrawList* list, ImVec2 min, ImVec2 max, bool selected, bool hovered);
   void Tooltip(const std::string& text, const std::string& shortcut);
-  float KeyCap(ImDrawList* list, ImVec2 pos, const std::string& text, bool draw = true);
+  // A key with `text` on it, its top left at `pos`; returns its width. A `low` key is shorter and
+  // stands on a shallower skirt, for the top bar's search field, which a full key would fill.
+  float KeyCap(ImDrawList* list, ImVec2 pos, const std::string& text, bool draw = true, bool low = false);
+  // How high a key stands, its skirt included, so a caller can centre it.
+  float KeyCapHeight(bool low = false) const;
   bool SectionHeader(const char* title, bool with_add, const char* add_tip);
   bool Section(const char* title, bool with_reset);
   void RowLabel(const char* label);
@@ -382,6 +396,11 @@ class DirectorUi {
   bool ToggleField(const char* label, bool* value);
   // A row of buttons, one lit: the choice whose value `value` is. The choice clicked, or -1.
   int ChoiceField(const char* label, const Choice* choices, int count, float value);
+  // settings_window.cpp: the accent (core/accent.h). A swatch for each colour offered, set in one
+  // well with the chosen one raised, as a row of choices is, and a field for a colour of one's
+  // own as #RRGGBB, taken as soon as its six digits are there. True when the person chose a
+  // colour other than *rgb; *rgb is it then.
+  bool AccentField(const char* label, uint32_t* rgb);
   void ApplyPreset(LookPreset preset);
   void PresetRow();
   bool TextButton(const char* id, const char* label, ImVec2 min, ImVec2 max, const std::string& tip);
@@ -395,8 +414,11 @@ class DirectorUi {
   // what it holds into `content` when Begin returns true; call End either way. With `anchor`,
   // it opens with its top right corner there; without, over the middle of the picture. Its
   // title strip is px(46) high; its close button takes the px(46) at the strip's right end.
+  // As it opens it pops out (core/motion.h OpeningAt): it grows out of the point of it nearest
+  // `from`, the button that opened it, or out of its own middle without one, fading in. With the
+  // motions off (Settings > Editor) it is there at once.
   bool BeginPopOut(const char* id, const char* title, ImVec2 first_size, ImVec2 smallest, bool* open, bool focus,
-                   Rect* content, const ImVec2* anchor = nullptr);
+                   Rect* content, const ImVec2* anchor = nullptr, const ImVec2* from = nullptr);
   void EndPopOut();
   // Keeps `popouts_` in the order the windows were opened, without those that closed.
   void NotePopOut(Knob which, bool open);
@@ -480,6 +502,7 @@ class DirectorUi {
   int capturing_slot_ = 0;
   int captured_vk_ = 0;                // the key just given to a binding, until it is let go of
   char keys_filter_[64] = {};          // the Keys page's search
+  char accent_hex_[7] = {};            // the Editor page's field for an accent of one's own: RRGGBB
   std::string keys_note_;              // what the last change of a key did, under the list
   int keys_note_level_ = 0;            // 0 note, 1 done, 2 problem
   bool reset_keys_armed_ = false;      // "Reset every key" was pressed once; the next press does it
@@ -522,6 +545,19 @@ class DirectorUi {
   bool settings_open_[static_cast<size_t>(Knob::Count)] = {};
   ImVec2 settings_anchor_[static_cast<size_t>(Knob::Count)] = {};
   Knob settings_focus_ = Knob::Count;  // the settings window to bring to the front next frame
+  // The middle of each effect's settings button on its page, and the frame (motion_frame_) it was
+  // last seen in: the effect's window grows out of it as it opens.
+  ImVec2 settings_button_[static_cast<size_t>(Knob::Count)] = {};
+  int settings_button_frame_[static_cast<size_t>(Knob::Count)] = {};
+  bool settings_from_button_[static_cast<size_t>(Knob::Count)] = {};   // its button opened it, last time
+
+  // The windows of their own as they open, by Dear ImGui's id of each window.
+  struct PopOutOpening {
+    float seconds = kOpenSeconds;      // since it began to open (core/motion.h OpeningTime)
+    bool from_button = false;          // it grows out of `from`, the button that opened it
+    ImVec2 from;
+  };
+  std::unordered_map<ImGuiID, PopOutOpening> openings_;
 };
 
 }  // namespace bf6d::ui

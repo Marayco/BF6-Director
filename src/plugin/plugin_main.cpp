@@ -14,6 +14,7 @@
 #include "plugin/commands.h"
 #include "plugin/actors.h"
 #include "plugin/anim_library.h"
+#include "plugin/seek.h"
 #include "plugin/director.h"
 #include "plugin/free_camera.h"
 #include "plugin/game_input.h"
@@ -23,6 +24,7 @@
 #include "plugin/overlay.h"
 #include "plugin/pipe_server.h"
 #include "plugin/safe_point.h"
+#include "plugin/scratch_memory.h"
 #include "plugin/sl_tap.h"
 #include "plugin/tweaks.h"
 #include "plugin/vtable_probe.h"
@@ -107,6 +109,8 @@ DWORD WINAPI Worker(LPVOID) {
   const bool input_clean = game_input::Shutdown();
   tweaks::RestoreAll();
   director::Shutdown();
+  seek::Shutdown();   // a scan's thread must not outlive the plugin
+  scratch_memory::Shutdown();  // blocks still out stay: the game may hold on to them
   world_time::Shutdown();
   const bool tables_clean = vtable_probe::RemoveAll();
   if (!safe_point::RemoveAll() || !tables_clean || !picture_clean || !tap_clean || !window_clean || !input_clean) {

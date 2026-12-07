@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <string>
 
 #include "imgui_internal.h"
@@ -109,9 +111,12 @@ void DirectorUi::ApplyKeys() {
 
 void DirectorUi::ChangeSettings(const Settings& settings) {
   settings_ = settings;
+  SetAccent(settings_.accent);   // the rest of this frame is drawn in it already
   std::string error;
   if (!host_->SetSettings(settings_, &error)) Notify("Settings work now but are not kept for next time: " + error, 2);
-  settings_revision_ = host_->SettingsRevision();   // the editor's own change: nothing to take back
+  // The host's revision is not taken as seen: a change made elsewhere (a command) while this one
+  // was written would be missed. The next frame reads the settings back from the host instead,
+  // which holds the latest: this change, or the one after it.
   ApplyKeys();
 }
 
@@ -194,7 +199,7 @@ void DirectorUi::DrawSettingsWindow() {
     const bool current = settings_page_ == page.page;
     RowPlate(list, ImVec2(area.x, y + px(1)), ImVec2(area.x + pages, y + row - px(1)), current, hovered);
     list->AddText(fonts_.body, fonts_.body->FontSize, ImVec2(area.x + px(12), y + std::round((row - fonts_.body->FontSize) * 0.5f)),
-                  current ? color::kAccent : hovered ? color::kText : color::kTextDim, page.name);
+                  current ? color::Accent() : hovered ? color::kText : color::kTextDim, page.name);
     if (clicked && !current) {
       settings_page_ = page.page;
       StopCapture();
@@ -259,7 +264,7 @@ void DirectorUi::DrawKeysPage(const Rect& area) {
       }
     }
     if (ImGui::IsItemHovered()) Tooltip("Puts every key back to MGSV Director's keys", "");
-    const ImU32 colour = keys_note_level_ == 2 ? color::kAccent : keys_note_level_ == 1 ? color::kText : color::kTextDim;
+    const ImU32 colour = keys_note_level_ == 2 ? color::Accent() : keys_note_level_ == 1 ? color::kText : color::kTextDim;
     const std::string note =
         keys_note_.empty() ? std::string("Click a key, then press the new one. The \xC3\x97 beside a key takes it away.")
                            : keys_note_;
@@ -350,7 +355,7 @@ bool DirectorUi::DrawKeyRow(const KeyBinding& binding, float width) {
     const float text_y = min.y + std::round((max.y - min.y - fonts_.caption->FontSize) * 0.5f);
     if (this_one) {
       FocusRim(list, min, max, px(5));
-      DrawTextFit(list, fonts_.caption, ImVec2(min.x + px(9), text_y), max.x - min.x - px(14), color::kAccent,
+      DrawTextFit(list, fonts_.caption, ImVec2(min.x + px(9), text_y), max.x - min.x - px(14), color::Accent(),
                   "Press a key\xE2\x80\xA6");
     } else if (chord.key != 0) {
       KeyCap(list, ImVec2(min.x + px(6), text_y - px(3)), ChordText(chord));
@@ -405,6 +410,104 @@ bool DirectorUi::DrawKeyRow(const KeyBinding& binding, float width) {
   return clicked_a_key;
 }
 
+bool DirectorUi::AccentField(const char* label, uint32_t* rgb) {
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  const float height = px(28);
+  RowLabel(label);
+  const ImVec2 box_min = ImGui::GetCursorScreenPos();
+  const float width = row_width_ - (box_min.x - at.x);
+  const float cell = px(34);
+  const float well_w = cell * static_cast<float>(kAccentChoiceCount);
+  const float field_w = px(108);
+  const float gap = px(10);
+  // The field takes a line of its own under the swatches when the two do not fit side by side.
+  const bool below = well_w + gap + field_w > width;
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  bool changed = false;
+  ImGui::PushID(label);
+
+  // The swatches, in one well. The chosen one stands on a raised face that slides to the one
+  // clicked, as in a row of choices; a colour of one's own raises none.
+  Recessed(list, box_min, ImVec2(box_min.x + well_w, box_min.y + height), px(5), color::kInset);
+  int chosen = -1;
+  float hover[kAccentChoiceCount] = {};
+  for (int i = 0; i < kAccentChoiceCount; ++i) {
+    if (kAccentChoices[i].rgb == *rgb) chosen = i;
+    ImGui::SetCursorScreenPos(ImVec2(box_min.x + cell * static_cast<float>(i), box_min.y));
+    ImGui::PushID(i);
+    if (ImGui::InvisibleButton("##swatch", ImVec2(cell, height)) && kAccentChoices[i].rgb != *rgb) {
+      *rgb = kAccentChoices[i].rgb;
+      changed = true;
+    }
+    const bool hovered = ImGui::IsItemHovered();
+    hover[i] = Eased(ImGui::GetItemID(), hovered ? 1.0f : 0.0f, 0.1f);
+    ImGui::PopID();
+    if (hovered) Tooltip(i == 0 ? std::string(kAccentChoices[i].name) + ", the editor's own" : kAccentChoices[i].name, {});
+  }
+  if (changed) {
+    for (int i = 0; i < kAccentChoiceCount; ++i) {
+      if (kAccentChoices[i].rgb == *rgb) chosen = i;
+    }
+  }
+  if (chosen >= 0) {
+    const float face_at = Eased(ImGui::GetID("##face"), static_cast<float>(chosen), 0.16f);
+    const float left = box_min.x + cell * face_at;
+    const ImVec2 thumb_min(std::round(left + px(2)), box_min.y + px(2));
+    const ImVec2 thumb_max(std::round(left + cell - px(2)), box_min.y + height - px(2));
+    SoftShadow(list, thumb_min, thumb_max, px(4), px(3), 120);
+    Raised(list, thumb_min, thumb_max, px(4), Hex(0x505050), Hex(0x3E3E3E));
+  }
+  for (int i = 0; i < kAccentChoiceCount; ++i) {
+    const ImVec2 centre(box_min.x + cell * (static_cast<float>(i) + 0.5f), box_min.y + height * 0.5f);
+    ImVec2 min;
+    ImVec2 max;
+    Swatch(list, centre, px(8), kAccentChoices[i].rgb, &min, &max);
+    if (hover[i] > 0.004f) {
+      list->AddRect(ImVec2(min.x - px(3), min.y - px(3)), ImVec2(max.x + px(3), max.y + px(3)),
+                    WithAlpha(color::kText, static_cast<uint32_t>(110.0f * hover[i])), px(6), 0, Pixel());
+    }
+  }
+
+  // The field for a colour of one's own: a chip of the colour, then # and its six digits.
+  const ImVec2 f_min = below ? ImVec2(box_min.x, box_min.y + height + px(6)) : ImVec2(box_min.x + well_w + gap, box_min.y);
+  const ImVec2 f_max(f_min.x + field_w, f_min.y + height);
+  const ImGuiID field_id = ImGui::GetID("##hex");
+  const bool active = ImGui::GetActiveID() == field_id;
+  if (!active) std::snprintf(accent_hex_, sizeof(accent_hex_), "%06X", static_cast<unsigned>(*rgb & 0xFFFFFFu));
+  uint32_t typed = *rgb;
+  const bool whole = std::strlen(accent_hex_) == 6 && ParseAccent(accent_hex_, &typed);
+  const bool hovered_field = ImGui::IsMouseHoveringRect(f_min, f_max) && ImGui::IsWindowHovered();
+  Recessed(list, f_min, f_max, px(5), active || hovered_field ? color::kInsetHover : color::kInset);
+  if (active) FocusRim(list, f_min, f_max, px(5));
+  const float chip_x = f_min.x + px(8) + px(6);
+  Swatch(list, ImVec2(chip_x, f_min.y + height * 0.5f), px(6), whole ? typed : *rgb);
+  const float text_y = f_min.y + std::round((height - fonts_.body->FontSize) * 0.5f);
+  const float hash_x = chip_x + px(6) + px(8);
+  list->AddText(fonts_.body, fonts_.body->FontSize, ImVec2(hash_x, text_y), color::kTextFaint, "#");
+  const float digits_x = hash_x + TextWidth(fonts_.body, "#") + px(1);
+  ImGui::SetCursorScreenPos(ImVec2(digits_x, f_min.y));
+  PushWellStyle(0, height);
+  ImGui::PushStyleColor(ImGuiCol_Text, chosen < 0 || active ? color::kText : color::kTextDim);
+  ImGui::SetNextItemWidth(f_max.x - digits_x - px(4));
+  if (ImGui::InputText("##hex", accent_hex_, sizeof(accent_hex_),
+                       ImGuiInputTextFlags_CharsHexadecimal | ImGuiInputTextFlags_CharsUppercase |
+                           ImGuiInputTextFlags_AutoSelectAll)) {
+    uint32_t value = 0;
+    if (std::strlen(accent_hex_) == 6 && ParseAccent(accent_hex_, &value) && value != *rgb) {
+      *rgb = value;
+      changed = true;
+    }
+  }
+  ImGui::PopStyleColor();
+  PopWellStyle();
+  if (hovered_field && !active) Tooltip("A colour of your own: six hex digits, as #RRGGBB", {});
+
+  ImGui::PopID();
+  ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(34) + (below ? height + px(6) : 0.0f)));
+  ImGui::Dummy(ImVec2(row_width_, 0));
+  return changed;
+}
+
 void DirectorUi::DrawEditorPage(const Rect& area) {
   ImGui::SetCursorScreenPos(ImVec2(area.x, area.y));
   ImGui::BeginChild("##editor-settings", ImVec2(area.w, area.h), false, ImGuiWindowFlags_NoBackground);
@@ -425,6 +528,39 @@ void DirectorUi::DrawEditorPage(const Rect& area) {
        "The editor grows and shrinks with the game's window by itself; this makes it larger or smaller than that. "
        "Smaller leaves more room for the picture at a low resolution.");
 
+  // The accent.
+  ImGui::SetCursorScreenPos(ImVec2(at.x, ImGui::GetCursorScreenPos().y + px(18)));
+  uint32_t accent = settings_.accent;
+  if (AccentField("Accent", &accent)) {
+    Settings next = settings_;
+    next.accent = accent;
+    ChangeSettings(next);
+  }
+  ImVec2 here = ImGui::GetCursorScreenPos();
+  switch (FitOf(settings_.accent)) {
+    case AccentFit::Fine:
+      Note(fonts_.caption, here.x, here.y, row_width_,
+           "The colour of where you are: the page and the option chosen, the playhead and its timecode. Red and green "
+           "keep their own meanings.");
+      break;
+    case AccentFit::LikeGrey:
+      Note(fonts_.caption, here.x, here.y, row_width_, "Close to the editor's greys: what is chosen would hardly stand out.",
+           color::kText);
+      break;
+    case AccentFit::LikeRecord:
+      Note(fonts_.caption, here.x, here.y, row_width_,
+           "Close to the red that means recording and removal: the two could be mistaken.", color::kText);
+      break;
+    case AccentFit::LikeGo:
+      Note(fonts_.caption, here.x, here.y, row_width_, "Close to the green that means go and done: the two could be mistaken.",
+           color::kText);
+      break;
+    case AccentFit::Dark:
+      Note(fonts_.caption, here.x, here.y, row_width_, "Hard to read on a chosen tab: a lighter colour reads better.",
+           color::kText);
+      break;
+  }
+
   // The camera's label on the picture, and the editor's small motions.
   ImGui::SetCursorScreenPos(ImVec2(at.x, ImGui::GetCursorScreenPos().y + px(18)));
   bool label = settings_.camera_label;
@@ -433,7 +569,7 @@ void DirectorUi::DrawEditorPage(const Rect& area) {
     next.camera_label = label;
     ChangeSettings(next);
   }
-  ImVec2 here = ImGui::GetCursorScreenPos();
+  here = ImGui::GetCursorScreenPos();
   Note(fonts_.caption, here.x, here.y, row_width_,
        "The camera's name and field of view in the top left corner of the picture. Also in the View menu.");
 
@@ -446,7 +582,8 @@ void DirectorUi::DrawEditorPage(const Rect& area) {
   }
   here = ImGui::GetCursorScreenPos();
   Note(fonts_.caption, here.x, here.y, row_width_,
-       "Pages, tabs, switches and menus move and fade for a moment as they change. Off, they change at once.");
+       "Pages, tabs, switches and menus move and fade for a moment as they change, and windows pop out of "
+       "what opened them. Off, they change at once.");
 
   row_width_ = page_width;
   label_share_ = page_share;

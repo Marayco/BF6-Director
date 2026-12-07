@@ -1,4 +1,5 @@
 #include <cmath>
+#include <initializer_list>
 #include <limits>
 
 #include "check.h"
@@ -74,6 +75,91 @@ void TestEaseOut() {
   }
 }
 
+// A window that begins to open is nine tenths of its size and not seen yet; before it began, the
+// same.
+void TestAnOpeningBeginsSmallAndUnseen() {
+  const Opening start = OpeningAt(0.0f);
+  CHECK(Near(start.scale, 0.9f));
+  CHECK(start.alpha == 0.0f);
+  CHECK(!start.done());
+  const Opening before = OpeningAt(-1.0f);
+  CHECK(Near(before.scale, 0.9f));
+  CHECK(before.alpha == 0.0f);
+}
+
+// It is short: still opening at 0.15 s, open by 0.2 s, and then exactly as it is, with nothing left
+// to scale or fade.
+void TestAnOpeningIsShortAndEndsExactlyOpen() {
+  const Opening late = OpeningAt(0.15f);
+  CHECK(late.scale < 1.0f);
+  CHECK(late.alpha < 1.0f);
+  CHECK(!late.done());
+  for (const float seconds : {0.2f, 1.0f, 100.0f}) {
+    const Opening open = OpeningAt(seconds);
+    CHECK(open.scale == 1.0f);
+    CHECK(open.alpha == 1.0f);
+    CHECK(open.done());
+  }
+  CHECK(OpeningAt(kOpenSeconds).done());
+}
+
+// On the way it only grows and fades in: never smaller or fainter than a moment before, never
+// past its own size.
+void TestAnOpeningOnlyGrows() {
+  Opening last = OpeningAt(0.0f);
+  for (int ms = 1; ms <= 250; ++ms) {
+    const Opening now = OpeningAt(static_cast<float>(ms) / 1000.0f);
+    CHECK(now.scale >= last.scale);
+    CHECK(now.alpha >= last.alpha);
+    CHECK(now.scale >= 0.9f - 1e-6f);
+    CHECK(now.scale <= 1.0f);
+    CHECK(now.alpha >= 0.0f);
+    CHECK(now.alpha <= 1.0f);
+    last = now;
+  }
+}
+
+// It starts quick and settles: more than half of the way at half of its time.
+void TestAnOpeningEasesOut() {
+  const Opening half = OpeningAt(kOpenSeconds * 0.5f);
+  CHECK(half.alpha > 0.5f);
+  CHECK(half.scale > 0.95f);
+}
+
+// The same opening at 30 and at 300 frames a second: its time is what the frames add up to.
+void TestAnOpeningIsTheSameAtAnyFrameRate() {
+  float slow = 0;
+  float fast = 0;
+  for (int i = 0; i < 3; ++i) slow = OpeningTime(slow, 1.0f / 30.0f);
+  for (int i = 0; i < 30; ++i) fast = OpeningTime(fast, 1.0f / 300.0f);
+  CHECK(Near(slow, 0.1f));
+  CHECK(Near(fast, 0.1f));
+  CHECK(Near(OpeningAt(slow).scale, OpeningAt(fast).scale, 1e-4f));
+  CHECK(Near(OpeningAt(slow).alpha, OpeningAt(fast).alpha, 1e-4f));
+  CHECK(!OpeningAt(slow).done());
+  for (int i = 0; i < 3; ++i) slow = OpeningTime(slow, 1.0f / 30.0f);
+  CHECK(OpeningAt(slow).done());
+}
+
+// A frame longer than the opening ends it; a frame of no time, or of time running backwards,
+// moves nothing.
+void TestALongFrameOpensItAtOnce() {
+  CHECK(OpeningAt(OpeningTime(0.0f, 1.0f)).done());
+  CHECK(OpeningTime(0.05f, 0.0f) == 0.05f);
+  CHECK(OpeningTime(0.05f, -0.016f) == 0.05f);
+}
+
+// A time that cannot be read opens it at once: a window is never left half shown.
+void TestAnOpeningWithBadNumbersIsOpen() {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  CHECK(OpeningAt(nan).done());
+  CHECK(OpeningAt(inf).done());
+  CHECK(OpeningAt(OpeningTime(0.05f, nan)).done());
+  CHECK(OpeningAt(OpeningTime(0.05f, inf)).done());
+  CHECK(OpeningAt(OpeningTime(nan, 0.016f)).done());
+}
+
 }  // namespace
 
 int main() {
@@ -83,5 +169,12 @@ int main() {
   TestItArrives();
   TestNoTimeToTakeOrBadNumbersGiveTheTarget();
   TestEaseOut();
+  TestAnOpeningBeginsSmallAndUnseen();
+  TestAnOpeningIsShortAndEndsExactlyOpen();
+  TestAnOpeningOnlyGrows();
+  TestAnOpeningEasesOut();
+  TestAnOpeningIsTheSameAtAnyFrameRate();
+  TestALongFrameOpensItAtOnce();
+  TestAnOpeningWithBadNumbersIsOpen();
   return test::Finish("motion_tests");
 }

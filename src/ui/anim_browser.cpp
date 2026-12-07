@@ -252,7 +252,7 @@ void DirectorUi::DrawFolderTree(float width) {
     const float number_width = TextWidth(fonts_.caption, number);
     const ImU32 text = current ? color::kText : count == 0 ? color::kTextFaint : color::kTextDim;
     DrawTextFit(list, fonts_.body, ImVec2(text_x, at.y + std::round((height - fonts_.body->FontSize) * 0.5f)),
-                at.x + width - px(10) - number_width - px(8) - text_x, current ? color::kAccent : text, label);
+                at.x + width - px(10) - number_width - px(8) - text_x, current ? color::Accent() : text, label);
     list->AddText(fonts_.caption, fonts_.caption->FontSize,
                   ImVec2(at.x + width - px(10) - number_width, at.y + std::round((height - fonts_.caption->FontSize) * 0.5f)),
                   color::kTextFaint, number.c_str());
@@ -310,7 +310,7 @@ void DirectorUi::DrawClipRows(float width) {
       const std::string length = ClipLength(clip.frames, clip.fps);
       const float length_width = length.empty() ? 0.0f : TextWidth(fonts_.caption, length) + px(10);
       DrawTextFit(list, fonts_.body, ImVec2(row.x + px(10), row.y + px(4)), width - px(20) - length_width,
-                  chosen ? color::kAccent : hovered ? color::kText : Hex(0xD0D0D0), ClipShortName(clip.name));
+                  chosen ? color::Accent() : hovered ? color::kText : Hex(0xD0D0D0), ClipShortName(clip.name));
       if (!length.empty()) {
         list->AddText(fonts_.caption, fonts_.caption->FontSize,
                       ImVec2(row.x + width - px(10) - TextWidth(fonts_.caption, length), row.y + px(6)), color::kTextFaint,

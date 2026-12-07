@@ -146,8 +146,8 @@ Rect DirectorUi::BeginDialog(const char* id, float width, float height) {
   return panel;
 }
 
-// A button of a dialog. `kind`: 0 plain, 1 the one Enter presses (amber), 2 one that removes
-// or replaces something (red).
+// A button of a dialog. `kind`: 0 plain, 1 the one Enter presses (the accent, a little darker),
+// 2 one that removes or replaces something (red).
 bool DirectorUi::DialogButton(const char* label, ImVec2 min, float width, int kind, bool enabled) {
   ImDrawList* list = ImGui::GetWindowDrawList();
   const float height = px(32);
@@ -157,8 +157,12 @@ bool DirectorUi::DialogButton(const char* label, ImVec2 min, float width, int ki
   const bool held = enabled && ImGui::IsItemActive();
   const ImVec2 max(min.x + width, min.y + height);
   SoftShadow(list, min, max, px(6), px(3), 110);
+  // White letters, unless the accent chosen is too light for them (core/accent.h LettersOn).
+  ImU32 letters = IM_COL32_WHITE;
   if (kind != 0 && enabled) {
-    const ImU32 base = kind == 2 ? color::kRecord : Hex(0xC98A14);
+    const uint32_t fill = AccentFill(settings_.accent);
+    if (kind == 1) letters = Hex(LettersOn(fill));
+    const ImU32 base = kind == 2 ? color::kRecord : Hex(fill);
     const ImU32 top = held ? Shade(base, 0.62f) : hovered ? Blend(base, IM_COL32_WHITE, 0.1f) : base;
     Raised(list, min, max, px(6), top, Shade(top, 0.8f));
   } else {
@@ -169,7 +173,7 @@ bool DirectorUi::DialogButton(const char* label, ImVec2 min, float width, int ki
   list->AddText(fonts_.body, fonts_.body->FontSize,
                 ImVec2(std::round(min.x + (width - label_width) * 0.5f),
                        std::round(min.y + (height - fonts_.body->FontSize) * 0.5f) + (held ? Pixel() : 0.0f)),
-                !enabled ? color::kTextFaint : kind != 0 ? IM_COL32_WHITE : color::kText, label, end);
+                !enabled ? color::kTextFaint : kind != 0 ? letters : color::kText, label, end);
   return clicked;
 }
 
@@ -274,7 +278,7 @@ void DirectorUi::DrawFilmDialog() {
     const std::string path = folder.empty() ? std::string() : folder + "\\" + file;
     const bool exists = !path.empty() && path != film_path_ && FileExists(path);
     const std::string note = exists ? "A film named " + SafeFileName(save_name_) + " is there already." : "Saved as " + file;
-    DrawTextFit(list, fonts_.caption, ImVec2(panel.x + pad, y), inner_w, exists ? color::kAccent : color::kTextFaint, note);
+    DrawTextFit(list, fonts_.caption, ImVec2(panel.x + pad, y), inner_w, exists ? color::Accent() : color::kTextFaint, note);
     const char* save_label = exists && replace_armed_ ? "Replace it" : "Save";
     const float save_w = DialogButtonWidth(save_label);
     const float cancel_w = DialogButtonWidth("Cancel##save");

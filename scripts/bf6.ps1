@@ -2,6 +2,9 @@
 #
 #   bf6 build | test                    build; build and run the offline gate
 #   bf6 up [-WaitMinutes n|-IgnoreLock] take the machine, start the campaign, inject the plugin
+#   bf6 start | attach                  start the campaign, attach the plugin: as administrator,
+#                                       without a prompt, once `bf6 elevated install` is done
+#   bf6 elevated install|remove|state   the two scheduled tasks behind that (scripts/elevated.ps1)
 #   bf6 reload                          rebuild the plugin and swap it into the running game
 #   bf6 cmd <command...>                one plugin command (ping, info, r, w, find, ...)
 #   bf6 live <args...>                  tools/live/bf6live.py (settings, get, set, dump, raw)
@@ -27,6 +30,7 @@ $root = Split-Path -Parent $PSScriptRoot
 
 $dll = Join-Path $root 'build\plugin\bf6director.dll'
 $liveDir = Join-Path $root 'build\live'
+$elevated = Join-Path $PSScriptRoot 'elevated.ps1'
 $lockLabel = 'bf6 live'
 if (-not $Rest) { $Rest = @() }
 
@@ -190,7 +194,19 @@ switch ($Verb) {
   'shot'   { Invoke-Shot }
   'live'   { & py -3.12 (Join-Path $root 'tools\live\bf6live.py') @Rest; $script:ToolExit = $LASTEXITCODE }
   'unlock' { Unlock-Machine; Write-Host ("machine lock: " + $(if (Get-LockText) { Get-LockText } else { '(free)' })) }
-  'help'   { Get-Content $PSCommandPath -TotalCount 14 | ForEach-Object { $_ -replace '^# ?', '' } }
+  'start'  { & $elevated -Start; $script:ToolExit = $LASTEXITCODE }
+  'attach' { & $elevated -Attach; $script:ToolExit = $LASTEXITCODE }
+  'elevated' {
+    $what = if ($Rest.Count) { "$($Rest[0])" } else { 'state' }
+    switch ($what) {
+      'install' { & $elevated -Install }
+      'remove'  { & $elevated -Remove }
+      'state'   { & $elevated -State }
+      default   { throw "bf6 elevated install|remove|state" }
+    }
+    $script:ToolExit = $LASTEXITCODE
+  }
+  'help'   { Get-Content $PSCommandPath -TotalCount 17 | ForEach-Object { $_ -replace '^# ?', '' } }
   default  { Tool $Verb @Rest }   # eject, cmd, key, click, type, focus, wait-window, close
 }
 if ($script:ToolExit) { exit $script:ToolExit }

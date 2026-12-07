@@ -2,13 +2,24 @@
 //
 //   bf6-ui-lab                                   open the editor on the sample film
 //   bf6-ui-lab --shot out.png [--size 1920x1080] [--scale 1.0] [--state name]
-//                             [--backdrop picture.png] [--hover x,y]
+//                             [--backdrop picture.png] [--hover x,y] [--click x,y]
+//                             [--accent RRGGBB or a name]
 //                                                render one frame off screen to a PNG
 //
+// --accent draws the editor in that accent, as if chosen in Settings > Editor (core/accent.h):
+// six hex digits (PowerShell takes a # for a comment, so it may be left out) or amber, lime,
+// cyan, blue, violet, pink.
+//
+// --click presses and lets go of the left button at x,y before the shot, as a click on a menu's
+// name would, so the menu it opens is in the picture.
+//
 // States for --shot: camera (default), onkey, update, look, look-dof (depth of field's own
-// window open), look-settings (two effects' windows), world, actor, browser (the animation
+// window open), look-settings (two effects' windows), look-grain (film grain's window, set by
+// hand), world, actor, browser (the animation
 // browser in a folder with a clip chosen), browser-all, frozen, playing, palette, shortcuts,
-// clean, collapsed, empty, toast.
+// clean, collapsed, empty, toast, settings, settings-editor (Settings on its Editor page),
+// save-as (the Save as dialog). look-dof-opening, browser-opening and settings-opening catch
+// that window as it pops out, 30 ms after it opened.
 //
 // The picture is a stand-in (a drawn dawn street, or --backdrop). Nothing here talks to the
 // game; the lab exists so the interface can be built, looked at and judged on its own.
@@ -59,6 +70,11 @@ struct Options {
   bool hover = false;
   float hover_x = 0;
   float hover_y = 0;
+  bool click = false;
+  float click_x = 0;
+  float click_y = 0;
+  bool accent_given = false;
+  uint32_t accent = 0;     // --accent: #RRGGBB, RRGGBB or a choice's name (core/accent.h)
 };
 
 struct Gpu {
@@ -327,7 +343,9 @@ class LabHost : public ui::Host {
     const float defaults[] = {55.0f, 0.0f, 6.0f,                      // fov, roll, fly speed
                               0.0f, 0.0f, 1.0f, 4.0f,                 // brightness, fade, sharpness, tone
                               0.0f, 0.0f, 0.0f,                       // exposure shift, fixed, exposure
-                              1.0f, -1.0f, 1.0f, 1.0f, 1.0f, 1.0f,    // bloom and its amount, vignette and its, grain, lens
+                              1.0f, -1.0f, 1.0f, 1.0f, 1.0f,          // bloom and its amount, vignette and its, grain
+                              -1.0f, -1.0f, 0.0f, 30.0f, 1.0f, 1.0f,  // grain amount, size, saturation, hue, moving, soft: the level's own
+                              1.0f,                                   // lens
                               1.0f, 1.0f,                             // occlusion, reflections
                               0.0f, 12.0f, 0.5f,                      // depth of field
                               0.0f, 1.0f,                             // frozen, speed
@@ -596,12 +614,27 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     host->Set(ui::Knob::LookDof, 1.0f);
     editor->OpenSettings(ui::Knob::LookDof);
   }
+  // The "-opening" states: the page their window is opened from. OpenLate opens the window.
+  if (state == "look-dof-opening") {
+    editor->ShowPage(ui::DirectorUi::Page::Look);
+    host->Set(ui::Knob::LookDof, 1.0f);
+  }
+  if (state == "browser-opening") editor->ShowPage(ui::DirectorUi::Page::Actor);
   if (state == "look-settings") {
     // Two effects' windows open at once; bloom's was opened last, so it is in front.
     editor->ShowPage(ui::DirectorUi::Page::Look);
     host->Set(ui::Knob::LookExposureFixed, 1.0f);
     editor->OpenSettings(ui::Knob::LookExposureFixed);
     editor->OpenSettings(ui::Knob::LookBloom);
+  }
+  if (state == "look-grain") {
+    // Film grain's window, its amount, size and colour set by hand.
+    editor->ShowPage(ui::DirectorUi::Page::Look);
+    host->Set(ui::Knob::LookGrainAmount, 6.0f);
+    host->Set(ui::Knob::LookGrainSize, 1.5f);
+    host->Set(ui::Knob::LookGrainSaturation, 40.0f);
+    host->Set(ui::Knob::LookGrainHue, 200.0f);
+    editor->OpenSettings(ui::Knob::LookGrain);
   }
   if (state == "frozen") {
     editor->ShowPage(ui::DirectorUi::Page::World);
@@ -640,6 +673,11 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     if (state == "settings-capture") editor->CaptureKey("freeze", 0);
   }
   if (state == "settings-editor") editor->OpenSettingsWindow(ui::DirectorUi::SettingsPage::Editor);
+  if (state == "save-as") editor->RunAction("save-film-as");   // its Save button is in the accent
+  // The camera's label switched off from the View menu before the editor's first frame, as an
+  // action asked for by command runs: the settings it changes start from the host's, so an
+  // accent given with --accent stays.
+  if (state == "label-off") editor->RunAction("camera-label");
   if (state == "clean") editor->panels().clean = true;
   if (state == "collapsed") {
     editor->panels().left = false;
@@ -650,6 +688,21 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     doc->SetPlayhead(150);
     editor->RunAction("unkey");
   }
+}
+
+// The "-opening" states open their window one frame before the shot, which catches it as it pops
+// out: depth of field's settings, the animation browser, Settings. False for any other state.
+bool OpenLate(const std::string& state, LabHost* host, ui::DirectorUi* editor) {
+  if (state == "look-dof-opening") {
+    editor->OpenSettings(ui::Knob::LookDof);
+  } else if (state == "browser-opening") {
+    editor->OpenBrowser("3P/Weapons/Rifles", host->ClipEndingIn("A_3P_HK433_Stand_ReloadEmpty_01"));
+  } else if (state == "settings-opening") {
+    editor->OpenSettingsWindow(ui::DirectorUi::SettingsPage::Keys);
+  } else {
+    return false;
+  }
+  return true;
 }
 
 bool ParseOptions(int argc, wchar_t** argv, Options* options) {
@@ -670,6 +723,14 @@ bool ParseOptions(int argc, wchar_t** argv, Options* options) {
     } else if (arg == L"--hover" && has_value) {
       if (swscanf_s(argv[++i], L"%f,%f", &options->hover_x, &options->hover_y) != 2) return false;
       options->hover = true;
+    } else if (arg == L"--click" && has_value) {
+      if (swscanf_s(argv[++i], L"%f,%f", &options->click_x, &options->click_y) != 2) return false;
+      options->click = true;
+    } else if (arg == L"--accent" && has_value) {
+      std::string text;
+      for (const wchar_t c : std::wstring(argv[++i])) text.push_back(c < 128 ? static_cast<char>(c) : '?');
+      if (!ParseAccent(text, &options->accent)) return false;
+      options->accent_given = true;
     } else {
       return false;
     }
@@ -684,9 +745,12 @@ int wmain(int argc, wchar_t** argv) {
   if (!ParseOptions(argc, argv, &options)) {
     std::fprintf(stderr,
                  "usage: bf6-ui-lab [--shot out.png] [--size WxH] [--scale S] [--state name]\n"
-                 "                  [--backdrop picture.png] [--hover x,y]\n"
-                 "states: camera onkey update look look-dof look-settings world actor browser browser-all\n"
-                 "        frozen window window-resizing playing palette shortcuts clean collapsed empty toast\n");
+                 "                  [--backdrop picture.png] [--hover x,y] [--click x,y]\n"
+                 "                  [--accent RRGGBB or a name: amber lime cyan blue violet pink]\n"
+                 "states: camera onkey update look look-dof look-settings look-grain world actor browser browser-all\n"
+                 "        frozen window window-resizing playing palette shortcuts clean collapsed empty toast\n"
+                 "        settings settings-editor save-as label-off\n"
+                 "        look-dof-opening browser-opening settings-opening\n");
     return 2;
   }
   const bool offscreen = !options.shot.empty();
@@ -723,6 +787,13 @@ int wmain(int argc, wchar_t** argv) {
   Document document(GameFilm());
   LabHost host;
   host.film_ = &document;
+  if (options.accent_given) {
+    // As if chosen in Settings > Editor before the lab started.
+    Settings settings = host.GetSettings();
+    settings.accent = options.accent;
+    std::string ignored;
+    host.SetSettings(settings, &ignored);
+  }
   ui::DirectorUi editor(&document, &host);
 
   float scale = 0;
@@ -772,18 +843,28 @@ int wmain(int argc, wchar_t** argv) {
     set_scale(options.scale > 0 ? options.scale : EditorScale(AutoScale(width, height), host.interface_size()));
     ApplyState(options.state, &document, &host, &editor);
     // A few frames: scroll regions and popups take one to measure themselves.
+    bool opened_late = false;
     for (int i = 0; i < 6; ++i) {
       ImGui_ImplDX11_NewFrame();
       ImGui_ImplWin32_NewFrame();
       io.DisplaySize = ImVec2(width, height);
       io.DeltaTime = 0.1f;   // long enough for a hovered control to show its tooltip
       if (options.hover) io.AddMousePosEvent(options.hover_x, options.hover_y);
+      if (options.click) {
+        // Down in one frame and up in the next: a button acts on the release.
+        io.AddMousePosEvent(options.click_x, options.click_y);
+        if (i == 1) io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        if (i == 2) io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+      }
       ImGui::NewFrame();
       // "page-change": the Look page is chosen one frame before the shot and caught on its way
       // in, 60 ms later: the page fading up and the tab's raised face between the two tabs.
       const bool page_change = options.state == "page-change";
       if (page_change && i == 4) editor.ShowPage(ui::DirectorUi::Page::Look);
-      draw(width, height, page_change && i == 5 ? 0.06f : i == 3 ? 0.5f : 0.0f);
+      // The "-opening" states: the window opens one frame before the shot and is caught 30 ms
+      // later, a sixth of the way through its opening: smaller and faint, growing.
+      if (i == 4) opened_late = OpenLate(options.state, &host, &editor);
+      draw(width, height, (page_change && i == 5) ? 0.06f : (opened_late && i == 5) ? 0.03f : i == 3 ? 0.5f : 0.0f);
     }
     D3D11_TEXTURE2D_DESC desc{};
     g_gpu.offscreen->GetDesc(&desc);
@@ -809,8 +890,12 @@ int wmain(int argc, wchar_t** argv) {
         }
         g_gpu.context->Unmap(staging, 0);
         if (SavePng(options.shot, bgra.data(), options.width, options.height, options.width * 4)) {
-          std::printf("{\"ok\":true,\"width\":%d,\"height\":%d,\"scale\":%.2f,\"state\":\"%s\"}\n", options.width,
-                      options.height, static_cast<double>(scale), options.state.c_str());
+          // The settings as the host holds them after the shot, as the plugin's file would.
+          const Settings kept = host.GetSettings();
+          std::printf("{\"ok\":true,\"width\":%d,\"height\":%d,\"scale\":%.2f,\"state\":\"%s\",\"accent\":\"%s\","
+                      "\"camera_label\":%s}\n",
+                      options.width, options.height, static_cast<double>(scale), options.state.c_str(),
+                      AccentText(kept.accent).c_str(), kept.camera_label ? "true" : "false");
           result = 0;
         } else {
           std::printf("{\"ok\":false,\"error\":\"cannot write the PNG\"}\n");

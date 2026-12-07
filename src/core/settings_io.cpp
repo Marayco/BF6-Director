@@ -43,6 +43,7 @@ std::string SettingsToText(const Settings& settings) {
   root.Set("interface_size", json::Value::Number(settings.interface_size));
   root.Set("camera_label", json::Value::Bool(settings.camera_label));
   root.Set("animations", json::Value::Bool(settings.motion));
+  root.Set("accent", json::Value::String(AccentText(settings.accent)));
   json::Value keys = json::Value::Object();
   for (const KeyBinding& binding : settings.keys.bindings()) {
     json::Value chords = json::Value::Array();
@@ -76,6 +77,10 @@ bool SettingsFromText(std::string_view text, Settings* settings, std::string* er
   }
   if (const json::Value* label = root.Find("camera_label"); label && label->is_bool()) read.camera_label = label->as_bool();
   if (const json::Value* motion = root.Find("animations"); motion && motion->is_bool()) read.motion = motion->as_bool();
+  if (const json::Value* accent = root.Find("accent"); accent && accent->is_string()) {
+    uint32_t rgb = 0;
+    if (ParseAccent(accent->as_string(), &rgb)) read.accent = rgb;
+  }
   if (const json::Value* keys = root.Find("keys"); keys && keys->is_object()) {
     // Every binding the file gives good keys is emptied first and then given them, so that the
     // file's keys meet only each other: a key it gives twice goes to the later binding.

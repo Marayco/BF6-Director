@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include <cstdio>
+#include <cwchar>
 #include <map>
 #include <set>
 #include <string>
@@ -136,13 +137,15 @@ const bf6d::KnownBuild* BuildOfProcess(DWORD pid) {
 }
 
 // Removes earlier live copies of the plugin. Copies still loaded somewhere are locked and
-// simply stay.
-void PruneLiveCopies(const std::wstring& live_dir) {
+// simply stay, and so does `keep`: the plugin about to be copied may have been handed in from
+// this very folder.
+void PruneLiveCopies(const std::wstring& live_dir, const std::wstring& keep) {
   WIN32_FIND_DATAW found{};
   const HANDLE search = FindFirstFileW((live_dir + L"\\bf6director-*.dll").c_str(), &found);
   if (search == INVALID_HANDLE_VALUE) return;
   do {
-    DeleteFileW((live_dir + L"\\" + found.cFileName).c_str());
+    const std::wstring path = live_dir + L"\\" + found.cFileName;
+    if (_wcsicmp(path.c_str(), keep.c_str()) != 0) DeleteFileW(path.c_str());
   } while (FindNextFileW(search, &found));
   FindClose(search);
 }
@@ -163,7 +166,7 @@ int Inject(const Args& args, DWORD pid) {
   if (live_dir.empty()) live_dir = DirectoryOf(DirectoryOf(dll)) + L"\\live";
   live_dir = FullPath(live_dir);
   CreateDirectoryW(live_dir.c_str(), nullptr);
-  PruneLiveCopies(live_dir);
+  PruneLiveCopies(live_dir, dll);
   wchar_t name[96];
   swprintf_s(name, L"bf6director-%lu-%llx.dll", pid, GetTickCount64());
   const std::wstring copy = live_dir + L"\\" + name;

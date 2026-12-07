@@ -78,7 +78,9 @@ Layout ComputeLayout(float width, float height, float scale, const PanelState& p
   }
   const auto px = [scale](float units) { return std::round(units * scale); };
 
-  float top = std::min(px(44), height);
+  // The top bar is the window's title bar in the game, so it is as thin as the caption Windows 11
+  // gives a window.
+  float top = std::min(px(32), height);
   float status = std::min(px(26), height - top);
   float timeline = panels.timeline ? std::round(Clamp(0.25f * height, px(200), px(300))) : px(40);
   float left = panels.left ? std::round(Clamp(0.15f * width, px(240), px(280))) : 0;

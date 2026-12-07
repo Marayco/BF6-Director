@@ -11,6 +11,7 @@
 #include "plugin/fly.h"
 #include "plugin/log.h"
 #include "plugin/native_cursor.h"
+#include "plugin/overlay.h"
 
 namespace bf6d::game_window {
 namespace {
@@ -216,10 +217,14 @@ class Keeper {
         Give();
       }
       KeepCursor();
-      if (const uint64_t size = g_resize.exchange(0)) {
-        ResizeClient(static_cast<int>(size >> 32), static_cast<int>(size & 0xFFFFFFFFu));
+      // A new size or a click on full screen waits here until the game has caught up with the
+      // size before (MaySize).
+      if (g_resize.load() && MaySize()) {
+        if (const uint64_t size = g_resize.exchange(0)) {
+          ResizeClient(static_cast<int>(size >> 32), static_cast<int>(size & 0xFFFFFFFFu));
+        }
       }
-      if (g_full_screen.exchange(false)) ToggleFull();
+      if (g_full_screen.load() && MaySize() && g_full_screen.exchange(false)) ToggleFull();
     } else {
       // Nothing to do them to: they are not kept for a window found later.
       g_close.store(false);
@@ -510,8 +515,8 @@ class Keeper {
       refused = "the window is maximised";
     } else if (resizing_) {
       refused = "a side or a corner is held";
-    } else if (Geometry(&window, &client) && Screen(&monitor, &work) && Same(client, monitor)) {
-      // A picture that covers its screen stays put, as a maximised window does.
+    } else if (Geometry(&window, &client) && Screen(&monitor, &work) && FillsScreen(client, monitor, work)) {
+      // A picture that fills its screen stays put, as a maximised window does.
       refused = "the picture fills its screen";
     } else if (!early && !GetCursorPos(&cursor)) {
       refused = "the cursor cannot be read";
@@ -578,6 +583,14 @@ class Keeper {
     PixelRect window;
     PixelRect client;
     if ((!early && !GetCursorPos(&cursor)) || !Geometry(&window, &client)) return;
+    // A picture that fills its screen keeps its size, as a maximised window does (EdgesAt): the
+    // editor takes no hold of its sides then, and an older press that does is refused here.
+    PixelRect monitor;
+    PixelRect work;
+    if (Screen(&monitor, &work) && FillsScreen(client, monitor, work)) {
+      log::Line("window: a resize was refused: the picture fills its screen");
+      return;
+    }
     resize_press_ = early ? Pressed() : PixelPoint{cursor.x, cursor.y};
     last_press_ = resize_press_;
     resize_from_ = client;
@@ -624,15 +637,16 @@ class Keeper {
     if (!done) return;
     resizing_ = false;
     if (!Same(resize_sent_, resize_from_)) {
-      ++resizes_;
+      NoteSizeChange();
       if (taken_) client_at_take_ = resize_sent_;
       log::Line("window: picture resized by hand from %s to %s", RectText(resize_from_).c_str(),
                 RectText(resize_sent_).c_str());
     }
   }
 
-  // Fills the screen, or goes back to what it was before (or 1280x720 around the middle,
-  // when it was never anything else here).
+  // Fills the screen's work area, so the taskbar stays in view, or goes back to what it was
+  // before (or 1280x720 around the middle, when it was never anything else here); see
+  // core/window_frame.h, ToggledFullScreen.
   void ToggleFull() {
     if (IsIconic(hwnd_) || IsZoomed(hwnd_) || resizing_) return;
     StopDragging(DragEnd::Cut, "full screen");
@@ -642,22 +656,37 @@ class Keeper {
     PixelRect work;
     if (!Geometry(&window, &client) || !Screen(&monitor, &work)) return;
     const FrameInsets insets = InsetsOf(window, client);
-    PixelRect wanted = monitor;
-    if (Same(client, monitor)) {
-      wanted = restore_.width() > 0 ? restore_ : ResizedClient(client, insets, 1280, 720, monitor, work);
-    } else {
-      restore_ = client;
-    }
-    const PixelRect target = WindowAround(wanted, insets);
+    const FullScreenMove move = ToggledFullScreen(client, insets, monitor, work, restore_);
+    const PixelRect target = WindowAround(move.client, insets);
     if (!SetWindowPos(hwnd_, nullptr, target.left, target.top, target.width(), target.height(), kPlace)) {
       Problem("SetWindowPos for full screen failed (%lu)", GetLastError());
       return;
     }
+    // Only once the window has moved: a full screen that did not happen has nothing to go back to.
+    if (move.entering) restore_ = client;
     PixelRect now;
     Geometry(&window, &now);
     if (taken_) client_at_take_ = now;
+    NoteSizeChange();
+    log::Line("window: %s, picture %s (work area %s)", move.entering ? "full screen" : "out of full screen",
+              RectText(now).c_str(), RectText(work).c_str());
+  }
+
+  // Each size change the window is given, for MaySize.
+  void NoteSizeChange() {
     ++resizes_;
-    log::Line("window: %s, picture %s", Same(wanted, monitor) ? "full screen" : "out of full screen", RectText(now).c_str());
+    settle_ = {GetTickCount64(), overlay::Get().presents};
+  }
+
+  // Whether the editor may give the window another size now (core/window_frame.h, MaySizeAgain):
+  // the game's picture is the client's size again and frames come.
+  bool MaySize() {
+    PixelRect window;
+    PixelRect client;
+    const overlay::State picture = overlay::Get();
+    const bool caught_up = Geometry(&window, &client) && picture.width == static_cast<uint32_t>(client.width()) &&
+                           picture.height == static_cast<uint32_t>(client.height());
+    return MaySizeAgain(settle_, GetTickCount64(), caught_up, picture.presents);
   }
 
   void MinimiseWindow() {
@@ -710,7 +739,7 @@ class Keeper {
       Geometry(&window, &now);
     }
     if (taken_) client_at_take_ = now;
-    ++resizes_;
+    NoteSizeChange();
     log::Line("window: picture resized from %s to %s", RectText(client).c_str(), RectText(now).c_str());
     if (!Same(now, wanted)) {
       Problem("the picture came out %s and should be %s", RectText(now).c_str(), RectText(wanted).c_str());
@@ -739,7 +768,7 @@ class Keeper {
       state.maximised = IsZoomed(hwnd_) != FALSE;
       Geometry(&state.window_rect, &state.client);
       Screen(&state.monitor, &state.work);
-      state.full_screen = state.client.width() > 0 && Same(state.client, state.monitor);
+      state.full_screen = state.client.width() > 0 && FillsScreen(state.client, state.monitor, state.work);
     }
     state.asked = asked_;
     state.resizes = resizes_;
@@ -795,6 +824,7 @@ class Keeper {
   uint64_t corrections_ = 0;
   PixelSize asked_;
   uint64_t resizes_ = 0;
+  SizeSettle settle_;            // the last size change, for MaySize
   bool resizing_ = false;        // a side or a corner is held
   int resize_edges_ = 0;
   PixelPoint resize_press_;      // the cursor when it was pressed

@@ -122,6 +122,41 @@ std::vector<PixelSize> PictureSizes(PixelRect monitor);
 // the screen's top left corner.
 PixelRect ResizedClient(PixelRect client, FrameInsets insets, int width, int height, PixelRect monitor, PixelRect work);
 
+// --- full screen ------------------------------------------------------------------------------
+//
+// Full screen as an app has it, not as a game does: the picture fills the screen's work area, and
+// the taskbar stays in view.
+
+// True when the client fills its screen: the work area (`work`), or the whole screen
+// (`monitor`) as a game's own full screen covers it.
+bool FillsScreen(PixelRect client, PixelRect monitor, PixelRect work);
+
+// What the editor's full screen does to the client `client`, framed by `insets`, on the screen
+// `monitor` whose work area is `work`. A client that fills its screen goes back to `before`, the
+// client it had when it went to full screen, or to 1280x720 around its middle when there is none
+// (`before` without width); any other client fills the work area.
+struct FullScreenMove {
+  PixelRect client;
+  bool entering = false;   // to full screen (true), or back from it
+};
+FullScreenMove ToggledFullScreen(PixelRect client, FrameInsets insets, PixelRect monitor, PixelRect work,
+                                 PixelRect before);
+
+// When the window may take another size from the editor (full screen, `window size`). The game
+// resizes its swap chain on its own after each change, and once (2026-12-07, two full-screen
+// clicks 1.7 s apart) it hung for good inside the graphics driver doing so. So a change waits
+// until the game has caught up with the one before: kSettleLeastMs have passed, the picture is
+// the client's size and the game has presented kSettlePresents frames since; or, should it never
+// catch up (minimised, say), until kSettleMostMs have passed.
+constexpr uint64_t kSettleLeastMs = 1000;
+constexpr uint64_t kSettleMostMs = 5000;
+constexpr uint64_t kSettlePresents = 30;
+struct SizeSettle {
+  uint64_t changed_at_ms = 0;   // when the last change went out; 0 when there was none
+  uint64_t presents = 0;        // the game's presents then
+};
+bool MaySizeAgain(SizeSettle last, uint64_t now_ms, bool picture_is_client, uint64_t presents_now);
+
 // The sides of the window, as bits: a press on a side moves that side, on a corner both.
 namespace window_edge {
 constexpr int kLeft = 1;
@@ -133,8 +168,9 @@ constexpr int kBottom = 8;
 // The sides that a press at `x`, `y` (pixels from the client's top left) would take hold of,
 // in a window `width` x `height`: each side has a band `band` pixels deep along it, and a
 // corner reaches `corner` pixels along both of its sides. 0 inside the bands and outside the
-// window.
-int EdgesAt(float x, float y, float width, float height, float band, float corner);
+// window, and anywhere in a window that `fills_screen` (FillsScreen): as a maximised window's,
+// its sides stay put, and its top right corner is its close button's.
+int EdgesAt(float x, float y, float width, float height, float band, float corner, bool fills_screen = false);
 
 // The client of a window whose `edges` were taken hold of with the cursor at `press` and are
 // dragged to `cursor`: those sides go as far as the cursor has, the others stay where they

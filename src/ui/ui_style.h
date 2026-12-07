@@ -15,13 +15,16 @@ constexpr ImU32 Hex(uint32_t rgb, uint32_t alpha = 255) {
 }
 
 // Neutral greys, as in a grading suite: the interface must not tint how the picture reads.
-// Colour is kept for meaning. Amber: where you are (selection, playhead, timecode). Red:
-// recording and removal, nothing else. Green: go and done: the play mark of Play Cine and the
-// bar of a note that something worked.
+// Colour is kept for meaning. The accent: where you are (selection, playhead, timecode), amber
+// unless the person chooses another (Settings > Editor > Accent, core/accent.h). Red: recording
+// and removal, nothing else. Green: go and done: the play mark of Play Cine and the bar of a note
+// that something worked.
 //
 // The greys are levels of height, lowest first. Light comes from above, so a surface is
 // lighter the higher it sits.
 namespace color {
+// The accent, as SetAccent last made it (amber until then).
+ImU32 Accent();
 constexpr ImU32 kSeam = Hex(0x050505);         // the dark line where two surfaces meet
 constexpr ImU32 kWell = Hex(0x111111);         // the floor the picture stands on
 constexpr ImU32 kInset = Hex(0x141414);        // recessed: fields, lanes, the timecode display
@@ -38,10 +41,13 @@ constexpr ImU32 kLineStrong = Hex(0x4E4E4E);
 constexpr ImU32 kText = Hex(0xECECEC);
 constexpr ImU32 kTextDim = Hex(0xABABAB);
 constexpr ImU32 kTextFaint = Hex(0x838383);
-constexpr ImU32 kAccent = Hex(0xFFB224);
 constexpr ImU32 kRecord = Hex(0xE5484D);
 constexpr ImU32 kGo = Hex(0x46C37B);
 }  // namespace color
+
+// Makes `rgb` (0xRRGGBB) the accent, for everything drawn from now on: the editor's own drawing
+// and the stock widgets' (text selection, keyboard focus) in the current ImGui context.
+void SetAccent(uint32_t rgb);
 
 // Mark tape: every actor, vehicle and camera gets one colour, and keeps it in the list, on
 // its mark in the picture and on its track in the timeline.
@@ -112,6 +118,11 @@ void Raised(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding, ImU32 top,
 
 // A recessed surface: seam, fill shaded under the top rim, light on the lip below it.
 void Recessed(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding, ImU32 fill, ImDrawFlags flags = 0);
+
+// A swatch of a colour (0xRRGGBB): a small square `half` from its middle to each side, its corners
+// rounded in step with its size, raised in its own colour, with a seam around it. Its square goes
+// to `min` and `max` when asked for.
+void Swatch(ImDrawList* list, ImVec2 centre, float half, uint32_t rgb, ImVec2* min = nullptr, ImVec2* max = nullptr);
 
 // The face of a button in each of its states.
 enum class Face { Rest, Hover, Held, On };

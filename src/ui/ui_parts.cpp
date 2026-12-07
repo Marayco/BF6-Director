@@ -35,13 +35,17 @@ void PopWellStyle() {
 }
 
 void FocusRim(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding) {
-  list->AddRect(min, max, WithAlpha(color::kAccent, 170), rounding, 0, Pixel());
+  list->AddRect(min, max, WithAlpha(color::Accent(), 170), rounding, 0, Pixel());
 }
 
 void Note(ImFont* font, float x, float y, float width, const char* text) {
+  Note(font, x, y, width, text, color::kTextFaint);
+}
+
+void Note(ImFont* font, float x, float y, float width, const char* text, ImU32 colour) {
   ImGui::SetCursorScreenPos(ImVec2(x, y));
   ImGui::PushFont(font);
-  ImGui::PushStyleColor(ImGuiCol_Text, color::kTextFaint);
+  ImGui::PushStyleColor(ImGuiCol_Text, colour);
   ImGui::PushTextWrapPos(x + width - ImGui::GetWindowPos().x);
   ImGui::TextUnformatted(text);
   ImGui::PopTextWrapPos();
