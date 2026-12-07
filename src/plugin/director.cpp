@@ -27,6 +27,7 @@
 #include "plugin/anim_library.h"
 #include "plugin/fly.h"
 #include "plugin/game_window.h"
+#include "plugin/ground.h"
 #include "plugin/keys.h"
 #include "plugin/log.h"
 #include "plugin/overlay.h"
@@ -682,6 +683,15 @@ bool ApplyCast(const std::vector<actors::Actor>& all) {
   return wrote;
 }
 
+// The floor under an actor's mark, as the game's ground last told it (plugin/ground.h).
+struct Floor {
+  float at[3] = {0, 0, 0};   // the mark it was asked for
+  float height = 0;
+  bool known = false;
+};
+std::map<int, Floor> g_floors;
+constexpr float kGroundLift = 0.05f;   // metres over a floor the game told of that a soldier is put
+
 // The film's actors that have a mark (Item::marked) are kept on it by the stage, while the free
 // camera flies; outside it the level is the person's, and every soldier is let go.
 void KeepMarks() {
@@ -694,6 +704,24 @@ void KeepMarks() {
       stage::Keep keep;
       keep.client_soldier = lease.soldier;
       for (int i = 0; i < 3; ++i) keep.position[i] = item->position[i];
+      // He stands on the floor under his mark (core/cast kFloorReach), put a few centimetres
+      // above it. The game's ground answers only on the game's own thread, in
+      // the editor's frame: what it said last holds for the same spot from any other.
+      Floor& floor = g_floors[id];
+      float height = 0;
+      if (ground::Below(item->position, kFloorReach, kFloorDepth, &height)) {
+        for (int i = 0; i < 3; ++i) floor.at[i] = item->position[i];
+        floor.height = height;
+        floor.known = true;
+      } else if (floor.known && (std::fabs(floor.at[0] - item->position[0]) > 0.01f ||
+                                 std::fabs(floor.at[1] - item->position[1]) > 0.01f ||
+                                 std::fabs(floor.at[2] - item->position[2]) > 0.01f)) {
+        floor.known = false;
+      }
+      if (floor.known) {
+        keep.position[1] = floor.height;
+        keep.lift = kGroundLift;
+      }
       keep.faced = item->faced;
       keep.heading = item->heading * 3.14159265f / 180.0f;
       marks.push_back(keep);
@@ -1184,34 +1212,56 @@ class GameHost : public ui::Host {
     return out;
   }
 
-  // The new soldier goes on the ground in front of the camera (core/cast NewActorPlace: the level
-  // has no ground to ask, the soldier standing nearest says how high it is), facing the camera.
-  bool MakeSoldier(std::string* error) override {
+  // The level's static world and terrain, asked of the game itself (plugin/ground.h): it answers
+  // in the editor's frame, which runs on a thread of the game's.
+  bool Ground(const float from[3], const float to[3], float hit[3]) const override {
+    return g_supported && ground::Cast(from, to, hit);
+  }
+
+  // The kinds of soldier this level's spawners make, read at most twice a second; the level's
+  // soldiers are read first when they have not been.
+  std::vector<ui::SoldierKind> SoldierKinds() const override {
+    const auto now = std::chrono::steady_clock::now();
+    if (kinds_once_ && now - kinds_at_ < std::chrono::milliseconds(500)) return kinds_;
+    kinds_at_ = now;
+    kinds_once_ = true;
+    kinds_.clear();
+    if (!g_supported) return kinds_;
+    const stage::Status status = stage::Get();
+    if (!status.ready) {
+      std::string ignored;
+      if (!status.scanning) stage::Refresh(&ignored);
+      return kinds_;
+    }
+    for (const stage::Kind& kind : stage::Kinds()) {
+      ui::SoldierKind one;
+      one.id = kind.id;
+      one.name = kind.name;
+      one.ready = kind.ready > 0;
+      one.made = static_cast<int>(kind.made);
+      kinds_.push_back(std::move(one));
+    }
+    return kinds_;
+  }
+
+  // The new soldier is made by the stage with its feet at `place`, a soldier's lift over it: a few
+  // centimetres on ground the game told of, else as far as a guess may be off.
+  bool MakeSoldier(uint64_t kind, const float place[3], float heading, bool grounded, std::string* error) override {
     if (!g_supported) {
       *error = "Not the supported build of the game";
       return false;
     }
-    CameraView view;
-    if (!View(&view)) {
+    if (!Flight().flying) {
       *error = "The free camera is off: there is no picture to put a new soldier in";
       return false;
     }
     CheckLeases();
-    std::vector<Candidate> ground;
     std::vector<uintptr_t> taken;
     for (const actors::Actor& soldier : actors::List()) {
-      Candidate one;
-      one.id = soldier.entity;
-      for (int i = 0; i < 3; ++i) one.position[i] = soldier.position[i];
-      ground.push_back(one);
       if (ActorOf(soldier.entity)) taken.push_back(soldier.entity);
     }
-    float place[3];
-    if (!NewActorPlace(view, ground, place)) {
-      *error = "There is no soldier in this level to tell where the ground is";
-      return false;
-    }
-    stage::SpawnLater(place, FacingToward(place, view.position), taken);
+    stage::SpawnLater(place, heading, taken, kind, grounded ? kGroundLift : 0.3f);
+    kinds_once_ = false;
     return true;
   }
 
@@ -1288,6 +1338,8 @@ class GameHost : public ui::Host {
   }
 
   void StageCue(uint64_t id, size_t cue) override { stage::PlayLater(static_cast<uintptr_t>(id), cue, "The actor"); }
+  void StageStop(uint64_t id) override { stage::StopLater(static_cast<uintptr_t>(id), "The actor"); }
+  bool Performing(uint64_t id) const override { return stage::Performing(static_cast<uintptr_t>(id)); }
 
   std::vector<ui::SoldierChoice> Castable() const override {
     std::vector<ui::SoldierChoice> out;
@@ -1400,6 +1452,9 @@ class GameHost : public ui::Host {
   mutable std::chrono::steady_clock::time_point listed_at_{};
   mutable bool listed_once_ = false;
   mutable size_t soldiers_ = 0;   // soldiers in the level, actors or not, as last listed
+  mutable std::vector<ui::SoldierKind> kinds_;
+  mutable std::chrono::steady_clock::time_point kinds_at_{};
+  mutable bool kinds_once_ = false;
 };
 
 GameHost g_host;
@@ -1508,6 +1563,11 @@ void FlightStarted() {
 
 void Frame(const ui::Fonts& fonts, const FrameArgs& args) {
   const int64_t started = overlay::Now();
+  // The frame is drawn inside the game's present, on a thread of the game's: the ground can be
+  // asked from here. A cast another thread waits for is made first, before the lock that thread
+  // may hold is taken.
+  const ground::GameThread game_thread;
+  ground::Pump();
   std::lock_guard<std::mutex> lock(g_mutex);
   Ensure();
   if (!g_ui) g_ui = std::make_unique<ui::DirectorUi>(g_doc.get(), &g_host);

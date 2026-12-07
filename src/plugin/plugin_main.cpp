@@ -16,6 +16,7 @@
 #include "plugin/anim_library.h"
 #include "plugin/data_watch.h"
 #include "plugin/seek.h"
+#include "plugin/ground.h"
 #include "plugin/stage.h"
 #include "plugin/director.h"
 #include "plugin/free_camera.h"
@@ -84,6 +85,7 @@ DWORD WINAPI Worker(LPVOID) {
   tweaks::Init(context.build != nullptr);
   actors::Init(context.build != nullptr);
   stage::Init(context.build != nullptr);
+  ground::Init(context.build != nullptr);
   anim_library::Init(context.build != nullptr);
   sl_tap::Init(context.build != nullptr);
   director::Init(context.build != nullptr);

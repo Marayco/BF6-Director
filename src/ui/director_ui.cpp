@@ -143,8 +143,10 @@ void DirectorUi::BuildActions() {
     StopPlayback();
     host_->Record();
   });
-  add("add-actor", "Add an actor: a new soldier in front of the camera", "Actor", ImGuiKey_None, 0, false,
+  add("add-actor", "Add an actor: choose a soldier, then click the ground to place it", "Actor", ImGuiKey_None, 0, false,
       [this] { AddActor(); });
+  add("add-actor-here", "Add an actor in the middle of the picture", "Actor", ImGuiKey_None, 0, false,
+      [this] { AddActorHere(0); });
   add("take-actor", "Add the level's soldier in the middle of the picture as an actor", "Actor", ImGuiKey_None, 0,
       false, [this] { TakeActorFromLevel(); });
   add("rotate-actors", "Move or turn the picked actors in the picture", "Actor", ImGuiKey_R, 0, false,
@@ -312,6 +314,12 @@ std::string DirectorUi::ShortcutText(const Action& action) const {
 }
 
 bool DirectorUi::RunAction(const std::string& id) {
+  constexpr const char kHere[] = "add-actor-here:";
+  if (id.rfind(kHere, 0) == 0) {
+    FollowSettings();
+    AddActorHere(static_cast<size_t>(std::strtoul(id.c_str() + sizeof(kHere) - 1, nullptr, 10)));
+    return true;
+  }
   const Action* action = FindAction(id);
   if (!action) return false;
   // An action asked for by command runs before the editor's next frame has read the settings
@@ -409,17 +417,136 @@ void DirectorUi::AddActor() {
     Notify("A new soldier is on its way.");
     return;
   }
+  if (placing_) {   // + again: the figure is put away
+    placing_ = false;
+    return;
+  }
+  // The kinds are listed where the outliner draws its +; without the outliner, the ordinary soldier.
+  kinds_ = host_->SoldierKinds();
+  kinds_read_at_ = ImGui::GetTime();
+  if (panels_.left) {
+    kinds_wanted_ = true;
+  } else {
+    BeginPlacing(0, {});
+  }
+}
+
+void DirectorUi::BeginPlacing(uint64_t kind, const std::string& kind_name) {
+  placing_ = true;
+  placing_kind_ = kind;
+  placing_name_ = kind_name;
+  if (following_) EndFollowing(true);
+  Notify("Click the ground in the picture to put the new actor there. Esc gives up.");
+}
+
+float DirectorUi::GuessedGround(const CameraView& view) const {
+  float best = view.position[1] - 1.7f;
+  float nearest = 1e30f;
+  for (const ActorInfo& info : actors_) {
+    const float dx = info.position[0] - view.position[0], dz = info.position[2] - view.position[2];
+    const float distance = dx * dx + dz * dz;
+    if (distance < nearest) {
+      nearest = distance;
+      best = info.position[1];
+    }
+  }
+  return best;
+}
+
+bool DirectorUi::FloorUnder(const float point[3], float* height) const {
+  const float from[3] = {point[0], point[1] + kFloorReach, point[2]};
+  const float to[3] = {point[0], point[1] - kFloorDepth, point[2]};
+  float hit[3];
+  if (!host_->Ground(from, to, hit)) return false;
+  *height = hit[1];
+  return true;
+}
+
+bool DirectorUi::PlaceAt(const CameraView& view, float aspect, float u, float v, float guess, float out[3],
+                         bool* grounded) const {
+  constexpr float kFarthest = 400.0f;
+  float origin[3], direction[3];
+  RayThrough(view, aspect, u, v, origin, direction);
+  const float to[3] = {origin[0] + direction[0] * kFarthest, origin[1] + direction[1] * kFarthest,
+                       origin[2] + direction[2] * kFarthest};
+  float hit[3];
+  if (host_->Ground(origin, to, hit)) {
+    // A little back along the line of sight, then straight down: on a floor this is the floor
+    // itself, on a wall the floor at its foot.
+    const float back[3] = {hit[0] - direction[0] * 0.15f, hit[1] - direction[1] * 0.15f, hit[2] - direction[2] * 0.15f};
+    const float from[3] = {back[0], back[1] + 0.25f, back[2]};
+    const float under[3] = {back[0], back[1] - 60.0f, back[2]};
+    float floor[3];
+    if (host_->Ground(from, under, floor)) {
+      out[0] = back[0];
+      out[1] = floor[1];
+      out[2] = back[2];
+    } else {
+      for (int i = 0; i < 3; ++i) out[i] = hit[i];
+    }
+    *grounded = true;
+    return true;
+  }
+  *grounded = false;
+  // A host with no ground to ask, or a line of sight into the sky.
+  float nothing[3];
+  const float probe_from[3] = {view.position[0], view.position[1], view.position[2]};
+  const float probe_to[3] = {view.position[0], view.position[1] - 500.0f, view.position[2]};
+  if (host_->Ground(probe_from, probe_to, nothing)) return false;   // the host knows the ground: the sky is no place
+  return GroundAt(view, aspect, u, v, guess, kFarthest, out);
+}
+
+void DirectorUi::PlaceNewActor(const float place[3], bool grounded, const CameraView& view) {
+  const NewSoldierNow now = host_->NewSoldierState();
+  placing_ = false;
+  if (making_soldier_ || now.busy) {
+    Notify("A new soldier is on its way.");
+    return;
+  }
+  // He faces the camera that placed him.
+  const float heading = FacingToward(place, view.position);
   std::string error;
-  if (!host_->MakeSoldier(&error)) {
+  if (!host_->MakeSoldier(placing_kind_, place, heading, grounded, &error)) {
     Notify(error + ".", 2);
     return;
   }
   making_soldier_ = true;
   made_serial_ = now.serial;
-  Notify("Making a new soldier in front of the camera...");
+  for (int i = 0; i < 3; ++i) new_place_[i] = place[i];
+  new_degrees_ = std::fmod(heading * 180.0f / 3.14159265f, 360.0f);
+  if (new_degrees_ < 0) new_degrees_ += 360.0f;
+  Notify(placing_name_.empty() ? std::string("Making a new soldier there...") : "Making " + placing_name_ + " there...");
 }
 
-// The soldier + asked for is there (or is not to be had): the actor is added with it.
+void DirectorUi::AddActorHere(size_t kind_index) {
+  const NewSoldierNow now = host_->NewSoldierState();
+  if (!now.can) {
+    TakeActorFromLevel();
+    return;
+  }
+  CameraView view;
+  if (monitor_.w <= 0 || monitor_.h <= 0 || !host_->View(&view)) {
+    Notify("The free camera is off: there is no picture to put a new actor in.", 2);
+    return;
+  }
+  const std::vector<SoldierKind> kinds = host_->SoldierKinds();
+  placing_kind_ = kind_index < kinds.size() ? kinds[kind_index].id : 0;
+  placing_name_ = kind_index < kinds.size() ? kinds[kind_index].name : std::string();
+  float place[3];
+  bool grounded = false;
+  // The middle of the picture, a little under it; else four metres ahead on the guessed ground.
+  if (!PlaceAt(view, monitor_.w / monitor_.h, 0.5f, 0.6f, GuessedGround(view), place, &grounded)) {
+    place[0] = view.position[0] - std::sin(view.yaw) * 4.0f;
+    place[1] = GuessedGround(view);
+    place[2] = view.position[2] - std::cos(view.yaw) * 4.0f;
+    float height = 0;
+    grounded = FloorUnder(place, &height);
+    if (grounded) place[1] = height;
+  }
+  PlaceNewActor(place, grounded, view);
+}
+
+// The soldier asked for is there (or is not to be had): the actor is added with it.
 void DirectorUi::FollowNewSoldier() {
   const NewSoldierNow now = host_->NewSoldierState();
   makes_soldiers_ = now.can;
@@ -429,7 +556,7 @@ void DirectorUi::FollowNewSoldier() {
     Notify(now.note.empty() ? std::string("No new soldier could be made.") : now.note, 2);
     return;
   }
-  AddActorWith(now.soldier, now.name);
+  AddActorWith(now.soldier, now.name, new_place_, &new_degrees_);
 }
 
 void DirectorUi::TakeActorFromLevel() {
@@ -443,7 +570,8 @@ void DirectorUi::TakeActorFromLevel() {
   AddActorWith(soldier, soldier_name);
 }
 
-void DirectorUi::AddActorWith(uint64_t soldier, const std::string& soldier_name) {
+void DirectorUi::AddActorWith(uint64_t soldier, const std::string& soldier_name, const float* place,
+                              const float* degrees) {
   const auto used = [this](const std::string& name) {
     for (const Item& item : doc_->shot().items) {
       if (item.kind == ItemKind::Actor && item.name == name) return true;
@@ -459,14 +587,19 @@ void DirectorUi::AddActorWith(uint64_t soldier, const std::string& soldier_name)
   const int id = doc_->AddItem(ItemKind::Actor, name, gesture);
   host_->GiveSoldier(id, soldier);
   actors_ = host_->Actors();   // this frame's rows have it already
-  if (const ActorInfo* info = ActorInfoOf(id)) {
+  const ActorInfo* info = ActorInfoOf(id);
+  if (info || place) {
     if (Item* item = doc_->EditItem(id, "Add actor", gesture)) {
-      for (int i = 0; i < 3; ++i) item->position[i] = info->position[i];
+      // Its mark is where it was asked to stand (a soldier just made may still be on his way
+      // down to it), else where its soldier stands, on the floor under him.
+      for (int i = 0; i < 3; ++i) item->position[i] = place ? place[i] : info->position[i];
+      float height = 0;
+      if (!place && FloorUnder(item->position, &height)) item->position[1] = height;
       item->marked = true;
-      // And it keeps the way its soldier faces, until turned.
-      float degrees = std::fmod(info->heading * 180.0f / 3.14159265f, 360.0f);
-      if (degrees < 0) degrees += 360.0f;
-      item->heading = degrees;
+      // And it keeps the way it was asked to face, or its soldier faces, until turned.
+      float facing = degrees ? *degrees : info ? std::fmod(info->heading * 180.0f / 3.14159265f, 360.0f) : 0.0f;
+      if (facing < 0) facing += 360.0f;
+      item->heading = facing;
       item->faced = true;
     }
     host_->MarksChanged();
@@ -697,28 +830,22 @@ void DirectorUi::DrawActorsInPicture() {
     float feet[3];
     if (!ActorFeet(item, feet)) continue;
     const bool picked = picks_.count(item.id) > 0;
-    ImVec2 centre;
-    if (!at(feet, &centre)) continue;
-    // The ring's size: 0.45 m to either side, as the picture shows it there.
-    const float side[3] = {feet[0] + 0.45f, feet[1], feet[2]};
-    const float front[3] = {feet[0], feet[1], feet[2] + 0.45f};
-    ImVec2 a, b;
-    float rx = px(10), ry = px(4);
-    if (at(side, &a) && at(front, &b)) {
-      rx = std::max(px(6), std::max(std::fabs(a.x - centre.x), std::fabs(b.x - centre.x)));
-      ry = std::max(px(2), std::max(std::fabs(a.y - centre.y), std::fabs(b.y - centre.y)));
-      rx = std::min(rx, px(160));
-      ry = std::min(ry, px(80));
-    }
+    // On the floor he stands on, whatever height his mark was given.
+    float floor = 0;
+    if (FloorUnder(feet, &floor)) feet[1] = floor;
     const ImU32 colour = picked ? color::Accent() : IM_COL32(255, 255, 255, 120);
+    // A circle lying on the ground, 0.45 m around his feet, as the camera sees it: it keeps to
+    // the ground when the camera rolls (an ellipse drawn upright in the picture did not).
     constexpr int kSegments = 40;
-    ImVec2 points[kSegments];
-    for (int i = 0; i < kSegments; ++i) {
-      const float angle = 6.2831853f * static_cast<float>(i) / kSegments;
-      points[i] = ImVec2(centre.x + std::cos(angle) * rx, centre.y + std::sin(angle) * ry);
+    float ring[kSegments * 2];
+    if (RingInPicture(view, aspect, feet, 0.45f, kSegments, ring)) {
+      ImVec2 points[kSegments];
+      for (int i = 0; i < kSegments; ++i) {
+        points[i] = ImVec2(monitor_.x + ring[i * 2] * monitor_.w, monitor_.y + ring[i * 2 + 1] * monitor_.h);
+      }
+      list->AddPolyline(points, kSegments, IM_COL32(0, 0, 0, 110), ImDrawFlags_Closed, px(picked ? 4.0f : 3.0f));
+      list->AddPolyline(points, kSegments, colour, ImDrawFlags_Closed, px(picked ? 2.0f : 1.25f));
     }
-    list->AddPolyline(points, kSegments, IM_COL32(0, 0, 0, 110), ImDrawFlags_Closed, px(picked ? 4.0f : 3.0f));
-    list->AddPolyline(points, kSegments, colour, ImDrawFlags_Closed, px(picked ? 2.0f : 1.25f));
     // The way the actor faces: a tick from the ring outwards (forward is (-sin h, 0, -cos h)).
     float heading = 0;
     if (ActorHeading(item, &heading)) {
@@ -757,6 +884,29 @@ void DirectorUi::DrawActorsInPicture() {
   // R with turn_follows_mouse: the picked actors turn as the pointer goes sideways, no button
   // held, until R again; a click in the picture keeps the turn too, Esc puts them back.
   bool click_taken = false;   // the click that ended a turn picks nobody
+  // A new actor being placed: its figure stands where the pointer is on the ground, and a click
+  // makes the soldier there. The one on its way is shown where it was put until it is there.
+  if (making_soldier_) DrawGhost(list, view, aspect, new_place_, true);
+  if (placing_) {
+    click_taken = true;   // no actor is picked or dragged meanwhile
+    float place[3];
+    bool grounded = false;
+    const bool on = hovered && !flying && PlaceAt(view, aspect, u, v, GuessedGround(view), place, &grounded);
+    if (on) {
+      DrawGhost(list, view, aspect, place, false);
+      ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+      if (ImGui::IsItemActivated()) PlaceNewActor(place, grounded, view);
+    }
+    const std::string text = (placing_name_.empty() ? std::string("New actor") : placing_name_) +
+                             (on || !hovered ? ": click the ground to put it there (Esc gives up)"
+                                             : ": point at the ground (Esc gives up)");
+    const float width = TextWidth(fonts_.caption, text) + px(14);
+    const ImVec2 chip_min(monitor_.x + px(10), monitor_.y + monitor_.h - fonts_.caption->FontSize - px(18));
+    const ImVec2 chip_max(chip_min.x + width, chip_min.y + fonts_.caption->FontSize + px(8));
+    Glass(list, chip_min, chip_max, px(4), 200);
+    list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(chip_min.x + px(7), chip_min.y + px(4)), color::Accent(),
+                  text.c_str());
+  }
   if (following_) {
     if (flying) {
       drag_x_ += io.MousePos.x - follow_last_x_;   // flying turns the camera, not them
@@ -786,10 +936,13 @@ void DirectorUi::DrawActorsInPicture() {
       for (const Item& one : doc_->shot().items) {
         if (one.id == id) item = &one;
       }
-      // A drag moves the picked actors along the ground at the height of the one grabbed, or, while
-      // turning (R), turns each of them by as much as the pointer goes sideways.
+      // A drag moves the picked actors over the ground the pointer is on (the level plane at the
+      // grabbed one's feet when the host has no ground to tell of), or, while turning (R), turns
+      // each of them by as much as the pointer goes sideways.
+      bool grounded = false;
       const bool grabbed = picks_.count(id) && item && ActorFeet(*item, feet) &&
-                           (turning_ || GroundAt(view, aspect, u, v, feet[1], kFarthest, origin));
+                           (turning_ || PlaceAt(view, aspect, u, v, feet[1], origin, &grounded) ||
+                            GroundAt(view, aspect, u, v, feet[1], kFarthest, origin));
       if (grabbed) {
         drag_from_.clear();
         for (const Item& one : doc_->shot().items) {
@@ -820,12 +973,18 @@ void DirectorUi::DrawActorsInPicture() {
   }
   if (dragging_ && !turning_ && ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, px(3))) {
     float now[3];
-    if (GroundAt(view, aspect, u, v, drag_origin_[1], kFarthest, now)) {
+    bool grounded = false;
+    if (PlaceAt(view, aspect, u, v, drag_origin_[1], now, &grounded) ||
+        GroundAt(view, aspect, u, v, drag_origin_[1], kFarthest, now)) {
       const float dx = now[0] - drag_origin_[0];
       const float dz = now[2] - drag_origin_[2];
+      const float dy = now[1] - drag_origin_[1];   // the ground rises or falls under the pointer
       const char* label = drag_from_.size() > 1 ? "Move actors" : "Move actor";
       for (const DragFrom& from : drag_from_) {
-        const float to[3] = {from.position[0] + dx, from.position[1], from.position[2] + dz};
+        float to[3] = {from.position[0] + dx, from.position[1] + dy, from.position[2] + dz};
+        // Each one stands on the floor under where it goes.
+        float floor = 0;
+        if (FloorUnder(to, &floor)) to[1] = floor;
         MarkActor(from.id, to, label, "drag-actors");
       }
       drag_moved_ = true;
@@ -835,7 +994,7 @@ void DirectorUi::DrawActorsInPicture() {
     dragging_ = false;
     if (drag_moved_) doc_->EndGesture();
   }
-  if (hovered && !dragging_ && !flying) {
+  if (hovered && !dragging_ && !flying && !placing_) {
     const uint64_t over = SoldierAt(view, aspect, u, v, candidates, kReach);
     if (over) {
       ImGui::SetMouseCursor(turning_ ? ImGuiMouseCursor_ResizeEW : ImGuiMouseCursor_Hand);
@@ -859,6 +1018,32 @@ void DirectorUi::DrawActorsInPicture() {
                   text.c_str());
   }
   list->PopClipRect();
+}
+
+void DirectorUi::DrawGhost(ImDrawList* list, const CameraView& view, float aspect, const float feet[3], bool waiting) {
+  const auto point = [&](float u, float v) { return ImVec2(monitor_.x + u * monitor_.w, monitor_.y + v * monitor_.h); };
+  const ImU32 line = waiting ? WithAlpha(color::Accent(), 150) : color::Accent();
+  // His shadow: a dark disc on the ground where he will stand, ringed.
+  constexpr int kSegments = 40;
+  float ring[kSegments * 2];
+  if (RingInPicture(view, aspect, feet, 0.45f, kSegments, ring)) {
+    ImVec2 points[kSegments];
+    for (int i = 0; i < kSegments; ++i) points[i] = point(ring[i * 2], ring[i * 2 + 1]);
+    list->AddConvexPolyFilled(points, kSegments, IM_COL32(0, 0, 0, waiting ? 70 : 110));
+    list->AddPolyline(points, kSegments, line, ImDrawFlags_Closed, px(1.5f));
+  }
+  // His outline, standing on it.
+  Figure figure;
+  if (!FigureInPicture(view, aspect, feet, &figure) || figure.body.size() < 6) return;
+  std::vector<ImVec2> body;
+  body.reserve(figure.body.size() / 2);
+  for (size_t i = 0; i + 1 < figure.body.size(); i += 2) body.push_back(point(figure.body[i], figure.body[i + 1]));
+  const ImVec2 head = point(figure.head[0], figure.head[1]);
+  const float radius = std::max(px(2), figure.head_radius * monitor_.h);
+  list->AddPolyline(body.data(), static_cast<int>(body.size()), IM_COL32(0, 0, 0, 120), ImDrawFlags_Closed, px(4.0f));
+  list->AddCircle(head, radius, IM_COL32(0, 0, 0, 120), 24, px(4.0f));
+  list->AddPolyline(body.data(), static_cast<int>(body.size()), line, ImDrawFlags_Closed, px(2.0f));
+  list->AddCircle(head, radius, line, 24, px(2.0f));
 }
 
 void DirectorUi::ExportStill() {
@@ -893,7 +1078,10 @@ void DirectorUi::Advance(float dt) {
 void DirectorUi::HandleShortcuts() {
   ImGuiIO& io = ImGui::GetIO();
   if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-    if (following_) {
+    if (placing_) {
+      placing_ = false;
+      Notify("No new actor.");
+    } else if (following_) {
       EndFollowing(false);
     } else if (close_question_) {
       close_question_ = false;

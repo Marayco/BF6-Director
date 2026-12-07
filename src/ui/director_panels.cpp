@@ -324,11 +324,20 @@ void DirectorUi::DrawActorList(ImDrawList* list, float width) {
     const ImVec2 at = ImGui::GetCursorScreenPos();
     EtchH(list, at.x + px(14), at.x + width - px(14), at.y);
   }
+  const ImVec2 header_at = ImGui::GetCursorScreenPos();
   if (SectionHeader("Actors", true,
-                    makes_soldiers_ ? "Add an actor: a new soldier in front of the camera"
+                    makes_soldiers_ ? "Add an actor: choose a soldier, then click the ground to place it"
                                     : "Add the soldier in the middle of the picture")) {
     RunAction("add-actor");
   }
+  // The kinds of soldier, under the +.
+  if (kinds_wanted_) {
+    kinds_wanted_ = false;
+    ImGui::OpenPopup("##actor-kinds");
+  }
+  ImGui::SetNextWindowPos(ImVec2(header_at.x + px(10), header_at.y + px(34)));
+  ImGui::SetNextWindowSizeConstraints(ImVec2(std::max(px(200), width - px(20)), 0), ImVec2(px(420), px(420)));
+  DrawKindList();
   int remove = 0;
   uint64_t framed_soldier = 0;
   std::string framed_name;
@@ -390,7 +399,7 @@ void DirectorUi::DrawActorList(ImDrawList* list, float width) {
   if (!any) {
     const ImVec2 at = ImGui::GetCursorScreenPos();
     Note(fonts_.caption, at.x + px(14), at.y + px(2), width - px(28),
-         makes_soldiers_ ? "No actors yet. Click + for a new soldier in front of the camera."
+         makes_soldiers_ ? "No actors yet. Click +, choose a soldier, then click the ground in the picture."
                          : "No actors yet. Turn the camera to a soldier and click + to take it into the film.");
     ImGui::SetCursorScreenPos(ImVec2(at.x, ImGui::GetCursorScreenPos().y));
   }
@@ -399,6 +408,43 @@ void DirectorUi::DrawActorList(ImDrawList* list, float width) {
     Notify("The camera cannot be brought to " + framed_name + " now.", 2);
   }
   if (remove) RemoveActor(remove);
+}
+
+// The soldiers the host can make, one row a kind: choosing one puts its figure on the pointer.
+// The list is read again twice a second while it is open (the host may still be reading the level).
+void DirectorUi::DrawKindList() {
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(6), px(6)));
+  ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, px(7));
+  const bool shown = ImGui::BeginPopup("##actor-kinds");
+  ImGui::PopStyleVar(2);
+  if (!shown) return;
+  if (ImGui::GetTime() - kinds_read_at_ > 0.5) {
+    kinds_ = host_->SoldierKinds();
+    kinds_read_at_ = ImGui::GetTime();
+  }
+  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(px(18), px(8)));
+  ImGui::PushFont(fonts_.caption);
+  ImGui::PushStyleColor(ImGuiCol_Text, color::kTextFaint);
+  ImGui::TextUnformatted("New actor: a soldier made for the film");
+  ImGui::PopStyleColor();
+  ImGui::PopFont();
+  ImGui::PushFont(fonts_.body);
+  if (kinds_.empty()) {
+    // Not read yet, or a level whose soldiers name no kit: the ordinary soldier can still be made.
+    if (ImGui::MenuItem("Soldier")) BeginPlacing(0, "Soldier");
+    if (host_->StageState().scanning) ImGui::MenuItem("Reading the level's soldiers...", nullptr, false, false);
+  }
+  for (const SoldierKind& kind : kinds_) {
+    ImGui::PushID(static_cast<int>(kind.id & 0x7FFFFFFF));
+    const std::string made = kind.made > 0 ? std::to_string(kind.made) + " made" : std::string();
+    if (ImGui::MenuItem(kind.name.c_str(), !kind.ready ? "busy" : made.empty() ? nullptr : made.c_str(), false, kind.ready)) {
+      BeginPlacing(kind.id, kind.name);
+    }
+    ImGui::PopID();
+  }
+  ImGui::PopFont();
+  ImGui::PopStyleVar();
+  ImGui::EndPopup();
 }
 
 // --- right: properties -----------------------------------------------------------------------
@@ -1019,14 +1065,14 @@ void DirectorUi::DrawActorPage() {
   if (!chosen) {
     Note(fonts_.body, at.x, at.y, row_width_,
          makes_soldiers_
-             ? "No actors yet. Add one: the game makes a new soldier for it on the ground in front of the camera, and "
-               "it is drawn in the film whatever the World page does with the level's soldiers."
+             ? "No actors yet. Add one: choose a soldier, click the ground in the picture, and the game makes a new "
+               "soldier there. It is drawn in the film whatever the World page does with the level's soldiers."
              : "No actors yet. Turn the camera to a soldier of the level and add it: it is drawn in the film from then "
                "on, whatever the World page does with the others.");
     const ImVec2 button_at = ImGui::GetCursorScreenPos();
     if (TextButton("##add", makes_soldiers_ ? "Add an actor" : "Add the soldier in the middle",
                    ImVec2(button_at.x, button_at.y + px(8)), ImVec2(button_at.x + row_width_, button_at.y + px(38)),
-                   makes_soldiers_ ? "Makes a new soldier in front of the camera and takes it into the film as an actor"
+                   makes_soldiers_ ? "Choose a soldier, then click the ground in the picture: a new one is made there"
                                    : "Takes the soldier nearest the middle of the picture into the film as an actor")) {
       AddActor();
     }
@@ -1168,24 +1214,39 @@ void DirectorUi::DrawMark(int item_id, const std::string& name, const ActorInfo*
     ImGui::PushFont(fonts_.body);
     bool changed = false;
     bool done = false;
+    bool height_changed = false;
     for (int i = 0; i < 3; ++i) {
       ImGui::SetCursorScreenPos(ImVec2(at.x + (width + gap) * static_cast<float>(i), at.y));
       ImGui::SetNextItemWidth(width);
       ImGui::PushID(i);
-      changed = ImGui::DragFloat("##axis", &position[i], 0.02f, 0.0f, 0.0f, axes[i]) || changed;
+      const bool one = ImGui::DragFloat("##axis", &position[i], 0.02f, 0.0f, 0.0f, axes[i]);
+      changed = one || changed;
+      height_changed = (one && i == 1) || height_changed;
       done = ImGui::IsItemDeactivatedAfterEdit() || done;
-      if (ImGui::IsItemHovered() && !ImGui::IsItemActive()) Tooltip("Drag sideways, or double-click to type", {});
+      if (ImGui::IsItemHovered() && !ImGui::IsItemActive()) {
+        Tooltip(i == 1 ? "The floor it stands on. Drag sideways for another floor, or double-click to type"
+                       : "Drag sideways, or double-click to type",
+                {});
+      }
       ImGui::PopID();
     }
     ImGui::PopFont();
     ImGui::PopStyleColor(3);
     ImGui::PopStyleVar(2);
-    if (changed) {
-      char gesture[32];
-      std::snprintf(gesture, sizeof(gesture), "mark-%d", item_id);
-      MarkActor(item_id, position, "Move actor", gesture);
+    char gesture[32];
+    std::snprintf(gesture, sizeof(gesture), "mark-%d", item_id);
+    // Moved along the ground, it stands on the floor under where it goes; a height given by hand
+    // is kept while it is being dragged, and becomes the floor under it when let go of.
+    float floor = 0;
+    if (changed && !height_changed && FloorUnder(position, &floor)) position[1] = floor;
+    if (changed) MarkActor(item_id, position, "Move actor", gesture);
+    if (done) {
+      if (FloorUnder(position, &floor) && std::fabs(floor - position[1]) > 0.001f) {
+        position[1] = floor;
+        MarkActor(item_id, position, "Move actor", gesture);
+      }
+      doc_->EndGesture();
     }
-    if (done) doc_->EndGesture();
     ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(34)));
     ImGui::Dummy(ImVec2(row_width_, 0));
     DrawFacing(*item, name);
@@ -1253,7 +1314,15 @@ void DirectorUi::DrawStage(uint64_t soldier, const std::string& name) {
                     "Reads the level's soldiers and cues again, after the level changed")) {
     host_->StageRefresh();
   }
-  ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(24)));
+  // Stop: a cue that loops (a kneel, a patrol idle) plays until it is ended.
+  const bool performing = host_->Performing(soldier);
+  if (TextButton("##stop-cue", performing ? "Stop performing" : "Stop", ImVec2(at.x, at.y + px(24)),
+                 ImVec2(at.x + row_width_, at.y + px(52)),
+                 "Ends what " + name + " is performing, a cue that loops included: he stands as he did") &&
+      !stage.busy) {
+    host_->StageStop(soldier);
+  }
+  ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(60)));
   const float row = px(26);
   const float height = std::min(static_cast<float>(cues.size()) * row, px(26) * 9) + px(4);
   ImGui::BeginChild("##cues", ImVec2(row_width_, height), false);

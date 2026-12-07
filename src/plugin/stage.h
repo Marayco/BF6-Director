@@ -86,6 +86,16 @@ struct Parts {
 Parts PartsOf(uintptr_t client_soldier);
 // Plays cue `index` (of Cues()) on him.
 bool Play(uintptr_t client_soldier, size_t index, std::string* error);
+// Ends what he is playing, a cue that loops included: the motion machine player's slot 11
+// (0x143CCBD40(player, layer)) with the layer it plays on (the byte at player+0x3B8), on his
+// brain's update. Measured live 2026-12-07 on the kneeling gear-up idle: the layer's state
+// (player+0x220+layer*0x20) was empty 0.3 s later and he stood up within a second. The player's
+// Stop (slot 9) and Interrupt (slot 10) alone left him kneeling.
+bool Stop(uintptr_t client_soldier, std::string* error);
+// Whether he plays a cue the director gave him and has not been stopped since. A cue that plays
+// once leaves the player's mailbox as it was when it ends, so this cannot tell that it ended.
+// The keeper of the marks leaves a performing soldier's facing alone and does not release him.
+bool Performing(uintptr_t client_soldier);
 // Pauses or resumes his AI brain.
 bool Hold(uintptr_t client_soldier, bool hold, std::string* error);
 
@@ -100,6 +110,7 @@ struct Outcome {
 };
 void MarkLater(uintptr_t client_soldier, const float position[3], const std::string& name);
 void PlayLater(uintptr_t client_soldier, size_t cue, const std::string& name);
+void StopLater(uintptr_t client_soldier, const std::string& name);
 Outcome LastOutcome();
 
 // The director's marks (core/film.h, Item::marked): every soldier listed is kept standing on his
@@ -109,7 +120,10 @@ Outcome LastOutcome();
 // stage's own, one at a time, each on the soldier's brain update as Mark does.
 struct Keep {
   uintptr_t client_soldier = 0;
-  float position[3] = {0, 0, 0};   // his feet; he is put a little above it and falls onto the ground
+  float position[3] = {0, 0, 0};   // his feet; he is put `lift` above it and falls onto the ground
+  // 0.3 m while the mark's height is a guess; a few centimetres once the game's ground was asked
+  // (plugin/ground.h), so that he does not drop each time he is moved.
+  float lift = 0.3f;
   // With a facing, he is turned to it when it changes, after a move, and when he has turned
   // more than 3 degrees away from it.
   bool faced = false;
@@ -148,14 +162,32 @@ struct Spawned {
   uintptr_t client_soldier = 0;
   bool made = false;          // a new one was made (false: one made before was given again)
 };
-void SpawnLater(const float position[3], float heading, const std::vector<uintptr_t>& taken);
+// `kind` is one of Kinds(), or 0 for the level's ordinary soldier; `lift` as Keep's.
+void SpawnLater(const float position[3], float heading, const std::vector<uintptr_t>& taken, uint64_t kind = 0,
+                float lift = 0.3f);
 Spawned LastSpawn();
+// The kinds of soldier this level can make: one for each kit its spawners give. Read live
+// 2026-12-07: an AI spawner's data is [ai+0x38]; its +0x20 is the kit (table 0x148674808) with its
+// path at [kit+0x18]. The Prologue has four: 28 spawners of
+// Game/GlacierSP/Kits/Enemies/Assault/PDAISC_Enemy_Assault_SP_Build_Random and one each of
+// Test/TestData/SP/Kits/PDAISC_Squad_{Support,Recon,Assault}_Testrange. Empty until a scan (Refresh)
+// has finished.
+struct Kind {
+  uint64_t id = 0;        // the kit
+  std::string name;       // core/cast KitLabel of its path
+  std::string kit;        // the path
+  size_t spawners = 0;
+  size_t ready = 0;       // of them, those that can take a request now
+  size_t made = 0;        // soldiers of this kind the stage made
+};
+std::vector<Kind> Kinds();
 // The soldiers the stage made, with what was read when each was: the proof that he is new.
 struct Made {
   uintptr_t client_soldier = 0;
   uintptr_t server_soldier = 0;
   uintptr_t spawner = 0;         // the character spawner that built him
-  size_t spawner_before = 0;     // soldiers in its list before and after
+  uint64_t kind = 0;             // Kinds(): the kit he was given
+  size_t spawner_before = 0;    // soldiers in its list before and after
   size_t spawner_after = 0;
   size_t players_before = 0;     // AI players of the game before and after
   size_t players_after = 0;

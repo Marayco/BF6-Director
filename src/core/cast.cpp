@@ -150,6 +150,71 @@ bool GroundAt(const CameraView& view, float aspect, float u, float v, float heig
   return true;
 }
 
+void RayThrough(const CameraView& view, float aspect, float u, float v, float origin[3], float direction[3]) {
+  const Axes axes = AxesOf(view);
+  const float across = (u * 2.0f - 1.0f) * axes.tall * Wide(aspect);
+  const float above = (1.0f - v * 2.0f) * axes.tall;
+  for (int i = 0; i < 3; ++i) {
+    origin[i] = view.position[i];
+    direction[i] = -axes.back[i] + axes.right[i] * across + axes.up[i] * above;
+  }
+  const float length = std::sqrt(Dot(direction, direction));
+  for (int i = 0; i < 3; ++i) direction[i] /= length;
+}
+
+bool RingInPicture(const CameraView& view, float aspect, const float centre[3], float radius, int count, float* uv) {
+  const Axes axes = AxesOf(view);
+  for (int i = 0; i < count; ++i) {
+    const float angle = 6.28318531f * static_cast<float>(i) / static_cast<float>(count);
+    const float world[3] = {centre[0] + std::cos(angle) * radius, centre[1], centre[2] + std::sin(angle) * radius};
+    float x = 0, y = 0, depth = 0;
+    if (!Project(view, axes, aspect, world, &x, &y, &depth)) return false;
+    uv[2 * i] = x / Wide(aspect);
+    uv[2 * i + 1] = y;
+  }
+  return true;
+}
+
+bool FigureInPicture(const CameraView& view, float aspect, const float feet[3], Figure* out) {
+  // A standing soldier's outline, metres across and up from between his feet: up one side to the
+  // shoulder, across the neck, down the other, and the gap between his legs.
+  static constexpr float kOutline[][2] = {
+      {-0.21f, 0.0f},  {-0.19f, 0.5f}, {-0.20f, 0.95f}, {-0.28f, 1.40f}, {-0.20f, 1.50f}, {-0.08f, 1.53f},
+      {0.08f, 1.53f},  {0.20f, 1.50f}, {0.28f, 1.40f},  {0.20f, 0.95f},  {0.19f, 0.5f},   {0.21f, 0.0f},
+      {0.04f, 0.0f},   {0.0f, 0.82f},  {-0.04f, 0.0f}};
+  constexpr float kHeadAt = 1.67f, kHeadRadius = 0.13f;   // the top of his head 1.8 m up
+  const Axes axes = AxesOf(view);
+  // Flat towards the camera: across is level and square to the line from the camera to him.
+  float across[3] = {feet[2] - view.position[2], 0.0f, -(feet[0] - view.position[0])};
+  float length = std::sqrt(across[0] * across[0] + across[2] * across[2]);
+  if (length < 1e-4f) {   // straight above or below him: the camera's own right, levelled
+    across[0] = axes.right[0], across[2] = axes.right[2];
+    length = std::sqrt(across[0] * across[0] + across[2] * across[2]);
+    if (length < 1e-4f) across[0] = 1.0f, across[2] = 0.0f, length = 1.0f;
+  }
+  across[0] /= length, across[2] /= length;
+  const auto at = [&](float x, float y, float* u, float* v) {
+    const float world[3] = {feet[0] + across[0] * x, feet[1] + y, feet[2] + across[2] * x};
+    float px = 0, py = 0, depth = 0;
+    if (!Project(view, axes, aspect, world, &px, &py, &depth)) return false;
+    *u = px / Wide(aspect);
+    *v = py;
+    return true;
+  };
+  out->body.clear();
+  for (const auto& point : kOutline) {
+    float u = 0, v = 0;
+    if (!at(point[0], point[1], &u, &v)) return false;
+    out->body.push_back(u);
+    out->body.push_back(v);
+  }
+  float top_u = 0, top_v = 0;
+  if (!at(0.0f, kHeadAt, &out->head[0], &out->head[1]) || !at(0.0f, kHeadAt + kHeadRadius, &top_u, &top_v)) return false;
+  const float du = (top_u - out->head[0]) * Wide(aspect), dv = top_v - out->head[1];
+  out->head_radius = std::sqrt(du * du + dv * dv);
+  return true;
+}
+
 uint64_t SoldierAt(const CameraView& view, float aspect, float u, float v, const std::vector<Candidate>& soldiers,
                    float reach) {
   const Axes axes = AxesOf(view);
@@ -276,42 +341,34 @@ uint64_t DefaultSpawner(const std::vector<SpawnerChoice>& spawners, uint64_t pre
   return first_ready->id;
 }
 
-bool NewActorPlace(const CameraView& view, const std::vector<Candidate>& soldiers, float out[3]) {
-  constexpr float kAhead = 4.0f;      // metres in front of the camera
-  constexpr float kClosest = 1.5f;    // a spot looked at nearer or farther than these is not used
-  constexpr float kFarthest = 30.0f;
-  if (soldiers.empty()) return false;
-  const auto ground_at = [&soldiers](float x, float z) {
-    const Candidate* nearest = nullptr;
-    float least = 0;
-    for (const Candidate& one : soldiers) {
-      const float dx = one.position[0] - x, dz = one.position[2] - z;
-      const float d = dx * dx + dz * dz;
-      if (!nearest || d < least) {
-        nearest = &one;
-        least = d;
-      }
-    }
-    return nearest->position[1];
-  };
-  const float sy = std::sin(view.yaw), cy = std::cos(view.yaw);
-  const float ahead[3] = {view.position[0] - sy * kAhead, 0, view.position[2] - cy * kAhead};
-  out[0] = ahead[0];
-  out[2] = ahead[2];
-  out[1] = ground_at(ahead[0], ahead[2]);
-  // Looking down at that ground: the spot in the middle of the picture, when it is near enough.
-  const float sp = std::sin(view.pitch), cp = std::cos(view.pitch);
-  const float drop = view.position[1] - out[1];
-  if (sp < -0.001f && drop > 0.0f) {
-    const float along = drop / -sp;         // metres along the view's axis to the ground
-    const float flat = along * cp;          // and along the ground
-    if (flat >= kClosest && flat <= kFarthest) {
-      out[0] = view.position[0] - sy * flat;
-      out[2] = view.position[2] - cy * flat;
-      // The ground's height there, from the soldier nearest that spot; the spot keeps its place.
-      out[1] = ground_at(out[0], out[2]);
-    }
+uint64_t SpawnerOfKind(const std::vector<SpawnerChoice>& spawners, uint64_t kind, uint64_t preferred) {
+  uint64_t first = 0;
+  for (const SpawnerChoice& one : spawners) {
+    if (!one.ready || one.kind != kind) continue;
+    if (one.id == preferred && preferred != 0) return one.id;
+    if (first == 0) first = one.id;
   }
-  return true;
+  return first;
 }
+
+std::string KitLabel(std::string_view path) {
+  const size_t slash = path.find_last_of('/');
+  std::string_view name = slash == std::string_view::npos ? path : path.substr(slash + 1);
+  // The engine's marks on a kit's name say nothing about who he is.
+  static constexpr std::string_view kMarks[] = {"PDAISC", "SP", "Build", "Random", "Testrange"};
+  std::string label;
+  while (!name.empty()) {
+    const size_t bar = name.find('_');
+    const std::string_view word = name.substr(0, bar);
+    name = bar == std::string_view::npos ? std::string_view() : name.substr(bar + 1);
+    if (word.empty()) continue;
+    bool mark = false;
+    for (std::string_view one : kMarks) mark = mark || word == one;
+    if (mark) continue;
+    if (!label.empty()) label += ' ';
+    label += word;
+  }
+  return label.empty() ? std::string("Soldier") : label;
+}
+
 }  // namespace bf6d

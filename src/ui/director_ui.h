@@ -151,6 +151,14 @@ struct SoldierChoice {
   int actor = 0;              // the film's actor that has him now; 0 for none
 };
 
+// A kind of soldier the host can make (Host::SoldierKinds): what the + of the actors lists.
+struct SoldierKind {
+  uint64_t id = 0;
+  std::string name;           // "Enemy Assault"
+  bool ready = false;         // one can be made now
+  int made = 0;               // soldiers of this kind made so far
+};
+
 // How the last new soldier went (Host::NewSoldierState).
 struct NewSoldierNow {
   bool can = false;           // the host can make soldiers at all
@@ -220,12 +228,19 @@ class Host {
   }
   // Gives the actor `item` that soldier, in place of the one it had.
   virtual void GiveSoldier(int item, uint64_t soldier) {}
-  // A soldier of the film's own: a new one, made by the game on the ground in front of the camera,
-  // rather than one of the level's taken over. Only a request (it takes a second or two, away from
-  // the drawing): NewSoldierState says how it went, and + makes the actor when the soldier is
-  // there. False, with the reason as a sentence, when it could not be asked for.
+  // What the line from rom to 	o meets first of the level's ground and buildings (not its
+  // soldiers): how the editor knows where the floor is. False when it meets nothing or the host
+  // cannot tell; the editor then guesses from where the soldiers stand.
+  virtual bool Ground(const float from[3], const float to[3], float hit[3]) const { return false; }
+  // A soldier of the film's own: a new one, made by the game with its feet at place, turned to
+  // heading (radians), rather than one of the level's taken over. kind is one of SoldierKinds,
+  // or 0 for the level's ordinary soldier; grounded says place is on the ground the host told
+  // of (else he is dropped onto it from a little above). Only a request (it takes a second or two,
+  // away from the drawing): NewSoldierState says how it went, and the actor is added when the
+  // soldier is there. False, with the reason as a sentence, when it could not be asked for.
   virtual NewSoldierNow NewSoldierState() const { return {}; }
-  virtual bool MakeSoldier(std::string* error) {
+  virtual std::vector<SoldierKind> SoldierKinds() const { return {}; }
+  virtual bool MakeSoldier(uint64_t kind, const float place[3], float heading, bool grounded, std::string* error) {
     *error = "No soldiers can be made here";
     return false;
   }
@@ -242,6 +257,10 @@ class Host {
   virtual std::vector<std::string> StageCues() const { return {}; }
   virtual void StageRefresh() {}
   virtual void StageCue(uint64_t id, size_t cue) {}
+  // Ends what the soldier performs, a cue that loops included: he stands as he did.
+  virtual void StageStop(uint64_t id) {}
+  // Whether he performs a cue given here that was not stopped since.
+  virtual bool Performing(uint64_t id) const { return false; }
   // The soldiers of the level an actor may be played by: all but the person's own, nearest the
   // camera first, each with the actor that has him now (SoldierChoice::actor).
   virtual std::vector<SoldierChoice> Castable() const { return {}; }
@@ -301,7 +320,10 @@ class DirectorUi {
   void ShowShortcuts(bool show) { shortcuts_open_ = show; }
   void Notify(const std::string& text, int level = 0);   // 0 note, 1 done, 2 problem
   bool RunAction(const std::string& id);
-  bool HasAction(const std::string& id) const { return FindAction(id) != nullptr; }
+  // "add-actor-here:<n>" is one too: a new actor of the n-th kind in the middle of the picture.
+  bool HasAction(const std::string& id) const {
+    return FindAction(id) != nullptr || id.rfind("add-actor-here:", 0) == 0;
+  }
   // The animation browser: a window of its own over the workspace.
   bool browser_open() const { return browser_open_; }
   // Opens it at a folder ("" for every clip) with a clip chosen (0 for none), as a person
@@ -363,17 +385,44 @@ class DirectorUi {
   void KeyCamera();
   void RemoveKeyAtPlayhead();
   void RemoveCamera(int item_id);
-  // The film's actors. + asks the host for a new soldier in front of the camera, and the actor is
-  // added when the soldier is there (FollowNewSoldier); with a host that makes none, and from
-  // "take-actor", it takes the level's soldier in the middle of the picture. An actor can take
-  // another soldier the same way, and goes with an undo step.
+  // The film's actors. + lists the kinds of soldier the host can make; the one chosen follows the
+  // pointer over the picture as a figure with its shadow on the ground ("so i can place them after
+  // selecting add new actor"), and a click puts the new soldier there. The actor is added when the
+  // soldier is there (FollowNewSoldier), with its mark where it was put. With a host that makes
+  // none, and from "take-actor", the level's soldier in the middle of the picture is taken. An
+  // actor can take another soldier the same way, and goes with an undo step.
   void AddActor();
+  void AddActorHere(size_t kind_index);   // without the pointer: in the middle of the picture
+  void BeginPlacing(uint64_t kind, const std::string& kind_name);
+  void PlaceNewActor(const float place[3], bool grounded, const CameraView& view);
   void TakeActorFromLevel();
-  void AddActorWith(uint64_t soldier, const std::string& soldier_name);
+  // place and degrees: where the actor was asked to stand and face, when it was made for it.
+  void AddActorWith(uint64_t soldier, const std::string& soldier_name, const float* place = nullptr,
+                    const float* degrees = nullptr);
   void FollowNewSoldier();
+  void DrawKindList();                 // the list behind +, in the outliner
   bool makes_soldiers_ = false;        // the host can make soldiers (NewSoldierNow::can), as of this frame
-  bool making_soldier_ = false;        // + asked for one and waits for it
+  bool making_soldier_ = false;        // a place was clicked and the soldier is on its way
   uint64_t made_serial_ = 0;           // the host's serial when it was asked
+  bool kinds_wanted_ = false;          // + was clicked: the list opens where the outliner draws it
+  std::vector<SoldierKind> kinds_;     // as last read for the list
+  double kinds_read_at_ = -1;
+  bool placing_ = false;               // a kind was chosen: its figure follows the pointer until a click
+  uint64_t placing_kind_ = 0;
+  std::string placing_name_;
+  float new_place_[3] = {};            // where the soldier on its way was asked to stand
+  float new_degrees_ = 0;              // and face
+  // The floor under point: the first thing met going down from core/cast kFloorReach over it
+  // (so the floor he stands on, not the one above). False when the host cannot tell.
+  bool FloorUnder(const float point[3], float* height) const;
+  // Where the pointer at (u, v) of the picture is on the ground: what the line of sight meets, and
+  // the floor at the foot of it when that is a wall. With a host that cannot tell (grounded
+  // false), the level plane guess metres up.
+  bool PlaceAt(const CameraView& view, float aspect, float u, float v, float guess, float out[3], bool* grounded) const;
+  // The height the editor guesses the ground at without the host's word: the nearest actor's feet.
+  float GuessedGround(const CameraView& view) const;
+  // The figure of a new actor at eet, with its shadow on the ground.
+  void DrawGhost(ImDrawList* list, const CameraView& view, float aspect, const float feet[3], bool waiting);
   void TakeSoldier(int item_id);
   void RemoveActor(int item_id);
   // What the host has of the actor `item_id` now: null when it has no soldier here.

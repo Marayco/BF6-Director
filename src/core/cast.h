@@ -57,6 +57,31 @@ bool PictureOf(const CameraView& view, float aspect, const float world[3], float
 // horizon a pixel spans kilometres).
 bool GroundAt(const CameraView& view, float aspect, float u, float v, float height, float farthest, float out[3]);
 
+// The floor an actor stands on is the first thing met going straight down from this far over his
+// mark: high enough to find the floor when the mark lies a little under it or a step rises, low
+// enough not to take a table or a truck bed over a crouching soldier for it (measured live
+// 2026-12-07: of the Prologue's 35 soldiers, 32 stood within 4 mm of the floor the game's ray cast
+// gave; one sat 1.3 m under something).
+constexpr float kFloorReach = 0.6f;
+constexpr float kFloorDepth = 60.0f;   // and this far under it
+
+// The line of sight through (u, v) of the picture: from the camera's place (`origin`) along
+// `direction`, a unit vector. The game's ray cast follows it to what the pointer is on.
+void RayThrough(const CameraView& view, float aspect, float u, float v, float origin[3], float direction[3]);
+
+// A circle lying level around `centre`, `radius` metres, as `count` points of the picture ((u, v)
+// pairs in `uv`, 2 * count floats): the ring under an actor, as the camera sees it, roll and all.
+// False when a point of it is not in front of the camera.
+bool RingInPicture(const CameraView& view, float aspect, const float centre[3], float radius, int count, float* uv);
+
+// The outline of a soldier standing at `feet`, flat towards the camera: where a new actor will be.
+struct Figure {
+  std::vector<float> body;      // (u, v) pairs, a closed outline from his feet to his shoulders
+  float head[2] = {0, 0};       // the middle of his head
+  float head_radius = 0;        // in picture heights
+};
+bool FigureInPicture(const CameraView& view, float aspect, const float feet[3], Figure* out);
+
 // The soldier a click at (u, v) is on: of those whose figure (a soldier's width, from the feet to
 // his height) covers the point in the picture, or comes within `reach` of it (a share of the
 // picture's height), the nearest to the camera. 0 when the click is on none.
@@ -94,8 +119,8 @@ bool ShouldRelease(const Tug& tug, double now);
 std::vector<size_t> ReleaseCues(const std::vector<std::string>& names);
 
 // A soldier of the director's own is made by one of the level's spawners, run once more
-// (plugin/stage.h Spawn). `kind` is what the spawner makes (its data); `ready` says it can take
-// a request now.
+// (plugin/stage.h Spawn). `kind` is what the spawner makes (the kit it gives its soldier);
+// `ready` says it can take a request now.
 struct SpawnerChoice {
   uint64_t id = 0;
   uint64_t kind = 0;
@@ -105,10 +130,13 @@ struct SpawnerChoice {
 // the first ready one of the kind most of the level's spawners are (the ordinary soldier, not a
 // squad mate with a part of his own); else any ready one. 0 when none is ready.
 uint64_t DefaultSpawner(const std::vector<SpawnerChoice>& spawners, uint64_t preferred);
+// The spawner a soldier of one `kind` comes from: `preferred` while it is ready and of that kind,
+// else the first ready one of the kind. 0 when none is.
+uint64_t SpawnerOfKind(const std::vector<SpawnerChoice>& spawners, uint64_t kind, uint64_t preferred);
 
-// Where a new actor's feet go: on the ground in front of the camera. The level has no ground to
-// ask, so its height is the feet of the soldier standing nearest the spot. The spot is where the
-// middle of the picture meets that ground, when the camera looks down at it between 1.5 and 30 m
-// away; else 4 m ahead of the camera the way it faces. False when no soldier gives a height.
-bool NewActorPlace(const CameraView& view, const std::vector<Candidate>& soldiers, float out[3]);
+// What a kind of soldier is called: the name of the kit its spawner gives him, without the
+// engine's marks ("Game/.../PDAISC_Enemy_Assault_SP_Build_Random" is "Enemy Assault"). "Soldier"
+// when the path names nothing.
+std::string KitLabel(std::string_view path);
+
 }  // namespace bf6d

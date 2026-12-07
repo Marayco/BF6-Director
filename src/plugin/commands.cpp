@@ -16,6 +16,8 @@
 #include "plugin/anim_library.h"
 #include "plugin/data_watch.h"
 #include "plugin/seek.h"
+#include "core/cast.h"
+#include "plugin/ground.h"
 #include "plugin/stage.h"
 #include "plugin/director.h"
 #include "plugin/log.h"
@@ -1423,13 +1425,14 @@ std::string KeysCommand(const Tokens& t) {
 // with `ui run add-actor`.
 // stage refresh | stage state | stage cues [words...] | stage mark <soldier> <x> <y> <z> [heading] |
 // stage parts <soldier> |
-// stage play <soldier> <cue> | stage hold <soldier> on|off. A soldier is a client soldier's
-// id, as `actor soldiers` gives it.
+// stage play <soldier> <cue> | stage stop <soldier> | stage hold <soldier> on|off. A soldier is a
+// client soldier's id, as `actor soldiers` gives it. stage kinds: the kinds of soldier the level's
+// spawners make; stage spawn takes one by its place in that list.
 std::string StageCommand(const Tokens& t) {
   const std::string usage =
       "usage: stage refresh | stage state | stage cues [words...] | stage mark <soldier> <x> <y> <z> [heading] | "
-      "stage parts <soldier> | stage play <soldier> <cue> | stage hold <soldier> on|off | "
-      "stage spawn <x> <y> <z> [heading] | stage made";
+      "stage parts <soldier> | stage play <soldier> <cue> | stage stop <soldier> | stage hold <soldier> on|off | "
+      "stage kinds | stage spawn <x> <y> <z> [heading [kind]] | stage made";
   std::string error;
   if (t.size() == 2 && t[1] == "refresh") {
     if (!stage::Refresh(&error)) return protocol::Error(error);
@@ -1474,15 +1477,40 @@ std::string StageCommand(const Tokens& t) {
     return Reply().Bool("ok", true).Raw("cues", list).Done();
   }
   // A soldier of the director's own (stage.h Spawn): the request, and what each one made was read as.
-  if ((t.size() == 5 || t.size() == 6) && t[1] == "spawn") {
+  if (t.size() == 2 && t[1] == "kinds") {
+    std::string list = "[";
+    size_t index = 0;
+    for (const stage::Kind& kind : stage::Kinds()) {
+      if (list.size() > 1) list.push_back(',');
+      list += Reply()
+                  .U64("kind", index++)
+                  .Str("name", kind.name)
+                  .Str("kit", kind.kit)
+                  .Addr("id", static_cast<uintptr_t>(kind.id))
+                  .U64("spawners", kind.spawners)
+                  .U64("ready", kind.ready)
+                  .U64("made", kind.made)
+                  .Done();
+    }
+    list.push_back(']');
+    return Reply().Bool("ok", true).Bool("read", stage::Get().ready).Raw("kinds", list).Done();
+  }
+  if (t.size() >= 5 && t.size() <= 7 && t[1] == "spawn") {
     float position[3];
     for (int i = 0; i < 3; ++i) {
       if (!ParseNumber(t[2 + i], &position[i])) return protocol::Error(usage);
     }
     float heading = 0;
-    if (t.size() == 6 && !ParseNumber(t[5], &heading)) return protocol::Error(usage);
+    if (t.size() >= 6 && !ParseNumber(t[5], &heading)) return protocol::Error(usage);
+    uint64_t kind = 0;
+    if (t.size() == 7) {
+      uint64_t index = 0;
+      const std::vector<stage::Kind> kinds = stage::Kinds();
+      if (!protocol::ParseU64(t[6], &index) || index >= kinds.size()) return protocol::Error("no such kind (stage kinds)");
+      kind = kinds[static_cast<size_t>(index)].id;
+    }
     if (stage::LastSpawn().busy) return protocol::Error("a soldier is being made");
-    stage::SpawnLater(position, heading, {});
+    stage::SpawnLater(position, heading, {}, kind);
     return Reply().Bool("ok", true).Bool("started", true).Done();
   }
   if (t.size() == 2 && t[1] == "made") {
@@ -1494,6 +1522,7 @@ std::string StageCommand(const Tokens& t) {
                   .Addr("client", made.client_soldier)
                   .Addr("server", made.server_soldier)
                   .Addr("spawner", made.spawner)
+                  .Addr("kind", static_cast<uintptr_t>(made.kind))
                   .U64("spawner_before", made.spawner_before)
                   .U64("spawner_after", made.spawner_after)
                   .U64("ai_players_before", made.players_before)
@@ -1545,11 +1574,55 @@ std::string StageCommand(const Tokens& t) {
     if (!stage::Play(static_cast<uintptr_t>(soldier), static_cast<size_t>(cue), &error)) return protocol::Error(error);
     return Reply().Bool("ok", true).Done();
   }
+  if (t.size() == 3 && t[1] == "stop") {
+    if (!stage::Stop(static_cast<uintptr_t>(soldier), &error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Done();
+  }
+  if (t.size() == 3 && t[1] == "performing") {
+    return Reply().Bool("ok", true).Bool("performing", stage::Performing(static_cast<uintptr_t>(soldier))).Done();
+  }
   if (t.size() == 4 && t[1] == "hold" && (t[3] == "on" || t[3] == "off")) {
     if (!stage::Hold(static_cast<uintptr_t>(soldier), t[3] == "on", &error)) return protocol::Error(error);
     return Reply().Bool("ok", true).Bool("held", t[3] == "on").Done();
   }
   return protocol::Error(usage);
+}
+
+// ground state | ground cast <x> <y> <z> <x> <y> <z> | ground below <x> <y> <z>: the level's
+// static world and terrain, asked of the game's own ray cast (plugin/ground.h). A cast is made in
+// the editor's next frame, so the editor must be drawn. below: the floor under a point, the first
+// thing met going down from core/cast kFloorReach over it.
+std::string GroundCommand(const Tokens& t) {
+  const std::string usage = "usage: ground state | ground cast <x> <y> <z> <x> <y> <z> | ground below <x> <y> <z>";
+  if (t.size() == 2 && t[1] == "state") {
+    const ground::State s = ground::Get();
+    return Reply()
+        .Bool("ok", true)
+        .Bool("supported", s.supported)
+        .Bool("usable", s.usable)
+        .Addr("preset", s.preset)
+        .U64("casts", s.casts)
+        .U64("hits", s.hits)
+        .U64("faults", s.faults)
+        .Str("error", s.error)
+        .Done();
+  }
+  const bool below = t.size() == 5 && t[1] == "below";
+  if (!below && !(t.size() == 8 && t[1] == "cast")) return protocol::Error(usage);
+  float from[3], to[3];
+  for (int i = 0; i < 3; ++i) {
+    if (!ParseNumber(t[2 + i], &from[i])) return protocol::Error(usage);
+    if (!below && !ParseNumber(t[5 + i], &to[i])) return protocol::Error(usage);
+  }
+  if (below) {
+    for (int i = 0; i < 3; ++i) to[i] = from[i];
+    from[1] += kFloorReach;
+    to[1] -= kFloorDepth;
+  }
+  float hit[3] = {0, 0, 0};
+  std::string error;
+  if (!ground::CastNextFrame(from, to, hit, 2000, &error)) return protocol::Error(error);
+  return Reply().Bool("ok", true).Raw("x", Number(hit[0])).Raw("y", Number(hit[1])).Raw("z", Number(hit[2])).Done();
 }
 
 std::string Actor(const Tokens& t) {
@@ -2445,6 +2518,7 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "keys") return KeysCommand(t);
   if (name == "actor") return Actor(t);
   if (name == "stage") return StageCommand(t);
+  if (name == "ground") return GroundCommand(t);
   if (name == "anim") return Anim(t);
   if (name == "seek") return Seek(t);
   if (name == "watch") return Watch(t);

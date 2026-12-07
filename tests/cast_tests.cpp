@@ -319,51 +319,130 @@ void TestANewSoldierComesFromAnOrdinarySpawnerThatIsReady() {
   CHECK(DefaultSpawner({}, 0) == 0);
 }
 
-// The level has no ground to ask: the nearest soldier's feet say how high it is.
-void TestANewActorGoesOnTheGroundInFrontOfTheCamera() {
+// The line of sight through a point of the picture leads back to that point, however the camera
+// is turned and rolled: what the game's ray cast is given to find the ground under the pointer.
+void TestALineOfSightGoesThroughThePointClicked() {
   CameraView view;
-  view.position[0] = 0, view.position[1] = 2, view.position[2] = 0;   // looking level along -z
-  const std::vector<Candidate> soldiers = {{1, {5, 0.5f, -4}}, {2, {100, 9, 0}}};
-  float place[3] = {0, 0, 0};
-  CHECK(NewActorPlace(view, soldiers, place));
-  CHECK_NEAR(place[0], 0, 0.001f);
-  CHECK_NEAR(place[1], 0.5f, 0.001f);   // the feet of the soldier nearest the spot
-  CHECK_NEAR(place[2], -4, 0.001f);     // 4 m ahead
-  // The camera turned a quarter to the left: ahead is along -x.
-  view.yaw = 1.5707963f;
-  CHECK(NewActorPlace(view, soldiers, place));
-  CHECK_NEAR(place[0], -4, 0.001f);
-  CHECK_NEAR(place[2], 0, 0.001f);
-  CHECK(!NewActorPlace(view, {}, place));   // no soldier, no ground
+  view.position[0] = -951.7f, view.position[1] = 202.6f, view.position[2] = 172.4f;
+  view.yaw = 2.1f, view.pitch = -0.4f, view.roll = 0.6f, view.fov = 69.0f;
+  const float clicks[][2] = {{0.5f, 0.5f}, {0.1f, 0.9f}, {0.85f, 0.2f}};
+  for (const auto& click : clicks) {
+    float origin[3] = {}, direction[3] = {};
+    RayThrough(view, kAspect, click[0], click[1], origin, direction);
+    CHECK_NEAR(origin[0], view.position[0], 0.0001f);
+    CHECK_NEAR(origin[1], view.position[1], 0.0001f);
+    CHECK_NEAR(origin[2], view.position[2], 0.0001f);
+    CHECK_NEAR(direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2], 1.0f, 0.0001f);
+    const float point[3] = {origin[0] + direction[0] * 7, origin[1] + direction[1] * 7, origin[2] + direction[2] * 7};
+    float u = 0, v = 0;
+    CHECK(PictureOf(view, kAspect, point, &u, &v));
+    CHECK(Near(u, click[0]) && Near(v, click[1]));
+  }
 }
 
-void TestANewActorGoesWhereTheCameraLooksDownAt() {
+// The ring under an actor lies on the ground: seen from above at a slant it is wider than tall,
+// and with the camera rolled a quarter turn it is taller than wide by as much. (It was drawn as
+// an upright oval whatever the roll.)
+void TestTheRingLiesOnTheGroundWhateverTheRoll() {
   CameraView view;
-  view.position[0] = 0, view.position[1] = 10.5f, view.position[2] = 0;
-  view.pitch = -0.7853982f;   // 45 degrees down: the middle of the picture meets the ground 10 m ahead
-  const std::vector<Candidate> soldiers = {{1, {1, 0.5f, -9}}};
-  float place[3] = {0, 0, 0};
-  CHECK(NewActorPlace(view, soldiers, place));
-  CHECK_NEAR(place[0], 0, 0.01f);
-  CHECK_NEAR(place[1], 0.5f, 0.001f);
-  CHECK_NEAR(place[2], -10, 0.01f);
-  // Looking at ground too far away to place anyone on: 4 m ahead instead.
-  view.pitch = -0.1f;   // meets it about 100 m ahead
-  CHECK(NewActorPlace(view, soldiers, place));
-  CHECK_NEAR(place[2], -4, 0.001f);
-  CHECK_NEAR(place[1], 0.5f, 0.001f);
+  view.position[0] = 0, view.position[1] = 3, view.position[2] = 0;
+  view.pitch = -0.5404195f;   // looks at the ground 5 m ahead
+  const float centre[3] = {0, 0, -5};
+  const auto extent = [&](float roll, float* wide, float* tall) {
+    view.roll = roll;
+    float uv[2 * 24];
+    if (!RingInPicture(view, kAspect, centre, 0.45f, 24, uv)) return false;
+    float least_u = 9, most_u = -9, least_v = 9, most_v = -9;
+    for (int i = 0; i < 24; ++i) {
+      least_u = std::min(least_u, uv[2 * i]), most_u = std::max(most_u, uv[2 * i]);
+      least_v = std::min(least_v, uv[2 * i + 1]), most_v = std::max(most_v, uv[2 * i + 1]);
+    }
+    *wide = (most_u - least_u) * kAspect;   // in picture heights, as *tall is
+    *tall = most_v - least_v;
+    return true;
+  };
+  float wide = 0, tall = 0, rolled_wide = 0, rolled_tall = 0;
+  CHECK(extent(0.0f, &wide, &tall));
+  CHECK(wide > tall * 1.5f);
+  CHECK(extent(1.5707963f, &rolled_wide, &rolled_tall));
+  CHECK_NEAR(rolled_wide, tall, 0.003f);
+  CHECK_NEAR(rolled_tall, wide, 0.003f);
+  const float behind[3] = {0, 0, 5};
+  float uv[2 * 24];
+  CHECK(!RingInPicture(view, kAspect, behind, 0.45f, 24, uv));
+}
+
+// The figure shown where a new actor will stand: its feet on the spot, its head above them, and
+// with the camera upside down, below them in the picture.
+void TestAFigureStandsOnItsSpot() {
+  CameraView view = Ahead();
+  const float feet[3] = {1.0f, 0.0f, -6.0f};
+  Figure figure;
+  CHECK(FigureInPicture(view, kAspect, feet, &figure));
+  CHECK(figure.body.size() >= 12 && figure.body.size() % 2 == 0);
+  float u = 0, v = 0;
+  CHECK(PictureOf(view, kAspect, feet, &u, &v));
+  float lowest = -9, left = 9, right = -9;
+  for (size_t i = 0; i < figure.body.size(); i += 2) {
+    lowest = std::max(lowest, figure.body[i + 1]);
+    left = std::min(left, figure.body[i]), right = std::max(right, figure.body[i]);
+  }
+  CHECK_NEAR(lowest, v, 0.002f);                  // he stands on the spot
+  CHECK(left < u && right > u);                   // astride it
+  CHECK(figure.head[1] < lowest - 0.1f);          // his head above his feet
+  CHECK(figure.head_radius > 0.005f && figure.head_radius < 0.05f);
+  const float top[3] = {1.0f, 1.8f, -6.0f};
+  float tu = 0, tv = 0;
+  CHECK(PictureOf(view, kAspect, top, &tu, &tv));
+  CHECK_NEAR(figure.head[1] - figure.head_radius, tv, 0.004f);   // 1.8 m tall
+  view.roll = 3.14159265f;
+  CHECK(FigureInPicture(view, kAspect, feet, &figure));
+  float highest = 9;
+  for (size_t i = 0; i < figure.body.size(); i += 2) highest = std::min(highest, figure.body[i + 1]);
+  CHECK(figure.head[1] > highest + 0.1f);         // upside down with the camera
+  const float behind[3] = {0, 0, 6};
+  CHECK(!FigureInPicture(view, kAspect, behind, &figure));
+}
+
+// A kind of soldier is named after the kit its spawner gives him.
+void TestAKindOfSoldierIsNamedAfterItsKit() {
+  CHECK(KitLabel("Game/GlacierSP/Kits/Enemies/Assault/PDAISC_Enemy_Assault_SP_Build_Random") == "Enemy Assault");
+  CHECK(KitLabel("Test/TestData/SP/Kits/PDAISC_Squad_Support_Testrange") == "Squad Support");
+  CHECK(KitLabel("PDAISC_Squad_Recon_Testrange") == "Squad Recon");
+  CHECK(KitLabel("Kits/Civilian_Worker") == "Civilian Worker");
+  CHECK(KitLabel("") == "Soldier");
+  CHECK(KitLabel("Kits/PDAISC_SP") == "Soldier");
+}
+
+// A soldier of a chosen kind comes from a spawner of that kind that can take a request.
+void TestASoldierOfAChosenKindComesFromASpawnerOfIt() {
+  std::vector<SpawnerChoice> spawners = {
+      {0x10, 7, true},
+      {0x20, 3, false},
+      {0x30, 3, true},
+      {0x40, 3, true},
+  };
+  CHECK(SpawnerOfKind(spawners, 3, 0) == 0x30);
+  CHECK(SpawnerOfKind(spawners, 3, 0x40) == 0x40);   // the one used before, when it is of the kind
+  CHECK(SpawnerOfKind(spawners, 7, 0x40) == 0x10);   // not when it is of another
+  CHECK(SpawnerOfKind(spawners, 9, 0) == 0);         // a kind the level has none of
+  spawners[0].ready = false;
+  CHECK(SpawnerOfKind(spawners, 7, 0) == 0);         // none of the kind ready
 }
 }  // namespace
 
 int main() {
+  TestALineOfSightGoesThroughThePointClicked();
+  TestTheRingLiesOnTheGroundWhateverTheRoll();
+  TestAFigureStandsOnItsSpot();
+  TestAKindOfSoldierIsNamedAfterItsKit();
+  TestASoldierOfAChosenKindComesFromASpawnerOfIt();
   TestAHeadingIsTheRotationTheGameKeeps();
   TestAnActorCanBeTurnedTowardAPoint();
   TestHeadingsAreComparedTheShortWayRound();
   TestTheKeeperReleasesASoldierTheLevelKeepsTakingBack();
   TestTheReleaseIsAFlinchWhereHeStands();
   TestANewSoldierComesFromAnOrdinarySpawnerThatIsReady();
-  TestANewActorGoesOnTheGroundInFrontOfTheCamera();
-  TestANewActorGoesWhereTheCameraLooksDownAt();
   TestACueThatWarpsItsSoldierIsNotOffered();
   TestAPointShowsWhereTheLensPutsIt();
   TestTheRollTurnsThePicture();
