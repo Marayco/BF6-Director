@@ -100,12 +100,14 @@ with `"ok"`.
 | `time use <address>` | Says where the time scale is (a float), for a process that is not the supported build |
 | `ui on` / `ui off` / `ui state` / `ui page <camera\|look\|world\|actor>` / `ui run <action>` | The editor, drawn into the frames the game presents (see "The editor"). `state` gives the swap chain and queue it draws on, the picture's size and format, frames presented and drawn, `monitor` (where the editor shows the game's picture, in the picture's pixels), `page` (the page its Properties panel shows), `browser` (the animation browser is open) and `popouts` (the effect windows that are open). `page` turns that panel to another page from the editor's next frame on. `run` does one of the editor's actions in its next frame, by the id its action search knows it by: `animations` opens or closes the animation browser; `exposure-settings`, `dof-settings`, `bloom-settings` and `vignette-settings` an effect's window; `full-screen`, `canvas`, `interface`, `freeze`, `key` and the others as in `src/ui/director_ui.cpp` |
 | `film state` / `film key` / `film unkey [frame]` / `film playhead <frame>` / `film play [start]` / `film stop` / `film clear` / `film length <frames>` / `film move <from> <to>` | The film the editor shows, for the camera in use: `key` keys the flown view at the playhead and moves the playhead on three seconds, `unkey` without a frame takes the last key away, `play start` plays from the first key. Every reply gives the frame rate, length, playhead, whether it plays, and the camera's keys |
-| `look state` / `look set <name> <value>` / `look reset <name>` | What the editor's Camera, Look and World pages change, by name: `fov`, `roll`, `speed`; `brightness`, `fade`, `sharpness`, `tone` (4 the game's own, 3 filmic, 0 flat), `exposure-shift`, `exposure-fixed`, `exposure`, `bloom`, `bloom-amount`, `vignette`, `vignette-amount`, `grain`, `lens`, `occlusion`, `reflections`, `dof`, `dof-focus`, `dof-blur`; `frozen`, `world-speed`, `interface`, `canvas`, `ground`, `particles`, `sky`, `soldiers` (0 hides every soldier but the lead), `own-soldier` (0, the director's default, keeps the person's own soldier out of the picture). `state` says which can be reached now, their values, and which the plugin has changed. `reset` puts the game's own back |
+| `look state` / `look set <name> <value>` / `look reset <name>` | What the editor's Camera, Look and World pages change, by name: `fov`, `roll`, `speed`; `brightness`, `fade`, `sharpness`, `tone` (4 the game's own, 3 filmic, 0 flat), `exposure-shift`, `exposure-fixed`, `exposure`, `bloom`, `bloom-amount`, `vignette`, `vignette-amount`, `grain`, `lens`, `occlusion`, `reflections`, `dof`, `dof-focus`, `dof-blur`; `frozen`, `world-speed`, `interface`, `canvas`, `ground`, `particles`, `sky`, `soldiers` (the level's soldiers; 0 hides every one that is not an actor), `own-soldier` (0, the director's default, keeps the person's own soldier out of the picture). `state` says which can be reached now, their values, and which the plugin has changed. `reset` puts the game's own back |
 | `frame stats` | Measures the next frame the game presents, before the editor is drawn over it: mean red, green and blue (0 to 1), `detail` (how much a pixel differs from the next, which grain raises and blur lowers) and `change` (how much the picture differs from the one measured before, -1 for none). One short stall of the game's queue per measurement |
 | `frame save <name> [editor\|depth]` | The next frame the game presents, as `<name>.png` in a `shots` folder next to the plugin (`build\live\shots`), with the same numbers as `frame stats`. With `editor`, the frame with the editor drawn over it. With `depth`, the depth the game last handed to DLSS, as a grey picture (near light, far dark, nothing drawn black), with its range, the share of empty pixels and the distance at the middle in metres; it needs `sltap on`, and the game hands over a depth only with DLSS or DLAA on (see "Depth"). Only the game's own frame is read, never the screen, so it works with the game behind other windows. Names are letters, digits, `-` and `_` |
 | `sltap on` / `sltap off` / `sltap state` | Passes the game's calls into Streamline (NVIDIA's layer for DLSS) through the plugin on their way, which notes what the game tags each frame (the depth among it) and the camera it hands over; `off` puts the calls back as they were. Only in the supported build. `state` gives how many tag calls, tags, camera constants and feature evaluations passed, the last depth tag (`null` when none came) and the last camera: near and far planes, field of view, aspect, whether depth is inverted, position, forward and `view_to_clip` |
 | `setting get <group> <offset> <type>` / `setting set <group> <offset> <type> <value>` / `setting restore <group> <offset>` / `setting restore all` / `setting list` | Any field of the game's settings groups, by the group's name and the field's offset in its instance (`build\live\settings-level-full.txt` lists them). Types `bool`, `u8`, `int`, `uint`, `float`. The game's own value is kept at the first write and put back by `restore` and when the plugin unloads; `list` names what is changed now. For trying a field before it goes into the editor |
-| `actor list` / `actor frame <id>` / `actor show <id>` / `actor hide <id>` / `actor lead <id>` | The level's soldiers, as the editor's outliner lists them: `list` gives each one's id, name, place, heading, distance from the camera and whether it is drawn, the lead and how many the plugin has hidden. `frame` brings the camera to one. `show` and `hide` draw a soldier or stop drawing it (with its shadow and the marker over it). `lead` names the soldier kept when the others are hidden (0: the person's own). Hidden soldiers are drawn again when the free camera is left and when the plugin unloads |
+| `actor list` / `actor soldiers` / `actor frame <soldier id>` / `actor show <actor>` / `actor hide <actor>` | The film's actors and the level's soldiers (see "Actors and animations"). `list` gives the actors whose soldiers are in the level, as the outliner shows them: the actor's item, its soldier's id and name, place, heading, distance from the camera and whether it is drawn, and how many soldiers the plugin has hidden. `soldiers` gives every soldier of the level, with whether the director hid it (`hid`) and the actor it plays, if any. `frame` brings the camera to a soldier. `show` and `hide` take an actor's item and draw its soldier or stop drawing it (with its shadow and the marker over it), as the Visible switch on its page does. Actors are added with `ui run add-actor`. Hidden soldiers are drawn again when the free camera is left and when the plugin unloads |
+| `keys state` / `keys set <id> <1\|2> <key\|none>` / `keys reset <id\|all>` / `keys size <0.75 to 1.5>` / `keys label on\|off` / `keys animations on\|off` | The person's settings, as Settings shows them: the keys of every action (two each), the editor's size, the camera's label on the picture and the editor's small animations. A change is written to `Documents\BF6 Director\settings.json`, as one made in Settings is. `state` also gives the file, a problem reading it if there was one, and whether a key is being captured |
+| `cursor state` | The system's cursor over the game's window: whether it shows, its shape, where it is, the game's own idea of it, and the plugin's part (the window's subclass, the hooks on the game's `ShowCursor` and `SetCursor`) |
 | `anim scan` / `anim state` / `anim list [max] [words...]` | The animation clips of the level: `scan` reads them out of the game's memory on a thread of its own (see "Actors and animations"), `state` says whether it reads, how far it is, how many clips it found and how long it took, `list` gives up to `max` (20 by default, at most 5000) whose path holds every word, with their frames and frame rate |
 | `freecam eyes player` / `camera` / `all` / `only <place>...`, `freecam askers` | Whose eyes the game takes for the player's while the free camera is on (see "The free camera"). `askers` lists the places in the game's code that asked for the active camera, how often, and which answer each gets |
 | `vprobe redirect <object> <slot> <function>` / `vprobe restore <object> <slot>` | Points one slot of a table probe at another function with the same arguments and result: the game's calls through that slot run it instead. `restore` points it back. Taking the probe off undoes it too |
@@ -223,7 +225,7 @@ is the foreground window. The game's own display stays on screen. Nothing is rec
 The editor is drawn into the game's own frames (Dear ImGui, on the game's swap chain and
 command queue). It is up whenever the free camera is on; `ui on` and `ui off` show and hide
 it from outside. Its parts:
-on the left the cameras, the keys of the one in use and the level's soldiers; in the middle
+on the left the cameras, the keys of the one in use and the film's actors; in the middle
 a monitor with the game's picture as it was before the editor was drawn; on the right one
 page at a time (Camera, Look, World, Actor); along the bottom the timeline, with a lane of
 keys for each camera.
@@ -232,6 +234,23 @@ say; a key dragged along its lane is retimed. K keys the camera at the playhead 
 key there is updated once the view differs), Delete takes the key at the playhead away,
 Space plays, `[` and `]` jump between keys. Hold the right mouse button to frame the next
 shot. Ctrl+K searches every action, F1 lists the keys.
+
+The top bar holds the menus (File, Edit, View, Timeline, Effects, Settings, Help): every
+item is an action of the same registry that the search, the shortcut sheet and the keys use.
+Films are saved and opened from the File menu (`Documents\BF6 Director\Films`, one
+`.bf6film` each, JSON), and every change can be undone. Settings has two pages: Keys (every
+binding, two keys each, MGSV Director's by default) and Editor (the editor's size, the
+camera's label on the picture, and the editor's small animations), kept in
+`Documents\BF6 Director\settings.json`. [FEATURES.md](FEATURES.md) walks through all of it.
+
+The animations (0.14.0) are eased in `core/motion.h`: a value moves toward its target so that
+95 percent of the way is covered in a set time, the same at any frame rate. The raised plate
+under the chosen page or option slides to a new one in 0.16 s and the amber of the word goes
+with it; a page comes in from the side of its tab, fading up, in 0.2 s (`ui/ui_style.h`
+`Fade` and `Shift` move what was drawn into the page's draw list); switches slide in 0.14 s;
+the hover light of buttons fades in 0.1 s; a menu fades in over 0.12 s. A control that was not
+drawn in the frame before shows its state at once, so nothing moves when a page or a window
+first appears. Off (Settings > Editor > Animations), every change shows at once.
 
 Playing, the flight moves the film on, one step at a time, so a played camera moves as
 smoothly as it is flown; the film runs on the wall clock and waits for a world frozen with N.
@@ -256,7 +275,7 @@ written in the running game and the presented frame measured with `frame stats`,
 | World | Frozen, speed | `SimulationTime.TimeScale` (see Time) |
 | World | Game interface | `Render.RenderPlaneOverlayEnable` (+0x1D7): objectives, compass, markers and the dots over soldiers, all together |
 | World | Ground, sky, particles | `VisualTerrain.DrawEnable` (+0x1A8), `WorldRender.SkyRenderEnable` (+0x237; off the sky is black), `EmitterSystem.EnableRendering` (+0x15A) |
-| World | Other soldiers | the visibility byte of each soldier (+0x13C of the entity): off, every soldier but the lead goes, soldiers who come later too |
+| World | Your soldier, level soldiers | the visibility byte of each soldier (+0x13C of the entity): off, the person's own soldier, or every soldier of the level that is not an actor, goes, soldiers who come later too |
 | World | Blank canvas | the interface, the ground, the particles and the other soldiers off together |
 | Actor | Visible | the visibility byte of that soldier |
 
@@ -290,12 +309,22 @@ the soldiers together, so it cannot make a backdrop for one actor; it is left ou
 
 ### Actors and animations
 
-The outliner lists the level's soldiers, nearest first (the person's own soldier is
-"You"). Clicking one opens it on the Actor page and makes it the lead: the soldier the film
-is about, kept when the World page hides the others. A double click brings the camera to
-it. The Actor page shows whether the soldier is drawn (a switch), where it stands, a button
-that brings the camera to it, and how many animation clips the level has, with a button
-that opens the animation browser.
+An actor is an item of the film, and the plugin gives it a soldier of the level to play it
+(0.13.0; a stand-in until the director has soldiers of its own). + beside Actors in the
+outliner (`ui run add-actor`) takes the soldier nearest the middle of the picture: its chest,
+1.2 m up, inside the field of view, the nearer of two within a degree of each other; never the
+person's own, one that already plays another actor, or one the game itself keeps hidden. The
+soldier is chosen before the actor is made, so adding one is a single step of undo. The Actor
+page shows whether the soldier is drawn (a switch), where it stands, a button that brings the
+camera to it, one that recasts the actor with the soldier now in the middle of the picture,
+and how many animation clips the level has, with a button that opens the animation browser.
+A double click on an actor's row brings the camera to it.
+
+Who is drawn: the person's own soldier by its switch on the World page (hidden by default);
+actors unless hidden on their page; the level's other soldiers by "Level soldiers" on the
+World page (drawn by default). The director draws again only a soldier it hid itself, never
+one the game hides. It applies this every 250 ms while the free camera is on, and at once on
+a change.
 
 The person's own soldier is not drawn while the free camera is on: a director's scene
 starts without the player in it. "Your soldier" on the World page draws it again, and its
@@ -361,8 +390,8 @@ The editor's scale is the smaller of width/1920 and height/1080, in steps of 0.0
 between 0.7 and 2.5, so it takes about the same share of the window at every resolution
 (0.7 at 1280x720 and below: the smallest text is then 9 px).
 
-Not done yet: nothing is saved; there is one shot; a clip cannot be played on an actor yet;
-the film plays on the wall clock, not frame by frame for a render.
+Not done yet: a clip cannot be played on an actor; actors cannot be moved or posed; the film
+plays on the wall clock, not frame by frame for a render.
 
 ### Depth
 

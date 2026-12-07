@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cmath>
 
-#include "core/timecode.h"
 #include "imgui_internal.h"
 
 namespace bf6d::ui {
@@ -225,6 +224,11 @@ void ButtonFace(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding, Face f
   }
 }
 
+void ButtonFaceLit(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding, float lit, ImDrawFlags flags) {
+  const float t = std::max(0.0f, std::min(1.0f, lit));
+  Raised(list, min, max, rounding, Blend(Hex(0x434343), Hex(0x505050), t), Blend(Hex(0x323232), Hex(0x3C3C3C), t), flags);
+}
+
 void SoftShadow(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding, float size, uint32_t alpha) {
   const int layers = std::max(3, std::min(12, static_cast<int>(size / g_pixel / 1.5f)));
   const float drop = size * 0.3f;
@@ -318,6 +322,14 @@ void Fade(ImDrawList* list, int first, float alpha) {
     ImU32& colour = list->VtxBuffer[i].col;
     const ImU32 a = static_cast<ImU32>(static_cast<float>((colour >> IM_COL32_A_SHIFT) & 255) * std::max(0.0f, alpha));
     colour = (colour & ~IM_COL32_A_MASK) | (a << IM_COL32_A_SHIFT);
+  }
+}
+
+void Shift(ImDrawList* list, int first, ImVec2 by) {
+  if (by.x == 0 && by.y == 0) return;
+  for (int i = first; i < list->VtxBuffer.Size; ++i) {
+    list->VtxBuffer[i].pos.x += by.x;
+    list->VtxBuffer[i].pos.y += by.y;
   }
 }
 
@@ -566,78 +578,37 @@ void DrawIcon(ImDrawList* list, Icon icon, ImVec2 center, float size, ImU32 colo
   }
 }
 
-// --- timecode slate -------------------------------------------------------------------------
+// --- digits that keep still ------------------------------------------------------------------
 
 namespace {
 
-float DigitWidth(float height) { return std::round(height * 0.54f); }
-float DigitGap(float height) { return std::round(height * 0.16f); }
-float ColonWidth(float height) { return std::round(height * 0.26f); }
-
-void DrawSegment(ImDrawList* list, ImVec2 a, ImVec2 b, float thickness, ImU32 colour) {
-  // A bar with pointed ends, as on a seven-segment display.
-  const float h = thickness * 0.5f;
-  if (a.y == b.y) {
-    const ImVec2 points[6] = {{a.x, a.y}, {a.x + h, a.y - h}, {b.x - h, a.y - h},
-                              {b.x, a.y}, {b.x - h, a.y + h}, {a.x + h, a.y + h}};
-    list->AddConvexPolyFilled(points, 6, colour);
-  } else {
-    const ImVec2 points[6] = {{a.x, a.y}, {a.x + h, a.y + h}, {a.x + h, b.y - h},
-                              {a.x, b.y}, {a.x - h, b.y - h}, {a.x - h, a.y + h}};
-    list->AddConvexPolyFilled(points, 6, colour);
-  }
+// The widest digit of `font`, as it sets them.
+float DigitAdvance(ImFont* font) {
+  float widest = 0;
+  for (char c = '0'; c <= '9'; ++c) widest = std::max(widest, font->GetCharAdvance(static_cast<ImWchar>(c)));
+  return widest;
 }
 
 }  // namespace
 
-float SlateWidth(const std::string& text, float height) {
+float DigitsWidth(ImFont* font, const std::string& text) {
+  const float digit = DigitAdvance(font);
   float width = 0;
-  for (const char c : text) width += (c == ':' ? ColonWidth(height) : DigitWidth(height)) + DigitGap(height);
-  return width > 0 ? width - DigitGap(height) : 0;
+  for (const char c : text) width += c >= '0' && c <= '9' ? digit : font->GetCharAdvance(static_cast<ImWchar>(c));
+  return width;
 }
 
-void DrawSlate(ImDrawList* list, ImVec2 top_left, float height, const std::string& text, ImU32 lit,
-               ImU32 unlit, ImU32 glow) {
-  const float thickness = std::max(2.0f, std::round(height * 0.15f));
-  const float w = DigitWidth(height);
-  const float inset = thickness * 0.5f;
-  // Two passes: first the light the lit segments throw on the glass, then the segments.
-  for (int pass = glow ? 0 : 1; pass < 2; ++pass) {
-    float x = top_left.x;
-    for (const char c : text) {
-      if (c == ':') {
-        const float cx = x + ColonWidth(height) * 0.5f;
-        const float r = thickness * (pass == 0 ? 1.35f : 0.55f);
-        const ImU32 colour = pass == 0 ? glow : lit;
-        list->AddCircleFilled(ImVec2(cx, top_left.y + height * 0.32f), r, colour, 12);
-        list->AddCircleFilled(ImVec2(cx, top_left.y + height * 0.68f), r, colour, 12);
-        x += ColonWidth(height) + DigitGap(height);
-        continue;
-      }
-      const float left = x + inset;
-      const float right = x + w - inset;
-      const float top = top_left.y + inset;
-      const float middle = top_left.y + height * 0.5f;
-      const float bottom = top_left.y + height - inset;
-      const float gap = std::max(0.5f, thickness * 0.08f);
-      const uint8_t mask = SevenSegment(c);
-      const auto segment = [&](int bit, ImVec2 a, ImVec2 b) {
-        const bool on = ((mask >> bit) & 1) != 0;
-        if (pass == 0) {
-          if (on) DrawSegment(list, a, b, thickness * 2.2f, glow);
-        } else {
-          DrawSegment(list, a, b, thickness, on ? lit : unlit);
-        }
-      };
-      segment(0, ImVec2(left + gap, top), ImVec2(right - gap, top));
-      segment(1, ImVec2(right, top + gap), ImVec2(right, middle - gap));
-      segment(2, ImVec2(right, middle + gap), ImVec2(right, bottom - gap));
-      segment(3, ImVec2(left + gap, bottom), ImVec2(right - gap, bottom));
-      segment(4, ImVec2(left, middle + gap), ImVec2(left, bottom - gap));
-      segment(5, ImVec2(left, top + gap), ImVec2(left, middle - gap));
-      segment(6, ImVec2(left + gap, middle), ImVec2(right - gap, middle));
-      x += w + DigitGap(height);
-    }
+void DrawDigits(ImDrawList* list, ImFont* font, ImVec2 pos, ImU32 colour, const std::string& text) {
+  const float digit = DigitAdvance(font);
+  float x = pos.x;
+  for (size_t i = 0; i < text.size(); ++i) {
+    const char c = text[i];
+    const float own = font->GetCharAdvance(static_cast<ImWchar>(c));
+    const float cell = c >= '0' && c <= '9' ? digit : own;
+    // Each digit in the middle of a cell as wide as the widest.
+    list->AddText(font, font->FontSize, ImVec2(std::round(x + (cell - own) * 0.5f), pos.y), colour, text.c_str() + i,
+                  text.c_str() + i + 1);
+    x += cell;
   }
 }
 

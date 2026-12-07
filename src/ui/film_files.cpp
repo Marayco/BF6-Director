@@ -141,7 +141,7 @@ Rect DirectorUi::BeginDialog(const char* id, float width, float height) {
   list->AddRectFilled(ImVec2(0, 0), ImVec2(in_->width, in_->height), IM_COL32(0, 0, 0, 125));
   const ImVec2 min = Min(panel);
   const ImVec2 max(panel.right(), panel.bottom());
-  SoftShadow(list, min, max, px(11), px(34), 215);
+  SoftShadowOutside(list, min, max, px(11), px(34), 215);
   Raised(list, min, max, px(11), Hex(0x323232), Hex(0x252525));
   return panel;
 }

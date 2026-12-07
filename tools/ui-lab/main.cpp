@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -487,7 +488,7 @@ class LabHost : public ui::Host {
   }
   // Settings > Keys waiting for a key: read from the keyboard while the lab is in front, as the
   // plugin does while the game is. A wait not polled for a while starts again.
-  bool PressedChord(Chord* chord) override {
+  bool PressedChord(bf6d::Chord* chord) override {
     const ULONGLONG now = GetTickCount64();
     if (now - last_poll_ > 400) reader_.Reset();
     last_poll_ = now;
@@ -569,7 +570,18 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
   if (state == "onkey") doc->SetPlayhead(150);
   if (state == "look") editor->ShowPage(ui::DirectorUi::Page::Look);
   if (state == "world") editor->ShowPage(ui::DirectorUi::Page::World);
-  if (state == "actor") editor->ShowPage(ui::DirectorUi::Page::Actor);
+  if (state == "actor" || state == "actors") {
+    // Two actors taken into the film, the second hidden on its page; the selection stays on the
+    // camera, as adding one leaves it.
+    const int selected = doc->selected_id();
+    host->GiveSoldier(doc->AddItem(ItemKind::Actor, "Actor 1"), 0x1001);
+    const int second = doc->AddItem(ItemKind::Actor, "Actor 2");
+    host->GiveSoldier(second, 0x1002);
+    doc->EditItem(second, "Hide actor")->hidden = true;
+    doc->Select(selected);
+    doc->EndGesture();
+  }
+  if (state == "actor" || state == "actor-empty") editor->ShowPage(ui::DirectorUi::Page::Actor);
   if (state == "browser") {
     editor->ShowPage(ui::DirectorUi::Page::Actor);
     editor->OpenBrowser("3P/Weapons/Rifles", host->ClipEndingIn("A_3P_HK433_Stand_ReloadEmpty_01"));
@@ -615,10 +627,10 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     if (state == "settings-changed") {
       // P pauses in place of N, and F5 plays the cinematic as well as F3.
       Settings settings = host->GetSettings();
-      Chord pause;
+      bf6d::Chord pause;
       pause.key = 'P';
       settings.keys.Set("freeze", 0, pause);
-      Chord play;
+      bf6d::Chord play;
       play.key = 0x74;
       settings.keys.Set("cinematic", 1, play);
       std::string ignored;
@@ -710,6 +722,7 @@ int wmain(int argc, wchar_t** argv) {
 
   Document document(GameFilm());
   LabHost host;
+  host.film_ = &document;
   ui::DirectorUi editor(&document, &host);
 
   float scale = 0;
@@ -766,7 +779,11 @@ int wmain(int argc, wchar_t** argv) {
       io.DeltaTime = 0.1f;   // long enough for a hovered control to show its tooltip
       if (options.hover) io.AddMousePosEvent(options.hover_x, options.hover_y);
       ImGui::NewFrame();
-      draw(width, height, i == 3 ? 0.5f : 0.0f);
+      // "page-change": the Look page is chosen one frame before the shot and caught on its way
+      // in, 60 ms later: the page fading up and the tab's raised face between the two tabs.
+      const bool page_change = options.state == "page-change";
+      if (page_change && i == 4) editor.ShowPage(ui::DirectorUi::Page::Look);
+      draw(width, height, page_change && i == 5 ? 0.06f : i == 3 ? 0.5f : 0.0f);
     }
     D3D11_TEXTURE2D_DESC desc{};
     g_gpu.offscreen->GetDesc(&desc);

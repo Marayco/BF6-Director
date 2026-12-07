@@ -1,6 +1,6 @@
 #pragma once
 
-// The look of BF6 Director in one place: colours, type, the icon set and the timecode slate.
+// The look of BF6 Director in one place: colours, type, the icon set and the depth cues.
 // Everything is drawn from these, at one scale factor, so 720p and 4K get the same layout.
 
 #include <cstdint>
@@ -70,12 +70,10 @@ enum class Icon {
 // Draws an icon centred on `center` inside a square of `size` pixels.
 void DrawIcon(ImDrawList* list, Icon icon, ImVec2 center, float size, ImU32 colour);
 
-// The timecode slate: seven-segment digits drawn as vectors, unlit segments faintly visible.
-// With `glow`, the lit segments shine onto the glass around them; give it a low alpha, or
-// the light swallows the digits.
-float SlateWidth(const std::string& text, float height);
-void DrawSlate(ImDrawList* list, ImVec2 top_left, float height, const std::string& text, ImU32 lit,
-               ImU32 unlit, ImU32 glow = 0);
+// Text whose digits are all as wide as the widest, so a count that runs (the timecode) keeps
+// still while it changes.
+float DigitsWidth(ImFont* font, const std::string& text);
+void DrawDigits(ImDrawList* list, ImFont* font, ImVec2 pos, ImU32 colour, const std::string& text);
 
 // Text that ends in an ellipsis when it does not fit `max_width`.
 void DrawTextFit(ImDrawList* list, ImFont* font, ImVec2 pos, float max_width, ImU32 colour,
@@ -118,6 +116,8 @@ void Recessed(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding, ImU32 fi
 // The face of a button in each of its states.
 enum class Face { Rest, Hover, Held, On };
 void ButtonFace(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding, Face face, ImDrawFlags flags = 0);
+// The face at rest lit toward the hover face by `lit`, 0 to 1: a hover that fades in and out.
+void ButtonFaceLit(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding, float lit, ImDrawFlags flags = 0);
 
 // A soft shadow around a rounded rectangle, heavier below it; `size` is how far it reaches.
 // Draw it before the thing that throws it.
@@ -139,5 +139,8 @@ void Glass(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding, uint32_t al
 
 // Scales the alpha of everything drawn into `list` since vertex `first`.
 void Fade(ImDrawList* list, int first, float alpha);
+// Moves everything drawn into `list` since vertex `first` by `by`. Where it is clipped, and
+// where the pointer finds its controls, stay; give it only small moves for a moment.
+void Shift(ImDrawList* list, int first, ImVec2 by);
 
 }  // namespace bf6d::ui

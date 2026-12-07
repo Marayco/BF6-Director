@@ -41,6 +41,8 @@ std::string SettingsToText(const Settings& settings) {
   root.Set("format", json::Value::String(kFormat));
   root.Set("version", json::Value::Number(kVersion));
   root.Set("interface_size", json::Value::Number(settings.interface_size));
+  root.Set("camera_label", json::Value::Bool(settings.camera_label));
+  root.Set("animations", json::Value::Bool(settings.motion));
   json::Value keys = json::Value::Object();
   for (const KeyBinding& binding : settings.keys.bindings()) {
     json::Value chords = json::Value::Array();
@@ -72,6 +74,8 @@ bool SettingsFromText(std::string_view text, Settings* settings, std::string* er
   if (const json::Value* size = root.Find("interface_size"); size && size->is_number() && std::isfinite(size->as_number())) {
     read.interface_size = std::clamp(static_cast<float>(size->as_number()), kInterfaceSizeLeast, kInterfaceSizeMost);
   }
+  if (const json::Value* label = root.Find("camera_label"); label && label->is_bool()) read.camera_label = label->as_bool();
+  if (const json::Value* motion = root.Find("animations"); motion && motion->is_bool()) read.motion = motion->as_bool();
   if (const json::Value* keys = root.Find("keys"); keys && keys->is_object()) {
     // Every binding the file gives good keys is emptied first and then given them, so that the
     // file's keys meet only each other: a key it gives twice goes to the later binding.
