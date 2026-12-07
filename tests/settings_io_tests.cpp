@@ -128,6 +128,23 @@ void TestTheLabelAndTheMotionsComeBack() {
   CHECK(Read(R"({"format": "bf6-director-settings", "camera_label": "no", "animations": 0})").camera_label);
 }
 
+// R turns the picked actors with the mouse at once, no click, until R again; Settings > Editor can
+// make it turn only while an actor is dragged, as before. Kept in the file.
+void TestHowRTurnsActorsComesBack() {
+  const Settings defaults;
+  CHECK(defaults.turn_follows_mouse);
+  bool ok = false;
+  CHECK(Read(SettingsToText(defaults), &ok).turn_follows_mouse);
+  CHECK(ok);
+  Settings drag;
+  drag.turn_follows_mouse = false;
+  const std::string text = SettingsToText(drag);
+  CHECK(text.find("\"turn_follows_mouse\": false") != std::string::npos);
+  CHECK(!Read(text, &ok).turn_follows_mouse);
+  CHECK(Read(R"({"format": "bf6-director-settings", "version": 1})").turn_follows_mouse);
+  CHECK(Read(R"({"format": "bf6-director-settings", "turn_follows_mouse": "no"})").turn_follows_mouse);
+}
+
 // The accent (Settings > Editor) is amber until another is chosen, is kept as #RRGGBB, and comes
 // back as it was left. A file that names a colour some other way, or not at all, leaves it be.
 void TestTheAccentComesBack() {
@@ -209,5 +226,6 @@ int main() {
   TestTheEditorSizeScalesTheEditor();
   TestTheLabelAndTheMotionsComeBack();
   TestTheAccentComesBack();
+  TestHowRTurnsActorsComesBack();
   return test::Finish("settings_io_tests");
 }

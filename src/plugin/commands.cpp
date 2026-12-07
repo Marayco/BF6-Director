@@ -1342,7 +1342,7 @@ std::string KeysCommand(const Tokens& t) {
   const std::string usage =
       "usage: keys state | keys set <id> <1|2> <key, e.g. Ctrl+Shift+S, or none> | keys reset <id|all> | "
       "keys size <0.75 to 1.5> | keys label <on|off> | keys animations <on|off> | "
-      "keys accent <RRGGBB, or amber, lime, cyan, blue, violet, pink>";
+      "keys accent <RRGGBB, or amber, lime, cyan, blue, violet, pink> | keys turn <mouse|drag>";
   Settings settings = keys::Get();
   bool change = true;
   if (t.size() == 5 && t[1] == "set" && (t[3] == "1" || t[3] == "2")) {
@@ -1372,6 +1372,8 @@ std::string KeysCommand(const Tokens& t) {
     (t[1] == "label" ? settings.camera_label : settings.motion) = t[2] == "on";
   } else if (t.size() == 3 && t[1] == "accent") {
     if (!ParseAccent(t[2], &settings.accent)) return protocol::Error("not a colour: " + t[2] + "; " + usage);
+  } else if (t.size() == 3 && t[1] == "turn" && (t[2] == "mouse" || t[2] == "drag")) {
+    settings.turn_follows_mouse = t[2] == "mouse";
   } else if (t.size() == 2 && t[1] == "state") {
     change = false;
   } else {
@@ -1407,7 +1409,8 @@ std::string KeysCommand(const Tokens& t) {
       .Raw("interface_size", Number(settings.interface_size))
       .Bool("camera_label", settings.camera_label)
       .Bool("animations", settings.motion)
-      .Str("accent", AccentText(settings.accent));
+      .Str("accent", AccentText(settings.accent))
+      .Str("turn", settings.turn_follows_mouse ? "mouse" : "drag");
   if (const char* name = AccentName(settings.accent)) reply.Str("accent_name", name);
   if (!written) reply.Str("not_written", written_error);
   return reply.Raw("bindings", list).Done();
@@ -1439,6 +1442,7 @@ std::string StageCommand(const Tokens& t) {
         .U64("kept", k.marks)
         .U64("moves", k.moves)
         .U64("turns", k.turns)
+        .U64("releases", k.releases)
         .U64("failures", k.failures)
         .Str("keep_error", k.error)
         .Bool("scanning", s.scanning)

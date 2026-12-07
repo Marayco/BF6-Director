@@ -220,4 +220,34 @@ float FacingToward(const float from[3], const float to[3]) {
 }
 
 float HeadingApart(float a, float b) { return std::fabs(Wrapped(a - b)); }
+
+bool ShouldRelease(const Tug& tug, double now) {
+  constexpr double kWindow = 8.0;     // seconds the put-backs are counted over
+  constexpr double kRest = 20.0;      // seconds between two releases
+  constexpr int kPutBacks = 3;
+  constexpr int kFailedTurns = 2;
+  if (now - tug.released_at < kRest) return false;
+  int recent = 0;
+  for (double at : tug.put_backs) {
+    if (now - at <= kWindow) ++recent;
+  }
+  return recent >= kPutBacks || tug.failed_turns >= kFailedTurns;
+}
+
+std::vector<size_t> ReleaseCues(const std::vector<std::string>& names) {
+  const auto rank = [](const std::string& name) {
+    std::string lower(name);
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (lower.find("react_explosion_from_front") != std::string::npos) return 0;
+    if (lower.find("react") != std::string::npos) return 1;
+    return 2;
+  };
+  std::vector<size_t> order;
+  for (int wanted = 0; wanted <= 2; ++wanted) {
+    for (size_t i = 0; i < names.size(); ++i) {
+      if (rank(names[i]) == wanted) order.push_back(i);
+    }
+  }
+  return order;
+}
 }  // namespace bf6d

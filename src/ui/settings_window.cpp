@@ -585,6 +585,19 @@ void DirectorUi::DrawEditorPage(const Rect& area) {
        "Pages, tabs, switches and menus move and fade for a moment as they change, and windows pop out of "
        "what opened them. Off, they change at once.");
 
+  ImGui::SetCursorScreenPos(ImVec2(at.x, ImGui::GetCursorScreenPos().y + px(18)));
+  bool follow = settings_.turn_follows_mouse;
+  if (ToggleField("R turns with the mouse", &follow)) {
+    Settings next = settings_;
+    next.turn_follows_mouse = follow;
+    ChangeSettings(next);
+  }
+  here = ImGui::GetCursorScreenPos();
+  Note(fonts_.caption, here.x, here.y, row_width_,
+       follow ? "R turns the picked actors as the mouse goes sideways, no click needed. R or a click keeps the "
+                "turn, Esc puts them back."
+              : "R switches a drag in the picture from moving the picked actors to turning them, and back.");
+
   row_width_ = page_width;
   label_share_ = page_share;
   ImGui::EndChild();

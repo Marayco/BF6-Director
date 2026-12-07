@@ -117,8 +117,14 @@ void DirectorUi::BuildActions() {
       KeyCamera();
     }
   });
-  add("unkey", "Remove the key at the playhead", "Camera", ImGuiKey_Delete, 0, false,
-      [this] { RemoveKeyAtPlayhead(); });
+  // Delete: the picked actors when the last click picked one, else the camera's key.
+  add("unkey", "Remove the key at the playhead, or the picked actors", "Camera", ImGuiKey_Delete, 0, false, [this] {
+    if (actor_focus_ && !picks_.empty()) {
+      RemovePickedActors();
+    } else {
+      RemoveKeyAtPlayhead();
+    }
+  });
   add("add-camera", "Add a camera", "Camera", ImGuiKey_None, 0, false, [this] {
     int count = 0;
     for (const Item& item : doc_->shot().items) count += item.kind == ItemKind::Camera ? 1 : 0;
@@ -139,13 +145,8 @@ void DirectorUi::BuildActions() {
   });
   add("add-actor", "Add the soldier in the middle of the picture as an actor", "Actor", ImGuiKey_None, 0, false,
       [this] { AddActor(); });
-  add("rotate-actors", "Move or turn the picked actors in the picture", "Actor", ImGuiKey_R, 0, false, [this] {
-    if (ImGui::IsMouseDown(ImGuiMouseButton_Right)) return;   // flying: R levels the camera
-    if (dragging_) return;                                       // not halfway through a drag
-    turning_ = !turning_;
-    Notify(turning_ ? "Turning: drag an actor sideways to turn the picked ones. R moves them again."
-                    : "Moving: drag an actor to move the picked ones.");
-  });
+  add("rotate-actors", "Move or turn the picked actors in the picture", "Actor", ImGuiKey_R, 0, false,
+      [this] { ToggleTurning(); });
 
   add("freeze", "Freeze or unfreeze the world", "World", ImGuiKey_N, 0, false, [this] {
     if (!host_->Has(Knob::WorldFrozen)) {
@@ -472,6 +473,83 @@ void DirectorUi::RemoveActor(int item_id) {
   Notify("Removed " + name + ". Ctrl+Z brings it back.", 1);
 }
 
+void DirectorUi::RemovePickedActors() {
+  if (following_) EndFollowing(true);
+  const std::vector<int> picked(picks_.begin(), picks_.end());
+  if (picked.size() == 1) {
+    RemoveActor(picked.front());
+  } else {
+    // One undo step for all of them.
+    const int before = doc_->selected_id();
+    Shot* shot = doc_->EditShot("Remove actors");
+    shot->items.erase(std::remove_if(shot->items.begin(), shot->items.end(),
+                                     [&](const Item& item) {
+                                       return item.kind == ItemKind::Actor &&
+                                              std::find(picked.begin(), picked.end(), item.id) != picked.end();
+                                     }),
+                      shot->items.end());
+    if (std::find(picked.begin(), picked.end(), before) != picked.end()) doc_->Select(0);
+    host_->Recast();
+    actors_ = host_->Actors();
+    Notify("Removed " + std::to_string(picked.size()) + " actors. Ctrl+Z brings them back.", 1);
+  }
+  picks_.clear();
+  actor_focus_ = false;
+}
+
+void DirectorUi::ToggleTurning() {
+  if (ImGui::IsMouseDown(ImGuiMouseButton_Right)) return;   // flying: R levels the camera
+  if (dragging_) return;                                       // not halfway through a drag
+  if (!settings_.turn_follows_mouse) {
+    turning_ = !turning_;
+    Notify(turning_ ? "Turning: drag an actor sideways to turn the picked ones. R moves them again."
+                    : "Moving: drag an actor to move the picked ones.");
+    return;
+  }
+  if (following_) {
+    EndFollowing(true);
+    return;
+  }
+  if (turning_) {   // left on from the other way of turning
+    turning_ = false;
+    return;
+  }
+  drag_from_.clear();
+  for (const Item& one : doc_->shot().items) {
+    DragFrom from;
+    from.id = one.id;
+    float radians = 0;
+    if (!picks_.count(one.id) || one.kind != ItemKind::Actor || !ActorFeet(one, from.position) ||
+        !ActorHeading(one, &radians)) {
+      continue;
+    }
+    from.degrees = radians * 180.0f / 3.14159265f;
+    drag_from_.push_back(from);
+  }
+  if (drag_from_.empty()) {
+    Notify("Click an actor in the picture first, then R turns it with the mouse.", 2);
+    return;
+  }
+  following_ = true;
+  turning_ = true;
+  drag_moved_ = false;
+  drag_x_ = ImGui::GetIO().MousePos.x;
+  follow_last_x_ = drag_x_;
+}
+
+void DirectorUi::EndFollowing(bool keep) {
+  if (!following_) return;
+  following_ = false;
+  turning_ = false;
+  doc_->EndGesture();
+  if (!keep && drag_moved_) {
+    // The turn was one undo step: taken back whole, they face as they did.
+    doc_->Undo();
+    host_->MarksChanged();
+  }
+  drag_moved_ = false;
+}
+
 const ActorInfo* DirectorUi::ActorInfoOf(int item_id) const {
   for (const ActorInfo& info : actors_) {
     if (info.item == item_id) return &info;
@@ -483,11 +561,13 @@ void DirectorUi::PickActor(int item_id, bool toggle) {
   if (toggle && picks_.count(item_id)) {
     picks_.erase(item_id);
     if (actor_ == item_id && !picks_.empty()) actor_ = *picks_.begin();
+    actor_focus_ = true;
     return;
   }
   if (!toggle) picks_.clear();
   picks_.insert(item_id);
   actor_ = item_id;
+  actor_focus_ = true;
   page_ = Page::Actor;
   panels_.right = true;
 }
@@ -542,6 +622,7 @@ void DirectorUi::DrawActorsInPicture() {
   }
   CameraView view;
   if (monitor_.w <= 0 || monitor_.h <= 0 || !host_->View(&view)) {
+    EndFollowing(true);
     if (dragging_) doc_->EndGesture();
     dragging_ = false;
     return;
@@ -634,7 +715,27 @@ void DirectorUi::DrawActorsInPicture() {
   const float v = (io.MousePos.y - monitor_.y) / monitor_.h;
   const bool flying = ImGui::IsMouseDown(ImGuiMouseButton_Right);
 
-  if (ImGui::IsItemActivated() && !flying) {
+  // R with turn_follows_mouse: the picked actors turn as the pointer goes sideways, no button
+  // held, until R again; a click in the picture keeps the turn too, Esc puts them back.
+  bool click_taken = false;   // the click that ended a turn picks nobody
+  if (following_) {
+    if (flying) {
+      drag_x_ += io.MousePos.x - follow_last_x_;   // flying turns the camera, not them
+    } else if (io.MousePos.x != drag_x_ || drag_moved_) {
+      const float turn = -(io.MousePos.x - drag_x_) / s_ * 0.5f;
+      const char* label = drag_from_.size() > 1 ? "Turn actors" : "Turn actor";
+      for (const DragFrom& from : drag_from_) FaceActor(from.id, from.degrees + turn, label, "turn-actors");
+      drag_moved_ = true;
+    }
+    follow_last_x_ = io.MousePos.x;
+    ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+    if (hovered && !flying && ImGui::IsItemActivated()) {
+      EndFollowing(true);
+      click_taken = true;
+    }
+  }
+
+  if (ImGui::IsItemActivated() && !flying && !click_taken) {
     const uint64_t hit = SoldierAt(view, aspect, u, v, candidates, kReach);
     const bool ctrl = io.KeyCtrl;
     if (hit) {
@@ -709,7 +810,8 @@ void DirectorUi::DrawActorsInPicture() {
   if (dragging_ && turning_) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
   // While R turns the actors, a chip in the picture's corner says so.
   if (turning_ && !candidates.empty()) {
-    const std::string text = "Turning (R to move)";
+    const std::string text = following_ ? "Turning with the mouse (R or a click keeps it, Esc puts it back)"
+                                        : "Turning (R to move)";
     const float width = TextWidth(fonts_.caption, text) + px(14);
     const ImVec2 chip_min(monitor_.x + px(10), monitor_.y + monitor_.h - fonts_.caption->FontSize - px(18));
     const ImVec2 chip_max(chip_min.x + width, chip_min.y + fonts_.caption->FontSize + px(8));
@@ -752,7 +854,9 @@ void DirectorUi::Advance(float dt) {
 void DirectorUi::HandleShortcuts() {
   ImGuiIO& io = ImGui::GetIO();
   if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-    if (close_question_) {
+    if (following_) {
+      EndFollowing(false);
+    } else if (close_question_) {
       close_question_ = false;
     } else if (unsaved_question_) {
       unsaved_question_ = false;
@@ -994,6 +1098,15 @@ void DirectorUi::Frame(const FrameInput& input) {
   HandleShortcuts();
   // After the shortcuts, which rest while a key is awaited: the key read here is not also run.
   ReadCapturedKey();
+  // A click anywhere but on an actor (or on the Actor page) gives Delete back to the camera's keys;
+  // picking an actor in the drawing below takes it again.
+  if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+    const ImVec2 at = ImGui::GetIO().MousePos;
+    const Rect& right = layout_.right;
+    const bool on_actor_page = page_ == Page::Actor && at.x >= right.x && at.x < right.x + right.w && at.y >= right.y &&
+                               at.y < right.y + right.h;
+    if (!on_actor_page) actor_focus_ = false;
+  }
   // The picture's region is cut to the shape of the game's frame, so the monitor shows all of it
   // with no bars. The aspect gate is drawn over the frame and moves nothing.
   const float frame_aspect = input.picture_aspect > 0 ? input.picture_aspect : 16.0f / 9.0f;

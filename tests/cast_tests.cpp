@@ -267,12 +267,46 @@ void TestHeadingsAreComparedTheShortWayRound() {
   CHECK_NEAR(HeadingApart(0.0f, 0.25f), 0.25f, 1e-6f);
   CHECK_NEAR(HeadingApart(10.0f, 10.0f - 4 * 3.14159265f), 0.0f, 1e-4f);
 }
+
+// The level can hold a soldier in a looping state of its own (a post it snaps him back to, a turn
+// it undoes). The keeper sees the tug-of-war and releases him once.
+void TestTheKeeperReleasesASoldierTheLevelKeepsTakingBack() {
+  Tug tug;
+  CHECK(!ShouldRelease(tug, 10.0));
+  tug.put_backs = {1.0, 2.5};
+  CHECK(!ShouldRelease(tug, 3.0));                // twice is not yet a fight
+  tug.put_backs = {1.0, 2.5, 3.9};
+  CHECK(ShouldRelease(tug, 4.0));                 // three times within 8 s is
+  CHECK(!ShouldRelease(tug, 9.5));                // the first of them is too old by then
+  tug.put_backs = {};
+  tug.failed_turns = 1;
+  CHECK(!ShouldRelease(tug, 4.0));
+  tug.failed_turns = 2;
+  CHECK(ShouldRelease(tug, 4.0));                 // his turn undone twice in a row
+  tug.released_at = 0.0;
+  CHECK(!ShouldRelease(tug, 15.0));               // not again within 20 s of the last release
+  CHECK(ShouldRelease(tug, 21.0));
+}
+
+void TestTheReleaseIsAFlinchWhereHeStands() {
+  const std::vector<std::string> cues = {"AISE_M01_0310_Squad_Run_to_GearUp_Crate_Idle_Dash",
+                                         "AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Back_01",
+                                         "AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Front_01",
+                                         "AS_Stand_Civilian_Vignette_M01_Forklift_Loop_A"};
+  const std::vector<size_t> order = ReleaseCues(cues);
+  CHECK(order.size() == 4);
+  if (order.size() != 4) return;
+  CHECK(order[0] == 2 && order[1] == 1);          // a flinch from the front first, then other flinches
+  CHECK(ReleaseCues({}).empty());
+}
 }  // namespace
 
 int main() {
   TestAHeadingIsTheRotationTheGameKeeps();
   TestAnActorCanBeTurnedTowardAPoint();
   TestHeadingsAreComparedTheShortWayRound();
+  TestTheKeeperReleasesASoldierTheLevelKeepsTakingBack();
+  TestTheReleaseIsAFlinchWhereHeStands();
   TestACueThatWarpsItsSoldierIsNotOffered();
   TestAPointShowsWhereTheLensPutsIt();
   TestTheRollTurnsThePicture();

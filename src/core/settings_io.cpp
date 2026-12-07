@@ -44,6 +44,7 @@ std::string SettingsToText(const Settings& settings) {
   root.Set("camera_label", json::Value::Bool(settings.camera_label));
   root.Set("animations", json::Value::Bool(settings.motion));
   root.Set("accent", json::Value::String(AccentText(settings.accent)));
+  root.Set("turn_follows_mouse", json::Value::Bool(settings.turn_follows_mouse));
   json::Value keys = json::Value::Object();
   for (const KeyBinding& binding : settings.keys.bindings()) {
     json::Value chords = json::Value::Array();
@@ -77,6 +78,9 @@ bool SettingsFromText(std::string_view text, Settings* settings, std::string* er
   }
   if (const json::Value* label = root.Find("camera_label"); label && label->is_bool()) read.camera_label = label->as_bool();
   if (const json::Value* motion = root.Find("animations"); motion && motion->is_bool()) read.motion = motion->as_bool();
+  if (const json::Value* turn = root.Find("turn_follows_mouse"); turn && turn->is_bool()) {
+    read.turn_follows_mouse = turn->as_bool();
+  }
   if (const json::Value* accent = root.Find("accent"); accent && accent->is_string()) {
     uint32_t rgb = 0;
     if (ParseAccent(accent->as_string(), &rgb)) read.accent = rgb;

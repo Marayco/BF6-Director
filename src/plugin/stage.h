@@ -120,6 +120,7 @@ struct Kept {
   size_t marks = 0;      // soldiers being kept
   uint64_t moves = 0;    // moves made since the plugin came
   uint64_t turns = 0;    // turns made since the plugin came
+  uint64_t releases = 0; // soldiers let go of by the level's own looping state (stage.cpp Release)
   uint64_t failures = 0;
   std::string error;     // the last move's that failed
 };

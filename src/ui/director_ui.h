@@ -589,7 +589,15 @@ class DirectorUi {
   void DrawMark(int item_id, const std::string& name, const ActorInfo* here);
   bool actors_open_ = true;            // the outliner lists them
   std::set<int> picks_;                // the actors picked (in the picture or the outliner); actor_ among them
-  bool turning_ = false;               // R: a drag in the picture turns the picked actors instead of moving them
+  // R: the picked actors turn with the mouse until R again (Settings turn_follows_mouse), or a drag
+  // in the picture turns them instead of moving them.
+  bool turning_ = false;
+  bool following_ = false;             // turning with the mouse now: drag_from_ and drag_x_ hold the start
+  float follow_last_x_ = 0;            // the pointer last frame, so a flight in between turns nobody
+  bool actor_focus_ = false;           // the last click picked an actor: Delete removes the picked ones
+  void ToggleTurning();
+  void EndFollowing(bool keep);        // keep the turn, or put the actors back as they faced
+  void RemovePickedActors();
   std::vector<SoldierChoice> castable_; // the Played-by list, as the host gave it when it opened
   struct DragFrom {
     int id;

@@ -601,7 +601,46 @@ struct Held {
   float turned = 0;            // the heading he was last turned to
   bool ever_turned = false;
   std::chrono::steady_clock::time_point turned_at{};
+  Tug tug;                     // the level taking him back (core/cast ShouldRelease)
 };
+
+double Seconds(std::chrono::steady_clock::time_point at) {
+  return std::chrono::duration<double>(at.time_since_epoch()).count();
+}
+
+// A soldier the level keeps snapping back to a post of its own (and turning back) is in a looping
+// state of the level's; one in-place cue replaces it (measured live 2026-12-07 on Soldier 21 of the
+// Prologue: on his mark and turning since, with his AI running). The first cue his motion machine
+// takes is played.
+void Release(const Keep& mark, Held* h) {
+  std::vector<std::string> names;
+  for (const Cue& cue : Cues()) names.push_back(cue.name);
+  std::string error = "no cue of the level plays on him";
+  bool ok = false;
+  std::string played;
+  for (size_t index : ReleaseCues(names)) {
+    if (g_keeper_stop) return;
+    if (Play(mark.client_soldier, index, &error)) {
+      ok = true;
+      played = names[index];
+      break;
+    }
+  }
+  h->tug.released_at = Seconds(std::chrono::steady_clock::now());
+  h->tug.put_backs.clear();
+  h->tug.failed_turns = 0;
+  h->ever_turned = false;   // turned again on the next pass
+  std::lock_guard<std::mutex> lock(g_keep_mutex);
+  if (ok) {
+    ++g_kept.releases;
+    log::Line("stage: released %p from the level's hold with %s", reinterpret_cast<void*>(mark.client_soldier),
+              played.c_str());
+  } else {
+    ++g_kept.failures;
+    g_kept.error = "the level keeps taking him back, and " + error;
+    log::Line("stage: could not release %p: %s", reinterpret_cast<void*>(mark.client_soldier), error.c_str());
+  }
+}
 
 // Turns a kept soldier to his mark's facing when it changed, or when he has turned away from it
 // (a cue may turn him). True when a turn was tried.
@@ -617,6 +656,7 @@ bool Turn(const Keep& mark, Held* h, std::chrono::steady_clock::time_point now) 
   h->turned = mark.heading;
   h->ever_turned = true;
   h->turned_at = std::chrono::steady_clock::now();
+  h->tug.failed_turns = ok ? 0 : h->tug.failed_turns + 1;
   std::lock_guard<std::mutex> lock(g_keep_mutex);
   if (ok) {
     ++g_kept.turns;
@@ -658,12 +698,22 @@ void KeepLoop() {
       for (const Keep& mark : marks) {
         if (g_keeper_stop) break;
         Held& h = held[mark.client_soldier];
+        if (ShouldRelease(h.tug, Seconds(now))) {
+          Release(mark, &h);
+          busy = true;
+          continue;
+        }
         bool move = !h.ever || Apart(mark.position, h.sent) > kMoved;
         if (!move && now - h.at > kPatience) {
           actors::Actor actor;
           if (actors::Find(mark.client_soldier, &actor)) {
             const float dx = actor.position[0] - mark.position[0], dz = actor.position[2] - mark.position[2];
             move = std::sqrt(dx * dx + dz * dz) > kStray;
+            // He strayed with his mark where it was: count it, the level may be taking him back.
+            if (move) {
+              h.tug.put_backs.push_back(Seconds(now));
+              if (h.tug.put_backs.size() > 8) h.tug.put_backs.erase(h.tug.put_backs.begin());
+            }
           }
         }
         if (!move) {

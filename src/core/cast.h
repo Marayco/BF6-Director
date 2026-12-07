@@ -7,6 +7,7 @@
 // own soldier is never an actor.
 
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -77,4 +78,18 @@ float HeadingOfRotation(const float q[4]);
 float FacingToward(const float from[3], const float to[3]);
 // How far apart two headings are, the short way round: 0 to pi.
 float HeadingApart(float a, float b);
+
+// A kept soldier the level keeps taking back: some levels hold a soldier in a looping state of
+// their own that snaps him to a post and undoes his turns (measured live 2026-12-07, Soldier 21
+// of the Prologue: back to his post 4.7 m away every 1.3 s). One in-place cue replaces that state.
+struct Tug {
+  std::vector<double> put_backs;   // seconds when the keeper put him back after he strayed
+  int failed_turns = 0;            // turns the game undid, in a row
+  double released_at = -1e9;       // seconds of the last release
+};
+// Three put-backs within 8 s, or two undone turns in a row; never twice within 20 s.
+bool ShouldRelease(const Tug& tug, double now);
+// The cues to try for a release, best first: flinches from the front, then other flinches, then
+// the rest (a cue plays only on the kind of motion machine it was made for).
+std::vector<size_t> ReleaseCues(const std::vector<std::string>& names);
 }  // namespace bf6d

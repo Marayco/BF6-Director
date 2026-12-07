@@ -23,6 +23,8 @@ struct Settings {
   bool camera_label = true;   // the camera's name and lens in the corner of the picture
   bool motion = true;         // the editor's small motions: pages, tabs, switches, menus, windows opening
   uint32_t accent = kDefaultAccent;   // 0xRRGGBB: the colour of where you are (core/accent.h)
+  // R: the picked actors turn with the mouse at once until R again; false, R makes a drag turn them.
+  bool turn_follows_mouse = true;
 };
 
 // The editor's scale: the one it takes by itself at the window's size (core/ui_layout.h
