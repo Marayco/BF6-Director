@@ -47,6 +47,9 @@ struct Item {
 
   // Actor and vehicle.
   float position[3] = {0, 0, 0};
+  // An actor's position is its mark: the host keeps its soldier standing there (user, 2026-12-07:
+  // "pick the actor ... place him and he stays there"). Until it is placed, an actor has none.
+  bool marked = false;
   float heading = 0;         // degrees
   std::string animation;
   float speed = 1.0f;

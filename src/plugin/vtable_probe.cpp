@@ -16,7 +16,9 @@
 namespace bf6d::vtable_probe {
 namespace {
 
-constexpr uint32_t kMaxSlots = 256;
+// Tables in the game run past 256 entries (an AI brain's does), and one table often follows
+// another with nothing between, so the copy may take in a neighbour: harmless, never short.
+constexpr uint32_t kMaxSlots = 2048;
 constexpr DWORD kGraceMs = 40;   // for a thread that had read the table pointer just before it changed
 
 struct Slot {
@@ -112,18 +114,31 @@ bool Add(uintptr_t object, uint32_t slots, std::string* error, uint32_t* watched
     return false;
   }
   if (slots > kMaxSlots) slots = kMaxSlots;
+  // The copy always covers the whole table: a shorter one hands the game a null for every slot
+  // past its end (on 2026-12-07 `vprobe add <brain> 48` crashed the game at slot 62). A count
+  // given is only a floor: a table with fewer entries than that is refused.
   uint32_t count = 0;
-  uintptr_t functions[kMaxSlots] = {};
-  const uint32_t limit = slots ? slots : kMaxSlots;
-  for (; count < limit; ++count) {
+  static uintptr_t functions[kMaxSlots];  // under g_mutex
+  for (; count < kMaxSlots; ++count) {
     uintptr_t function = 0;
     if (!xhook::memory::ReadValue(table + count * sizeof(void*), &function) || !safe_point::IsCode(function)) break;
     functions[count] = function;
   }
-  if (count == 0 || (slots && count != slots)) {
+  if (count == kMaxSlots) {
+    uintptr_t next = 0;
+    if (xhook::memory::ReadValue(table + count * sizeof(void*), &next) && safe_point::IsCode(next)) {
+      *error = "the table goes on past " + std::to_string(kMaxSlots) + " entries: a copy would cut it short";
+      return false;
+    }
+  }
+  if (count == 0 || count < slots) {
     *error = slots ? "the table has fewer entries that point at code than that"
                    : "that is not an object: its first field does not lead to a table of functions";
     return false;
+  }
+  if (slots && count > slots) {
+    log::Line("table probe on %s: %u slots asked, the table has %u: copying all of them",
+              xhook::HexAddress(object).c_str(), slots, count);
   }
 
   auto probe = std::make_unique<Probe>();
@@ -233,6 +248,14 @@ bool Has(uintptr_t object) {
   std::lock_guard<std::mutex> lock(g_mutex);
   DropStale();
   return Find(object) != nullptr;
+}
+
+uintptr_t TableOf(uintptr_t object) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  DropStale();
+  if (const Probe* probe = Find(object)) return probe->table;
+  uintptr_t table = 0;
+  return xhook::memory::ReadValue(object, &table) ? table : 0;
 }
 
 std::vector<ProbeInfo> List() {

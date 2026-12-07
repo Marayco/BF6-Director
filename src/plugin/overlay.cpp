@@ -744,6 +744,23 @@ bool ButtonDown(bool raw, int button) {
   return fly::ButtonDown(button) && (!fly::Legacy() || Down(kButtonKeys[button]));
 }
 
+// The key that ends a take, for the recording timer: Record's first key, or the free camera's
+// when Record has none (either ends it). On the presenting thread only; read again only when
+// the settings change.
+const std::string& StopKey() {
+  static uint64_t revision = 0;
+  static std::string text;
+  const uint64_t now = keys::Revision();
+  if (now != revision || text.empty()) {
+    revision = now;
+    const Settings settings = keys::Get();
+    Chord chord = settings.keys.Get("record");
+    if (chord.key == 0) chord = settings.keys.Get("free-camera");
+    text = chord.key != 0 ? ChordText(chord) : std::string();
+  }
+  return text;
+}
+
 // The mouse, the buttons and the keys all let go of, for the editor: the pointer is away.
 void LetGo(Renderer& r, ImGuiIO& io) {
   io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
@@ -1277,7 +1294,7 @@ bool DrawFrame(IDXGISwapChain* swap) {
   args.picture = picture ? PictureId(r) : nullptr;
   args.picture_aspect = r.height ? static_cast<float>(r.width) / static_cast<float>(r.height) : 16.0f / 9.0f;
   if (taking) {
-    ui::DrawRecordBadge(r.fonts, args.width, args.height, r.scale, record::Get().elapsed);
+    ui::DrawRecordBadge(r.fonts, args.width, args.height, r.scale, record::Get().elapsed, StopKey());
   } else {
     director::Frame(r.fonts, args);
   }

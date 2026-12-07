@@ -131,6 +131,33 @@ struct AnimInfo {
   float fps = 0;              // 0 when not known
 };
 
+// How the stage stands (Host::StageState).
+struct StageNow {
+  bool can = false;        // the host has a stage at all (the supported build)
+  bool scanning = false;   // reading the level's soldiers and cues
+  bool ready = false;      // they have been read
+  bool busy = false;       // a request is being carried out
+  uint64_t serial = 0;     // counts finished requests, so the editor sees a new note
+  bool failed = false;     // the last request failed; note says why
+  std::string note;        // the last request's outcome, as a sentence
+};
+
+// A soldier of the level, as the Actor page's "Played by" list shows him.
+struct SoldierChoice {
+  uint64_t id = 0;
+  std::string name;           // "Soldier 7"
+  float distance = -1;        // metres from the camera; below 0 with none
+  int actor = 0;              // the film's actor that has him now; 0 for none
+};
+
+// How the last still went (Host::StillState).
+struct StillNow {
+  bool can = false;           // the host can take one at all
+  bool busy = false;
+  uint64_t serial = 0;        // counts finished stills, so the editor sees a new outcome
+  bool failed = false;
+  std::string note;           // the outcome, as a sentence
+};
 struct AnimListing {
   bool can_read = false;      // the host can find the level's clips at all
   bool reading = false;       // it is finding them now
@@ -187,6 +214,23 @@ class Host {
   // Moves the camera, keeping the way it faces, until the soldier stands in the middle of the
   // picture a few metres away. False when the soldier is gone or there is no camera to move.
   virtual bool FrameActor(uint64_t id) { return false; }
+  // The stage (plugin/stage.h): an actor's soldier moved and cued through the game's own code.
+  // All of it are requests: the host does them away from the drawing, and StageNow says how the
+  // last one went. The cues are the level's ready-made performances (MotionMachine states).
+  virtual StageNow StageState() const { return {}; }
+  virtual std::vector<std::string> StageCues() const { return {}; }
+  virtual void StageRefresh() {}
+  virtual void StageCue(uint64_t id, size_t cue) {}
+  // The soldiers of the level an actor may be played by: all but the person's own, nearest the
+  // camera first, each with the actor that has him now (SoldierChoice::actor).
+  virtual std::vector<SoldierChoice> Castable() const { return {}; }
+  // The film's marks changed (an actor placed or moved, Item::marked): the host keeps the soldiers
+  // on them from now on, rather than from its next look. The film says where; the host holds them.
+  virtual void MarksChanged() {}
+  // A still: the game's next frame, without the editor, written as a PNG to `path`. Only a request:
+  // StillNow says how it went.
+  virtual StillNow StillState() const { return {}; }
+  virtual void ExportStill(const std::string& path) {}
   // The level's animation clips whose names match `filter`, at most `most` of them.
   virtual AnimListing Animations(const std::string& filter, size_t most) const { return {}; }
   // Finds the level's clips again (it takes a few seconds, away from the drawing).
@@ -283,6 +327,7 @@ class DirectorUi {
     Icon icon;
     bool on = false;                   // latched: the face stays lit
     bool enabled = true;
+    bool toggle = false;               // shows or hides something: dimmed while off
   };
 
   void BuildActions();
@@ -304,6 +349,20 @@ class DirectorUi {
   void RemoveActor(int item_id);
   // What the host has of the actor `item_id` now: null when it has no soldier here.
   const ActorInfo* ActorInfoOf(int item_id) const;
+  // The actors in the picture, as in a studio (user, 2026-12-07: "click multiple actors /
+  // indivisual actors inside my free camera and move them around via x y z or just dragging
+  // them"). A click on one picks it, Ctrl+click adds it to the picked ones or takes it away, and
+  // dragging moves every picked actor along the ground; each one moved gets a mark (Item::marked)
+  // that the host keeps its soldier on. While Place waits for an actor, a click on the ground puts
+  // it there.
+  void DrawActorsInPicture();
+  void PickActor(int item_id, bool toggle);
+  // Where the actor stands for the editor: its mark when it has one, else where its soldier is.
+  bool ActorFeet(const Item& item, float out[3]) const;
+  // Gives the actor a mark there (one undo step, or part of the gesture's).
+  void MarkActor(int item_id, const float position[3], const char* label, const char* gesture = "");
+  void PlaceActor(int item_id);   // waits for a click in the picture
+  void ExportStill();
 
   // menus.cpp: the menus at the left of the top bar. DrawMenuBar returns where they end.
   float DrawMenuBar(ImVec2 pos, float height);
@@ -383,7 +442,7 @@ class DirectorUi {
   bool ActionButton(const char* action_id, Icon icon, ImVec2 pos, float size, bool active = false,
                     ImU32 tint = 0);
   // `shallow`: a short shadow, for a group inside the thin top bar, whose lower edge the usual
-  // one would reach.
+  // one would reach; its icons are drawn larger, as its cells are small.
   float ButtonGroup(ImVec2 pos, float cell, float height, const GroupButton* buttons, int count,
                     bool shallow = false);
   void RowPlate(ImDrawList* list, ImVec2 min, ImVec2 max, bool selected, bool hovered);
@@ -522,7 +581,23 @@ class DirectorUi {
 
   std::vector<ActorInfo> actors_;      // as the host gave them for this frame
   int actor_ = 0;                      // the film's actor (an item) the actor page shows
+  uint64_t stage_serial_ = 0;          // the stage's last outcome that has been shown
+  void DrawStage(uint64_t soldier, const std::string& name);
+  void DrawPlayedBy(int item_id, const std::string& name, const ActorInfo* here);
+  void DrawMark(int item_id, const std::string& name, const ActorInfo* here);
   bool actors_open_ = true;            // the outliner lists them
+  std::set<int> picks_;                // the actors picked (in the picture or the outliner); actor_ among them
+  int placing_ = 0;                    // the actor Place waits to put down; 0 none
+  std::vector<SoldierChoice> castable_; // the Played-by list, as the host gave it when it opened
+  struct DragFrom {
+    int id;
+    float position[3];
+  };
+  std::vector<DragFrom> drag_from_;    // the picked actors where a drag in the picture found them
+  bool dragging_ = false;
+  bool drag_moved_ = false;
+  float drag_origin_[3] = {};          // the point of the ground the drag started on
+  uint64_t still_serial_ = 0;          // the last still whose outcome has been shown
 
   AnimListing anims_;                  // as the host last gave it: every clip while the browser is open
   bool anims_all_ = false;             // `anims_` holds every clip, not only how many there are

@@ -14,6 +14,8 @@ namespace bf6d::ui {
 std::string HomeFolder();
 // Its Films folder, made when missing; empty as above.
 std::string FilmsFolder();
+// Its Stills folder, where File > Export still writes, made when missing; empty as above.
+std::string StillsFolder();
 // The extension of a film's file.
 constexpr char kFilmExtension[] = ".bf6film";
 

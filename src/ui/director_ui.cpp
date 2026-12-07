@@ -4,8 +4,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 
+#include "core/cast.h"
 #include "core/command_palette.h"
+#include "core/file_names.h"
 #include "core/motion.h"
 #include "core/timecode.h"
 #include "core/window_frame.h"
@@ -249,6 +252,14 @@ void DirectorUi::BuildActions() {
   add("save-film", "Save the film", "File", ImGuiKey_S, 1, false, [this] { SaveFilm(); });
   add("save-film-as", "Save the film as", "File", ImGuiKey_S, 3, false, [this] { SaveFilmAs(AfterSave::Nothing); });
   add("show-films", "Show the films folder", "File", ImGuiKey_None, 0, false, [this] { ShowFilmsFolder(); });
+  // A still of the picture as it is, without the editor (user, 2026-12-07: "add a export to render a
+  // still please !"), into Documents\BF6 Director\Stills.
+  add("export-still", "Export a still of the picture", "File", ImGuiKey_None, 0, false, [this] { ExportStill(); });
+  add("show-stills", "Show the stills folder", "File", ImGuiKey_None, 0, false, [this] {
+    const std::string folder = StillsFolder();
+    std::string error;
+    if (folder.empty() || !ShowFolder(folder, &error)) Notify("The stills folder cannot be shown: " + error, 2);
+  });
   add("settings", "Settings", "Settings", ImGuiKey_Comma, 1, false, [this] { OpenSettingsWindow(SettingsPage::Editor); });
   add("settings-keys", "Keys", "Settings", ImGuiKey_None, 0, false, [this] { OpenSettingsWindow(SettingsPage::Keys); });
 
@@ -403,9 +414,7 @@ void DirectorUi::AddActor() {
   doc_->Select(before);
   host_->GiveSoldier(id, soldier);
   actors_ = host_->Actors();   // this frame's rows have it already
-  actor_ = id;
-  page_ = Page::Actor;
-  panels_.right = true;
+  PickActor(id, false);
   Notify(name + " is " + soldier_name + ".");
 }
 
@@ -450,6 +459,265 @@ const ActorInfo* DirectorUi::ActorInfoOf(int item_id) const {
   return nullptr;
 }
 
+void DirectorUi::PickActor(int item_id, bool toggle) {
+  if (toggle && picks_.count(item_id)) {
+    picks_.erase(item_id);
+    if (actor_ == item_id && !picks_.empty()) actor_ = *picks_.begin();
+    return;
+  }
+  if (!toggle) picks_.clear();
+  picks_.insert(item_id);
+  actor_ = item_id;
+  page_ = Page::Actor;
+  panels_.right = true;
+}
+
+bool DirectorUi::ActorFeet(const Item& item, float out[3]) const {
+  if (item.marked) {
+    for (int i = 0; i < 3; ++i) out[i] = item.position[i];
+    return true;
+  }
+  const ActorInfo* info = ActorInfoOf(item.id);
+  if (!info) return false;
+  for (int i = 0; i < 3; ++i) out[i] = info->position[i];
+  return true;
+}
+
+void DirectorUi::MarkActor(int item_id, const float position[3], const char* label, const char* gesture) {
+  Item* item = doc_->EditItem(item_id, label, gesture);
+  if (!item) return;
+  for (int i = 0; i < 3; ++i) item->position[i] = position[i];
+  item->marked = true;
+  host_->MarksChanged();
+}
+
+void DirectorUi::PlaceActor(int item_id) {
+  CameraView view;
+  if (!host_->View(&view)) {
+    Notify("Turn the free camera on first: there is no picture to place it in.", 2);
+    return;
+  }
+  for (const Item& item : doc_->shot().items) {
+    if (item.id != item_id) continue;
+    placing_ = item_id;
+    Notify("Click in the picture where " + item.name + " stands. Esc gives up.");
+  }
+}
+
+void DirectorUi::DrawActorsInPicture() {
+  // Picks of actors that are gone (removed, or undone) are dropped.
+  for (auto it = picks_.begin(); it != picks_.end();) {
+    const bool there = std::any_of(doc_->shot().items.begin(), doc_->shot().items.end(),
+                                   [&](const Item& item) { return item.id == *it && item.kind == ItemKind::Actor; });
+    it = there ? std::next(it) : picks_.erase(it);
+  }
+  CameraView view;
+  if (monitor_.w <= 0 || monitor_.h <= 0 || !host_->View(&view)) {
+    placing_ = 0;
+    if (dragging_) doc_->EndGesture();
+    dragging_ = false;
+    return;
+  }
+  const float aspect = monitor_.w / monitor_.h;
+  constexpr float kFarthest = 400.0f;    // metres: a click nearer the horizon is not taken
+  constexpr float kReach = 0.012f;       // of the picture's height, around a soldier's figure
+
+  // The actors in the picture: drawn, with a soldier here.
+  std::vector<Candidate> candidates;
+  for (const Item& item : doc_->shot().items) {
+    if (item.kind != ItemKind::Actor || item.hidden) continue;
+    const ActorInfo* info = ActorInfoOf(item.id);
+    if (!info || !info->visible) continue;
+    Candidate candidate;
+    candidate.id = static_cast<uint64_t>(item.id);
+    for (int i = 0; i < 3; ++i) candidate.position[i] = info->position[i];
+    candidates.push_back(candidate);
+  }
+
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  list->PushClipRect(Min(monitor_), Max(monitor_), true);
+  const auto at = [&](const float world[3], ImVec2* out) {
+    float u = 0, v = 0;
+    if (!PictureOf(view, aspect, world, &u, &v)) return false;
+    *out = ImVec2(monitor_.x + u * monitor_.w, monitor_.y + v * monitor_.h);
+    return true;
+  };
+  // A ring on the ground under each actor (its mark when it has one), lit when picked, and its name
+  // over the picked ones.
+  for (const Item& item : doc_->shot().items) {
+    if (item.kind != ItemKind::Actor || item.hidden) continue;
+    float feet[3];
+    if (!ActorFeet(item, feet)) continue;
+    const bool picked = picks_.count(item.id) > 0;
+    ImVec2 centre;
+    if (!at(feet, &centre)) continue;
+    // The ring's size: 0.45 m to either side, as the picture shows it there.
+    const float side[3] = {feet[0] + 0.45f, feet[1], feet[2]};
+    const float front[3] = {feet[0], feet[1], feet[2] + 0.45f};
+    ImVec2 a, b;
+    float rx = px(10), ry = px(4);
+    if (at(side, &a) && at(front, &b)) {
+      rx = std::max(px(6), std::max(std::fabs(a.x - centre.x), std::fabs(b.x - centre.x)));
+      ry = std::max(px(2), std::max(std::fabs(a.y - centre.y), std::fabs(b.y - centre.y)));
+      rx = std::min(rx, px(160));
+      ry = std::min(ry, px(80));
+    }
+    const ImU32 colour = picked ? color::Accent() : IM_COL32(255, 255, 255, 120);
+    constexpr int kSegments = 40;
+    ImVec2 points[kSegments];
+    for (int i = 0; i < kSegments; ++i) {
+      const float angle = 6.2831853f * static_cast<float>(i) / kSegments;
+      points[i] = ImVec2(centre.x + std::cos(angle) * rx, centre.y + std::sin(angle) * ry);
+    }
+    list->AddPolyline(points, kSegments, IM_COL32(0, 0, 0, 110), ImDrawFlags_Closed, px(picked ? 4.0f : 3.0f));
+    list->AddPolyline(points, kSegments, colour, ImDrawFlags_Closed, px(picked ? 2.0f : 1.25f));
+    if (picked) {
+      const float head[3] = {feet[0], feet[1] + 2.0f, feet[2]};
+      ImVec2 top;
+      if (at(head, &top)) {
+        const float width = TextWidth(fonts_.caption, item.name) + px(14);
+        const ImVec2 chip_min(std::round(top.x - width * 0.5f), std::round(top.y - fonts_.caption->FontSize - px(10)));
+        const ImVec2 chip_max(chip_min.x + width, chip_min.y + fonts_.caption->FontSize + px(8));
+        Glass(list, chip_min, chip_max, px(4), 200);
+        list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(chip_min.x + px(7), chip_min.y + px(4)), color::kText,
+                      item.name.c_str());
+      }
+    }
+  }
+
+  // The input: one button over the whole picture, submitted last so that the chips on it win.
+  ImGui::SetCursorScreenPos(Min(monitor_));
+  ImGui::InvisibleButton("##picture-input", ImVec2(monitor_.w, monitor_.h));
+  const bool hovered = ImGui::IsItemHovered();
+  const ImGuiIO& io = ImGui::GetIO();
+  const float u = (io.MousePos.x - monitor_.x) / monitor_.w;
+  const float v = (io.MousePos.y - monitor_.y) / monitor_.h;
+  const bool flying = ImGui::IsMouseDown(ImGuiMouseButton_Right);
+
+  if (placing_) {
+    const Item* item = nullptr;
+    for (const Item& one : doc_->shot().items) {
+      if (one.id == placing_ && one.kind == ItemKind::Actor) item = &one;
+    }
+    if (!item) {
+      placing_ = 0;
+    } else {
+      // The ground the actor is put on: as high as he stands, else as the others do, else 1.7 m
+      // below the camera.
+      float height = view.position[1] - 1.7f;
+      float feet[3];
+      if (ActorFeet(*item, feet)) {
+        height = feet[1];
+      } else if (!actors_.empty()) {
+        height = actors_.front().position[1];
+      }
+      float ground[3];
+      const bool on_ground = hovered && GroundAt(view, aspect, u, v, height, kFarthest, ground);
+      if (on_ground) {
+        ImVec2 centre;
+        if (at(ground, &centre)) {
+          list->AddCircle(centre, px(9), color::Accent(), 24, px(2));
+          list->AddLine(ImVec2(centre.x, centre.y - px(26)), ImVec2(centre.x, centre.y - px(9)), color::Accent(), px(2));
+        }
+      }
+      if (hovered) Tooltip("Click where " + item->name + " stands", "Esc");
+      if (hovered && !flying && ImGui::IsItemActivated()) {
+        if (on_ground) {
+          const int id = placing_;
+          const std::string name = item->name;
+          placing_ = 0;
+          MarkActor(id, ground, "Place actor");
+          PickActor(id, false);
+          Notify(name + " stands there now.", 1);
+        } else {
+          Notify("Click on the ground, below the horizon.", 2);
+        }
+      }
+    }
+    list->PopClipRect();
+    return;
+  }
+
+  if (ImGui::IsItemActivated() && !flying) {
+    const uint64_t hit = SoldierAt(view, aspect, u, v, candidates, kReach);
+    const bool ctrl = io.KeyCtrl;
+    if (hit) {
+      const int id = static_cast<int>(hit);
+      PickActor(id, ctrl);
+      float origin[3];
+      float feet[3];
+      const Item* item = nullptr;
+      for (const Item& one : doc_->shot().items) {
+        if (one.id == id) item = &one;
+      }
+      // A drag moves the picked actors along the ground at the height of the one grabbed.
+      if (picks_.count(id) && item && ActorFeet(*item, feet) && GroundAt(view, aspect, u, v, feet[1], kFarthest, origin)) {
+        drag_from_.clear();
+        for (const Item& one : doc_->shot().items) {
+          DragFrom from;
+          from.id = one.id;
+          if (!picks_.count(one.id) || !ActorFeet(one, from.position)) continue;
+          drag_from_.push_back(from);
+        }
+        for (int i = 0; i < 3; ++i) drag_origin_[i] = origin[i];
+        dragging_ = true;
+        drag_moved_ = false;
+      }
+    } else if (!ctrl) {
+      picks_.clear();
+    }
+  }
+  if (dragging_ && ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, px(3))) {
+    float now[3];
+    if (GroundAt(view, aspect, u, v, drag_origin_[1], kFarthest, now)) {
+      const float dx = now[0] - drag_origin_[0];
+      const float dz = now[2] - drag_origin_[2];
+      const char* label = drag_from_.size() > 1 ? "Move actors" : "Move actor";
+      for (const DragFrom& from : drag_from_) {
+        const float to[3] = {from.position[0] + dx, from.position[1], from.position[2] + dz};
+        MarkActor(from.id, to, label, "drag-actors");
+      }
+      drag_moved_ = true;
+    }
+  }
+  if (dragging_ && !ImGui::IsItemActive()) {
+    dragging_ = false;
+    if (drag_moved_) doc_->EndGesture();
+  }
+  if (hovered && !dragging_ && !flying) {
+    const uint64_t over = SoldierAt(view, aspect, u, v, candidates, kReach);
+    if (over) {
+      ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+      for (const Item& item : doc_->shot().items) {
+        if (item.id == static_cast<int>(over)) Tooltip(item.name + ": drag to move, Ctrl+click to pick more", {});
+      }
+    }
+  }
+  list->PopClipRect();
+}
+
+void DirectorUi::ExportStill() {
+  const StillNow still = host_->StillState();
+  if (!still.can) {
+    Notify("A still can only be taken from the game.", 2);
+    return;
+  }
+  if (still.busy) return;
+  const std::string folder = StillsFolder();
+  if (folder.empty()) {
+    Notify("Windows did not say where Documents is: the still has nowhere to go.", 2);
+    return;
+  }
+  const std::time_t seconds = std::time(nullptr);
+  std::tm now = {};
+  localtime_s(&now, &seconds);
+  char stamp[32];
+  std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H-%M-%S", &now);
+  const std::string name = SafeFileName(FilmName());
+  host_->ExportStill(folder + "\\" + (name.empty() ? std::string("Still") : name) + " " + stamp + ".png");
+  Notify("Taking a still...");
+}
+
 void DirectorUi::Advance(float dt) {
   if (in_->own_clock && !in_->held) doc_->Advance(dt);
   for (Toast& toast : toasts_) toast.age += dt;
@@ -460,7 +728,10 @@ void DirectorUi::Advance(float dt) {
 void DirectorUi::HandleShortcuts() {
   ImGuiIO& io = ImGui::GetIO();
   if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-    if (close_question_) {
+    if (placing_) {
+      placing_ = 0;
+      Notify("Not placed.");
+    } else if (close_question_) {
       close_question_ = false;
     } else if (unsaved_question_) {
       unsaved_question_ = false;
@@ -652,8 +923,13 @@ float DirectorUi::ButtonGroup(ImVec2 pos, float cell, float height, const GroupB
       ButtonFaceLit(list, min, max, px(6), lit, corners);
     }
     const ImVec2 center(min.x + cell * 0.5f, min.y + height * 0.5f + (held ? seam : 0.0f));
-    const ImU32 colour = !button.enabled ? color::kLineStrong : latched ? color::kText : Blend(Hex(0xC6C6C6), color::kText, lit);
-    DrawIcon(list, button.icon, center, std::round(height * 0.6f), colour);
+    const ImU32 colour = !button.enabled ? color::kLineStrong
+                         : latched       ? color::kText
+                         : button.toggle ? Blend(color::kTextFaint, color::kText, lit)
+                                         : Blend(Hex(0xC6C6C6), color::kText, lit);
+    // In the top bar's small cells the usual size left the panel icons as three alike boxes
+    // (review, 2026-12-07).
+    DrawIcon(list, button.icon, center, std::round(height * (shallow ? 0.8f : 0.6f)), colour);
     if (hovered) Tooltip(action->title, ShortcutText(*action));
     if (clicked && button.enabled) action->run();
   }
@@ -680,6 +956,13 @@ void DirectorUi::Frame(const FrameInput& input) {
   SetPixel(input.scale);
   typing_ = ImGui::GetIO().WantTextInput;
   actors_ = host_->Actors();
+  {
+    const StillNow still = host_->StillState();
+    if (still.serial != still_serial_) {
+      still_serial_ = still.serial;
+      if (!still.note.empty()) Notify(still.note, still.failed ? 2 : 1);
+    }
+  }
   window_ = host_->HasWindow() ? host_->WindowState() : WindowNow{};
   FollowSettings();
   SetAccent(settings_.accent);
@@ -872,6 +1155,8 @@ void DirectorUi::DrawPicture() {
       if (clicked) action->run();
     }
   }
+
+  DrawActorsInPicture();
 }
 
 // --- top bar ---------------------------------------------------------------------------------
@@ -957,8 +1242,8 @@ void DirectorUi::DrawTopBar() {
         [&](ImVec2 c, bool on) { list->AddCircleFilled(c, px(4.5f), on ? color::kRecord : WithAlpha(color::kRecord, 90), 20); },
         "Record", record_key);
     if (hovered) {
-      Tooltip(can ? "Play in first person while the camera is recorded; " + (record_key.empty() ? std::string("F6") : record_key) +
-                        " ends the take and brings it back here as a camera of its own"
+      Tooltip(can ? (record_key.empty() ? std::string("Record a take in first person")
+                                        : "Record a take in first person (" + record_key + " to stop)")
                   : std::string("Recording needs the game, with the free camera on"),
               {});
     }
@@ -1046,9 +1331,11 @@ void DirectorUi::DrawTopBar() {
   right -= px(10) + history_width;
   ButtonGroup(ImVec2(right, group_y), group_cell, group_height, history, 2, true);
   // The panels, shown or hidden, beside them: the room the bar has left over is at the right.
-  const GroupButton views[] = {{"toggle-left", Icon::PanelLeft, panels_.left},
-                               {"toggle-timeline", Icon::PanelBottom, panels_.timeline},
-                               {"toggle-right", Icon::PanelRight, panels_.right}};
+  // A hidden panel's button shows an empty frame: the filled side is the panel that is there.
+  const GroupButton views[] = {
+      {"toggle-left", panels_.left ? Icon::PanelLeft : Icon::PanelNone, panels_.left, true, true},
+      {"toggle-timeline", panels_.timeline ? Icon::PanelBottom : Icon::PanelNone, panels_.timeline, true, true},
+      {"toggle-right", panels_.right ? Icon::PanelRight : Icon::PanelNone, panels_.right, true, true}};
   const float views_width = group_cell * 3 - Pixel() * 2;
   if (right - px(10) - views_width > cluster_right + px(10)) {
     right -= px(10) + views_width;

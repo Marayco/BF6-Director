@@ -335,15 +335,11 @@ void DirectorUi::DrawActorList(ImDrawList* list, float width) {
     const ImVec2 at = ImGui::GetCursorScreenPos();
     const float height = px(42);
     ImGui::PushID(item.id);
-    if (ImGui::InvisibleButton("##actor", ImVec2(width, height))) {
-      actor_ = item.id;
-      page_ = Page::Actor;
-      panels_.right = true;
-    }
+    if (ImGui::InvisibleButton("##actor", ImVec2(width, height))) PickActor(item.id, ImGui::GetIO().KeyCtrl);
     ImGui::SetItemAllowOverlap();
     const bool framed = ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
     const bool hovered = ImGui::IsMouseHoveringRect(at, ImVec2(at.x + width, at.y + height));
-    const bool current = item.id == actor_ && page_ == Page::Actor;
+    const bool current = picks_.count(item.id) > 0;
     RowPlate(list, ImVec2(at.x + px(6), at.y + px(1)), ImVec2(at.x + width - px(6), at.y + height - px(1)), current, hovered);
     TapeStrip(list, ImVec2(at.x + px(14), at.y + px(10)), ImVec2(at.x + px(19), at.y + height - px(10)), Tape(item.tape),
               px(1.5f));
@@ -373,7 +369,9 @@ void DirectorUi::DrawActorList(ImDrawList* list, float width) {
                      "Remove " + item.name + " from the film", {})) {
         remove = item.id;
       }
-      if (!ImGui::IsItemHovered() && info) Tooltip(item.name + ": click to show it, double-click to bring the camera to it", {});
+      if (!ImGui::IsItemHovered() && info) {
+        Tooltip(item.name + ": click to pick it, Ctrl+click to pick more, double-click to bring the camera to it", {});
+      }
     }
     ImGui::PopID();
     ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + height));
@@ -1047,32 +1045,232 @@ void DirectorUi::DrawActorPage() {
     host_->Recast();
   }
 
-  bool take = false;
+  if (picks_.size() > 1) {
+    const ImVec2 note_at = ImGui::GetCursorScreenPos();
+    Note(fonts_.caption, note_at.x, note_at.y + px(4), row_width_,
+         (std::to_string(picks_.size()) + " actors picked: drag one of them in the picture to move them all. This page shows " +
+             name + ".").c_str());
+    ImGui::Dummy(ImVec2(row_width_, px(6)));
+  }
+  DrawPlayedBy(id, name, here ? &shown : nullptr);
+  DrawMark(id, name, here ? &shown : nullptr);
+  if (here) DrawStage(shown.id, name);
+  DrawAnimations();
+}
+
+// Who plays the actor: any soldier of the level but the person's own, chosen from a list, nearest
+// the camera first (user, 2026-12-07: "i should pick the actor from what ever drop box").
+void DirectorUi::DrawPlayedBy(int item_id, const std::string& name, const ActorInfo* here) {
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  RowLabel("Played by");
+  const ImVec2 box_min = ImGui::GetCursorScreenPos();
+  const ImVec2 box_max(at.x + row_width_, box_min.y + px(28));
+  ImGui::PushID("played-by");
+  const bool clicked = ImGui::InvisibleButton("##box", ImVec2(std::max(1.0f, box_max.x - box_min.x), px(28)));
+  const bool hovered = ImGui::IsItemHovered();
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  const bool open = ImGui::IsPopupOpen("##cast-list");
+  Recessed(list, box_min, box_max, px(5), hovered || open ? color::kInsetHover : color::kInset);
+  const std::string label = here ? here->name : std::string("Nobody here: choose one");
+  DrawTextFit(list, fonts_.body, ImVec2(box_min.x + px(8), box_min.y + std::round((px(28) - fonts_.body->FontSize) * 0.5f)),
+              box_max.x - box_min.x - px(30), here ? color::kText : color::kTextDim, label);
+  const ImVec2 tip(box_max.x - px(13), box_min.y + px(14));
+  list->AddTriangleFilled(ImVec2(tip.x - px(4), tip.y - px(2)), ImVec2(tip.x + px(4), tip.y - px(2)), ImVec2(tip.x, tip.y + px(3)),
+                          hovered || open ? color::kText : color::kTextDim);
+  if (hovered && !open) Tooltip("The soldier of the level who plays " + name, {});
+  if (clicked) {
+    castable_ = host_->Castable();
+    ImGui::OpenPopup("##cast-list");
+  }
+  ImGui::SetNextWindowPos(ImVec2(box_min.x, box_max.y + px(4)));
+  ImGui::SetNextWindowSizeConstraints(ImVec2(box_max.x - box_min.x, 0), ImVec2(px(420), px(420)));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(6), px(6)));
+  ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, px(7));
+  const bool shown = ImGui::BeginPopup("##cast-list");
+  ImGui::PopStyleVar(2);
+  if (shown) {
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(px(18), px(8)));
+    ImGui::PushFont(fonts_.body);
+    if (castable_.empty()) ImGui::MenuItem("No soldiers in this level", nullptr, false, false);
+    for (const SoldierChoice& choice : castable_) {
+      std::string row = choice.name;
+      const bool other = choice.actor != 0 && choice.actor != item_id;
+      if (other) {
+        for (const Item& item : doc_->shot().items) {
+          if (item.id == choice.actor) row += ", " + item.name;
+        }
+      }
+      const std::string distance = choice.distance >= 0 ? Distance(choice.distance) : std::string();
+      ImGui::PushID(static_cast<int>(choice.id & 0x7FFFFFFF));
+      const bool mine = here && here->id == choice.id;
+      if (ImGui::MenuItem(row.c_str(), distance.empty() ? nullptr : distance.c_str(), mine, !other) && !mine) {
+        host_->GiveSoldier(item_id, choice.id);
+        host_->MarksChanged();   // the new soldier goes to the actor's mark
+        actors_ = host_->Actors();
+        Notify(name + " is " + choice.name + " now.");
+      }
+      ImGui::PopID();
+    }
+    ImGui::PopFont();
+    ImGui::PopStyleVar();
+    ImGui::EndPopup();
+  }
+  ImGui::PopID();
+  ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(34)));
+  ImGui::Dummy(ImVec2(row_width_, 0));
+}
+
+// Where the actor stands: its mark, kept by the host, set by clicking in the picture or by its
+// numbers (user, 2026-12-07: "place him and he stays there").
+void DirectorUi::DrawMark(int item_id, const std::string& name, const ActorInfo* here) {
+  const Item* item = nullptr;
+  for (const Item& one : doc_->shot().items) {
+    if (one.id == item_id) item = &one;
+  }
+  if (!item) return;
+  const bool marked = item->marked;
+  float position[3] = {item->position[0], item->position[1], item->position[2]};
+  Section("Mark", false);
+  {
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    const std::string text = marked ? "Kept on this mark. Drag " + name + " in the picture, or change the numbers."
+                                    : "Not placed: the level moves " + name + " as it likes.";
+    Note(fonts_.caption, at.x, at.y, row_width_, text.c_str());
+    ImGui::Dummy(ImVec2(row_width_, px(6)));
+  }
+  if (marked) {
+    // X, Y and Z, each a field dragged sideways to change it, or double-clicked to type.
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    const float gap = px(6);
+    const float width = std::floor((row_width_ - gap * 2) / 3);
+    const char* axes[3] = {"X %.2f", "Y %.2f", "Z %.2f"};
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, px(5));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(px(8), std::round((px(28) - fonts_.body->FontSize) * 0.5f)));
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, color::kInset);
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, color::kInsetHover);
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, color::kInsetHover);
+    ImGui::PushFont(fonts_.body);
+    bool changed = false;
+    bool done = false;
+    for (int i = 0; i < 3; ++i) {
+      ImGui::SetCursorScreenPos(ImVec2(at.x + (width + gap) * static_cast<float>(i), at.y));
+      ImGui::SetNextItemWidth(width);
+      ImGui::PushID(i);
+      changed = ImGui::DragFloat("##axis", &position[i], 0.02f, 0.0f, 0.0f, axes[i]) || changed;
+      done = ImGui::IsItemDeactivatedAfterEdit() || done;
+      if (ImGui::IsItemHovered() && !ImGui::IsItemActive()) Tooltip("Drag sideways, or double-click to type", {});
+      ImGui::PopID();
+    }
+    ImGui::PopFont();
+    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar(2);
+    if (changed) {
+      char gesture[32];
+      std::snprintf(gesture, sizeof(gesture), "mark-%d", item_id);
+      MarkActor(item_id, position, "Move actor", gesture);
+    }
+    if (done) doc_->EndGesture();
+    ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(34)));
+    ImGui::Dummy(ImVec2(row_width_, 0));
+  }
+  {
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    const float gap = px(6);
+    const float half = std::floor((row_width_ - gap) * 0.5f);
+    const bool waiting = placing_ == item_id;
+    if (TextButton("##place", waiting ? "Click in the picture..." : "Place in the picture", ImVec2(at.x, at.y + px(4)),
+                   ImVec2(at.x + half, at.y + px(34)), "The next click in the picture puts " + name + " there")) {
+      if (waiting) {
+        placing_ = 0;
+      } else {
+        PlaceActor(item_id);
+      }
+    }
+    if (marked) {
+      if (TextButton("##let-go", "Let go", ImVec2(at.x + half + gap, at.y + px(4)), ImVec2(at.x + row_width_, at.y + px(34)),
+                     "Takes the mark away: the level moves " + name + " as it likes again")) {
+        if (Item* edited = doc_->EditItem(item_id, "Let go of actor")) edited->marked = false;
+        host_->MarksChanged();
+      }
+    } else if (here) {
+      if (TextButton("##hold", "Keep here", ImVec2(at.x + half + gap, at.y + px(4)), ImVec2(at.x + row_width_, at.y + px(34)),
+                     "Marks the place " + name + " stands on now, and keeps it there")) {
+        MarkActor(item_id, here->position, "Mark actor");
+      }
+    }
+    ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(42)));
+    ImGui::Dummy(ImVec2(row_width_, 0));
+  }
   if (here) {
-    Section("Where", false);
-    InfoRow("Distance", shown.distance < 0 ? std::string("-") : Distance(shown.distance));
-    InfoRow("Position", Format("%.1f", shown.position[0]) + "  " + Format("%.1f", shown.position[1]) + "  " +
-                            Format("%.1f", shown.position[2]));
-    InfoRow("Heading", Format("%.0f\xC2\xB0", shown.heading * 57.2957795f));
+    InfoRow("Distance", here->distance < 0 ? std::string("-") : Distance(here->distance));
     const ImVec2 button_at = ImGui::GetCursorScreenPos();
     if (TextButton("##frame", "Bring the camera to it", ImVec2(button_at.x, button_at.y + px(4)),
                    ImVec2(button_at.x + row_width_, button_at.y + px(34)),
                    "Moves the camera, facing the same way, until the soldier stands in the middle of the picture")) {
-      if (!host_->FrameActor(shown.id)) Notify("The camera cannot be brought to " + name + " now.", 2);
+      if (!host_->FrameActor(here->id)) Notify("The camera cannot be brought to " + name + " now.", 2);
     }
     ImGui::SetCursorScreenPos(ImVec2(button_at.x, button_at.y + px(42)));
     ImGui::Dummy(ImVec2(row_width_, 0));
   }
-  {
-    const ImVec2 button_at = ImGui::GetCursorScreenPos();
-    take = TextButton("##take", here ? "Recast: the soldier in the middle" : "Cast the soldier in the middle",
-                      ImVec2(button_at.x, button_at.y + px(4)), ImVec2(button_at.x + row_width_, button_at.y + px(34)),
-                      "Gives this actor the soldier nearest the middle of the picture");
-    ImGui::SetCursorScreenPos(ImVec2(button_at.x, button_at.y + px(42)));
-    ImGui::Dummy(ImVec2(row_width_, 0));
+}
+// The stage, on the Actor page: the level's ready-made performances (cues) played on the actor's
+// soldier, through the game's own code.
+void DirectorUi::DrawStage(uint64_t soldier, const std::string& name) {
+  const StageNow stage = host_->StageState();
+  if (!stage.can) return;
+  if (stage.serial != stage_serial_) {
+    stage_serial_ = stage.serial;
+    if (!stage.note.empty()) Notify(stage.note, stage.failed ? 2 : 1);
   }
-  if (take) TakeSoldier(id);
-  DrawAnimations();
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  Section("Perform", false);
+
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  if (!stage.ready) {
+    const char* label = stage.scanning ? "Reading the level's cues..." : "Read the level's cues";
+    if (TextButton("##read-cues", label, ImVec2(at.x, at.y + px(4)), ImVec2(at.x + row_width_, at.y + px(34)),
+                   "Finds the performances this level has ready (a few seconds)") &&
+        !stage.scanning) {
+      host_->StageRefresh();
+    }
+    ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(42)));
+    ImGui::Dummy(ImVec2(row_width_, 0));
+    return;
+  }
+  const std::vector<std::string> cues = host_->StageCues();
+  list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(at.x, at.y + px(2)), color::kTextFaint,
+                (std::to_string(cues.size()) + " cues: click one to play it").c_str());
+  if (CaptionButton("##cues-again", "Read again", ImVec2(at.x + row_width_, at.y - px(2)),
+                    "Reads the level's soldiers and cues again, after the level changed")) {
+    host_->StageRefresh();
+  }
+  ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(24)));
+  const float row = px(26);
+  const float height = std::min(static_cast<float>(cues.size()) * row, px(26) * 9) + px(4);
+  ImGui::BeginChild("##cues", ImVec2(row_width_, height), false);
+  for (size_t i = 0; i < cues.size(); ++i) {
+    // Shown without the long prefix the level's names share.
+    std::string shown = cues[i];
+    for (const char* prefix : {"AI_3P_SP_Rifle_Alert_Stand_React_", "AS_Stand_Civilian_Vignette_M01_",
+                               "AS_Stand_Civilain_Vignette_M01_", "AISE_M01_0310_"}) {
+      const size_t length = std::strlen(prefix);
+      if (shown.compare(0, length, prefix) == 0) shown = shown.substr(length);
+    }
+    for (char& c : shown) {
+      if (c == '_') c = ' ';
+    }
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::PushID(static_cast<int>(i));
+    if (TextButton("##cue", shown.c_str(), p, ImVec2(p.x + row_width_ - px(4), p.y + row - px(2)), cues[i]) &&
+        !stage.busy) {
+      host_->StageCue(soldier, i);
+    }
+    ImGui::PopID();
+    ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + row));
+  }
+  ImGui::Dummy(ImVec2(0, 0));
+  ImGui::EndChild();
+  ImGui::Dummy(ImVec2(row_width_, px(6)));
 }
 
 // The level's animation clips, on the Actor page: how many there are and the way to the
@@ -1103,9 +1301,6 @@ void DirectorUi::DrawAnimations() {
     const std::string length = ClipLength(browser_chosen_.frames, browser_chosen_.fps);
     if (!length.empty()) InfoRow("Length", length);
   }
-  const ImVec2 after = ImGui::GetCursorScreenPos();
-  Note(fonts_.caption, after.x, after.y + px(6), row_width_,
-       "Playing a clip on the actor comes next: for now the browser shows what the level has.");
 }
 
 void DirectorUi::DrawProperties() {

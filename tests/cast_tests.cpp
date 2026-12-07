@@ -10,14 +10,15 @@ namespace {
 
 constexpr float kAspect = 16.0f / 9.0f;
 
-// The director starts with the person's own soldier out of the picture; the level's soldiers
-// and the director's actors are in it.
-void TestAtFirstOnlyThePersonsOwnSoldierIsHidden() {
+// The director starts with only its actors in the picture: the person's own soldier and the
+// level's other soldiers are out of it (user, 2026-12-07: after removing an actor, "theres no
+// actors showing on the app but i see 3 soliders in front of me").
+void TestAtFirstOnlyTheActorsAreDrawn() {
   const Cast cast;
   CHECK(cast.own_hidden);
-  CHECK(!cast.level_hidden);
+  CHECK(cast.level_hidden);
   CHECK(!WantDrawn(cast, Role::Own, false));
-  CHECK(WantDrawn(cast, Role::Level, false));
+  CHECK(!WantDrawn(cast, Role::Level, false));
   CHECK(WantDrawn(cast, Role::Actor, false));
 }
 
@@ -119,10 +120,105 @@ void TestTheMiddleFollowsTheCamera() {
   CHECK(SoldierInTheMiddle(down, kAspect, below) == 2);
 }
 
+bool Near(float a, float b, float within = 0.002f) { return a > b - within && a < b + within; }
+
+// A point straight ahead is in the middle of the picture; one at the top edge of the field of view
+// is at the top; one at the side edge, at the side.
+void TestAPointShowsWhereTheLensPutsIt() {
+  const CameraView view = Ahead();
+  float u = -1, v = -1;
+  const float middle[3] = {0.0f, 1.2f, -10.0f};
+  CHECK(PictureOf(view, kAspect, middle, &u, &v));
+  CHECK(Near(u, 0.5f) && Near(v, 0.5f));
+  const float top[3] = {0.0f, 1.2f + 10.0f * 0.52056705f, -10.0f};   // tan(27.5 degrees)
+  CHECK(PictureOf(view, kAspect, top, &u, &v));
+  CHECK(Near(u, 0.5f) && Near(v, 0.0f));
+  const float side[3] = {10.0f * 0.52056705f * kAspect, 1.2f, -10.0f};
+  CHECK(PictureOf(view, kAspect, side, &u, &v));
+  CHECK(Near(u, 1.0f) && Near(v, 0.5f));
+  const float behind[3] = {0.0f, 1.2f, 10.0f};
+  CHECK(!PictureOf(view, kAspect, behind, &u, &v));
+}
+
+// Rolled to the right (its right side down), the picture turns the other way: what is on the
+// right shows higher in it, as it does when a person tips their head to the right.
+void TestTheRollTurnsThePicture() {
+  CameraView view = Ahead();
+  view.roll = 0.5f;
+  float u = 0, v = 0;
+  const float right[3] = {3.0f, 1.2f, -10.0f};
+  CHECK(PictureOf(view, kAspect, right, &u, &v));
+  CHECK(u > 0.5f && v < 0.5f);
+}
+
+// A click below the middle of a level camera's picture is on the ground in front of it; a click
+// above the horizon is on nothing.
+void TestAClickBelowTheHorizonIsOnTheGround() {
+  const CameraView view = Ahead();
+  float point[3] = {};
+  CHECK(GroundAt(view, kAspect, 0.5f, 0.75f, 0.0f, 500.0f, point));
+  // A quarter of the picture down is half of tan(27.5 degrees) below the axis: 1.2 m down over
+  // 4.61 m ahead.
+  CHECK(Near(point[0], 0.0f, 0.01f) && Near(point[1], 0.0f, 0.001f) && Near(point[2], -4.61f, 0.02f));
+  CHECK(!GroundAt(view, kAspect, 0.5f, 0.25f, 0.0f, 500.0f, point));
+  // Just below the horizon the ground is kilometres away: beyond `farthest`, it is not taken.
+  CHECK(!GroundAt(view, kAspect, 0.5f, 0.5005f, 0.0f, 500.0f, point));
+}
+
+// Wherever the camera is and however it is turned, the ground point of a click shows where the
+// click was.
+void TestTheGroundPointOfAClickShowsWhereTheClickWas() {
+  CameraView view;
+  view.position[0] = -951.7f;
+  view.position[1] = 202.6f;
+  view.position[2] = 172.4f;
+  view.yaw = 1.5708f;
+  view.pitch = -0.3f;
+  view.roll = 0.2f;
+  view.fov = 40.0f;
+  const float clicks[][2] = {{0.5f, 0.6f}, {0.2f, 0.9f}, {0.8f, 0.55f}, {0.05f, 0.95f}};
+  for (const auto& click : clicks) {
+    float point[3] = {};
+    CHECK(GroundAt(view, kAspect, click[0], click[1], 199.0f, 500.0f, point));
+    CHECK(Near(point[1], 199.0f, 0.001f));
+    float u = 0, v = 0;
+    CHECK(PictureOf(view, kAspect, point, &u, &v));
+    CHECK(Near(u, click[0]) && Near(v, click[1]));
+  }
+}
+
+// A click on a soldier's figure takes him; of two the click is on, the nearer; a click beside
+// them, none.
+void TestAClickTakesTheSoldierItIsOn() {
+  const CameraView view = Ahead();
+  const std::vector<Candidate> soldiers = {Soldier(1, 0.0f, 0.0f, -20.0f), Soldier(2, 0.1f, 0.0f, -8.0f),
+                                           Soldier(3, 4.0f, 0.0f, -10.0f)};
+  float u = 0, v = 0;
+  const float chest[3] = {0.1f, 1.2f, -8.0f};
+  CHECK(PictureOf(view, kAspect, chest, &u, &v));
+  CHECK(SoldierAt(view, kAspect, u, v, soldiers, 0.01f) == 2);
+  const float third[3] = {4.0f, 0.3f, -10.0f};   // at his shins
+  CHECK(PictureOf(view, kAspect, third, &u, &v));
+  CHECK(SoldierAt(view, kAspect, u, v, soldiers, 0.01f) == 3);
+  const float beside[3] = {2.0f, 1.0f, -10.0f};   // between the two, two metres from either
+  CHECK(PictureOf(view, kAspect, beside, &u, &v));
+  CHECK(SoldierAt(view, kAspect, u, v, soldiers, 0.01f) == 0);
+  const float above[3] = {4.0f, 2.4f, -10.0f};    // a little over his head: within a generous reach
+  CHECK(PictureOf(view, kAspect, above, &u, &v));
+  CHECK(SoldierAt(view, kAspect, u, v, soldiers, 0.01f) == 0);
+  CHECK(SoldierAt(view, kAspect, u, v, soldiers, 0.06f) == 3);
+  CHECK(SoldierAt(view, kAspect, 0.5f, 0.5f, {Soldier(1, 0.0f, 0.0f, 10.0f)}, 0.05f) == 0);   // behind
+}
+
 }  // namespace
 
 int main() {
-  TestAtFirstOnlyThePersonsOwnSoldierIsHidden();
+  TestAPointShowsWhereTheLensPutsIt();
+  TestTheRollTurnsThePicture();
+  TestAClickBelowTheHorizonIsOnTheGround();
+  TestTheGroundPointOfAClickShowsWhereTheClickWas();
+  TestAClickTakesTheSoldierItIsOn();
+  TestAtFirstOnlyTheActorsAreDrawn();
   TestWithTheLevelsSoldiersHiddenOnlyActorsAreDrawn();
   TestAnActorHiddenOnItsRowIsNotDrawn();
   TestThePersonsOwnSoldierFollowsItsSwitchOnly();

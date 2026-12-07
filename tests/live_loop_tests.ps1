@@ -1,4 +1,4 @@
-﻿# The whole live loop, without the game: start a stand-in process, inject the plugin, talk to
+# The whole live loop, without the game: start a stand-in process, inject the plugin, talk to
 # it over the pipe, read and write the stand-in's memory, eject, inject again.
 #
 # It proves the tooling (bf6d, the plugin's probe layer, the pipe protocol, clean unload). It
@@ -403,6 +403,12 @@ try {
   # is given a copy of its function table whose entries pass through the plugin. It is the
   # probe to use where no memory near the code is free for a hook, as in the real game.
   $table = (Tool cmd --pid $b.id r $b.object 8).json.hex
+  # A copy shorter than the real table hands the game a null for every slot past its end: on
+  # 2026-12-07 `vprobe add <brain> 48` crashed the game when it called slot 62. So a count
+  # below the table's length is raised to the whole table.
+  $r = Tool cmd --pid $b.id vprobe add $b.object 1
+  Check 'vprobe: a count shorter than the table still copies the whole table' ($r.code -eq 0 -and $r.json.ok -eq $true -and $r.json.slots -ge 3)
+  $null = Tool cmd --pid $b.id vprobe remove $b.object
   $r = Tool cmd --pid $b.id vprobe add $b.object
   Check 'vprobe: attaches to the stand-in''s object' ($r.code -eq 0 -and $r.json.ok -eq $true -and $r.json.slots -ge 3)
   Check 'vprobe: the object carries another table now' ($table -and (Tool cmd --pid $b.id r $b.object 8).json.hex -ne $table)
@@ -420,6 +426,11 @@ try {
   Check 'vprobe: a second one on the same object is refused' ($r.code -ne 0 -and $r.json.ok -eq $false)
   $r = Tool cmd --pid $b.id vprobe add 0x10
   Check 'vprobe: something that is not an object is an error, not a crash' ($r.code -ne 0 -and $r.json.ok -eq $false -and -not $b.proc.HasExited)
+  # The stage calls into the supported build's code only: anywhere else it refuses.
+  $r = Tool cmd --pid $b.id stage refresh
+  Check 'stage: refused outside the supported build' ($r.code -ne 0 -and $r.json.ok -eq $false -and -not $b.proc.HasExited)
+  $r = Tool cmd --pid $b.id stage mark $b.object 0 0 0
+  Check 'stage: a mark outside the supported build is refused' ($r.code -ne 0 -and $r.json.ok -eq $false -and -not $b.proc.HasExited)
 
   $r = Tool cmd --pid $b.id vcall $b.object 1 $b.add 40 2
   Check 'vcall: runs at a slot and returns the value' ($r.code -eq 0 -and $r.json.ok -eq $true -and $r.json.value -eq '0x2A')
@@ -688,6 +699,12 @@ try {
   Check 'actor: hiding an actor the film does not have is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor 4660')
   $r = Tool cmd --pid $b.id actor show 4660
   Check 'actor: showing one is an error too' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor 4660')
+  $r = Tool cmd --pid $b.id actor mark 4660 1 2 3
+  Check 'actor: marking an actor the film does not have is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor 4660')
+  $r = Tool cmd --pid $b.id actor free 4660
+  Check 'actor: letting go of one is an error too' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor 4660')
+  $r = Tool cmd --pid $b.id actor mark 4660 1 2
+  Check 'actor: a mark needs three numbers' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
   $r = Tool cmd --pid $b.id actor lead 0
   Check 'actor: there is no lead actor any more' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
   $r = Tool cmd --pid $b.id actor hide

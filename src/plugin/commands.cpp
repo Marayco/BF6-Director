@@ -15,6 +15,7 @@
 #include "plugin/actors.h"
 #include "plugin/anim_library.h"
 #include "plugin/seek.h"
+#include "plugin/stage.h"
 #include "plugin/director.h"
 #include "plugin/log.h"
 #include "plugin/fly.h"
@@ -1416,9 +1417,80 @@ std::string KeysCommand(const Tokens& t) {
 // frame <soldier id>: the camera brought to it (as a double click on the actor's row does).
 // actor show|hide <actor item>: as the Visible switch on the actor's page. Actors are added
 // with `ui run add-actor`.
+// stage refresh | stage state | stage cues [words...] | stage mark <soldier> <x> <y> <z> |
+// stage play <soldier> <cue> | stage hold <soldier> on|off. A soldier is a client soldier's
+// id, as `actor soldiers` gives it.
+std::string StageCommand(const Tokens& t) {
+  const std::string usage =
+      "usage: stage refresh | stage state | stage cues [words...] | stage mark <soldier> <x> <y> <z> | "
+      "stage play <soldier> <cue> | stage hold <soldier> on|off";
+  std::string error;
+  if (t.size() == 2 && t[1] == "refresh") {
+    if (!stage::Refresh(&error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Bool("started", true).Done();
+  }
+  if (t.size() == 2 && t[1] == "state") {
+    const stage::Status s = stage::Get();
+    const stage::Kept k = stage::KeptState();
+    return Reply()
+        .Bool("ok", true)
+        .U64("kept", k.marks)
+        .U64("moves", k.moves)
+        .U64("failures", k.failures)
+        .Str("keep_error", k.error)
+        .Bool("scanning", s.scanning)
+        .Bool("ready", s.ready)
+        .U64("soldiers", s.soldiers)
+        .U64("cues", s.cues)
+        .Raw("seconds", Number(static_cast<float>(s.seconds)))
+        .Str("error", s.error)
+        .Done();
+  }
+  if (t.size() >= 2 && t[1] == "cues") {
+    std::string list = "[";
+    const std::vector<stage::Cue> cues = stage::Cues();
+    for (size_t i = 0; i < cues.size(); ++i) {
+      bool match = true;
+      for (size_t w = 2; w < t.size(); ++w) {
+        std::string name = cues[i].name, word = t[w];
+        for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        for (char& c : word) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (name.find(word) == std::string::npos) match = false;
+      }
+      if (!match) continue;
+      if (list.size() > 1) list.push_back(',');
+      list += Reply().U64("cue", i).Str("name", cues[i].name).Addr("state", cues[i].state).Done();
+    }
+    list.push_back(']');
+    return Reply().Bool("ok", true).Raw("cues", list).Done();
+  }
+  uint64_t soldier = 0;
+  if (t.size() < 3 || !protocol::ParseU64(t[2], &soldier)) return protocol::Error(usage);
+  if (t.size() == 6 && t[1] == "mark") {
+    float position[3];
+    for (int i = 0; i < 3; ++i) {
+      if (!ParseNumber(t[3 + i], &position[i])) return protocol::Error(usage);
+    }
+    if (!stage::Mark(static_cast<uintptr_t>(soldier), position, &error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Addr("server", stage::ServerOf(static_cast<uintptr_t>(soldier))).Done();
+  }
+  if (t.size() == 4 && t[1] == "play") {
+    uint64_t cue = 0;
+    if (!protocol::ParseU64(t[3], &cue)) return protocol::Error(usage);
+    if (!stage::Play(static_cast<uintptr_t>(soldier), static_cast<size_t>(cue), &error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Done();
+  }
+  if (t.size() == 4 && t[1] == "hold" && (t[3] == "on" || t[3] == "off")) {
+    if (!stage::Hold(static_cast<uintptr_t>(soldier), t[3] == "on", &error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Bool("held", t[3] == "on").Done();
+  }
+  return protocol::Error(usage);
+}
+
 std::string Actor(const Tokens& t) {
   const std::string usage =
-      "usage: actor list | actor soldiers | actor frame <soldier id> | actor show <actor> | actor hide <actor>";
+      "usage: actor list | actor soldiers | actor frame <soldier id> | actor show <actor> | actor hide <actor> | "
+      "actor mark <actor> <x> <y> <z> | actor free <actor>";
   std::string error;
   if (t.size() == 3 && t[1] == "frame") {
     uint64_t id = 0;
@@ -1430,6 +1502,24 @@ std::string Actor(const Tokens& t) {
     uint64_t item = 0;
     if (!protocol::ParseU64(t[2], &item) || item > 0x7FFFFFFF) return protocol::Error(usage);
     if (!director::ShowActor(static_cast<int>(item), t[1] == "show", &error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Done();
+  }
+  // The actor's mark (core/film.h Item::marked), as Place and a drag in the picture set it: the stage
+  // keeps its soldier there while the free camera is on.
+  if (t.size() == 6 && t[1] == "mark") {
+    uint64_t item = 0;
+    float position[3];
+    if (!protocol::ParseU64(t[2], &item) || item > 0x7FFFFFFF) return protocol::Error(usage);
+    for (int i = 0; i < 3; ++i) {
+      if (!ParseNumber(t[3 + i], &position[i])) return protocol::Error(usage);
+    }
+    if (!director::MarkActor(static_cast<int>(item), position, &error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Done();
+  }
+  if (t.size() == 3 && t[1] == "free") {
+    uint64_t item = 0;
+    if (!protocol::ParseU64(t[2], &item) || item > 0x7FFFFFFF) return protocol::Error(usage);
+    if (!director::MarkActor(static_cast<int>(item), nullptr, &error)) return protocol::Error(error);
     return Reply().Bool("ok", true).Done();
   }
   if (t.size() == 2 && t[1] == "soldiers") {
@@ -2224,6 +2314,7 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "look") return Look(t);
   if (name == "keys") return KeysCommand(t);
   if (name == "actor") return Actor(t);
+  if (name == "stage") return StageCommand(t);
   if (name == "anim") return Anim(t);
   if (name == "seek") return Seek(t);
   if (name == "frame") return Frame(context, t);

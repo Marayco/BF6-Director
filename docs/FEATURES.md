@@ -1,6 +1,6 @@
 # What the editor does, and what to keep
 
-A guide to BF6 Director's editor as it is in plugin 0.16.0, and a record of the parts that the
+A guide to BF6 Director's editor as it is in plugin 0.16.1, and a record of the parts that the
 first full review (Phase 1, 2026-12-06) called right, so that later work keeps them. How to
 build, run and test it, and every command, are in [WORKFLOW.md](WORKFLOW.md).
 
@@ -59,7 +59,8 @@ pointer can leave the window.
 
 Record (F6, the Record button in the top bar, or Timeline > Record a take) leaves the free camera for first person: the game has
 the mouse and the keys again, the world runs at its own speed, your soldier is drawn, and the
-editor gives way to a timer at the top right (a red dot and the time). The director's look stays
+editor gives way to a timer at the top right (a red dot, the time, and the key that stops the
+take: "F6 to stop", or whatever key Record has in Settings > Keys). The director's look stays
 as it was. F6 again, or F8, ends the take and brings back the free camera and the editor, where
 the take is the film's newest camera, "Take 1", "Take 2" and so on: selected, the playhead at its
 start, its keys on the timeline. Every change is one undo step.
@@ -82,12 +83,13 @@ and at least one goes in every second, so a still or steady stretch keeps handle
   size), its saturation and colour (0 percent is grey, as the level's own grain is), whether it
   moves from frame to frame as on film or holds still, and whether it is soft or crisp to the
   pixel.
-- **World**: frozen time and its speed; the game's interface; the blank canvas; ground, sky,
-  particles; your soldier (hidden by default: a director's scene starts without the
-  player); the level's soldiers.
-- **Actor**: the actor's soldier, whether it is drawn, where it stands, buttons that bring
-  the camera to it or recast it with the soldier in the middle of the picture, and the way to
-  the animation browser.
+- **World**: frozen time and its speed; the game's interface (hidden by default); the blank
+  canvas; ground, sky, particles; your soldier (hidden by default: a director's scene starts
+  without the player); the level's soldiers that are not actors (hidden by default).
+- **Actor**: whether the actor is drawn; the soldier who plays it, chosen from a list of the
+  level's soldiers, nearest first; its mark (X, Y and Z, Place in the picture, Let go or Keep
+  here); a button that brings the camera to it; the level's ready-made performances (cues) to
+  play on it; and the way to the animation browser.
 
 Every control is a setting of the game's own engine, written while the game runs and put
 back as the game had it when the free camera is left or the plugin unloads. A control goes on
@@ -98,10 +100,29 @@ frames; the settings that did nothing are listed in WORKFLOW.md).
 
 Actors are, for now, a stand-in: the level's own soldiers, borrowed. Turn the camera to a
 soldier and click + beside Actors: the soldier nearest the middle of the picture becomes the
-actor (never your own, nor one that is already another actor's). The animation browser lists
+actor (never your own, nor one that is already another actor's); the Actor page's Played by
+list gives it any other soldier of the level. While the free camera is on, only the actors are
+drawn.
+
+Actors are placed as in a studio. Click one in the picture to pick it (a ring at its feet, its
+name over it), Ctrl+click to pick more, and drag to move every picked actor along the ground.
+Place in the picture puts an actor where the next click lands; X, Y and Z set its mark by
+number. A placed actor keeps its mark: the plugin puts its soldier back on it whenever the level
+moves him more than 0.4 m away, and moves him with it while it is dragged. The mark is saved with
+the film and undone with Ctrl+Z. An actor cannot be turned yet: the game keeps each soldier's
+heading. The Perform list plays the level's ready-made performances (an explosion flinch, a
+patrol idle, a crowd vignette) on the actor.
+
+The animation browser lists
 the clips the level has loaded, read out of the running game, in folders and with a search
 that matches every word anywhere in a clip's path. Playing a clip, moving and posing an actor
 and giving it its own model and weapons are what the actor research is about.
+
+## Stills
+
+File > Export still writes the game's next frame, without the editor, as a PNG to
+Documents\BF6 Director\Stills, named after the film and the time. File > Show the stills folder
+opens it.
 
 ## Search, keys and settings
 

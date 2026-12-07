@@ -83,6 +83,7 @@ Value ItemValue(const Item& item) {
   }
   out.Set("clips", std::move(clips));
   out.Set("position", Numbers(item.position, 3));
+  out.Set("marked", Value::Bool(item.marked));
   out.Set("heading", Value::Number(item.heading));
   out.Set("animation", Value::String(item.animation));
   out.Set("speed", Value::Number(item.speed));
@@ -224,6 +225,7 @@ void ReadItem(const Value& object, Item* item) {
     if (clip.is_object()) item->clips.push_back(ReadClip(clip));
   }
   ReadXyz(object, "position", item->position);
+  item->marked = BoolField(object, "marked", defaults.marked);
   item->heading = FloatField(object, "heading", defaults.heading);
   item->animation = TextField(object, "animation");
   item->speed = FloatField(object, "speed", defaults.speed);
