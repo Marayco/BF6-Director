@@ -350,7 +350,7 @@ class LabHost : public ui::Host {
                               1.0f, 1.0f,                             // occlusion, reflections
                               0.0f, 12.0f, 0.5f,                      // depth of field
                               0.0f, 1.0f,                             // frozen, speed
-                              1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f,     // interface, canvas, ground, particles, sky, soldiers
+                              0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0.0f,     // interface, canvas, ground, particles, sky, soldiers: as the director starts
                               0.0f};                                  // the person's own soldier: hidden, as the director starts
     static_assert(sizeof(defaults) / sizeof(defaults[0]) == static_cast<size_t>(ui::Knob::Count), "one default a knob");
     for (size_t i = 0; i < kCount; ++i) defaults_[i] = values_[i] = defaults[i];
@@ -463,6 +463,33 @@ class LabHost : public ui::Host {
     return 0;
   }
   void GiveSoldier(int item, uint64_t soldier) override { leases_[item] = soldier; }
+  // Every soldier of the lab's level, with the actor that has him.
+  std::vector<ui::SoldierChoice> Castable() const override {
+    std::vector<ui::SoldierChoice> out;
+    for (const ui::ActorInfo& soldier : soldiers_) {
+      ui::SoldierChoice choice;
+      choice.id = soldier.id;
+      choice.name = soldier.name;
+      choice.distance = soldier.distance;
+      for (const auto& [item, id] : leases_) {
+        if (id == soldier.id && Exists(item)) choice.actor = item;
+      }
+      out.push_back(choice);
+    }
+    return out;
+  }
+  // As the plugin's stage does, at once: each marked actor's soldier stands on its mark.
+  void MarksChanged() override {
+    if (!film_) return;
+    for (const Item& item : film_->shot().items) {
+      const auto lease = leases_.find(item.id);
+      if (item.kind != ItemKind::Actor || !item.marked || lease == leases_.end()) continue;
+      for (ui::ActorInfo& soldier : soldiers_) {
+        if (soldier.id != lease->second) continue;
+        for (int i = 0; i < 3; ++i) soldier.position[i] = item.position[i];
+      }
+    }
+  }
   bool FrameActor(uint64_t id) override {
     for (const ui::ActorInfo& soldier : soldiers_) {
       if (soldier.id == id) return true;
@@ -470,6 +497,24 @@ class LabHost : public ui::Host {
     return false;
   }
   const Document* film_ = nullptr;
+  ui::StageNow StageState() const override {
+    ui::StageNow out;
+    out.can = true;
+    out.ready = true;
+    return out;
+  }
+  std::vector<std::string> StageCues() const override {
+    return {"AISE_M01_0310_Squad_Run_to_GearUp_Crate_Idle_Dash",
+            "AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Back_01",
+            "AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Front_01",
+            "AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_R090_01",
+            "AS_Idle_Stand_Patrol_All_Various_SF",
+            "AS_Stand_Civilian_Giving_Orders_ExtState_Loop",
+            "AS_Stand_Civilian_Vignette_M01_Forklift_Loop_A",
+            "AS_Stand_Civilian_Vignette_M01_GivingOrders_B",
+            "AS_Stand_Civilain_Vignette_M01_TruckDiscussion_A",
+            "MM.ActionStationIdleSitting.WarpClip"};
+  }
   ui::AnimListing Animations(const std::string& filter, size_t most) const override {
     ui::AnimListing out;
     out.can_read = true;
@@ -603,7 +648,29 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     doc->Select(selected);
     doc->EndGesture();
   }
-  if (state == "actor" || state == "actor-empty") editor->ShowPage(ui::DirectorUi::Page::Actor);
+  if (state == "actor-mark") {
+    // Actor 1 placed on a mark in front of the camera, Actor 2 in the level's hands beside him.
+    const int selected = doc->selected_id();
+    const int first = doc->AddItem(ItemKind::Actor, "Actor 1");
+    host->GiveSoldier(first, 0x1001);
+    const int second = doc->AddItem(ItemKind::Actor, "Actor 2");
+    host->GiveSoldier(second, 0x1002);
+    Item* placed = doc->EditItem(first, "Place actor");
+    placed->position[0] = -964.0f;
+    placed->position[1] = 199.1f;
+    placed->position[2] = 171.0f;
+    placed->marked = true;
+    doc->Select(selected);
+    doc->EndGesture();
+    host->MarksChanged();
+    host->view_.position[0] = -963.0f;
+    host->view_.position[1] = 200.9f;
+    host->view_.position[2] = 177.0f;
+    host->view_.yaw = 0.15f;
+    host->view_.pitch = -0.12f;
+    host->view_.roll = 0.0f;
+  }
+  if (state == "actor" || state == "actor-empty" || state == "actor-mark") editor->ShowPage(ui::DirectorUi::Page::Actor);
   if (state == "browser") {
     editor->ShowPage(ui::DirectorUi::Page::Actor);
     editor->OpenBrowser("3P/Weapons/Rifles", host->ClipEndingIn("A_3P_HK433_Stand_ReloadEmpty_01"));
@@ -643,6 +710,11 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
   if (state == "frozen") {
     editor->ShowPage(ui::DirectorUi::Page::World);
     host->Set(ui::Knob::WorldFrozen, 1.0f);
+  }
+  if (state == "window-full") {
+    // Full screen: the button between minimise and close takes the picture back into its window.
+    host->window_ = true;
+    host->window_now_.full_screen = true;
   }
   if (state == "window" || state == "window-resizing") {
     // In the game: the editor is the window, with its own buttons; the second state shows a
@@ -752,7 +824,7 @@ int wmain(int argc, wchar_t** argv) {
                  "                  [--backdrop picture.png] [--hover x,y] [--click x,y]\n"
                  "                  [--accent RRGGBB or a name: amber lime cyan blue violet pink]\n"
                  "states: camera onkey update look look-dof look-settings look-grain world actor browser browser-all\n"
-                 "        frozen window window-resizing playing palette shortcuts clean collapsed empty toast\n"
+                 "        frozen window window-full window-resizing playing palette shortcuts clean collapsed empty toast\n"
                  "        settings settings-editor save-as label-off\n"
                  "        look-dof-opening browser-opening settings-opening\n");
     return 2;
@@ -838,7 +910,8 @@ int wmain(int argc, wchar_t** argv) {
       // Record mode as the game shows it: the picture, and only the take's timer over it.
       ImGui::GetBackgroundDrawList()->AddImage(input.picture, ImVec2(0, 0), ImVec2(width, height), input.picture_uv0,
                                                input.picture_uv1);
-      ui::DrawRecordBadge(fonts, width, height, scale, 12.4);
+      // The key that ends it, as Settings > Keys has it.
+      ui::DrawRecordBadge(fonts, width, height, scale, 12.4, bf6d::ChordText(host.GetSettings().keys.Get("record")));
     } else {
       editor.Frame(input);
     }

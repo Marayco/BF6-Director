@@ -2,6 +2,8 @@
 
 #include <cmath>
 
+#include "core/fly_camera.h"
+
 namespace bf6d {
 namespace {
 
@@ -70,6 +72,112 @@ uint64_t SoldierInTheMiddle(const CameraView& view, float aspect, const std::vec
     if (!chosen || one.distance < chosen->distance) chosen = &one;
   }
   return chosen ? chosen->id : 0;
+}
+
+namespace {
+
+constexpr float kHeight = 1.8f;      // metres from a soldier's feet to the top of his head
+constexpr float kHalfWidth = 0.3f;   // metres either side of his middle
+
+struct Axes {
+  float right[3];
+  float up[3];
+  float back[3];
+  float tall;   // tan of half the field of view
+};
+
+// The view's axes with its roll, as the engine's matrix has them (core/fly_camera.h).
+Axes AxesOf(const CameraView& view) {
+  FlyPose pose;
+  pose.yaw = view.yaw;
+  pose.pitch = view.pitch;
+  pose.roll = view.roll;
+  float m[16];
+  WriteFlyMatrix(pose, m);
+  Axes axes;
+  for (int i = 0; i < 3; ++i) {
+    axes.right[i] = m[i];
+    axes.up[i] = m[4 + i];
+    axes.back[i] = m[8 + i];
+  }
+  const float fov = view.fov > 1.0f && view.fov < 179.0f ? view.fov : 55.0f;
+  axes.tall = std::tan(fov * kHalf);
+  return axes;
+}
+
+float Wide(float aspect) { return aspect > 0.0f ? aspect : 1.0f; }
+
+// The point in the picture, in units of the picture's height from its top left (x across, y
+// down), and how far in front of the camera it is.
+bool Project(const CameraView& view, const Axes& axes, float aspect, const float world[3], float* x, float* y,
+             float* depth) {
+  const float to[3] = {world[0] - view.position[0], world[1] - view.position[1], world[2] - view.position[2]};
+  const float d = -Dot(to, axes.back);
+  if (!(d > kNearest)) return false;
+  const float across = Dot(to, axes.right) / (d * axes.tall);   // -1..1 over the height
+  const float above = Dot(to, axes.up) / (d * axes.tall);
+  *x = (across + Wide(aspect)) * 0.5f;
+  *y = (1.0f - above) * 0.5f;
+  *depth = d;
+  return true;
+}
+
+}  // namespace
+
+bool PictureOf(const CameraView& view, float aspect, const float world[3], float* u, float* v) {
+  const Axes axes = AxesOf(view);
+  float x = 0, y = 0, depth = 0;
+  if (!Project(view, axes, aspect, world, &x, &y, &depth)) return false;
+  *u = x / Wide(aspect);
+  *v = y;
+  return true;
+}
+
+bool GroundAt(const CameraView& view, float aspect, float u, float v, float height, float farthest, float out[3]) {
+  const Axes axes = AxesOf(view);
+  const float across = (u * 2.0f - 1.0f) * axes.tall * Wide(aspect);
+  const float above = (1.0f - v * 2.0f) * axes.tall;
+  float direction[3];
+  for (int i = 0; i < 3; ++i) direction[i] = -axes.back[i] + axes.right[i] * across + axes.up[i] * above;
+  if (std::fabs(direction[1]) < 1e-6f) return false;
+  const float t = (height - view.position[1]) / direction[1];
+  if (!(t > 0.0f)) return false;
+  if (t * std::sqrt(Dot(direction, direction)) > farthest) return false;
+  for (int i = 0; i < 3; ++i) out[i] = view.position[i] + direction[i] * t;
+  out[1] = height;
+  return true;
+}
+
+uint64_t SoldierAt(const CameraView& view, float aspect, float u, float v, const std::vector<Candidate>& soldiers,
+                   float reach) {
+  const Axes axes = AxesOf(view);
+  const float px = u * Wide(aspect);
+  const float py = v;
+  uint64_t chosen = 0;
+  float chosen_depth = 0;
+  for (const Candidate& soldier : soldiers) {
+    const float head[3] = {soldier.position[0], soldier.position[1] + kHeight, soldier.position[2]};
+    float fx = 0, fy = 0, hx = 0, hy = 0, feet_depth = 0, head_depth = 0;
+    if (!Project(view, axes, aspect, soldier.position, &fx, &fy, &feet_depth) ||
+        !Project(view, axes, aspect, head, &hx, &hy, &head_depth)) {
+      continue;
+    }
+    // The distance from the click to the line from his feet to his head, in the picture.
+    const float sx = hx - fx, sy = hy - fy;
+    const float length2 = sx * sx + sy * sy;
+    float along = length2 > 0.0f ? ((px - fx) * sx + (py - fy) * sy) / length2 : 0.0f;
+    along = std::fmax(0.0f, std::fmin(1.0f, along));
+    const float dx = px - (fx + sx * along), dy = py - (fy + sy * along);
+    const float distance = std::sqrt(dx * dx + dy * dy);
+    const float half_width = std::sqrt(length2) * (kHalfWidth / kHeight);
+    if (distance > half_width + reach) continue;
+    const float depth = (feet_depth + head_depth) * 0.5f;
+    if (!chosen || depth < chosen_depth) {
+      chosen = soldier.id;
+      chosen_depth = depth;
+    }
+  }
+  return chosen;
 }
 
 }  // namespace bf6d

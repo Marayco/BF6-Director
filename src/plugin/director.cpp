@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -19,8 +20,10 @@
 #include "core/fly_camera.h"
 #include "core/forced_value.h"
 #include "core/grain_tint.h"
+#include "core/png_writer.h"
 #include "core/take.h"
 #include "plugin/actors.h"
+#include "plugin/stage.h"
 #include "plugin/anim_library.h"
 #include "plugin/fly.h"
 #include "plugin/game_window.h"
@@ -29,6 +32,7 @@
 #include "plugin/overlay.h"
 #include "plugin/settings.h"
 #include "plugin/world_time.h"
+#include "ui/files.h"
 #include "xhook/core/memory.hpp"
 
 namespace bf6d::director {
@@ -242,6 +246,15 @@ struct Lease {
 };
 std::map<int, Lease> g_leases;
 uint64_t g_leases_of = 0;          // the document (Document::serial) they were made for
+// The game's interface (World page): the director hides it while the free camera is on, unless the
+// person showed it.
+bool g_interface_shown = false;
+// File > Export still: one at a time, on a thread of its own (the frame is read on the presenting
+// thread, which the editor draws on). Not under g_mutex: the thread waits on a present, and a
+// present takes g_mutex.
+std::mutex g_still_mutex;
+ui::StillNow g_still;
+std::thread g_still_thread;
 float g_picture_aspect = 16.0f / 9.0f;   // the game's picture, width over height, as last drawn
 std::vector<std::string> g_actions;   // the editor's actions asked for by command, run in its next frame
 
@@ -669,6 +682,32 @@ bool ApplyCast(const std::vector<actors::Actor>& all) {
   return wrote;
 }
 
+// The film's actors that have a mark (Item::marked) are kept on it by the stage, while the free
+// camera flies; outside it the level is the person's, and every soldier is let go.
+void KeepMarks() {
+  std::vector<stage::Keep> marks;
+  if (g_supported && fly::Get().flying) {
+    CheckLeases();
+    for (const auto& [id, lease] : g_leases) {
+      const Item* item = ActorItem(id);
+      if (!item || !item->marked) continue;
+      stage::Keep keep;
+      keep.client_soldier = lease.soldier;
+      for (int i = 0; i < 3; ++i) keep.position[i] = item->position[i];
+      marks.push_back(keep);
+    }
+  }
+  stage::KeepMarks(marks);
+}
+
+// The game's interface goes from the picture, unless the person showed it.
+void HideInterfaceUnlessShown() {
+  size_t i = 0;
+  if (!g_supported || g_interface_shown || !FieldOf(Knob::WorldInterface, &i)) return;
+  WriteField(i, 0.0f);
+  Reread(i);
+}
+
 void SetLevelHidden(bool hidden) {
   g_cast.level_hidden = hidden && g_supported;
   ApplyCast(actors::List());
@@ -683,7 +722,6 @@ void SetOwnHidden(bool hidden) {
 // left, or the plugin goes. The switch for the person's own soldier keeps its setting for the
 // next free camera, and the actors keep their soldiers.
 void ShowEveryone() {
-  g_cast.level_hidden = false;
   actors::ShowAll();
 }
 
@@ -710,14 +748,16 @@ void SetCanvas(bool on) {
   for (const Knob knob : kCanvas) {
     size_t i = 0;
     if (!FieldOf(knob, &i)) continue;
-    if (on) {
+    // Off, the ground and the particles come back; the interface and the level's soldiers stay as
+    // the director has them by default, out of the picture.
+    if (on || (knob == Knob::WorldInterface && !g_interface_shown)) {
       WriteField(i, 0.0f);
     } else {
       RestoreField(i);
     }
     Reread(i);
   }
-  SetLevelHidden(on);
+  if (on) SetLevelHidden(true);
 }
 
 // Gives a field a value when the game has none in it (below 0).
@@ -887,6 +927,18 @@ class GameHost : public ui::Host {
         SetOwnHidden(value < 0.5f);
         listed_once_ = false;
         return;
+      case Knob::WorldInterface: {
+        size_t i = 0;
+        if (!FieldOf(knob, &i)) return;
+        g_interface_shown = value > 0.5f;
+        if (g_interface_shown) {
+          RestoreField(i);   // the game's own interface, as it has it
+        } else {
+          WriteField(i, 0.0f);
+        }
+        Reread(i);
+        return;
+      }
       case Knob::LookGrainAmount: {
         // A new amount keeps the grain's colour; below 0, the game's own grain comes back.
         if (std::isnan(value)) return;
@@ -964,9 +1016,13 @@ class GameHost : public ui::Host {
         SetCanvas(false);
         listed_once_ = false;
         return;
-      case Knob::WorldSoldiers:
-        SetLevelHidden(false);
+      case Knob::WorldSoldiers:     // the director's own: only the actors are drawn
+        SetLevelHidden(true);
         listed_once_ = false;
+        return;
+      case Knob::WorldInterface:    // the director's own: no interface
+        g_interface_shown = false;
+        HideInterfaceUnlessShown();
         return;
       case Knob::WorldOwnSoldier:   // the director's own: the person's soldier is not drawn
         SetOwnHidden(true);
@@ -1057,6 +1113,7 @@ class GameHost : public ui::Host {
       }
       listed_.push_back(std::move(info));
     }
+    KeepMarks();   // an undo, a film opened, a soldier recast: the marks follow the film
     return listed_;
   }
 
@@ -1156,6 +1213,95 @@ class GameHost : public ui::Host {
   }
 
   void ReadAnimations() override { anim_library::Scan(nullptr); }
+
+  ui::StageNow StageState() const override {
+    ui::StageNow out;
+    const stage::Status status = stage::Get();
+    const stage::Outcome outcome = stage::LastOutcome();
+    out.can = g_supported;
+    out.scanning = status.scanning;
+    out.ready = status.ready;
+    out.busy = outcome.busy;
+    out.serial = outcome.serial;
+    out.failed = outcome.failed;
+    out.note = outcome.note;
+    return out;
+  }
+
+  std::vector<std::string> StageCues() const override {
+    std::vector<std::string> names;
+    for (const stage::Cue& cue : stage::Cues()) names.push_back(cue.name);
+    return names;
+  }
+
+  void StageRefresh() override {
+    std::string error;
+    stage::Refresh(&error);
+  }
+
+  void StageCue(uint64_t id, size_t cue) override { stage::PlayLater(static_cast<uintptr_t>(id), cue, "The actor"); }
+
+  std::vector<ui::SoldierChoice> Castable() const override {
+    std::vector<ui::SoldierChoice> out;
+    if (!g_supported) return out;
+    CheckLeases();
+    const fly::State camera = fly::Get();
+    for (const actors::Actor& soldier : actors::List()) {
+      if (soldier.player) continue;
+      ui::SoldierChoice choice;
+      choice.id = soldier.entity;
+      choice.name = SoldierName(soldier.number);
+      if (camera.flying) {
+        const float dx = soldier.position[0] - camera.position[0];
+        const float dy = soldier.position[1] - camera.position[1];
+        const float dz = soldier.position[2] - camera.position[2];
+        choice.distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+      }
+      if (const Item* item = ActorOf(soldier.entity)) choice.actor = item->id;
+      out.push_back(std::move(choice));
+    }
+    std::stable_sort(out.begin(), out.end(), [](const ui::SoldierChoice& a, const ui::SoldierChoice& b) {
+      return a.distance < b.distance;
+    });
+    return out;
+  }
+
+  void MarksChanged() override { KeepMarks(); }
+
+  ui::StillNow StillState() const override {
+    std::lock_guard<std::mutex> lock(g_still_mutex);
+    ui::StillNow out = g_still;
+    out.can = g_supported;
+    return out;
+  }
+
+  void ExportStill(const std::string& path) override {
+    std::lock_guard<std::mutex> lock(g_still_mutex);
+    if (g_still.busy) return;
+    if (g_still_thread.joinable()) g_still_thread.join();
+    g_still.busy = true;
+    // Not here: the frame is read on the presenting thread, which is drawing this very call.
+    g_still_thread = std::thread([path]() {
+      overlay::Stats stats;
+      std::string error;
+      std::vector<uint8_t> pixels;
+      bool ok = overlay::Measure(&stats, &error, &pixels, false);
+      if (ok) {
+        const std::vector<uint8_t> png = EncodePng(stats.width, stats.height, pixels);
+        ok = !png.empty() && ui::WriteText(path, std::string(png.begin(), png.end()), &error);
+        if (png.empty()) error = "the frame came back without its pixels";
+      }
+      std::lock_guard<std::mutex> inner(g_still_mutex);
+      g_still.busy = false;
+      g_still.failed = !ok;
+      const size_t slash = path.find_last_of("\\/");
+      const std::string file = slash == std::string::npos ? path : path.substr(slash + 1);
+      g_still.note = ok ? "Saved the still " + file + " in Documents\\BF6 Director\\Stills."
+                        : "The still could not be saved: " + error + ".";
+      ++g_still.serial;
+      log::Line("still: %s", g_still.note.c_str());
+    });
+  }
 
   bool HasWindow() const override { return game_window::Found(); }
   // Requests only. The window belongs to the game's own thread, and the drawing call must
@@ -1275,6 +1421,15 @@ void Shutdown() {
   // lock: it waits on the game's window thread.
   game_window::Shutdown();
   anim_library::Shutdown();   // its thread too
+  {
+    // A still being taken waits at most 3 s for a frame.
+    std::thread still;
+    {
+      std::lock_guard<std::mutex> lock(g_still_mutex);
+      still = std::move(g_still_thread);
+    }
+    if (still.joinable()) still.join();
+  }
   RestoreLook();
   std::lock_guard<std::mutex> lock(g_mutex);
   g_ui.reset();
@@ -1288,6 +1443,7 @@ void RestoreLook() {
   g_grain_hue = kGrainHueDefault;
   g_grain_lent = false;
   ShowEveryone();   // every soldier the plugin hid is drawn again, the person's own too
+  stage::KeepMarks({});   // and the actors are let go where they stand: the level is the person's again
 }
 
 void FlightStarted() {
@@ -1297,7 +1453,9 @@ void FlightStarted() {
   g_held = false;
   TakeOwed();     // seconds a tick left over from an earlier flight are not this one's
   Apply(false);   // the camera starts where it is, not where the film was left
-  ApplyCast(actors::List());   // the person's own soldier goes from the picture, unless its switch is on
+  ApplyCast(actors::List());   // only the actors are drawn, unless the World page says otherwise
+  HideInterfaceUnlessShown();
+  KeepMarks();
 }
 
 void Frame(const ui::Fonts& fonts, const FrameArgs& args) {
@@ -1681,6 +1839,30 @@ bool ShowActor(int item, bool visible, std::string* error) {
   }
   g_doc->EditItem(item, visible ? "Show actor" : "Hide actor")->hidden = !visible;
   g_host.Recast();
+  return true;
+}
+
+bool MarkActor(int item, const float* position, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  if (!ActorItem(item)) {
+    *error = "no actor " + std::to_string(item) + " in the film";
+    return false;
+  }
+  if (position) {
+    for (int i = 0; i < 3; ++i) {
+      if (!std::isfinite(position[i])) {
+        *error = "not a place";
+        return false;
+      }
+    }
+  }
+  Item* edited = g_doc->EditItem(item, position ? "Place actor" : "Let go of actor");
+  if (position) {
+    for (int i = 0; i < 3; ++i) edited->position[i] = position[i];
+  }
+  edited->marked = position != nullptr;
+  KeepMarks();
   return true;
 }
 

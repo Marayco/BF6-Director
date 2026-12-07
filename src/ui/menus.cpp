@@ -106,6 +106,10 @@ void DirectorUi::DrawMenu(int menu) {
       MenuAction("save-film-as", "Save the film as...");
       ImGui::Separator();
       MenuAction("show-films");
+      ImGui::Separator();
+      const StillNow still = host_->StillState();
+      MenuAction("export-still", still.busy ? "Taking a still..." : "Export a still", false, still.can && !still.busy);
+      MenuAction("show-stills");
       if (host_->HasWindow()) {
         ImGui::Separator();
         MenuAction("close-game");

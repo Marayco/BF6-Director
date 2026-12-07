@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 // Which soldiers the director draws, and which one + takes for an actor.
 //
@@ -15,7 +15,7 @@ namespace bf6d {
 
 // The director's switches over the soldiers.
 struct Cast {
-  bool level_hidden = false;   // the level's soldiers that are not actors are not drawn
+  bool level_hidden = true;    // the level's soldiers that are not actors are not drawn: the director's default
   bool own_hidden = true;      // the person's own soldier is not drawn: the director's default
 };
 
@@ -43,5 +43,22 @@ struct Candidate {
 // front of the camera and inside its field of view (`view.fov` up and down, `aspect` times as
 // wide); of two within a degree of each other, the nearer. 0 when none is in the picture.
 uint64_t SoldierInTheMiddle(const CameraView& view, float aspect, const std::vector<Candidate>& soldiers);
+
+// The picture seen through `view` (`view.fov` up and down, `aspect` times as wide, its roll
+// included) as the editor's monitor shows it: (u, v) from its top left corner, 0 to 1 across and
+// down. Where a point of the world shows in it; false when the point is not in front of the camera.
+bool PictureOf(const CameraView& view, float aspect, const float world[3], float* u, float* v);
+
+// The point of the level plane `height` metres up that shows at (u, v) in the picture: where a
+// click there puts an actor's feet. False when the line from the camera through (u, v) does not
+// meet the plane in front of it, or meets it farther than `farthest` metres away (near the
+// horizon a pixel spans kilometres).
+bool GroundAt(const CameraView& view, float aspect, float u, float v, float height, float farthest, float out[3]);
+
+// The soldier a click at (u, v) is on: of those whose figure (a soldier's width, from the feet to
+// his height) covers the point in the picture, or comes within `reach` of it (a share of the
+// picture's height), the nearest to the camera. 0 when the click is on none.
+uint64_t SoldierAt(const CameraView& view, float aspect, float u, float v, const std::vector<Candidate>& soldiers,
+                   float reach);
 
 }  // namespace bf6d

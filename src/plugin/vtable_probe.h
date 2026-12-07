@@ -35,12 +35,15 @@ struct ProbeInfo {
 };
 
 // Watches the first `slots` entries of the object's table. With 0, every entry up to the
-// first one that does not point at code (at most 256).
+// first one that does not point at code (at most 2048).
 bool Add(uintptr_t object, uint32_t slots, std::string* error, uint32_t* watched);
 bool Remove(uintptr_t object, std::string* error);
 std::vector<ProbeInfo> List();
 // True when a table probe is on `object` and the object still carries the probe's table.
 bool Has(uintptr_t object);
+// The object's own function table: the one a probe keeps aside while the object carries the
+// probe's copy, else the first word of the object. 0 when that cannot be read.
+uintptr_t TableOf(uintptr_t object);
 
 // Points `slot` of a probed object at `function`: the host's calls through that slot run it
 // instead, with the same arguments, and are no longer counted. The function must take and

@@ -7,7 +7,8 @@
 
 namespace bf6d::ui {
 
-void DrawRecordBadge(const Fonts& fonts, float width, float height, float scale, double seconds) {
+void DrawRecordBadge(const Fonts& fonts, float width, float height, float scale, double seconds,
+                     const std::string& stop_key) {
   ImFont* font = fonts.title ? fonts.title : fonts.body;
   if (!font || width <= 0 || height <= 0) return;
   const auto px = [scale](float units) { return std::round(units * scale); };
@@ -21,10 +22,16 @@ void DrawRecordBadge(const Fonts& fonts, float width, float height, float scale,
     if (c >= '0' && c <= '9') c = '0';
   }
   const float clock_w = font->CalcTextSizeA(font->FontSize, 10000.0f, 0.0f, widest.c_str()).x;
+  // How to end the take, after the clock: the key on a cap, then "to stop".
+  const char* to_stop = "to stop";
+  const float key_w = stop_key.empty() ? 0.0f : small->CalcTextSizeA(small->FontSize, 10000.0f, 0.0f, stop_key.c_str()).x;
+  const float cap_w = key_w + px(12);
+  const float stop_w = small->CalcTextSizeA(small->FontSize, 10000.0f, 0.0f, to_stop).x;
+  const float hint_w = stop_key.empty() ? 0.0f : px(14) + cap_w + px(7) + stop_w;
   const float pad = px(12);
   const float dot = px(6);
   const float h = font->FontSize + px(14);
-  const float w = pad + dot * 2 + px(9) + rec_w + px(10) + clock_w + pad;
+  const float w = pad + dot * 2 + px(9) + rec_w + px(10) + clock_w + hint_w + pad;
   const float margin = px(18);
   const ImVec2 min(std::round(width - margin - w), margin);
   const ImVec2 max(min.x + w, min.y + h);
@@ -44,6 +51,19 @@ void DrawRecordBadge(const Fonts& fonts, float width, float height, float scale,
   list->AddText(small, small->FontSize, ImVec2(x, std::round(min.y + (h - small->FontSize) * 0.5f)), color::kRecord, rec);
   x += rec_w + px(10);
   list->AddText(font, font->FontSize, ImVec2(x, std::round(min.y + (h - font->FontSize) * 0.5f)), color::kText, clock.c_str());
+  if (stop_key.empty()) return;
+  x += clock_w + px(7);
+  list->AddLine(ImVec2(x, min.y + px(8)), ImVec2(x, max.y - px(8)), Hex(0xFFFFFF, 30), std::fmax(1.0f, px(1)));
+  x += px(7);
+  const float cap_h = small->FontSize + px(6);
+  const ImVec2 cap_min(x, std::round(min.y + (h - cap_h) * 0.5f));
+  const ImVec2 cap_max(x + cap_w, cap_min.y + cap_h);
+  list->AddRectFilled(cap_min, cap_max, Hex(0x3A3A3A), px(4));
+  list->AddRect(cap_min, cap_max, Hex(0xFFFFFF, 40), px(4), 0, std::fmax(1.0f, px(1)));
+  list->AddText(small, small->FontSize, ImVec2(cap_min.x + px(6), std::round(cap_min.y + (cap_h - small->FontSize) * 0.5f)),
+                color::kText, stop_key.c_str());
+  x += cap_w + px(7);
+  list->AddText(small, small->FontSize, ImVec2(x, std::round(min.y + (h - small->FontSize) * 0.5f)), color::kTextDim, to_stop);
 }
 
 }  // namespace bf6d::ui

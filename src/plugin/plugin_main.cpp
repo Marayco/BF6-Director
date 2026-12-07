@@ -15,6 +15,7 @@
 #include "plugin/actors.h"
 #include "plugin/anim_library.h"
 #include "plugin/seek.h"
+#include "plugin/stage.h"
 #include "plugin/director.h"
 #include "plugin/free_camera.h"
 #include "plugin/game_input.h"
@@ -81,6 +82,7 @@ DWORD WINAPI Worker(LPVOID) {
   world_time::Init(context.build != nullptr);
   tweaks::Init(context.build != nullptr);
   actors::Init(context.build != nullptr);
+  stage::Init(context.build != nullptr);
   anim_library::Init(context.build != nullptr);
   sl_tap::Init(context.build != nullptr);
   director::Init(context.build != nullptr);
@@ -109,6 +111,7 @@ DWORD WINAPI Worker(LPVOID) {
   const bool input_clean = game_input::Shutdown();
   tweaks::RestoreAll();
   director::Shutdown();
+  stage::Shutdown();  // before the seek: its thread waits on a scan
   seek::Shutdown();   // a scan's thread must not outlive the plugin
   scratch_memory::Shutdown();  // blocks still out stay: the game may hold on to them
   world_time::Shutdown();

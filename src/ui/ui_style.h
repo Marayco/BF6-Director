@@ -69,7 +69,7 @@ void ApplyStyle(float scale);
 
 enum class Icon {
   Play, Pause, StepBack, StepForward, ToStart, ToEnd, Record, Stop, Key, Plus, Search, Undo, Redo,
-  Eye, EyeOff, Lock, Unlock, PanelLeft, PanelRight, PanelBottom, Expand, Actor, Vehicle, Camera,
+  Eye, EyeOff, Lock, Unlock, PanelLeft, PanelRight, PanelBottom, PanelNone, Expand, Actor, Vehicle, Camera,
   World, Close, Shot, Look, Minimise, Sliders, FullScreen, LeaveFullScreen,
 };
 

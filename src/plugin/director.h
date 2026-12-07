@@ -123,6 +123,8 @@ bool FrameActor(uint64_t id, std::string* error);
 // Draws an actor or stops drawing it, as its page does: the actor's item is shown or hidden (an
 // undo step), and its soldier with it.
 bool ShowActor(int item, bool visible, std::string* error);
+// Gives the film's actor item a mark at position (one undo step), or takes its mark away (null).
+bool MarkActor(int item, const float* position, std::string* error);
 
 // Every soldier of the level, and what the director makes of it, for commands.
 struct Soldier {

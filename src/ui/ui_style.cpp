@@ -511,7 +511,8 @@ void DrawIcon(ImDrawList* list, Icon icon, ImVec2 center, float size, ImU32 colo
     }
     case Icon::PanelLeft:
     case Icon::PanelRight:
-    case Icon::PanelBottom: {
+    case Icon::PanelBottom:
+    case Icon::PanelNone: {
       // A thin frame, so the filled side is what the eye reads. Its corners sit on whole pixels:
       // at the top bar's small sizes (12 px at 0.85) a frame between pixels reads as a soft ring.
       const auto snap = [&](float x, float y) {
@@ -519,9 +520,9 @@ void DrawIcon(ImDrawList* list, Icon icon, ImVec2 center, float size, ImU32 colo
         return ImVec2(std::round(v.x), std::round(v.y));
       };
       list->AddRect(snap(2.5f, 3.5f), snap(13.5f, 12.5f), colour, u * 1.5f, 0, std::max(1.0f, std::round(u)));
-      if (icon == Icon::PanelLeft) list->AddRectFilled(snap(2.5f, 3.5f), snap(6.5f, 12.5f), colour, u);
-      if (icon == Icon::PanelRight) list->AddRectFilled(snap(9.5f, 3.5f), snap(13.5f, 12.5f), colour, u);
-      if (icon == Icon::PanelBottom) list->AddRectFilled(snap(2.5f, 9), snap(13.5f, 12.5f), colour, u);
+      if (icon == Icon::PanelLeft) list->AddRectFilled(snap(2.5f, 3.5f), snap(7.5f, 12.5f), colour, u);
+      if (icon == Icon::PanelRight) list->AddRectFilled(snap(8.5f, 3.5f), snap(13.5f, 12.5f), colour, u);
+      if (icon == Icon::PanelBottom) list->AddRectFilled(snap(2.5f, 8.5f), snap(13.5f, 12.5f), colour, u);
       break;
     }
     case Icon::Expand: {
@@ -594,12 +595,14 @@ void DrawIcon(ImDrawList* list, Icon icon, ImVec2 center, float size, ImU32 colo
     case Icon::FullScreen:
     case Icon::LeaveFullScreen: {
       // Four corners of a frame, as wide as the close cross: pointing out, the picture takes
-      // the whole screen; pointing in, it goes back into its window.
+      // the whole screen; pointing in, it goes back into its window. Pointing in, the corners
+      // keep a gap between them: at 7 and 9 they met in the middle and read as a plus (the
+      // person, 2026-12-07: "Why is the full screen button a plus ?").
       const bool out = icon == Icon::FullScreen;
-      const float a = out ? 4.0f : 7.0f;    // the corner's point, on the near side
-      const float b = out ? 7.0f : 4.0f;    // its arms' ends
-      const float c = out ? 12.0f : 9.0f;   // the far side
-      const float d = out ? 9.0f : 12.0f;
+      const float a = out ? 4.0f : 6.5f;    // the corner's point, on the near side
+      const float b = out ? 7.0f : 3.5f;    // its arms' ends
+      const float c = out ? 12.0f : 9.5f;   // the far side
+      const float d = out ? 9.0f : 12.5f;
       const ImVec2 corners[4][3] = {{p(a, b), p(a, a), p(b, a)},
                                     {p(d, a), p(c, a), p(c, b)},
                                     {p(c, d), p(c, c), p(d, c)},

@@ -1,0 +1,546 @@
+#include "plugin/stage.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <thread>
+
+#include "plugin/actors.h"
+#include "plugin/log.h"
+#include "plugin/scratch_memory.h"
+#include "plugin/seek.h"
+#include "plugin/vtable_probe.h"
+#include "xhook/core/memory.hpp"
+
+namespace bf6d::stage {
+namespace {
+
+// Tables and functions of campaign build 1.0.387.51411 (no ASLR: static addresses hold).
+constexpr uintptr_t kServerAiSoldier = 0x148643910;    // ServerSPAICharacterEntity
+constexpr uintptr_t kServerSoldier = 0x1489A7080;      // ServerSoldierEntity (the person's own)
+constexpr uintptr_t kPlayMmEntity = 0x1488B2298;       // PlayMotionMachineExternalStateEntity
+constexpr uintptr_t kBrain = 0x148648008;              // the AI brain component
+constexpr uintptr_t kServerMmComponent = 0x1488B3218;  // ServerMotionMachineComponent
+constexpr uintptr_t kMmPlayer = 0x1488B3AC0;           // its player (the mailbox)
+constexpr uintptr_t kTeleport = 0x14502C0D0;           // server soldier slot 128
+constexpr uintptr_t kPlay = 0x143CCBB30;               // player slot 7
+constexpr uintptr_t kBrainOnEvent = 0x1437AA230;       // brain slot 5
+constexpr uintptr_t kEntityEvent = 0x148588E40;
+constexpr uint32_t kPause = 0x0DD8DDF7;
+constexpr uint32_t kUnpause = 0xCE2E462C;
+
+constexpr uint32_t kBrainUpdateSlot = 39;   // 30 a second, on the server's AI thread
+constexpr uint32_t kCallTimeoutMs = 3000;
+constexpr uintptr_t kOwnerOffset = 0x17B0;  // brain and MM component +0x18 = soldier + this
+constexpr uintptr_t kPlayerFromComponent = 0x6230;
+constexpr float kPairDistance = 0.5f;
+
+std::atomic<bool> g_supported{false};
+std::mutex g_mutex;
+std::vector<uintptr_t> g_soldiers;   // server soldiers of the last scan
+std::vector<Cue> g_cues;
+Status g_status;
+std::thread g_worker;
+std::atomic<bool> g_stop{false};
+
+template <typename T>
+bool Read(uintptr_t address, T* out) {
+  return address > 0x10000 && xhook::memory::ReadValue(address, out);
+}
+
+uintptr_t Word(uintptr_t address) {
+  uintptr_t value = 0;
+  return Read(address, &value) ? value : 0;
+}
+
+bool IsServerSoldier(uintptr_t object) {
+  const uintptr_t table = vtable_probe::TableOf(object);
+  return table == kServerAiSoldier || table == kServerSoldier;
+}
+
+bool ServerPosition(uintptr_t soldier, float out[3]) {
+  return xhook::memory::ReadSafe(soldier + 0x240, out, sizeof(float) * 3) && std::isfinite(out[0]);
+}
+
+// The first component of `soldier` whose own table is `table` and that names him as its owner.
+uintptr_t ComponentOf(uintptr_t soldier, uintptr_t table) {
+  const uintptr_t list = Word(soldier + 0x68);
+  uint8_t count = 0;
+  if (!list || !Read(list + 8, &count)) return 0;
+  for (uint8_t i = 0; i < count; ++i) {
+    const uintptr_t component = Word(list + 0x10 + i * 0x20u + 0x10);
+    if (!component || vtable_probe::TableOf(component) != table) continue;
+    if (Word(component + 0x18) == soldier + kOwnerOffset) return component;
+  }
+  return 0;
+}
+
+std::string AsciiAt(uintptr_t address, size_t most) {
+  std::string text;
+  for (size_t i = 0; i < most; ++i) {
+    char c = 0;
+    if (!Read(address + i, &c) || c == 0) break;
+    if (c < 32 || c > 126) return {};
+    text.push_back(c);
+  }
+  return text;
+}
+
+// The state's name: its first part's sequence name (+0x20), else the first named part.
+std::string StateName(uintptr_t state) {
+  const uintptr_t parts = Word(state + 0x80);
+  uint32_t count = 0;
+  if (!parts || !Read(parts - 4, &count)) return {};
+  for (uint32_t i = 0; i < std::min<uint32_t>(count, 8); ++i) {
+    const uintptr_t part = Word(parts + i * 8u);
+    const uintptr_t name = part ? Word(part + 0x20) : 0;
+    std::string text = name ? AsciiAt(name, 160) : std::string();
+    if (!text.empty()) return text;
+  }
+  return {};
+}
+
+void Scan() {
+  const auto started = std::chrono::steady_clock::now();
+  std::string error;
+  const std::vector<std::string> values = {"0x148643910", "0x1489A7080", "0x1488B2298"};
+  if (!seek::Start(values, &error)) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_status.scanning = false;
+    g_status.error = "the scan could not start: " + error;
+    return;
+  }
+  for (;;) {
+    if (g_stop) {
+      seek::Shutdown();
+      return;
+    }
+    const seek::Status s = seek::Get();
+    if (!s.scanning) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  }
+  std::vector<uintptr_t> soldiers;
+  std::vector<Cue> cues;
+  for (size_t v = 0; v < values.size(); ++v) {
+    std::vector<uintptr_t> hits;
+    size_t total = 0;
+    if (!seek::Hits(values[v], seek::kMaxHits, &hits, &total)) continue;
+    for (uintptr_t hit : hits) {
+      if (v < 2) {
+        if (IsServerSoldier(hit)) soldiers.push_back(hit);
+        continue;
+      }
+      if (Word(hit) != kPlayMmEntity) continue;
+      const uintptr_t data = Word(hit + 0x38);
+      const uintptr_t state = data ? Word(data + 0xA8) : 0;
+      if (!state || !Word(state + 0x78)) continue;
+      if (std::any_of(cues.begin(), cues.end(), [&](const Cue& c) { return c.state == state; })) continue;
+      Cue cue;
+      cue.state = state;
+      cue.params = data + 0x20;
+      cue.name = StateName(state);
+      if (cue.name.empty()) continue;
+      cues.push_back(cue);
+    }
+  }
+  std::sort(cues.begin(), cues.end(), [](const Cue& a, const Cue& b) { return a.name < b.name; });
+  const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_soldiers = std::move(soldiers);
+  g_cues = std::move(cues);
+  g_status.scanning = false;
+  g_status.ready = true;
+  g_status.soldiers = g_soldiers.size();
+  g_status.cues = g_cues.size();
+  g_status.seconds = seconds;
+  g_status.error.clear();
+  log::Line("stage: %zu server soldiers, %zu cues in %.1f s", g_status.soldiers, g_status.cues, seconds);
+}
+
+// Runs function(args) on the brain's own update. The brain gets a table probe the first time.
+// One call at a time: the editor's requests and the keeper of the marks share the game's AI thread.
+std::mutex g_call_mutex;
+bool OnBrain(uintptr_t brain, uintptr_t function, const uint64_t args[4], std::string* error) {
+  std::lock_guard<std::mutex> lock(g_call_mutex);
+  if (!vtable_probe::Has(brain)) {
+    uint32_t watched = 0;
+    if (!vtable_probe::Add(brain, 0, error, &watched)) return false;
+  }
+  uint64_t value = 0;
+  uint32_t fault = 0;
+  uint32_t thread = 0;
+  switch (vtable_probe::Call(brain, kBrainUpdateSlot, function, args, kCallTimeoutMs, &value, &fault, &thread)) {
+    case safe_point::CallStatus::Done:
+      return true;
+    case safe_point::CallStatus::TimedOut:
+      *error = "his brain did not run within 3 s (the world may be frozen): nothing was done";
+      return false;
+    case safe_point::CallStatus::Faulted: {
+      char text[96];
+      std::snprintf(text, sizeof(text), "the game's code faulted (0x%08X) and was stopped", fault);
+      *error = text;
+      return false;
+    }
+    default:
+      *error = "no call point";
+      return false;
+  }
+}
+
+struct Cast {
+  uintptr_t soldier = 0;
+  uintptr_t brain = 0;
+};
+
+bool Resolve(uintptr_t client_soldier, Cast* cast, std::string* error) {
+  if (!g_supported) {
+    *error = "not the supported build";
+    return false;
+  }
+  cast->soldier = ServerOf(client_soldier);
+  if (!cast->soldier) {
+    *error = "no server soldier stands where he does (stage refresh first, or he is not an AI soldier)";
+    return false;
+  }
+  cast->brain = ComponentOf(cast->soldier, kBrain);
+  if (!cast->brain) {
+    *error = "he has no AI brain (the person's own soldier has none)";
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+void Init(bool supported_build) { g_supported = supported_build; }
+
+bool Refresh(std::string* error) {
+  if (!g_supported) {
+    *error = "not the supported build";
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (g_status.scanning) {
+    *error = "a scan is running";
+    return false;
+  }
+  if (seek::Get().scanning) {
+    *error = "another scan (seek) is running";
+    return false;
+  }
+  if (g_worker.joinable()) g_worker.join();
+  g_status.scanning = true;
+  g_stop = false;
+  g_worker = std::thread(Scan);
+  return true;
+}
+
+Status Get() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  return g_status;
+}
+
+std::vector<Cue> Cues() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  return g_cues;
+}
+
+uintptr_t ServerOf(uintptr_t client_soldier) {
+  actors::Actor actor;
+  if (!actors::Find(client_soldier, &actor)) return 0;
+  std::vector<uintptr_t> soldiers;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    soldiers = g_soldiers;
+  }
+  uintptr_t best = 0;
+  float best_distance = kPairDistance;
+  for (uintptr_t soldier : soldiers) {
+    float p[3];
+    if (!IsServerSoldier(soldier) || !ServerPosition(soldier, p)) continue;
+    const float dx = p[0] - actor.position[0], dy = p[1] - actor.position[1], dz = p[2] - actor.position[2];
+    const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (distance < best_distance) {
+      best_distance = distance;
+      best = soldier;
+    }
+  }
+  return best;
+}
+
+namespace {
+
+// Mark, said in the log or not: the keeper of the marks moves a dragged soldier many times a second.
+bool MarkAt(uintptr_t client_soldier, const float position[3], std::string* error, bool logged) {
+  Cast cast;
+  if (!Resolve(client_soldier, &cast, error)) return false;
+  if (Word(vtable_probe::TableOf(cast.soldier) + 128 * 8) != kTeleport) {
+    *error = "his slot 128 is not the teleport";
+    return false;
+  }
+  for (int i = 0; i < 3; ++i) {
+    if (!std::isfinite(position[i])) {
+      *error = "not a place";
+      return false;
+    }
+  }
+  size_t granted = 0;
+  const uintptr_t block = scratch_memory::Alloc(64, &granted);
+  if (!block) {
+    *error = "no memory";
+    return false;
+  }
+  // A LinearTransform: right, up, forward, position, each 16 bytes. The game keeps his heading.
+  const float transform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, position[0], position[1], position[2], 1};
+  std::memcpy(reinterpret_cast<void*>(block), transform, sizeof(transform));
+  const uint64_t args[4] = {cast.soldier, block, 0, 0};
+  const bool ok = OnBrain(cast.brain, kTeleport, args, error);
+  scratch_memory::Free(block);
+  if (ok && logged) {
+    log::Line("stage: marked %p at %.2f %.2f %.2f", reinterpret_cast<void*>(cast.soldier), position[0], position[1], position[2]);
+  }
+  return ok;
+}
+
+}  // namespace
+
+bool Mark(uintptr_t client_soldier, const float position[3], std::string* error) {
+  return MarkAt(client_soldier, position, error, true);
+}
+
+bool Play(uintptr_t client_soldier, size_t index, std::string* error) {
+  Cast cast;
+  if (!Resolve(client_soldier, &cast, error)) return false;
+  Cue cue;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (index >= g_cues.size()) {
+      *error = "no such cue";
+      return false;
+    }
+    cue = g_cues[index];
+  }
+  const uintptr_t component = ComponentOf(cast.soldier, kServerMmComponent);
+  const uintptr_t player = component ? component + kPlayerFromComponent : 0;
+  if (!player || vtable_probe::TableOf(player) != kMmPlayer) {
+    *error = "his motion machine was not found";
+    return false;
+  }
+  const uintptr_t machine = Word(player + 0x210);
+  if (!machine || Word(cue.state + 0x78) != machine) {
+    *error = "that cue belongs to another kind of motion machine, or the level that had it is gone";
+    return false;
+  }
+  const uint64_t args[4] = {player, cue.state, cue.params, 0};
+  const bool ok = OnBrain(cast.brain, kPlay, args, error);
+  if (ok) log::Line("stage: cue %s on %p", cue.name.c_str(), reinterpret_cast<void*>(cast.soldier));
+  return ok;
+}
+
+bool Hold(uintptr_t client_soldier, bool hold, std::string* error) {
+  Cast cast;
+  if (!Resolve(client_soldier, &cast, error)) return false;
+  uint8_t enabled = 0;
+  if (!Read(cast.brain + 0x80, &enabled) || !enabled) {
+    *error = "his brain does not take a pause now";
+    return false;
+  }
+  size_t granted = 0;
+  const uintptr_t block = scratch_memory::Alloc(16, &granted);
+  if (!block) {
+    *error = "no memory";
+    return false;
+  }
+  const uint64_t table = kEntityEvent;
+  const uint32_t id = hold ? kPause : kUnpause;
+  std::memcpy(reinterpret_cast<void*>(block), &table, 8);
+  std::memcpy(reinterpret_cast<void*>(block + 8), &id, 4);
+  const uint64_t args[4] = {cast.brain, block, 0, 0};
+  const bool ok = OnBrain(cast.brain, kBrainOnEvent, args, error);
+  scratch_memory::Free(block);
+  return ok;
+}
+
+namespace {
+
+std::mutex g_request_mutex;
+std::thread g_runner;
+Outcome g_outcome;
+
+template <typename Work>
+void Later(Work work) {
+  std::lock_guard<std::mutex> lock(g_request_mutex);
+  if (g_outcome.busy) return;
+  if (g_runner.joinable()) g_runner.join();
+  g_outcome.busy = true;
+  g_runner = std::thread([work]() {
+    std::string note;
+    const bool ok = work(&note);
+    std::lock_guard<std::mutex> inner(g_request_mutex);
+    g_outcome.busy = false;
+    g_outcome.failed = !ok;
+    g_outcome.note = note;
+    ++g_outcome.serial;
+  });
+}
+
+}  // namespace
+
+void MarkLater(uintptr_t client_soldier, const float position[3], const std::string& name) {
+  const float p[3] = {position[0], position[1], position[2]};
+  Later([client_soldier, p, name](std::string* note) {
+    std::string error;
+    if (!Mark(client_soldier, p, &error)) {
+      *note = name + " could not be moved: " + error + ".";
+      return false;
+    }
+    *note = name + " is where the camera looks.";
+    return true;
+  });
+}
+
+void PlayLater(uintptr_t client_soldier, size_t cue, const std::string& name) {
+  Later([client_soldier, cue, name](std::string* note) {
+    std::string error;
+    if (!Play(client_soldier, cue, &error)) {
+      *note = name + " could not play it: " + error + ".";
+      return false;
+    }
+    note->clear();
+    return true;
+  });
+}
+
+Outcome LastOutcome() {
+  std::lock_guard<std::mutex> lock(g_request_mutex);
+  return g_outcome;
+}
+
+namespace {
+
+constexpr float kStray = 0.4f;     // metres off his mark, along the ground, before he is put back
+constexpr float kMoved = 0.02f;    // metres a mark moves before he is moved with it
+constexpr float kLift = 0.3f;      // metres above his mark he is put, to fall onto the ground
+constexpr auto kPatience = std::chrono::milliseconds(1500);   // between putting one soldier back
+constexpr auto kRescan = std::chrono::seconds(15);
+
+std::mutex g_keep_mutex;
+std::vector<Keep> g_marks;
+Kept g_kept;
+std::thread g_keeper;
+std::atomic<bool> g_keeper_stop{false};
+
+struct Held {
+  float sent[3] = {0, 0, 0};   // the mark he was last put on
+  bool ever = false;
+  std::chrono::steady_clock::time_point at{};
+};
+
+float Apart(const float a[3], const float b[3]) {
+  const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+  return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+void KeepLoop() {
+  std::map<uintptr_t, Held> held;
+  auto scanned = std::chrono::steady_clock::time_point{};
+  while (!g_keeper_stop) {
+    std::vector<Keep> marks;
+    {
+      std::lock_guard<std::mutex> lock(g_keep_mutex);
+      marks = g_marks;
+    }
+    for (auto it = held.begin(); it != held.end();) {
+      const bool kept = std::any_of(marks.begin(), marks.end(), [&](const Keep& k) { return k.client_soldier == it->first; });
+      it = kept ? std::next(it) : held.erase(it);
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const Status status = Get();
+    if (!marks.empty() && !status.ready && !status.scanning && now - scanned > kRescan) {
+      std::string ignored;
+      Refresh(&ignored);
+      scanned = now;
+    }
+    bool busy = false;
+    if (status.ready) {
+      for (const Keep& mark : marks) {
+        if (g_keeper_stop) break;
+        Held& h = held[mark.client_soldier];
+        bool move = !h.ever || Apart(mark.position, h.sent) > kMoved;
+        if (!move && now - h.at > kPatience) {
+          actors::Actor actor;
+          if (actors::Find(mark.client_soldier, &actor)) {
+            const float dx = actor.position[0] - mark.position[0], dz = actor.position[2] - mark.position[2];
+            move = std::sqrt(dx * dx + dz * dz) > kStray;
+          }
+        }
+        if (!move) continue;
+        const float lifted[3] = {mark.position[0], mark.position[1] + kLift, mark.position[2]};
+        std::string error;
+        const bool ok = MarkAt(mark.client_soldier, lifted, &error, false);
+        for (int i = 0; i < 3; ++i) h.sent[i] = mark.position[i];
+        h.ever = true;
+        h.at = std::chrono::steady_clock::now();
+        busy = true;
+        std::lock_guard<std::mutex> lock(g_keep_mutex);
+        if (ok) {
+          ++g_kept.moves;
+        } else {
+          ++g_kept.failures;
+          g_kept.error = error;
+          log::Line("stage: keeping a mark: %s", error.c_str());
+          // A soldier the last scan did not see: the next scan may.
+          if (std::chrono::steady_clock::now() - scanned > kRescan) {
+            std::string ignored;
+            if (Refresh(&ignored)) scanned = std::chrono::steady_clock::now();
+          }
+        }
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(busy ? 15 : 100));
+  }
+}
+
+}  // namespace
+
+void KeepMarks(const std::vector<Keep>& marks) {
+  if (!g_supported) return;
+  std::lock_guard<std::mutex> lock(g_keep_mutex);
+  g_marks = marks;
+  g_kept.marks = marks.size();
+  if (!marks.empty() && !g_keeper.joinable()) {
+    g_keeper_stop = false;
+    g_keeper = std::thread(KeepLoop);
+  }
+}
+
+Kept KeptState() {
+  std::lock_guard<std::mutex> lock(g_keep_mutex);
+  return g_kept;
+}
+
+void Shutdown() {
+  g_keeper_stop = true;
+  std::thread keeper;
+  {
+    std::lock_guard<std::mutex> lock(g_keep_mutex);
+    keeper = std::move(g_keeper);
+    g_marks.clear();
+  }
+  if (keeper.joinable()) keeper.join();
+  g_stop = true;  if (g_worker.joinable()) g_worker.join();
+  std::thread runner;
+  {
+    std::lock_guard<std::mutex> lock(g_request_mutex);
+    runner = std::move(g_runner);
+  }
+  if (runner.joinable()) runner.join();
+}
+
+}  // namespace bf6d::stage
