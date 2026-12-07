@@ -1,6 +1,6 @@
 # What the editor does, and what to keep
 
-A guide to BF6 Director's editor as it is in plugin 0.15.2, and a record of the parts that the
+A guide to BF6 Director's editor as it is in plugin 0.16.0, and a record of the parts that the
 first full review (Phase 1, 2026-12-06) called right, so that later work keeps them. How to
 build, run and test it, and every command, are in [WORKFLOW.md](WORKFLOW.md).
 
@@ -10,11 +10,11 @@ build, run and test it, and every command, are in [WORKFLOW.md](WORKFLOW.md).
 
 | Part | What it holds |
 |---|---|
-| Top bar | The menus (File, Edit, View, Timeline, Effects, Settings, Help), the film's name, Search actions, buttons that show and hide the outliner, timeline and properties, undo and redo, and the window's own buttons: minimise, full screen and close. It is the window's title bar, as thin as a Windows one, with the window's buttons drawn the way Windows draws them: drag it to move the window, double click it for full screen. |
+| Top bar | The menus (File, Edit, View, Timeline, Effects, Settings, Help), the film's name, Search actions with Record at its left and Play Cine at its right, buttons that show and hide the outliner, timeline and properties, undo and redo, and the window's own buttons: minimise, full screen and close. It is the window's title bar, as thin as a Windows one, with the window's buttons drawn the way Windows draws them: drag it to move the window, double click it for full screen. |
 | Outliner (left) | Cameras, each with its colour and its number of keys; the keys of the camera in use, with their timecode and field of view; the actors. |
 | Monitor (middle) | The game's own picture, at the shape of the game's frame. Over it: the camera's label (optional), framing guides (G), an aspect gate (Shift+G), and a notice while the world is frozen. |
 | Properties (right) | One page at a time: Camera, Look, World, Actor. |
-| Timeline (bottom) | The transport (to start, step back, play, step forward, to end), where the playhead is and how long the film is, Play Cine, and a lane of keys for every camera. |
+| Timeline (bottom) | The transport (to start, step back, play, step forward, to end), where the playhead is and how long the film is, and a lane of keys for every camera. |
 | Status bar | A hint for what to do next; the picture's size, the film's frame rate and the editor's size. |
 
 ## Flying
@@ -34,6 +34,7 @@ them back after `freecam off`). Hold the right mouse button to fly, with MGSV Di
 | Middle click | Key the camera at the playhead |
 | L | Take the last key away |
 | Left / Right | Slow the world down / speed it up |
+| F6 | Record a take in first person; F6 (or F8) again ends it |
 
 Your soldier stands still and ignores the mouse and the keyboard while the editor is up; the
 pointer can leave the window.
@@ -46,13 +47,28 @@ pointer can leave the window.
   timeline.
 - **Retiming.** Drag a key along its lane. `[` and `]` jump between keys, Delete takes away
   the key at the playhead, the arrows step a frame, Home and End go to the ends.
-- **Playing.** Space plays and pauses from the playhead; F3 (or the Play Cine button, there
-  once a camera has three keys) plays the camera's path from the start, F4 stops. N freezes
+- **Playing.** Space plays and pauses from the playhead; F3 (or Play Cine in the top bar, which
+  lights up once a camera has three keys) plays the camera's path from the start, F4 stops. N freezes
   the world, and a playing film waits for it.
 - **Cameras.** + in the outliner adds a camera with its own colour and lane. Each keeps its
   field of view and roll at every key.
 - **Films.** File > Save keeps the film in `Documents\BF6 Director\Films` as a `.bf6film`
   (JSON). Every change can be undone (Ctrl+Z) and redone (Ctrl+Y).
+
+## Record mode
+
+Record (F6, the Record button in the top bar, or Timeline > Record a take) leaves the free camera for first person: the game has
+the mouse and the keys again, the world runs at its own speed, your soldier is drawn, and the
+editor gives way to a timer at the top right (a red dot and the time). The director's look stays
+as it was. F6 again, or F8, ends the take and brings back the free camera and the editor, where
+the take is the film's newest camera, "Take 1", "Take 2" and so on: selected, the playhead at its
+start, its keys on the timeline. Every change is one undo step.
+
+The keys come from the view the game showed on every frame it presented. A view the game shows
+on several frames in a row is counted once (its camera moves at its own pace); one held for
+longer than a tenth of a second was held still and stays so. A key goes wherever the film's own
+path through the keys would stray from the take by more than a centimetre or a fifth of a degree,
+and at least one goes in every second, so a still or steady stretch keeps handles to edit.
 
 ## The pages
 

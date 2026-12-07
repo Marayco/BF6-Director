@@ -1,5 +1,7 @@
 # The live workflow in one command. Run `bf6 help` (bf6.cmd at the repository root).
 #
+#   bf6 play [-PlayWaitSeconds n]       the loader: start the campaign if needed, attach the
+#                                       director (also "BF6 Director.cmd" at the root)
 #   bf6 build | test                    build; build and run the offline gate
 #   bf6 up [-WaitMinutes n|-IgnoreLock] take the machine, start the campaign, inject the plugin
 #   bf6 start | attach                  start the campaign, attach the plugin: as administrator,
@@ -21,6 +23,7 @@ param(
   [int]$WaitMinutes = 0,
   [switch]$IgnoreLock,
   [switch]$NoBuild,
+  [int]$PlayWaitSeconds = 45,
   [Parameter(ValueFromRemainingArguments = $true)]$Rest
 )
 
@@ -148,6 +151,65 @@ function Invoke-Up {
   Tool status
 }
 
+# The loader: start the campaign if it is not running, attach the director, say what happens
+# next. Meant for a person (BF6 Director.cmd at the repository root), so it prints plain lines,
+# never JSON, and takes no machine lock: the person playing owns the machine.
+function Write-Step([string]$text) { Write-Host "  $text" }
+# The pipe answers without elevation even when the module list of an elevated game cannot be read.
+function Test-Attached($status) {
+  if (-not $status -or -not $status.running) { return $false }
+  if ($status.pipe) { return $true }
+  $reply = ToolJson cmd --pid $status.pid ping
+  return [bool]($reply -and $reply.ok)
+}
+function Invoke-Play {
+  Write-Host ''
+  Write-Host '  BF6 Director'
+  Write-Host ''
+  if (-not (Test-Path $dll)) { throw "The plugin is not built yet. Run: bf6 build" }
+  $status = ToolJson status
+  if ($status -and $status.running -and -not $status.window) {
+    # A game that hung or is still closing keeps its process but has no window.
+    throw "bf6.exe (pid $($status.pid)) has no window. If it is just starting, wait for its window and run this again; if it hung, end it in Task Manager (Details tab) first."
+  }
+  if (Test-Attached $status) {
+    Write-Step "Already attached to the game (pid $($status.pid))."
+  } else {
+    if ($status -and $status.running) {
+      Write-Step "The game is running (pid $($status.pid))."
+    } else {
+      $exe = Get-GameExe
+      Write-Step 'Starting the campaign...'
+      $launch = ToolJson launch --exe $exe --as-invoker --wait-window 240
+      if (-not $launch -or -not $launch.ok) { throw "The game did not start: $($launch.error)" }
+      Write-Step "The game's window is up (pid $($launch.pid))."
+      # Attaching during the logo once left the game stuck there, so the director waits it out.
+      for ($left = $PlayWaitSeconds; $left -gt 0; $left--) {
+        Write-Host -NoNewline ("`r  Attaching in {0,2} s (let the logo pass)..." -f $left)
+        Start-Sleep -Seconds 1
+        $alive = ToolJson status
+        if (-not $alive -or -not $alive.running) { Write-Host ''; throw 'The game closed before the director could attach.' }
+      }
+      Write-Host ("`r  Attaching now." + (' ' * 40))
+    }
+    $inject = ToolJson inject --dll $dll
+    if ((-not $inject -or -not $inject.ok) -and "$($inject.error)" -match 'error 5\b|denied') {
+      # The game runs as administrator: the scheduled task attaches without a prompt.
+      Write-Step 'The game runs as administrator; attaching through the scheduled task...'
+      & $elevated -Attach | Out-Null
+      if (-not (Test-Attached (ToolJson status))) { throw 'Could not attach. Run "bf6 elevated install" once, or start the game normally (not as administrator).' }
+    } elseif (-not $inject -or -not $inject.ok) {
+      throw "Could not attach: $($inject.error)"
+    }
+    $script:ToolExit = 0
+    Write-Step 'Director attached.'
+  }
+  Write-Host ''
+  Write-Step 'Load a campaign mission. The free camera and the editor come up by themselves.'
+  Write-Step 'Hold the right mouse button to fly. F2 or F8 brings the editor back.'
+  Write-Host ''
+}
+
 function Invoke-Down {
   $status = ToolJson status
   if ($status -and $status.running) {
@@ -173,6 +235,9 @@ function Invoke-Shot {
 switch ($Verb) {
   'build'  { Invoke-Build 'all' }
   'test'   { Invoke-Build 'all' }
+  'play'   {
+    try { Invoke-Play } catch { Write-Host ''; Write-Host "  $($_.Exception.Message)" -ForegroundColor Red; Write-Host ''; $script:ToolExit = 1 }
+  }
   'up'     { Invoke-Up }
   'down'   { Invoke-Down }
   'reload' {
@@ -206,7 +271,7 @@ switch ($Verb) {
     }
     $script:ToolExit = $LASTEXITCODE
   }
-  'help'   { Get-Content $PSCommandPath -TotalCount 17 | ForEach-Object { $_ -replace '^# ?', '' } }
+  'help'   { Get-Content $PSCommandPath -TotalCount 19 | ForEach-Object { $_ -replace '^# ?', '' } }
   default  { Tool $Verb @Rest }   # eject, cmd, key, click, type, focus, wait-window, close
 }
 if ($script:ToolExit) { exit $script:ToolExit }

@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "core/take.h"
 #include "ui/director_ui.h"
 
 namespace bf6d::director {
@@ -47,6 +48,16 @@ void Frame(const ui::Fonts& fonts, const FrameArgs& args);
 bool Typing();
 // The editor asked for the camera to be flown again (its Fly button). Read once.
 bool TakeFlyRequest();
+// The editor's Record button was pressed since the last call (the free camera's watcher starts
+// or ends the take: plugin/free_camera.h).
+bool TakeRecordRequest();
+// Record mode began: the film stops, and every soldier the plugin hid is drawn while the person
+// plays.
+void RecordingStarted();
+// A take ended: its samples become the film's newest camera (core/take.h), selected, the playhead
+// at its start, where the flown camera is put. Returns the camera's id; 0 with the reason when
+// there was nothing to make one from.
+int AddTake(const std::vector<TakeSample>& samples, std::string* error);
 // Where the editor showed the game's picture last, in the picture's pixels.
 void Monitor(float* x, float* y, float* w, float* h);
 // The page of the editor's Properties panel: "camera", "look", "world" or "actor". A new one

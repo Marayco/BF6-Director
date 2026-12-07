@@ -5,6 +5,7 @@
 #include <intrin.h>
 
 #include <atomic>
+#include <cmath>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -16,6 +17,7 @@
 #include "plugin/keys.h"
 #include "plugin/log.h"
 #include "plugin/overlay.h"
+#include "plugin/record.h"
 #include "plugin/safe_point.h"
 #include "plugin/vtable_probe.h"
 #include "plugin/world_time.h"
@@ -50,10 +52,14 @@ constexpr uintptr_t kViewTable = 0x148851538;
 constexpr uintptr_t kActiveCameraOffset = 0x2B0;      // the view's active camera
 constexpr uint32_t kActiveCameraSlot = 31;            // the view's getter for it
 constexpr uintptr_t kPlayerCameraTable = 0x1486F7DB0; // EvaluatedCamera: what the player sees through
+constexpr uintptr_t kPlayerTransformOffset = 0x50;     // its world transform, laid out as the free camera's
+constexpr uintptr_t kPlayerFovOffset = 0xD8;           // float, degrees (read 55 in play, 2026-12-06)
 
 std::mutex g_mutex;                 // Enter and Leave, one at a time
 bool g_supported = false;
 std::atomic<bool> g_on{false};
+std::atomic<bool> g_recording{false};   // record mode: a take in first person (changed under g_mutex)
+bool EnterLocked(std::string* error);    // Enter, with g_mutex held
 std::thread g_watcher;
 HANDLE g_stop = nullptr;
 
@@ -252,6 +258,14 @@ bool InFront() {
 // free camera and does nothing while it is off: the game has those keys then.
 void Act(DirectorAction action) {
   std::string error;
+  // Record mode's key starts a take from the free camera and ends one; while a take runs, the
+  // free camera's key ends it too: that is the way back.
+  if (action == DirectorAction::Record || (action == DirectorAction::ToggleFreeCamera && g_recording.load())) {
+    const bool stop = g_recording.load();
+    const bool done = stop ? StopRecording(&error) : StartRecording(&error);
+    log::Line("key: %s%s%s", stop ? "take ended" : "take started", done ? "" : " failed: ", done ? "" : error.c_str());
+    return;
+  }
   if (action == DirectorAction::ToggleFreeCamera) {
     // There is no going back to first person for now: the key only starts the free camera.
     if (g_on.load()) return;
@@ -350,7 +364,7 @@ void Watch() {
   std::string last_wait;
   while (WaitForSingleObject(g_stop, 10) == WAIT_TIMEOUT) {
     // Into the free camera by itself, as soon as there is a level to fly in.
-    if (!g_on.load() && g_auto.load() && GetTickCount64() >= next_try) {
+    if (!g_on.load() && !g_recording.load() && g_auto.load() && GetTickCount64() >= next_try) {
       next_try = GetTickCount64() + 2000;
       std::string error;
       if (Enter(&error)) {
@@ -380,6 +394,8 @@ void Watch() {
     // The editor's Fly button: the same as Tab, done here and not in the drawing call that
     // asked for it.
     if (director::TakeFlyRequest() && g_on.load() && overlay::Get().visible) Act(DirectorAction::ToggleEditor);
+    // The editor's Record button, the same as the record key.
+    if (director::TakeRecordRequest() && (g_on.load() || g_recording.load())) Act(DirectorAction::Record);
     if (keys::Revision() != revision) {
       revision = keys::Revision();
       keymap = keys::Get().keys;
@@ -411,6 +427,14 @@ void Shutdown() {
     SetEvent(g_stop);
     g_watcher.join();
   }
+  if (g_recording.exchange(false)) {
+    // A take under way when the plugin goes is let go of: the game is in first person already.
+    record::End();
+    overlay::SetRecording(false);
+    std::string ignored;
+    overlay::Show(false, &ignored);
+    log::Line("take dropped: the plugin is going");
+  }
   if (g_on.load()) {
     std::string error;
     if (!Leave(&error)) log::Line("leaving the free camera on unload failed: %s", error.c_str());
@@ -422,6 +446,22 @@ void Shutdown() {
 
 bool Enter(std::string* error) {
   std::lock_guard<std::mutex> lock(g_mutex);
+  // A take ends only by StopRecording, which goes back into the flight itself. Looked at under the
+  // lock: the automatic start may have been waiting on it while the take began (seen live: the
+  // free camera came back 35 ms into the first take).
+  if (g_recording.load()) {
+    *error = "a take is being recorded";
+    return false;
+  }
+  // Already on: nothing to do. The automatic start may have waited on the lock while the take
+  // ended and went back into the flight (seen live: the flight was started a second time).
+  if (g_on.load()) return true;
+  return EnterLocked(error);
+}
+
+namespace {
+
+bool EnterLocked(std::string* error) {
   if (!g_supported) {
     *error = "the free camera needs the supported game build";
     return false;
@@ -472,6 +512,8 @@ bool Enter(std::string* error) {
   return true;
 }
 
+}  // namespace
+
 bool Leave(std::string* error) {
   std::lock_guard<std::mutex> lock(g_mutex);
   if (!g_supported) {
@@ -494,6 +536,83 @@ bool Leave(std::string* error) {
   if (!Resolve(&objects, error)) return false;
   if (objects.mode != kModeGame && !SetMode(objects, kModeGame, error)) return false;
   log::Line("free camera off");
+  return true;
+}
+
+bool StartRecording(std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (g_recording.load()) return true;
+  if (!g_on.load()) {
+    *error = "a take starts from the free camera";
+    return false;
+  }
+  Objects objects;
+  if (!Resolve(&objects, error)) return false;
+  // The film stops, the flight gives the input back, and the game has the player again: at its
+  // own speed, the person's soldier drawn. The director's look stays as it is.
+  director::Stop();
+  fly::Stop();
+  game_input::Block(false);
+  g_on.store(false);
+  ApplyEyes();
+  std::string time_error;
+  if (!world_time::Restore(&time_error)) log::Line("take: %s", time_error.c_str());
+  director::HoldWithWorld(false);
+  director::RecordingStarted();
+  if (objects.mode != kModeGame && !SetMode(objects, kModeGame, error)) {
+    // Back into the flight, as if nothing had been asked.
+    std::string ignored;
+    EnterLocked(&ignored);
+    return false;
+  }
+  // The editor gives way to the take's timer; the window keeps no frame of its own meanwhile.
+  overlay::SetRecording(true);
+  record::Begin();
+  g_recording.store(true);
+  log::Line("take started");
+  return true;
+}
+
+bool StopRecording(std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (!g_recording.load()) {
+    *error = "no take is being recorded";
+    return false;
+  }
+  const record::State taken = record::Get();
+  std::vector<TakeSample> samples = record::End();
+  g_recording.store(false);
+  overlay::SetRecording(false);
+  // Back into the free camera, from where the player is; then the take goes on the timeline,
+  // selected, the playhead at its start, and the camera with it.
+  const bool entered = EnterLocked(error);
+  if (!entered) {
+    std::string ignored;
+    overlay::Show(false, &ignored);
+  }
+  std::string take_error;
+  const int take = director::AddTake(samples, &take_error);
+  log::Line("take ended: %.1f s, %zu views of %llu frames (%llu unread); %s", taken.seconds, samples.size(),
+            static_cast<unsigned long long>(taken.frames), static_cast<unsigned long long>(taken.missed),
+            take ? "on the timeline" : take_error.c_str());
+  return entered;
+}
+
+bool Recording() { return g_recording.load(); }
+
+bool PlayerView(FlyPose* pose, float* fov) {
+  uintptr_t view = 0;
+  uintptr_t active = 0;
+  uintptr_t table = 0;
+  if (!ResolveView(&view, &active) || !xhook::memory::ReadValue(active, &table) || table != kPlayerCameraTable) return false;
+  float matrix[16] = {};
+  if (!xhook::memory::ReadSafe(active + kPlayerTransformOffset, matrix, sizeof(matrix))) return false;
+  for (const float value : matrix) {
+    if (!std::isfinite(value)) return false;
+  }
+  *pose = ReadFlyMatrix(matrix);
+  float degrees = 0;
+  *fov = xhook::memory::ReadValue(active + kPlayerFovOffset, &degrees) && degrees >= 5.0f && degrees <= 150.0f ? degrees : 55.0f;
   return true;
 }
 
@@ -533,6 +652,7 @@ State Get() {
   State state;
   state.supported = g_supported;
   state.on = g_on.load();
+  state.recording = g_recording.load();
   state.eyes_with_player = g_stand_in.load() != 0;
   if (g_supported) {
     Objects objects;

@@ -13,7 +13,7 @@
 
 namespace bf6d {
 
-inline constexpr char kPluginVersion[] = "0.15.2";
+inline constexpr char kPluginVersion[] = "0.16.0";
 
 struct Context {
   HMODULE self{nullptr};

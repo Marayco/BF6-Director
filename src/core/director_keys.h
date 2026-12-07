@@ -29,6 +29,7 @@ enum class DirectorAction {
   StopPath,
   ToggleEyes,
   ToggleEditor,   // no key has it (Tab did until 0.9.1)
+  Record,         // a take in first person starts, or ends back in the free camera
 };
 
 // What a binding of the keymap does for the watcher of the director's keys; None for one the

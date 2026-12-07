@@ -18,7 +18,7 @@
 // hand), world, actor, browser (the animation
 // browser in a folder with a clip chosen), browser-all, frozen, playing, palette, shortcuts,
 // clean, collapsed, empty, toast, settings, settings-editor (Settings on its Editor page),
-// save-as (the Save as dialog). look-dof-opening, browser-opening and settings-opening catch
+// save-as (the Save as dialog), recording (record mode: the picture and the take's timer). look-dof-opening, browser-opening and settings-opening catch
 // that window as it pops out, 30 ms after it opened.
 //
 // The picture is a stand-in (a drawn dawn street, or --backdrop). Nothing here talks to the
@@ -47,6 +47,7 @@
 #include "core/ui_layout.h"
 #include "imgui.h"
 #include "ui/director_ui.h"
+#include "ui/record_badge.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
 
@@ -487,6 +488,8 @@ class LabHost : public ui::Host {
     return true;
   }
   bool CanFly() const override { return true; }
+  bool CanRecord() const override { return true; }
+  void Record() override { recorded_ = true; }
   void Fly() override { fly_ = true; }
   // The game's window, as the "window" state pretends: the title bar's buttons are there, and
   // a corner is being dragged.
@@ -543,6 +546,7 @@ class LabHost : public ui::Host {
   float values_[kCount] = {};
   float defaults_[kCount] = {};
   bool fly_ = false;
+  bool recorded_ = false;
   std::vector<ui::ActorInfo> soldiers_;   // the level's, with no actor's item
   std::map<int, uint64_t> leases_;        // the film's actor item -> its soldier
   std::vector<ui::AnimInfo> clips_;
@@ -797,12 +801,14 @@ int wmain(int argc, wchar_t** argv) {
   ui::DirectorUi editor(&document, &host);
 
   float scale = 0;
+  ui::Fonts fonts;
   const auto set_scale = [&](float wanted) {
     if (wanted == scale) return;
     scale = wanted;
     ImGui_ImplDX11_InvalidateDeviceObjects();
     io.Fonts->Clear();
-    editor.SetFonts(ui::LoadFonts(io, scale));
+    fonts = ui::LoadFonts(io, scale);
+    editor.SetFonts(fonts);
     ui::ApplyStyle(scale);
   };
 
@@ -828,7 +834,14 @@ int wmain(int argc, wchar_t** argv) {
     }
     input.connected = false;
     input.link = "Stand-in picture, not the game";
-    editor.Frame(input);
+    if (options.state == "recording") {
+      // Record mode as the game shows it: the picture, and only the take's timer over it.
+      ImGui::GetBackgroundDrawList()->AddImage(input.picture, ImVec2(0, 0), ImVec2(width, height), input.picture_uv0,
+                                               input.picture_uv1);
+      ui::DrawRecordBadge(fonts, width, height, scale, 12.4);
+    } else {
+      editor.Frame(input);
+    }
     if (host.TakeFly()) editor.panels().clean = !editor.panels().clean;
     ImGui::Render();
     const float clear[4] = {0.047f, 0.047f, 0.047f, 1.0f};

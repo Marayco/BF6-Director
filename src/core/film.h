@@ -128,7 +128,9 @@ class Document {
   int AddShot(std::string name);                   // returns its index and goes there
   bool DuplicateShot();
   bool DeleteShot();                               // false for the last remaining shot
-  int AddItem(ItemKind kind, std::string name);    // returns its id and selects it
+  // Returns its id and selects it. With a gesture, later edits of the same gesture join its
+  // undo step.
+  int AddItem(ItemKind kind, std::string name, std::string_view gesture = {});
   bool RemoveSelected();
   bool ToggleKey();                                // on the selection, at the playhead
   // Keys a camera at the playhead with what it sees: a new key, or the key there seen anew.

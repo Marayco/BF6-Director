@@ -37,11 +37,23 @@ exposes is only established by a live session.
 
 Outputs: `build\plugin\bf6director.dll` (+ `.map`), `build\tool\bf6d.exe`, `build\tests\`.
 
+## The loader
+
+`BF6 Director.cmd` at the root (or `.\bf6 play`) is the way to start a session by hand. It
+starts the campaign if it is not running (non-elevated, as `up` does), waits 45 seconds past
+the window so the logo can go by (`-PlayWaitSeconds n` changes that; attaching during the logo
+once left the game stuck there), attaches the plugin, and says to load a mission: the free
+camera and the editor come up by themselves. A game that is already running is attached; one
+the director is already in is left alone. A game that runs as administrator is attached through
+the scheduled task (`bf6 attach`, below). A `bf6.exe` with no window (a game that hung, or is
+still closing) is refused with a message: end it in Task Manager first. The loader takes no
+machine lock: the person at the screen owns the machine.
+
 ## Live session
 
 ```powershell
-.\bf6 up                 # take the machine, start the campaign, wait for its window, inject
-.\bf6 status             # game, plugin, pipe, machine lock
+.\bf6 play               # the loader (above)
+.\bf6 up                 # take the machine, start the campaign, wait for its window, inject.\bf6 status             # game, plugin, pipe, machine lock
 .\bf6 cmd info           # one plugin command
 .\bf6 live settings      # engine settings groups found in the running game
 .\bf6 live get SimulationTimeSettings.TimeScale
@@ -222,7 +234,25 @@ What it does not do yet. The player's own soldier turns a little when the mouse 
 second path for the mouse into the game that the raw-input switch does not close (turning
 the camera by command does not turn the soldier). Raw input reaches the plugin whether or
 not the game is in front; it is counted and otherwise ignored unless a window of the game
-is the foreground window. The game's own display stays on screen. Nothing is recorded.
+is the foreground window. The game's own display stays on screen.
+
+### Record mode
+
+`record start` (the Record button, F6) leaves the free camera for first person: the flight
+stops and gives back the raw input, `game_input` stops holding the game's reads and its cursor
+clip, the world's speed is put back, every soldier the plugin hid is drawn, and
+`GameView::setMode(2)` gives the game its own camera. The overlay stays up in recording mode:
+it draws only the timer (`ui/record_badge`), feeds the editor no input, copies no picture, and
+the window keeps no frame while the cursor is the game's (`game_window::LendCursor`). On every
+frame presented the recorder (`plugin/record`) reads the view's active camera; when that is the
+player's camera (table `0x1486F7DB0`) its world transform at `+0x50` (laid out as the free
+camera's) and field of view at `+0xD8` become a sample, stamped with the time of the present.
+`core/take` leaves out repeats of the same view, keeps holds, puts the take on the film's
+frames and thins it to keys against the film's own path (`KeysOfTake`); `AddTake` makes it a
+camera, one undo step. `record stop` (F6 or F8) goes back into the free camera from the
+player's view, then adds the take and puts the camera at its first frame. `record state` shows
+the take so far (`elapsed`, `samples`, `frames`, `missed`: frames whose view could not be
+read); `record view` reads the player's view without recording.
 
 ### The editor
 

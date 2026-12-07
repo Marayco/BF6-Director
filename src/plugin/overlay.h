@@ -30,6 +30,7 @@ struct State {
   bool hooked = false;       // the host's present calls pass through the plugin
   bool bound = false;        // a swap chain has been seen and can be drawn on
   bool visible = false;
+  bool recording = false;    // record mode: only the take's timer is drawn
   uint64_t presents = 0;     // frames presented since the detour went in
   uint64_t frames = 0;       // frames the interface was drawn into
   uint64_t skipped = 0;      // frames it should have been drawn into and was not
@@ -74,6 +75,9 @@ struct Stats {
 // Shows or hides the interface. The first time it is shown the present call is found and
 // routed through the plugin; after that hiding only stops the drawing.
 bool Show(bool visible, std::string* error);
+// Record mode: while on (and the interface is shown), only the take's timer is drawn, at the top
+// right of the picture; the editor takes no input and the cursor is the game's.
+void SetRecording(bool on);
 State Get();
 
 // The parts of the editor's work that are timed, for `ui state`.

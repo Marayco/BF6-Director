@@ -125,6 +125,17 @@ void DirectorUi::BuildActions() {
   add("remove-camera", "Remove this camera", "Camera", ImGuiKey_None, 0, false, [this] {
     if (const Item* camera = Camera()) RemoveCamera(camera->id);
   });
+  // Record mode (user, 2026-12-07: "when i press it it puts me first person with a timer top
+  // right showing the recording, when i stop reocrding it puts me in free cam with timeline of
+  // the recording"). In the game F6 is the watcher's, and it ends the take too.
+  add("record", "Record a take in first person", "Camera", ImGuiKey_F6, 0, false, [this] {
+    if (!host_->CanRecord()) {
+      Notify("Recording needs the game, with the free camera on.", 2);
+      return;
+    }
+    StopPlayback();
+    host_->Record();
+  });
   add("add-actor", "Add the soldier in the middle of the picture as an actor", "Actor", ImGuiKey_None, 0, false,
       [this] { AddActor(); });
 
@@ -892,8 +903,87 @@ void DirectorUi::DrawTopBar() {
   // three share one line at every size.
   const float text_y = y + std::round((button - fonts_.body->FontSize) * 0.5f);
   const float search_width = std::min(px(340), bar.w * 0.28f);
-  const float search_x = std::round(bar.x + (bar.w - search_width) * 0.5f);
-  const float title_room = search_x - px(16) - x;
+  float search_x = std::round(bar.x + (bar.w - search_width) * 0.5f);
+
+  // Record at the left of the search field and Play Cine at its right (the person, 2026-12-07:
+  // "put record and play cine at the top of the left and right of search actions"). Both are
+  // always there, so the bar keeps its shape; each is dimmed while it cannot be used. The three
+  // stay centred unless the menus need the room, then they move right.
+  const float gap = px(8);
+  const Action* record_action = FindAction("record");
+  const Action* cine_action = FindAction("cinematic");
+  const std::string record_key = record_action ? ShortcutText(*record_action) : std::string();
+  const std::string cine_key = cine_action ? ShortcutText(*cine_action) : std::string();
+  const auto pill_width = [&](float text, const std::string& key) {
+    return text + (key.empty() ? 0.0f : KeyCap(list, ImVec2(0, 0), key, false, true) + px(6)) + px(36);
+  };
+  const float record_width = pill_width(TextWidth(fonts_.body, "Record"), record_key);
+  const float cine_width =
+      pill_width(std::max(TextWidth(fonts_.body, "Play Cine"), TextWidth(fonts_.body, "Stop Cine")), cine_key);
+  if (search_x - gap - record_width < x + px(4)) search_x = x + px(4) + record_width + gap;
+  const float record_x = search_x - gap - record_width;
+  const float cine_x = search_x + search_width + gap;
+  const float cluster_right = cine_x + cine_width;
+
+  // One of the two: a raised button with its sign, its name and its key, as Play Cine was on the
+  // timeline. Dimmed and inert while it cannot be used.
+  const auto pill = [&](const char* id, float left, float width, bool enabled, auto&& sign, const char* label,
+                        const std::string& key) {
+    const ImVec2 min(left, y);
+    const ImVec2 max(left + width, y + button);
+    ImGui::SetCursorScreenPos(min);
+    const bool clicked = ImGui::InvisibleButton(id, ImVec2(width, button));
+    const bool hovered = ImGui::IsItemHovered();
+    const bool held = enabled && ImGui::IsItemActive();
+    SoftShadow(list, min, max, px(5), px(2), enabled ? 110u : 50u);
+    ButtonFace(list, min, max, px(5), held ? Face::Held : (hovered && enabled) ? Face::Hover : Face::Rest);
+    const float nudge = held ? Pixel() : 0.0f;
+    sign(ImVec2(min.x + px(13), min.y + button * 0.5f + nudge), enabled);
+    list->AddText(fonts_.body, fonts_.body->FontSize,
+                  ImVec2(min.x + px(24), min.y + std::round((button - fonts_.body->FontSize) * 0.5f) + nudge),
+                  enabled ? color::kText : color::kTextFaint, label);
+    if (!key.empty()) {
+      const float cap = KeyCap(list, ImVec2(0, 0), key, false, true);
+      KeyCap(list, ImVec2(max.x - cap - px(5), min.y + std::round((button - KeyCapHeight(true)) * 0.5f) + nudge), key,
+             true, true);
+    }
+    return std::make_pair(clicked && enabled, hovered);
+  };
+
+  {
+    const bool can = host_->CanRecord();
+    const auto [clicked, hovered] = pill(
+        "##record", record_x, record_width, can,
+        [&](ImVec2 c, bool on) { list->AddCircleFilled(c, px(4.5f), on ? color::kRecord : WithAlpha(color::kRecord, 90), 20); },
+        "Record", record_key);
+    if (hovered) {
+      Tooltip(can ? "Play in first person while the camera is recorded; " + (record_key.empty() ? std::string("F6") : record_key) +
+                        " ends the take and brings it back here as a camera of its own"
+                  : std::string("Recording needs the game, with the free camera on"),
+              {});
+    }
+    if (clicked && record_action) record_action->run();
+  }
+  {
+    const Item* camera = CinematicCamera(doc_->shot(), doc_->selected_id());
+    const bool stop = doc_->playing() && camera != nullptr;
+    const auto [clicked, hovered] = pill(
+        "##cinematic", cine_x, cine_width, camera != nullptr,
+        [&](ImVec2 c, bool on) {
+          DrawIcon(list, stop ? Icon::Stop : Icon::Play, c, px(12),
+                   !on ? color::kTextFaint : stop ? color::kText : color::kGo);
+        },
+        stop ? "Stop Cine" : "Play Cine", cine_key);
+    if (hovered) {
+      Tooltip(camera == nullptr ? std::string("Play Cine plays a camera's path once the camera has three keys")
+              : stop            ? std::string("Stop playing")
+                                : "Look through " + camera->name + " and play its path once, from its first key to its last",
+              {});
+    }
+    if (clicked && cine_action) cine_action->run();
+  }
+
+  const float title_room = record_x - px(16) - x;
   const std::string title = (film.title.empty() ? std::string("Untitled film") : film.title) + (doc_->dirty() ? " *" : "");
   if (title_room > px(24)) {
     EtchV(list, x - px(6), groove_top, groove_bottom);
@@ -960,7 +1050,7 @@ void DirectorUi::DrawTopBar() {
                                {"toggle-timeline", Icon::PanelBottom, panels_.timeline},
                                {"toggle-right", Icon::PanelRight, panels_.right}};
   const float views_width = group_cell * 3 - Pixel() * 2;
-  if (right - px(10) - views_width > search_x + search_width + px(10)) {
+  if (right - px(10) - views_width > cluster_right + px(10)) {
     right -= px(10) + views_width;
     ButtonGroup(ImVec2(right, group_y), group_cell, group_height, views, 3, true);
   }

@@ -395,12 +395,12 @@ bool Document::DeleteShot() {
   return true;
 }
 
-int Document::AddItem(ItemKind kind, std::string name) {
+int Document::AddItem(ItemKind kind, std::string name, std::string_view gesture) {
   BeginEdit("Add " + std::string(kind == ItemKind::Actor     ? "actor"
                                  : kind == ItemKind::Vehicle ? "vehicle"
                                  : kind == ItemKind::Camera  ? "camera"
                                                              : "world"),
-            {});
+            gesture);
   Shot& current = state_.film.shots[static_cast<size_t>(state_.shot)];
   int tape = 0;
   for (; tape < kTapeColours - 1; ++tape) {
