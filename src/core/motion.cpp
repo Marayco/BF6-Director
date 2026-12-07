@@ -22,4 +22,21 @@ float EaseOut(float t) {
   return 1 - u * u * u;
 }
 
+Opening OpeningAt(float seconds) {
+  if (!std::isfinite(seconds) || seconds >= kOpenSeconds) return Opening();
+  // One eased share of the way for both: it grows as it fades in. Before it began, EaseOut gives 0.
+  const float shown = EaseOut(seconds / kOpenSeconds);
+  Opening look;
+  look.scale = 0.9f + 0.1f * shown;
+  look.alpha = shown;
+  return look;
+}
+
+float OpeningTime(float seconds, float dt) {
+  if (!std::isfinite(seconds) || !std::isfinite(dt)) return kOpenSeconds;
+  if (dt <= 0) return seconds;
+  // No further than open: the time stays put once it is.
+  return std::fmin(kOpenSeconds, seconds + dt);
+}
+
 }  // namespace bf6d

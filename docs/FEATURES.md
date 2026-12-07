@@ -1,6 +1,6 @@
 # What the editor does, and what to keep
 
-A guide to BF6 Director's editor as it is in plugin 0.14.0, and a record of the parts that the
+A guide to BF6 Director's editor as it is in plugin 0.15.2, and a record of the parts that the
 first full review (Phase 1, 2026-12-06) called right, so that later work keeps them. How to
 build, run and test it, and every command, are in [WORKFLOW.md](WORKFLOW.md).
 
@@ -10,7 +10,7 @@ build, run and test it, and every command, are in [WORKFLOW.md](WORKFLOW.md).
 
 | Part | What it holds |
 |---|---|
-| Top bar | The menus (File, Edit, View, Timeline, Effects, Settings, Help), the film's name, Search actions, buttons that show and hide the outliner, timeline and properties, undo and redo, and the window's own buttons: minimise, full screen and close. It is the window's title bar: drag it to move the window, double click it for full screen. |
+| Top bar | The menus (File, Edit, View, Timeline, Effects, Settings, Help), the film's name, Search actions, buttons that show and hide the outliner, timeline and properties, undo and redo, and the window's own buttons: minimise, full screen and close. It is the window's title bar, as thin as a Windows one, with the window's buttons drawn the way Windows draws them: drag it to move the window, double click it for full screen. |
 | Outliner (left) | Cameras, each with its colour and its number of keys; the keys of the camera in use, with their timecode and field of view; the actors. |
 | Monitor (middle) | The game's own picture, at the shape of the game's frame. Over it: the camera's label (optional), framing guides (G), an aspect gate (Shift+G), and a notice while the world is frozen. |
 | Properties (right) | One page at a time: Camera, Look, World, Actor. |
@@ -60,8 +60,12 @@ pointer can leave the window.
 - **Look**: Game, Natural and Film presets; brightness, sharpness, tone (Game, Filmic,
   Flat), fade to black; exposure shift and fixed exposure; depth of field; bloom, vignette,
   film grain, lens distortion; ambient occlusion and reflections. Exposure, depth of field,
-  bloom and vignette have a sliders button that opens their settings in a window of their
-  own, which can be moved; several can be open at once.
+  bloom, vignette and film grain have a sliders button that opens their settings in a window
+  of their own, which pops out of the button as it opens and can be moved; several can be open
+  at once. Film grain's window sets how strong and how coarse the grain is (1 is the level's own
+  size), its saturation and colour (0 percent is grey, as the level's own grain is), whether it
+  moves from frame to frame as on film or holds still, and whether it is soft or crisp to the
+  pixel.
 - **World**: frozen time and its speed; the game's interface; the blank canvas; ground, sky,
   particles; your soldier (hidden by default: a director's scene starts without the
   player); the level's soldiers.
@@ -91,17 +95,20 @@ and giving it its own model and weapons are what the actor research is about.
   Director's. Click a key, press the new one; the × beside a key takes it away. F1 shows all
   of them on one sheet.
 - **Editor** (Settings > Editor): the editor's size, 75 to 150 percent of what it takes by
-  itself at the window's size; the camera's label on the picture; the editor's small
-  animations.
+  itself at the window's size; its accent, one of six colours or any of your own as #RRGGBB
+  (a colour too close to the greys, the red or the green, or too dark to read on, is named as
+  such under it); the camera's label on the picture; the editor's small animations.
 - Both are kept in `Documents\BF6 Director\settings.json`, which can be read and mended by
   hand.
 
 ## The window
 
 While the editor is up the game's window has no Windows frame. Full screen comes from the
-button in the top bar, F11 or a double click on the bar, and goes back to where the window
-was. Drag any side or corner of the editor to give the game's picture another size; it
-follows live, and the new size shows in the middle of the picture while you drag.
+button in the top bar, F11 or a double click on the bar; it fills the screen up to the
+taskbar, which stays in view as it does beside any app, and goes back to where the window
+was. In full screen the window keeps its place and size, as a maximised window does. Otherwise,
+drag any side or corner of the editor to give the game's picture another size; it follows
+live, and the new size shows in the middle of the picture while you drag.
 
 ## What stays
 
@@ -116,19 +123,42 @@ builds around them:
 - **The camera labels in the outliner.** Quiet and clean.
 - **Search actions.** As it is.
 - **Editor size in Settings.** The way to fit the editor to a screen and to the eyes.
-- **Amber means where you are.** The page shown, the option chosen, the playhead and its
-  timecode, and nothing else.
+- **The accent means where you are.** The page shown, the option chosen, the playhead and its
+  timecode, and nothing else. It is amber unless Settings > Editor > Accent says otherwise.
 
 What the same review changed, in 0.14.0:
 
 - **One option lit.** A row of choices lights the chosen option only (Editor size had lit
   three at once).
 - **The timecode** is in the editor's own type, in the same well as the film's length beside
-  it, amber, with digits that keep still while it runs. It had been a seven-segment display,
+  it, in the accent, with digits that keep still while it runs. It had been a seven-segment display,
   out of step with the rest.
 - **The camera label** on the picture can be switched off: Settings > Editor, or View >
   Camera label.
 - **Small, quick motions.** The raised plate slides to the tab or option you choose and the
-  amber goes with it; a page comes in from the side of its tab, fading up; switches slide;
-  hover light fades in and out; menus fade in. Each takes a tenth to a fifth of a second, and
-  Settings > Editor > Animations turns them off.
+  accent goes with it; a page comes in from the side of its tab, fading up; switches slide;
+  hover light fades in and out; menus fade in; since 0.15.0, windows pop out of what opened
+  them. Each takes a tenth to a fifth of a second, and Settings > Editor > Animations turns them
+  off.
+
+What the person asked for next, on 2026-12-07, with After Effects beside it:
+
+- **Full screen like an app's.** It leaves the taskbar in view (it had covered the whole
+  screen), and a full-screen window has no sides to drag.
+- **A thinner top bar.** 32 units instead of 44, its controls 24 high; the window's own buttons
+  are full-height cells as Windows draws them, close turning red. Menus open right under it. The
+panel and undo buttons are 20 high with a short shadow, so they sit in the middle of the bar
+with room above and below (0.15.2).
+- **Windows that pop out.** An effect's window grows out of its sliders button and fades in,
+  over about a fifth of a second; opened from the Effects menu or Search actions, it grows from
+  its own middle, as the animation browser and Settings do. A window that is already open does
+  not pop again, and with animations off nothing moves.
+- **Film grain's own settings.** Amount, size, moving grain and soft grain, in its window.
+- **An accent of your own** (0.15.1). Settings > Editor > Accent: six colours that each read
+  well on the editor's greys, or any colour typed as #RRGGBB, applied at once and kept in the
+  settings file.
+- **Grain saturation and colour** (0.15.1). The game's grain is one grey pattern, and each of
+  its colour scale's three numbers scales it in one channel (measured: at 10, 0, 0 only red
+  moved). So the grain can take a colour, all of it one hue, from grey to that hue at full
+  strength. Grain with several colours in it at once, as After Effects can make, is beyond what
+  the game's grain does.

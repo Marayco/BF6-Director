@@ -27,6 +27,34 @@ bool Same(FrameInsets a, FrameInsets b) {
   return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
 }
 
+// The game hung for good (2026-12-07) after two full-screen size changes 1.7 s apart: its
+// drawing threads waited on an idle graphics card inside the driver. A size change waits until
+// the game has caught up with the one before.
+void TestTheFirstSizeChangeNeedsNoWait() {
+  SizeSettle never{};
+  CHECK(MaySizeAgain(never, 1000, false, 0));
+}
+
+void TestASizeChangeWaitsForTheGameToCatchUp() {
+  const SizeSettle last{10000, 500};
+  // Long enough after, but the picture is not the client's size yet, or too few frames came.
+  CHECK(!MaySizeAgain(last, 10000 + kSettleLeastMs + 100, false, 900));
+  CHECK(!MaySizeAgain(last, 10000 + kSettleLeastMs + 100, true, 500 + kSettlePresents - 1));
+  CHECK(MaySizeAgain(last, 10000 + kSettleLeastMs + 100, true, 500 + kSettlePresents));
+}
+
+void TestASizeChangeWaitsAMomentEvenWhenTheGameCaughtUp() {
+  const SizeSettle last{10000, 500};
+  CHECK(!MaySizeAgain(last, 10000 + kSettleLeastMs - 1, true, 5000));
+}
+
+void TestASizeChangeGoesWhenTheGameNeverCatchesUp() {
+  // Minimised or not presenting for another reason: the click is not held for ever.
+  const SizeSettle last{10000, 500};
+  CHECK(!MaySizeAgain(last, 10000 + kSettleMostMs - 1, false, 500));
+  CHECK(MaySizeAgain(last, 10000 + kSettleMostMs, false, 500));
+}
+
 void TestTheGamesStyleLosesItsCaptionAndSizingBorder() {
   const WindowStyle out = Borderless({kGameStyle, kGameEx});
   CHECK((out.style & bits::kCaption) == 0);
@@ -298,6 +326,60 @@ void TestAPictureOnTheLeftScreenStaysOnIt() {
   CHECK(Same(out, kLeftScreen));
 }
 
+// --- full screen ----------------------------------------------------------------------------
+
+void TestFullScreenFillsTheWorkAreaAndLeavesTheTaskbarInView() {
+  const FullScreenMove move = ToggledFullScreen(kPicture, FrameInsets{}, kScreen, kWork, PixelRect{});
+  CHECK(move.entering);
+  CHECK(Same(move.client, kWork));
+  CHECK(move.client.bottom <= kWork.bottom);   // the taskbar's 48 pixels stay clear
+}
+
+void TestAPictureThatFillsTheWorkAreaIsFullScreen() {
+  CHECK(FillsScreen(kWork, kScreen, kWork));
+  CHECK(!FillsScreen(kPicture, kScreen, kWork));
+  // One pixel short of it is a window that happens to be large.
+  CHECK(!FillsScreen(PixelRect{0, 2, 1920, 1031}, kScreen, kWork));
+}
+
+void TestOneThatCoversTheWholeScreenIsFullScreenToo() {
+  // The game's own full screen, or the editor's before 0.14.3: it goes back too, not further.
+  CHECK(FillsScreen(kScreen, kScreen, kWork));
+  const FullScreenMove move = ToggledFullScreen(kScreen, FrameInsets{}, kScreen, kWork, kPicture);
+  CHECK(!move.entering);
+  CHECK(Same(move.client, kPicture));
+}
+
+void TestFullScreenGoesBackToWhereAndAsLargeAsThePictureWas() {
+  const FullScreenMove in = ToggledFullScreen(kPicture, FrameInsets{}, kScreen, kWork, PixelRect{});
+  const FullScreenMove out = ToggledFullScreen(in.client, FrameInsets{}, kScreen, kWork, kPicture);
+  CHECK(!out.entering);
+  CHECK(Same(out.client, kPicture));
+}
+
+void TestWithNothingToGoBackToItIs1280x720AroundTheMiddle() {
+  const FullScreenMove move = ToggledFullScreen(kWork, FrameInsets{}, kScreen, kWork, PixelRect{});
+  CHECK(!move.entering);
+  CHECK(Same(move.client, PixelRect{320, 157, 1600, 877}));
+}
+
+void TestATaskbarOnAnySideStaysInView() {
+  const PixelRect left_bar{48, 0, 1920, 1080};
+  const PixelRect top_bar{0, 48, 1920, 1080};
+  CHECK(Same(ToggledFullScreen(kPicture, FrameInsets{}, kScreen, left_bar, PixelRect{}).client, left_bar));
+  CHECK(Same(ToggledFullScreen(kPicture, FrameInsets{}, kScreen, top_bar, PixelRect{}).client, top_bar));
+}
+
+void TestWithoutATaskbarFullScreenCoversTheScreen() {
+  // The left screen has none (its work area is the whole of it), and neither has a screen whose
+  // taskbar hides itself.
+  const PixelRect left{-1500, 100, -220, 820};
+  const FullScreenMove move = ToggledFullScreen(left, FrameInsets{}, kLeftScreen, kLeftScreen, PixelRect{});
+  CHECK(move.entering);
+  CHECK(Same(move.client, kLeftScreen));
+  CHECK(FillsScreen(kLeftScreen, kLeftScreen, kLeftScreen));
+}
+
 // --- resizing by the edges ----------------------------------------------------------------
 
 using namespace window_edge;
@@ -332,6 +414,17 @@ void TestOutsideTheWindowIsNoEdge() {
   CHECK(EdgesAt(1280, 360, 1280, 720, 6, 16) == 0);
   CHECK(EdgesAt(640, 720, 1280, 720, 6, 16) == 0);
   CHECK(EdgesAt(0, 0, 0, 0, 6, 16) == 0);
+}
+
+void TestAPictureThatFillsItsScreenHasNoEdges() {
+  // Like a maximised window: the pointer pushed into the screen's top right corner is on Close,
+  // not on two sides to drag.
+  CHECK(EdgesAt(1919, 0, 1920, 1030, 5, 18, true) == 0);
+  CHECK(EdgesAt(0, 500, 1920, 1030, 5, 18, true) == 0);
+  CHECK(EdgesAt(960, 1029, 1920, 1030, 5, 18, true) == 0);
+  // The same points of a window that does not fill its screen are its sides.
+  CHECK(EdgesAt(1919, 0, 1920, 1030, 5, 18, false) == (kRight | kTop));
+  CHECK(EdgesAt(0, 500, 1920, 1030, 5, 18, false) == kLeft);
 }
 
 void TestDraggingTheRightEdgeWidensTheClient() {
@@ -402,14 +495,26 @@ int main() {
   TestTheFrameStaysOnTheScreenWithThePicture();
   TestAPictureLargerThanTheScreenStartsAtItsCorner();
   TestAPictureOnTheLeftScreenStaysOnIt();
+  TestFullScreenFillsTheWorkAreaAndLeavesTheTaskbarInView();
+  TestAPictureThatFillsTheWorkAreaIsFullScreen();
+  TestOneThatCoversTheWholeScreenIsFullScreenToo();
+  TestFullScreenGoesBackToWhereAndAsLargeAsThePictureWas();
+  TestWithNothingToGoBackToItIs1280x720AroundTheMiddle();
+  TestATaskbarOnAnySideStaysInView();
+  TestWithoutATaskbarFullScreenCoversTheScreen();
   TestTheMiddleOfTheWindowIsNoEdge();
   TestEachSideHasItsBand();
   TestCornersReachAlongBothSides();
   TestOutsideTheWindowIsNoEdge();
+  TestAPictureThatFillsItsScreenHasNoEdges();
   TestDraggingTheRightEdgeWidensTheClient();
   TestDraggingTheLeftEdgeMovesItAndKeepsTheRight();
   TestACornerMovesBothOfItsSides();
   TestTheClientDoesNotShrinkBelowTheSmallest();
   TestNoEdgesLeavesTheClientAsItIs();
+  TestTheFirstSizeChangeNeedsNoWait();
+  TestASizeChangeWaitsForTheGameToCatchUp();
+  TestASizeChangeWaitsAMomentEvenWhenTheGameCaughtUp();
+  TestASizeChangeGoesWhenTheGameNeverCatchesUp();
   return test::Finish("window_frame_tests");
 }

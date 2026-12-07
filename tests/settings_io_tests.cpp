@@ -1,6 +1,7 @@
 #include <string>
 
 #include "check.h"
+#include "core/accent.h"
 #include "core/keymap.h"
 #include "core/settings_io.h"
 
@@ -127,6 +128,33 @@ void TestTheLabelAndTheMotionsComeBack() {
   CHECK(Read(R"({"format": "bf6-director-settings", "camera_label": "no", "animations": 0})").camera_label);
 }
 
+// The accent (Settings > Editor) is amber until another is chosen, is kept as #RRGGBB, and comes
+// back as it was left. A file that names a colour some other way, or not at all, leaves it be.
+void TestTheAccentComesBack() {
+  const Settings defaults;
+  CHECK(defaults.accent == kDefaultAccent);
+  CHECK(SettingsToText(defaults).find("\"accent\": \"#FFB224\"") != std::string::npos);
+
+  Settings blue;
+  blue.accent = 0x6CB6FF;
+  const std::string text = SettingsToText(blue);
+  CHECK(text.find("\"accent\": \"#6CB6FF\"") != std::string::npos);
+  bool ok = false;
+  const Settings back = Read(text, &ok);
+  CHECK(ok);
+  CHECK(back.accent == 0x6CB6FFu);
+
+  Settings own;
+  own.accent = 0x123ABC;   // a colour of the person's own, not one of those offered
+  CHECK(Read(SettingsToText(own)).accent == 0x123ABCu);
+
+  CHECK(Read(R"({"format": "bf6-director-settings", "accent": "violet"})").accent == 0xBF9BFFu);
+  CHECK(Read(R"({"format": "bf6-director-settings", "accent": "3cd3d3"})").accent == 0x3CD3D3u);
+  CHECK(Read(R"({"format": "bf6-director-settings", "accent": "#12345"})").accent == kDefaultAccent);
+  CHECK(Read(R"({"format": "bf6-director-settings", "accent": 7})").accent == kDefaultAccent);
+  CHECK(Read(R"({"format": "bf6-director-settings", "version": 1})").accent == kDefaultAccent);
+}
+
 bool Near(float a, float b) { return a > b - 1e-4f && a < b + 1e-4f; }
 
 // The editor's size multiplies the scale it takes by itself, in steps of 0.05 so that fonts are
@@ -180,5 +208,6 @@ int main() {
   TestWhatIsNotSettingsIsRefused();
   TestTheEditorSizeScalesTheEditor();
   TestTheLabelAndTheMotionsComeBack();
+  TestTheAccentComesBack();
   return test::Finish("settings_io_tests");
 }

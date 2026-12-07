@@ -14,6 +14,7 @@
 #include "core/protocol.h"
 #include "plugin/actors.h"
 #include "plugin/anim_library.h"
+#include "plugin/seek.h"
 #include "plugin/director.h"
 #include "plugin/log.h"
 #include "plugin/fly.h"
@@ -25,6 +26,7 @@
 #include "plugin/native_cursor.h"
 #include "plugin/overlay.h"
 #include "plugin/safe_point.h"
+#include "plugin/scratch_memory.h"
 #include "plugin/sl_tap.h"
 #include "plugin/tweaks.h"
 #include "plugin/vtable_probe.h"
@@ -745,6 +747,118 @@ bool ParseNumber(const std::string& text, float* out) {
   return true;
 }
 
+// True when `value` is null, or points at committed memory that can be read now. Guard pages
+// count as unreadable: touching one would take the guard off a thread's stack.
+bool PointsAtReadable(uint64_t value) {
+  if (value == 0) return true;
+  MEMORY_BASIC_INFORMATION info{};
+  if (!VirtualQuery(reinterpret_cast<const void*>(static_cast<uintptr_t>(value)), &info, sizeof(info))) {
+    return false;
+  }
+  if (info.State != MEM_COMMIT || (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+  constexpr DWORD kReadable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+                              PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+  return (info.Protect & kReadable) != 0;
+}
+
+enum class WriteKind { kQword, kDword, kByte, kFloat, kPointer };
+
+std::string FloatText(const uint8_t* bytes) {
+  float value = 0;
+  std::memcpy(&value, bytes, sizeof(value));
+  char text[32];
+  std::snprintf(text, sizeof(text), "%.9g", static_cast<double>(value));
+  return text;
+}
+
+// wq, wd, wb, wf, wptr: one value, typed, so no pointer or float is ever encoded by hand. The
+// reply says what was there before (to put it back) and what is there now (read back).
+std::string WriteTyped(const Context& context, const Tokens& t, WriteKind kind) {
+  static const char* const kNames[] = {"wq", "wd", "wb", "wf", "wptr"};
+  const std::string name = kNames[static_cast<int>(kind)];
+  if (t.size() != 3) return protocol::Error("usage: " + name + " <address> <value>");
+  uintptr_t address = 0;
+  std::string error;
+  if (!ResolveAddress(context, t[1], &address, &error)) return protocol::Error(error);
+
+  size_t width = 8;
+  uint64_t value = 0;
+  if (kind == WriteKind::kFloat) {
+    float number = 0;
+    if (!ParseNumber(t[2], &number)) return protocol::Error("value must be a finite number");
+    width = sizeof(number);
+    std::memcpy(&value, &number, sizeof(number));
+  } else {
+    if (!protocol::ParseU64(t[2], &value)) return protocol::Error("value must be a whole number");
+    if (kind == WriteKind::kDword) width = 4;
+    if (kind == WriteKind::kByte) width = 1;
+    if (width < 8 && value >> (width * 8) != 0) {
+      return protocol::Error("value does not fit in " + std::to_string(width) + (width == 1 ? " byte" : " bytes"));
+    }
+    if (kind == WriteKind::kPointer && !PointsAtReadable(value)) {
+      char text[96];
+      std::snprintf(text, sizeof(text), "0x%llX does not point at readable memory: nothing written",
+                    static_cast<unsigned long long>(value));
+      return protocol::Error(text);
+    }
+  }
+
+  uint8_t before[8]{};
+  uint8_t after[8]{};
+  if (!xhook::memory::ReadSafe(address, before, width)) return protocol::Error("memory not readable");
+  if (!xhook::memory::WriteSafe(address, &value, width)) return protocol::Error("memory not writable");
+  if (!xhook::memory::ReadSafe(address, after, width)) return protocol::Error("memory not readable after the write");
+
+  Reply reply;
+  reply.Bool("ok", true).Addr("addr", address);
+  if (kind == WriteKind::kFloat) {
+    reply.Str("before", FloatText(before)).Str("after", FloatText(after));
+  } else {
+    uint64_t was = 0;
+    uint64_t now = 0;
+    std::memcpy(&was, before, width);
+    std::memcpy(&now, after, width);
+    reply.Addr("before", was).Addr("after", now);
+  }
+  return reply.Done();
+}
+
+// mem alloc <size> | mem free <address> | mem list: memory of the plugin's own, for structs
+// passed into the game.
+std::string Mem(const Context& context, const Tokens& t) {
+  const char* usage = "usage: mem alloc <size> | mem free <address> | mem list";
+  if (t.size() < 2) return protocol::Error(usage);
+  if (t[1] == "alloc" && t.size() == 3) {
+    uint64_t size = 0;
+    if (!protocol::ParseU64(t[2], &size) || size == 0 || size > scratch_memory::kMaxBlock) {
+      return protocol::Error("size must be 1..1048576");
+    }
+    size_t granted = 0;
+    const uintptr_t address = scratch_memory::Alloc(static_cast<size_t>(size), &granted);
+    if (!address) return protocol::Error("no memory");
+    return Reply().Bool("ok", true).Addr("addr", address).U64("size", granted).Done();
+  }
+  if (t[1] == "free" && t.size() == 3) {
+    uintptr_t address = 0;
+    std::string error;
+    if (!ResolveAddress(context, t[2], &address, &error)) return protocol::Error(error);
+    if (!scratch_memory::Free(address)) return protocol::Error("not a block the plugin gave out");
+    return Reply().Bool("ok", true).Addr("addr", address).Done();
+  }
+  if (t[1] == "list" && t.size() == 2) {
+    std::string list = "[";
+    uint64_t total = 0;
+    for (const auto& b : scratch_memory::List()) {
+      if (list.size() > 1) list.push_back(',');
+      list += Reply().Addr("addr", b.address).U64("size", b.size).Done();
+      total += b.size;
+    }
+    list.push_back(']');
+    return Reply().Bool("ok", true).Raw("blocks", list).U64("total", total).Done();
+  }
+  return protocol::Error(usage);
+}
+
 // The process's raw mouse registration as it is now: its flags and the window it points at.
 bool MouseRegistration(DWORD* flags, uintptr_t* window) {
   UINT count = 0;
@@ -957,7 +1071,8 @@ std::string Time(const Context& context, const Tokens& t) {
 // no frame of its own while the editor is up (plugin/game_window.h). "borderless off" keeps
 // the game's frame on, whatever the editor does, until "borderless on".
 // window size <width> <height>: gives the game's picture that size, around its middle.
-// window full: the picture fills its screen, or goes back from that (as F11 in the editor).
+// window full: the picture fills its screen up to the taskbar, or goes back from that (as F11
+// in the editor).
 std::string WindowCommand(const Tokens& t) {
   const bool state_only = t.size() == 2 && t[1] == "state";
   const bool switch_frame = t.size() == 3 && t[1] == "borderless" && (t[2] == "on" || t[2] == "off");
@@ -1215,13 +1330,15 @@ std::string Look(const Tokens& t) {
 }
 
 // keys state | keys set <id> <1|2> <key|none> | keys reset <id|all> | keys size <share> |
-// keys label <on|off> | keys animations <on|off>: the person's keys and the editor's settings
-// (plugin/keys.h), as Settings shows and changes them. A change is written to the settings
-// file, as one made in Settings is.
+// keys label <on|off> | keys animations <on|off> | keys accent <colour>: the person's keys and
+// the editor's settings (plugin/keys.h), as Settings shows and changes them. A change is written
+// to the settings file, as one made in Settings is. The accent is six hex digits, with or
+// without # (PowerShell reads a # as a comment), or a choice's name (core/accent.h).
 std::string KeysCommand(const Tokens& t) {
   const std::string usage =
       "usage: keys state | keys set <id> <1|2> <key, e.g. Ctrl+Shift+S, or none> | keys reset <id|all> | "
-      "keys size <0.75 to 1.5> | keys label <on|off> | keys animations <on|off>";
+      "keys size <0.75 to 1.5> | keys label <on|off> | keys animations <on|off> | "
+      "keys accent <RRGGBB, or amber, lime, cyan, blue, violet, pink>";
   Settings settings = keys::Get();
   bool change = true;
   if (t.size() == 5 && t[1] == "set" && (t[3] == "1" || t[3] == "2")) {
@@ -1249,6 +1366,8 @@ std::string KeysCommand(const Tokens& t) {
     settings.interface_size = share;
   } else if (t.size() == 3 && (t[1] == "label" || t[1] == "animations") && (t[2] == "on" || t[2] == "off")) {
     (t[1] == "label" ? settings.camera_label : settings.motion) = t[2] == "on";
+  } else if (t.size() == 3 && t[1] == "accent") {
+    if (!ParseAccent(t[2], &settings.accent)) return protocol::Error("not a colour: " + t[2] + "; " + usage);
   } else if (t.size() == 2 && t[1] == "state") {
     change = false;
   } else {
@@ -1283,7 +1402,9 @@ std::string KeysCommand(const Tokens& t) {
       .Bool("capturing", keys::Capturing())
       .Raw("interface_size", Number(settings.interface_size))
       .Bool("camera_label", settings.camera_label)
-      .Bool("animations", settings.motion);
+      .Bool("animations", settings.motion)
+      .Str("accent", AccentText(settings.accent));
+  if (const char* name = AccentName(settings.accent)) reply.Str("accent_name", name);
   if (!written) reply.Str("not_written", written_error);
   return reply.Raw("bindings", list).Done();
 }
@@ -1389,6 +1510,58 @@ std::string Anim(const Tokens& t) {
   }
   list.push_back(']');
   return Reply().Bool("ok", true).U64("matching", matching).Raw("clips", list).Done();
+}
+
+// seek <value>... | seek state | seek hits <value> [max] | seek stop : where 8-byte values sit
+// in the game's memory (plugin/seek.h). Given a class's function table, its live objects.
+std::string Seek(const Tokens& t) {
+  const std::string usage = "usage: seek <value>... | seek state | seek hits <value> [max] | seek stop";
+  if (t.size() < 2) return protocol::Error(usage);
+  if (t.size() == 2 && t[1] == "state") {
+    const seek::Status status = seek::Get();
+    std::string values = "[";
+    for (size_t i = 0; i < status.values.size(); ++i) {
+      if (i) values.push_back(',');
+      values += Reply().Str("value", status.values[i]).U64("count", i < status.counts.size() ? status.counts[i] : 0).Done();
+    }
+    values.push_back(']');
+    return Reply()
+        .Bool("ok", true)
+        .Bool("scanning", status.scanning)
+        .Bool("done", status.done)
+        .Raw("progress", Number(status.progress))
+        .U64("read_bytes", status.read_bytes)
+        .Raw("seconds", Number(static_cast<float>(status.seconds)))
+        .Raw("values", values)
+        .Done();
+  }
+  if (t.size() == 2 && t[1] == "stop") {
+    seek::Shutdown();
+    return Reply().Bool("ok", true).Done();
+  }
+  if (t[1] == "hits") {
+    if (t.size() < 3 || t.size() > 4) return protocol::Error(usage);
+    uint64_t most = 64;
+    if (t.size() == 4 && (!protocol::ParseU64(t[3], &most) || most == 0 || most > seek::kMaxHits)) {
+      return protocol::Error("max must be 1..4096");
+    }
+    std::vector<uintptr_t> hits;
+    size_t total = 0;
+    if (!seek::Hits(t[2], static_cast<size_t>(most), &hits, &total)) {
+      return protocol::Error("no finished scan sought that value: seek <value>, then seek state");
+    }
+    std::string list = "[";
+    for (size_t i = 0; i < hits.size(); ++i) {
+      if (i) list.push_back(',');
+      list += "\"" + xhook::HexAddress(hits[i]) + "\"";
+    }
+    list.push_back(']');
+    return Reply().Bool("ok", true).U64("total", total).Raw("hits", list).Done();
+  }
+  const std::vector<std::string> values(t.begin() + 1, t.end());
+  std::string error;
+  if (!seek::Start(values, &error)) return protocol::Error(error);
+  return Reply().Bool("ok", true).Bool("started", true).Done();
 }
 
 // The folder this copy of the plugin was loaded from, with a trailing backslash.
@@ -1983,6 +2156,12 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "mods") return Modules();
   if (name == "r") return Read(context, t);
   if (name == "w") return Write(context, t);
+  if (name == "wq") return WriteTyped(context, t, WriteKind::kQword);
+  if (name == "wd") return WriteTyped(context, t, WriteKind::kDword);
+  if (name == "wb") return WriteTyped(context, t, WriteKind::kByte);
+  if (name == "wf") return WriteTyped(context, t, WriteKind::kFloat);
+  if (name == "wptr") return WriteTyped(context, t, WriteKind::kPointer);
+  if (name == "mem") return Mem(context, t);
   if (name == "str") return ReadString(context, t);
   if (name == "q") return Query(context, t);
   if (name == "scan") return Scan(context, t);
@@ -2003,6 +2182,7 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "keys") return KeysCommand(t);
   if (name == "actor") return Actor(t);
   if (name == "anim") return Anim(t);
+  if (name == "seek") return Seek(t);
   if (name == "frame") return Frame(context, t);
   if (name == "setting") return Setting(t);
   if (name == "sltap") return SlTap(t);

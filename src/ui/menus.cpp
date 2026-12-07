@@ -56,7 +56,8 @@ float DirectorUi::DrawMenuBar(ImVec2 pos, float height) {
                   ImVec2(min.x + px(9), std::round(min.y + (height - fonts_.body->FontSize) * 0.5f)),
                   open || over ? color::kText : Hex(0xD0D0D0), name);
 
-    ImGui::SetNextWindowPos(ImVec2(min.x, max.y + px(4)));
+    // A menu hangs from the bar's lower edge under its name, as from any program's menu bar.
+    ImGui::SetNextWindowPos(ImVec2(min.x, layout_.top.bottom()));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(6), px(6)));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(px(10), px(4)));
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, px(7));
@@ -167,7 +168,7 @@ void DirectorUi::DrawMenu(int menu) {
       MenuAction("look-natural", "Look: natural");
       MenuAction("look-film", "Look: film");
       ImGui::Separator();
-      for (const char* id : {"exposure-settings", "dof-settings", "bloom-settings", "vignette-settings"}) {
+      for (const char* id : {"exposure-settings", "dof-settings", "bloom-settings", "vignette-settings", "grain-settings"}) {
         const Action* action = FindAction(id);
         if (!action) continue;
         const std::string label = action->title + "...";

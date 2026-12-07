@@ -1,12 +1,14 @@
 #pragma once
 
 // The person's settings as a file (Documents\BF6 Director\settings.json): the keys they chose
-// (Settings > Keys) and the size of the editor (Settings > Editor). JSON, so it can be read and
-// mended by hand.
+// (Settings > Keys) and the editor's own (Settings > Editor). JSON, so it can be read and mended
+// by hand.
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 
+#include "core/accent.h"
 #include "core/keymap.h"
 
 namespace bf6d {
@@ -19,7 +21,8 @@ struct Settings {
   Keymap keys;
   float interface_size = 1.0f;
   bool camera_label = true;   // the camera's name and lens in the corner of the picture
-  bool motion = true;         // the editor's small motions: pages, tabs, switches, menus
+  bool motion = true;         // the editor's small motions: pages, tabs, switches, menus, windows opening
+  uint32_t accent = kDefaultAccent;   // 0xRRGGBB: the colour of where you are (core/accent.h)
 };
 
 // The editor's scale: the one it takes by itself at the window's size (core/ui_layout.h

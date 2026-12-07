@@ -17,6 +17,8 @@
 #include "core/cast.h"
 #include "core/film.h"
 #include "core/fly_camera.h"
+#include "core/forced_value.h"
+#include "core/grain_tint.h"
 #include "plugin/actors.h"
 #include "plugin/anim_library.h"
 #include "plugin/fly.h"
@@ -41,6 +43,9 @@ constexpr float kLensWithoutOne = 55.0f;
 constexpr float kDefaultSpeed = 6.0f;
 constexpr float kDofFocus = 5.0f;        // metres
 constexpr float kDofBlur = 0.5f;
+// Film grain's amount that matched the level's own (2026-12-07): what a colour is given to when
+// the game does not force the grain.
+constexpr float kLevelGrain = 3.0f;
 constexpr float kChest = 1.2f;           // metres above a soldier's feet: what the camera frames
 constexpr float kFrameDistance = 3.5f;   // metres from the camera to the framed soldier
 
@@ -67,8 +72,8 @@ constexpr float kFrameDistance = 3.5f;   // metres from the camera to the framed
 // over friendly soldiers); VisualTerrain DrawEnable (the ground goes, the sky shows through
 // it); EmitterSystem EnableRendering (dust and smoke). Ignored by the game at run time, and
 // so left out: PostProcess Hue, the three channels of Saturation, Contrast and Brightness,
-// LocalExposureEnable, AdaptationTimeEnable, EVClampEnable, ForceFilmGrainColorScale and
-// TextureScale, ForceVignetteColor, ForceChromostereopsisEnable; WorldRender SkyRenderMode,
+// LocalExposureEnable, AdaptationTimeEnable, EVClampEnable, ForceVignetteColor,
+// ForceChromostereopsisEnable; WorldRender SkyRenderMode,
 // SkyCelestialEnable and GBufferForceAlbedo; Render StaticModelEnable, StaticModelMeshes-
 // Enable, EntityRenderEnable and EdgeModelsEnable; VisualEnvironment SkyRotationPhi;
 // VegetationSystem Enable; MeshScattering Enabled (little); Decal DrawEnable; SyncedBFSettings
@@ -86,6 +91,18 @@ constexpr float kFrameDistance = 3.5f;   // metres from the camera to the framed
 // Enable (0.1 percent); ParticipatingMedia VolumetricRenderingEnable. Changed it, but not
 // kept: WorldRender LensDirtEnable and LensFlaresEnable (small), OutdoorKeyLightEnable (the
 // sun's light: the game's exposure chases it for seconds).
+//
+// Film grain's own settings (2026-12-07, the world frozen, so that only the grain moved; they
+// had been put down as ignored the day before, by a measure that could not see grain): Force-
+// FilmGrainColorScale, its amount (1 next to none, about 3 the level's own, 8 to 12 heavy, 0
+// none); ForceFilmGrainTextureScale, the scale of its pattern (the smaller, the coarser; the
+// level's own is 1.5: the grain alone, two frames of a frozen world apart, kept as much of
+// itself one and two pixels along at 1.5 as with the level's own, to within 0.01, so the editor
+// shows 1.5 over it as the grain's size); ForceFilmGrainRandomEnable (0: one pattern holds
+// still, and the change from frame to frame falls to a tenth); ForceFilmGrainLinearFiltering-
+// Enable (0: crisper grain). Later that day, the colour scale's three floats one by one: the
+// grain is one grey pattern, and each float scales it in its own channel (at 10, 0, 0 only red
+// moved), so the grain can be given a colour and a saturation (core/grain_tint.h).
 enum class Kind {
   Float,       // a float
   Int,         // an int, written as the value rounded
@@ -93,6 +110,7 @@ enum class Kind {
   ForceInt,    // an int: 1 forces it on, the game's own value (-1: not forced) is off
   ForceFloat,  // a float the game keeps at -1 when it is not forced; the editor's 0 is the game's own
   ForceVec,    // `count` floats given one value; -1 each while the game does not force them
+  ForceSwitch, // an int: -1 while the game does not force it (shown on), 0 or 1 forced off or on
   Shift,       // a float that counts while the byte at `enable` is 1; the editor's 0 is none
 };
 
@@ -105,6 +123,7 @@ struct Field {
   uint8_t count = 1;     // ForceVec: how many floats
   uint32_t enable = 0;   // Shift: where its switch is
   float unset = -1.0f;   // ForceVec: what the editor shows while the game does not force it
+  float inverse = 0;     // ForceVec: above 0, the editor shows this over the game's value (core/forced_value.h)
 };
 
 const Field kFields[] = {
@@ -120,6 +139,10 @@ const Field kFields[] = {
     {Knob::LookVignette, "vignette", "PostProcess", 0x380, Kind::Bool},
     {Knob::LookVignetteAmount, "vignette-amount", "PostProcess", 0x1C4, Kind::ForceVec, 2, 0, 1.0f},   // ForceVignetteScale
     {Knob::LookGrain, "grain", "PostProcess", 0x364, Kind::Bool},
+    {Knob::LookGrainAmount, "grain-amount", "PostProcess", 0x40, Kind::ForceVec, 3, 0, -1.0f},           // ForceFilmGrainColorScale
+    {Knob::LookGrainSize, "grain-size", "PostProcess", 0x1BC, Kind::ForceVec, 2, 0, -1.0f, 1.5f},       // ForceFilmGrainTextureScale
+    {Knob::LookGrainMoving, "grain-moving", "PostProcess", 0x2F0, Kind::ForceSwitch},                   // ForceFilmGrainRandomEnable
+    {Knob::LookGrainSoft, "grain-soft", "PostProcess", 0x1D4, Kind::ForceSwitch},   // ForceFilmGrainLinearFilteringEnable
     {Knob::LookLens, "lens", "WorldRender", 0x827, Kind::Bool},                // FilmicEffectsEnable
     {Knob::LookOcclusion, "occlusion", "PostProcess", 0x375, Kind::Bool},     // DynamicAOEnable
     {Knob::LookReflections, "reflections", "PostProcess", 0x37F, Kind::Bool},  // ScreenSpaceRaytraceEnable
@@ -146,6 +169,7 @@ const Named kOwnKnobs[] = {
     {Knob::CameraFov, "fov"},      {Knob::CameraRoll, "roll"},          {Knob::FlySpeed, "speed"},
     {Knob::WorldFrozen, "frozen"}, {Knob::WorldSpeed, "world-speed"},   {Knob::WorldCanvas, "canvas"},
     {Knob::WorldSoldiers, "soldiers"}, {Knob::WorldOwnSoldier, "own-soldier"},
+    {Knob::LookGrainSaturation, "grain-saturation"}, {Knob::LookGrainHue, "grain-hue"},
 };
 
 constexpr size_t kLargestField = 12;   // three floats
@@ -189,10 +213,15 @@ bool g_find_again = true;
 struct Snapshot {
   bool read[kFieldCount] = {};     // the field could be read
   float value[kFieldCount] = {};   // as ReadField gives it
+  uint8_t raw[kFieldCount][kLargestField] = {};   // its bytes as read: film grain's colour is in them
   fly::State flight;
   world_time::State time;
 };
 Snapshot g_snap;
+// Film grain's colour as last given (core/grain_tint.h), for when the game's floats have none to
+// read it from: no grain at all, or grey grain for the hue.
+float g_grain_saturation = 0;      // 0 to 1
+float g_grain_hue = kGrainHueDefault;
 bool g_in_frame = false;           // the editor's frame is being drawn: the host answers from g_snap
 std::atomic<bool> g_typing{false};
 std::atomic<bool> g_fly_request{false};
@@ -255,16 +284,23 @@ void FindGroup(size_t i) {
   }
 }
 
-// The bytes of a field read for its value: a ForceVec's first float stands for all of them.
-size_t ReadSize(const Field& field) { return field.kind == Kind::Bool ? 1 : 4; }
-
-// A field's value as the editor shows it, from its bytes as read (four, the unread ones 0)
-// and, for a Shift, its switch.
+// A field's value as the editor shows it, from its bytes as read (Size of them, the rest 0) and,
+// for a Shift, its switch.
 bool Decode(const Field& field, const uint8_t* bytes, uint8_t enable, float* out) {
   float real = 0;
   int32_t whole = 0;
   std::memcpy(&real, bytes, sizeof(real));
   std::memcpy(&whole, bytes, sizeof(whole));
+  if (field.kind == Kind::ForceVec) {
+    // The strongest of its floats. The editor gives them one value, but film grain's colour
+    // gives each of the grain's three its own (core/grain_tint.h), and its amount is the most.
+    for (size_t k = 1; k < field.count; ++k) {
+      float next = 0;
+      std::memcpy(&next, bytes + 4 * k, sizeof(next));
+      if (!std::isfinite(next)) return false;
+      real = std::max(real, next);
+    }
+  }
   switch (field.kind) {
     case Kind::Float:
       if (!std::isfinite(real)) return false;
@@ -284,8 +320,9 @@ bool Decode(const Field& field, const uint8_t* bytes, uint8_t enable, float* out
       *out = whole == 1 ? 1.0f : 0.0f;
       return true;
     case Kind::ForceVec:
-      if (!std::isfinite(real)) return false;
-      *out = real < 0 ? field.unset : real;
+      return ShownForcedVec(real, field.unset, field.inverse, out);
+    case Kind::ForceSwitch:
+      *out = ShownForcedSwitch(whole);
       return true;
     case Kind::Shift:
       if (!enable) {
@@ -299,18 +336,20 @@ bool Decode(const Field& field, const uint8_t* bytes, uint8_t enable, float* out
   return false;
 }
 
-// One field's value, read from the game now.
-bool ReadField(size_t i, float* out) {
+// One field's value, read from the game now; its bytes into `raw` (kLargestField of them) when
+// asked for.
+bool ReadField(size_t i, float* out, uint8_t* raw = nullptr) {
   const Field& field = kFields[i];
   if (!g_instance[i]) return false;
-  uint8_t bytes[4] = {};
+  uint8_t bytes[kLargestField] = {};
   uint8_t enable = 1;
   // A Shift that is switched off is none, whatever its value: the value is not read then.
   if (field.kind == Kind::Shift) {
     if (!xhook::memory::ReadValue(g_instance[i] + field.enable, &enable)) return false;
     if (!enable) return Decode(field, bytes, enable, out);
   }
-  if (!xhook::memory::ReadSafe(g_instance[i] + field.offset, bytes, ReadSize(field))) return false;
+  if (!xhook::memory::ReadSafe(g_instance[i] + field.offset, bytes, Size(field))) return false;
+  if (raw) std::memcpy(raw, bytes, sizeof(bytes));
   return Decode(field, bytes, enable, out);
 }
 
@@ -318,22 +357,23 @@ bool ReadField(size_t i, float* out) {
 // or fails as a whole; when it fails, each field is read on its own. A field that cannot be
 // read has the groups looked up again in the next frame.
 void ReadFields() {
-  uint8_t bytes[kFieldCount][4] = {};
   uint8_t enable[kFieldCount] = {};
   xhook::memory::ReadSpan spans[kFieldCount * 2];
   size_t count = 0;
   for (size_t i = 0; i < kFieldCount; ++i) {
     g_snap.read[i] = false;
+    std::memset(g_snap.raw[i], 0, sizeof(g_snap.raw[i]));
     if (!g_instance[i]) continue;
     const Field& field = kFields[i];
-    spans[count++] = {g_instance[i] + field.offset, bytes[i], ReadSize(field)};
+    spans[count++] = {g_instance[i] + field.offset, g_snap.raw[i], Size(field)};
     if (field.kind == Kind::Shift) spans[count++] = {g_instance[i] + field.enable, &enable[i], sizeof(enable[i])};
   }
   if (count == 0) return;
   const bool batch = xhook::memory::ReadBatchSafe(spans, count);
   for (size_t i = 0; i < kFieldCount; ++i) {
     if (!g_instance[i]) continue;
-    g_snap.read[i] = batch ? Decode(kFields[i], bytes[i], enable[i], &g_snap.value[i]) : ReadField(i, &g_snap.value[i]);
+    g_snap.read[i] = batch ? Decode(kFields[i], g_snap.raw[i], enable[i], &g_snap.value[i])
+                           : ReadField(i, &g_snap.value[i], g_snap.raw[i]);
     if (!g_snap.read[i]) g_find_again = true;
   }
 }
@@ -365,7 +405,10 @@ bool FieldValue(size_t i, float* out) {
 }
 
 // The snapshot takes a field the plugin has just written, so the rest of the frame shows it.
-void Reread(size_t i) { g_snap.read[i] = ReadField(i, &g_snap.value[i]); }
+void Reread(size_t i) {
+  std::memset(g_snap.raw[i], 0, sizeof(g_snap.raw[i]));
+  g_snap.read[i] = ReadField(i, &g_snap.value[i], g_snap.raw[i]);
+}
 
 // The flight and the world's time as the host tells the editor: as read for the frame while
 // the editor draws, else as they are now.
@@ -381,29 +424,50 @@ void WriteSaved(size_t i, const Saved& saved) {
   }
 }
 
-bool WriteField(size_t i, float value) {
+// Where field `i` is to be written, with the bytes the game had there kept for RestoreField
+// unless they are kept already. False when the field cannot be reached.
+bool HoldField(size_t i, uintptr_t* address) {
   const Field& field = kFields[i];
   // A write looks its group up again first: the frame's instance may be a second old
   // (ReadGame), and a group that went with its level must not be written to.
   FindGroup(i);
-  if (!g_instance[i] || !std::isfinite(value)) return false;
-  const uintptr_t address = g_instance[i] + field.offset;
+  if (!g_instance[i]) return false;
+  *address = g_instance[i] + field.offset;
   Saved& saved = g_saved[i];
-  if (saved.held && saved.address != address) saved.held = false;   // another level: its own values
+  if (saved.held && saved.address != *address) saved.held = false;   // another level: its own values
   if (!saved.held) {
-    if (!xhook::memory::ReadSafe(address, saved.bytes, Size(field))) return false;
+    if (!xhook::memory::ReadSafe(*address, saved.bytes, Size(field))) return false;
     if (field.kind == Kind::Shift && !xhook::memory::ReadValue(g_instance[i] + field.enable, &saved.enable)) return false;
-    saved.address = address;
+    saved.address = *address;
     saved.held = true;
   }
+  return true;
+}
+
+// A ForceVec's floats, each its own (WriteField gives them all one value): film grain's colour.
+bool WriteFieldFloats(size_t i, const float* values) {
+  const Field& field = kFields[i];
+  for (size_t k = 0; k < field.count; ++k) {
+    if (!std::isfinite(values[k])) return false;
+  }
+  uintptr_t address = 0;
+  return HoldField(i, &address) && xhook::memory::WriteSafe(address, values, Size(field));
+}
+
+bool WriteField(size_t i, float value) {
+  const Field& field = kFields[i];
+  uintptr_t address = 0;
+  if (!std::isfinite(value) || !HoldField(i, &address)) return false;
+  Saved& saved = g_saved[i];
   switch (field.kind) {
     case Kind::ForceVec: {
-      if (value < 0) {
+      float game = 0;
+      if (!WrittenForcedVec(value, field.inverse, &game)) {
         WriteSaved(i, saved);
         return true;
       }
       float values[kLargestField / 4];
-      for (float& v : values) v = value;
+      for (float& v : values) v = game;
       return xhook::memory::WriteSafe(address, values, Size(field));
     }
     case Kind::Shift: {
@@ -442,6 +506,10 @@ bool WriteField(size_t i, float value) {
       if (value <= 0.5f && forced == 1) forced = -1;
       return xhook::memory::WriteSafe(address, &forced, sizeof(forced));
     }
+    case Kind::ForceSwitch: {
+      const int32_t forced = WrittenForcedSwitch(value);
+      return xhook::memory::WriteSafe(address, &forced, sizeof(forced));
+    }
     default:
       return false;   // written above
   }
@@ -454,6 +522,86 @@ void RestoreField(size_t i) {
   const uintptr_t instance = g_supported ? settings::Find(kFields[i].group) : 0;
   if (instance && instance + kFields[i].offset == saved.address) WriteSaved(i, saved);
   saved.held = false;
+}
+
+// Film grain's colour (core/grain_tint.h). The game holds it in the three floats of the grain's
+// colour scale (LookGrainAmount), one a channel: the strongest is the amount, and how much less
+// the others are is the colour.
+struct Grain {
+  bool forced = false;   // the game's own grain is replaced, by grain of `amount`
+  float amount = 0;
+  float saturation = 0;  // 0 grey to 1 the hue at full strength
+  float hue = kGrainHueDefault;
+};
+
+// A saturation given while the game's own grain was in, forced it at the level's own amount: a
+// colour lent the grain its amount, and taking the colour away gives the game's own grain back.
+bool g_grain_lent = false;
+
+// A hue in degrees from 0 to 360. 360 stays 360, the slider's right end; the rest comes round.
+float WrapHue(float hue) {
+  if (!std::isfinite(hue)) return kGrainHueDefault;
+  if (hue >= 0 && hue <= 360.0f) return hue;
+  const float wrapped = std::fmod(hue, 360.0f);
+  return wrapped < 0 ? wrapped + 360.0f : wrapped;
+}
+
+// The grain's three floats as the game holds them: as read for the frame while the editor draws,
+// else read now. False when they cannot be read.
+bool GrainScalesNow(size_t i, float scales[3]) {
+  static_assert(kLargestField >= 3 * sizeof(float), "the grain's three floats");
+  if (g_in_frame) {
+    if (!g_snap.read[i]) return false;
+    std::memcpy(scales, g_snap.raw[i], 3 * sizeof(float));
+    return true;
+  }
+  return g_instance[i] && xhook::memory::ReadSafe(g_instance[i] + kFields[i].offset, scales, 3 * sizeof(float));
+}
+
+// The grain as the editor shows it. The game's own grain is grey. Grain forced to none, and grey
+// grain, have no colour to read: they show the one given last.
+Grain GrainNow() {
+  Grain grain;
+  grain.hue = g_grain_hue;
+  size_t i = 0;
+  float scales[3] = {};
+  if (!FieldOf(Knob::LookGrainAmount, &i) || !GrainScalesNow(i, scales)) return grain;
+  float hue = g_grain_hue;
+  if (!ReadGrainScales(scales, &grain.amount, &grain.saturation, &hue)) return grain;   // the game's own
+  grain.forced = true;
+  if (grain.amount <= 0) {
+    grain.saturation = g_grain_saturation;
+    return grain;
+  }
+  // Within half a degree of the hue given last it is that hue: 0 and 360 are one red, and the
+  // slider stays where it was let go.
+  const float apart = std::fabs(hue - g_grain_hue);
+  if (std::min(apart, 360.0f - apart) >= 0.5f) grain.hue = hue;
+  return grain;
+}
+
+// Grain of `amount` (0 or more) in a colour, each of its three floats its own. The colour is
+// kept for when the grain has none to read it from.
+bool WriteGrain(float amount, float saturation, float hue) {
+  size_t i = 0;
+  if (!FieldOf(Knob::LookGrainAmount, &i) || !std::isfinite(amount) || amount < 0) return false;
+  g_grain_saturation = std::isfinite(saturation) ? std::min(1.0f, std::max(0.0f, saturation)) : 0.0f;
+  if (g_grain_saturation < kGrainLeastSaturation) g_grain_saturation = 0;   // as GrainScales writes it
+  g_grain_hue = WrapHue(hue);
+  float scales[3] = {};
+  GrainScales(amount, g_grain_saturation, g_grain_hue, scales);
+  const bool wrote = WriteFieldFloats(i, scales);
+  Reread(i);
+  return wrote;
+}
+
+// The game's own grain back, grey.
+void RestoreGrain() {
+  size_t i = 0;
+  if (!FieldOf(Knob::LookGrainAmount, &i)) return;
+  RestoreField(i);
+  Reread(i);
+  g_grain_lent = false;
 }
 
 // The leases of the document in use: none for a document that took the place of the one they
@@ -660,6 +808,11 @@ class GameHost : public ui::Host {
       case Knob::WorldSoldiers:
       case Knob::WorldOwnSoldier:
         return g_supported && soldiers_ > 0;   // as listed for this frame
+      case Knob::LookGrainSaturation:
+      case Knob::LookGrainHue: {   // held in the grain's colour scale
+        size_t i = 0;
+        return FieldOf(Knob::LookGrainAmount, &i) && g_instance[i] != 0;
+      }
       default: {
         size_t i = 0;
         return FieldOf(knob, &i) && g_instance[i] != 0;
@@ -677,6 +830,8 @@ class GameHost : public ui::Host {
       case Knob::WorldCanvas: return CanvasOn() ? 1.0f : 0.0f;
       case Knob::WorldSoldiers: return g_cast.level_hidden ? 0.0f : 1.0f;
       case Knob::WorldOwnSoldier: return g_cast.own_hidden ? 0.0f : 1.0f;
+      case Knob::LookGrainSaturation: return GrainNow().saturation * 100.0f;
+      case Knob::LookGrainHue: return GrainNow().hue;
       default: {
         size_t i = 0;
         float value = 0;
@@ -730,6 +885,44 @@ class GameHost : public ui::Host {
         SetOwnHidden(value < 0.5f);
         listed_once_ = false;
         return;
+      case Knob::LookGrainAmount: {
+        // A new amount keeps the grain's colour; below 0, the game's own grain comes back.
+        if (std::isnan(value)) return;
+        if (value < 0) {
+          RestoreGrain();
+          return;
+        }
+        const Grain grain = GrainNow();
+        if (WriteGrain(value, grain.saturation, grain.hue)) g_grain_lent = false;   // given, not lent by a colour
+        return;
+      }
+      case Knob::LookGrainSaturation: {
+        if (!std::isfinite(value)) return;
+        float saturation = std::min(1.0f, std::max(0.0f, value / 100.0f));
+        if (saturation < kGrainLeastSaturation) saturation = 0;   // written as grey, and read back so
+        const Grain grain = GrainNow();
+        if (!grain.forced) {
+          // The game's own grain is grey: a colour forces it, at the amount the level has.
+          if (saturation > 0 && WriteGrain(kLevelGrain, saturation, grain.hue)) g_grain_lent = true;
+          return;
+        }
+        if (saturation <= 0 && g_grain_lent) {
+          RestoreGrain();
+          return;
+        }
+        WriteGrain(grain.amount, saturation, grain.hue);
+        return;
+      }
+      case Knob::LookGrainHue: {
+        if (!std::isfinite(value)) return;
+        const Grain grain = GrainNow();
+        g_grain_hue = WrapHue(value);
+        // Grey grain, or none, has no colour to change: the hue waits for a saturation.
+        if (grain.forced && grain.amount > 0 && grain.saturation > 0) {
+          WriteGrain(grain.amount, grain.saturation, g_grain_hue);
+        }
+        return;
+      }
       default: {
         size_t i = 0;
         if (!FieldOf(knob, &i)) return;
@@ -777,6 +970,27 @@ class GameHost : public ui::Host {
         SetOwnHidden(true);
         listed_once_ = false;
         return;
+      case Knob::LookGrainAmount:
+        RestoreGrain();
+        return;
+      case Knob::LookGrainSaturation: {
+        const Grain grain = GrainNow();
+        if (g_grain_lent) {
+          RestoreGrain();
+        } else if (grain.forced && grain.saturation > 0) {
+          WriteGrain(grain.amount, 0.0f, grain.hue);
+        }
+        g_grain_saturation = 0;
+        return;
+      }
+      case Knob::LookGrainHue: {
+        const Grain grain = GrainNow();
+        g_grain_hue = kGrainHueDefault;
+        if (grain.forced && grain.amount > 0 && grain.saturation > 0) {
+          WriteGrain(grain.amount, grain.saturation, kGrainHueDefault);
+        }
+        return;
+      }
       default: {
         size_t i = 0;
         if (!FieldOf(knob, &i)) return;
@@ -1064,6 +1278,10 @@ void Shutdown() {
 void RestoreLook() {
   std::lock_guard<std::mutex> lock(g_mutex);
   for (size_t i = 0; i < kFieldCount; ++i) RestoreField(i);
+  // The grain's colour goes with the grain: the game's own is grey.
+  g_grain_saturation = 0;
+  g_grain_hue = kGrainHueDefault;
+  g_grain_lent = false;
   ShowEveryone();   // every soldier the plugin hid is drawn again, the person's own too
 }
 
@@ -1369,6 +1587,9 @@ std::vector<KnobState> Knobs() {
     state.changed = FieldOf(knob, &i) && g_saved[i].held;
     if (knob == Knob::WorldSoldiers) state.changed = g_cast.level_hidden;
     if (knob == Knob::WorldOwnSoldier) state.changed = g_cast.own_hidden;
+    // The grain's colour is changed while the grain has one, or a hue other than its first.
+    if (knob == Knob::LookGrainSaturation) state.changed = state.reached && state.value > 0;
+    if (knob == Knob::LookGrainHue) state.changed = state.reached && std::fabs(state.value - kGrainHueDefault) >= 0.5f;
     out.push_back(state);
   }
   return out;

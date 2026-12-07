@@ -173,6 +173,17 @@ try {
   Check 'refused: log records the refusal' ((Test-Path $log) -and ((Get-Content $log -Tail 20) -join "`n") -match 'unsupported')
   Stop-Stub $a
 
+  # A plugin handed in from the live folder itself: clearing out the earlier copies there must
+  # not take it away before it is copied (on 2026-12-07 it did, and the inject failed).
+  $a = Start-Stub $false
+  $liveSource = Join-Path $root 'build\live\bf6director-handed-in.dll'
+  Copy-Item $dll $liveSource -Force
+  $r = Tool inject --pid $a.id --dll $liveSource
+  Check 'a plugin handed in from the live folder is copied, not deleted' (
+    (Test-Path $liveSource) -and "$($r.json.error)" -match 'unsupported')
+  Stop-Stub $a
+  Remove-Item $liveSource -ErrorAction SilentlyContinue
+
   # 2. With the explicit opt-in the probe layer runs in a foreign process.
   $b = Start-Stub $true
   $r = Tool inject --pid $b.id --dll $dll
@@ -210,6 +221,103 @@ try {
   $r = Tool cmd --pid $b.id census 0x1000
   Check 'census without its arguments is an error' ($r.code -ne 0 -and $r.json.ok -eq $false)
   Check 'stand-in survived the census' (-not $b.proc.HasExited)
+
+  # seek: where 8-byte values sit, read from the pages in memory. The stand-in's object lives on
+  # its heap; seeking its function table finds the object.
+  $r = Tool cmd --pid $b.id r $b.object 8
+  $tableBytes = @(for ($i = 0; $i -lt 16; $i += 2) { "$($r.json.hex)".Substring($i, 2) })
+  [array]::Reverse($tableBytes)
+  $value = '0x' + ($tableBytes -join '')
+  $r = Tool cmd --pid $b.id seek $value
+  Check 'seek starts a scan' ($r.code -eq 0 -and $r.json.ok -eq $true)
+  $r = Tool cmd --pid $b.id seek $value
+  Check 'seek refuses a second scan while one runs, or has finished already' ($r.code -eq 0 -or "$($r.json.error)" -match 'running')
+  $deadline = (Get-Date).AddSeconds(60)
+  do {
+    Start-Sleep -Milliseconds 200
+    $r = Tool cmd --pid $b.id seek state
+  } while ($r.json.scanning -and (Get-Date) -lt $deadline)
+  Check 'seek finishes and says what it read' ($r.code -eq 0 -and $r.json.done -eq $true -and $r.json.scanning -eq $false -and
+    $r.json.read_bytes -gt 0 -and @($r.json.values).Count -ge 1)
+  $r = Tool cmd --pid $b.id seek hits $value 4096
+  $found = @($r.json.hits | ForEach-Object { [Convert]::ToUInt64(("$_" -replace '^0x', ''), 16) })
+  $objectAt = [Convert]::ToUInt64(("$($b.object)" -replace '^0x', ''), 16)
+  Check 'seek finds the object by its function table' ($r.code -eq 0 -and $r.json.total -ge 1 -and $found -contains $objectAt)
+  # The marker's first eight bytes are only in the stand-in's image: private memory has no copy,
+  # and the plugin keeps none of the values it was asked for where its own scan would see them.
+  $pairs = @(for ($i = 0; $i -lt 16; $i += 2) { $markerHex.Substring($i, 2) })
+  [array]::Reverse($pairs)
+  $markerQword = '0x' + ($pairs -join '')
+  $r = Tool cmd --pid $b.id seek $markerQword
+  $deadline = (Get-Date).AddSeconds(60)
+  do {
+    Start-Sleep -Milliseconds 200
+    $r = Tool cmd --pid $b.id seek state
+  } while ($r.json.scanning -and (Get-Date) -lt $deadline)
+  $r = Tool cmd --pid $b.id seek hits $markerQword 16
+  Check 'seek does not find the plugin''s own copy of what it seeks' ($r.code -eq 0 -and $r.json.total -eq 0)
+  $r = Tool cmd --pid $b.id seek hits 0x1234 5
+  Check 'seek: hits only for a value the last scan sought' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $r = Tool cmd --pid $b.id seek
+  Check 'seek without a value is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
+  $r = Tool cmd --pid $b.id seek nothex
+  Check 'seek: values are numbers' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $r = Tool cmd --pid $b.id seek 0
+  Check 'seek: zero is not sought' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  Check 'stand-in survived the seeks' (-not $b.proc.HasExited)
+
+  # Typed writes, and memory of the plugin's own for structs passed into the game. A pointer
+  # write refuses a value that does not point at readable memory: a mistyped pointer written
+  # into the game crashes it later, in the game's own code (it did, 2026-12-06 23:23).
+  $r = Tool cmd --pid $b.id mem alloc 64
+  Check 'mem alloc: gives a block' ($r.code -eq 0 -and $r.json.ok -eq $true -and "$($r.json.addr)" -match '^0x' -and $r.json.size -ge 64)
+  $block = "$($r.json.addr)"
+  $blockAt = [Convert]::ToUInt64(($block -replace '^0x', ''), 16)
+  function At([uint64]$offset) { '0x{0:X}' -f ($blockAt + $offset) }
+  Check 'mem alloc: the block reads as zeros' ((Bytes $b.id $block 32) -eq ('00' * 32))
+  $r = Tool cmd --pid $b.id wq $block 0x1122334455667788
+  Check 'wq: says what was there and what is there now' ($r.code -eq 0 -and $r.json.ok -eq $true -and $r.json.before -eq '0x0' -and $r.json.after -eq '0x1122334455667788')
+  Check 'wq: eight bytes, little-endian' ((Bytes $b.id $block 8) -eq '8877665544332211')
+  $r = Tool cmd --pid $b.id wd (At 8) 0xAABBCCDD
+  Check 'wd: four bytes' ($r.code -eq 0 -and $r.json.after -eq '0xAABBCCDD' -and (Bytes $b.id (At 8) 4) -eq 'DDCCBBAA')
+  $r = Tool cmd --pid $b.id wb (At 12) 0x7F
+  Check 'wb: one byte' ($r.code -eq 0 -and $r.json.after -eq '0x7F' -and (Bytes $b.id (At 12) 4) -eq '7F000000')
+  $r = Tool cmd --pid $b.id wf (At 16) 0.5
+  Check 'wf: a float' ($r.code -eq 0 -and $r.json.after -eq '0.5' -and (Bytes $b.id (At 16) 4) -eq '0000003F')
+  $r = Tool cmd --pid $b.id wd (At 8) 0x100000000
+  Check 'wd: refuses a value wider than four bytes' ($r.code -ne 0 -and $r.json.ok -eq $false -and (Bytes $b.id (At 8) 4) -eq 'DDCCBBAA')
+  $r = Tool cmd --pid $b.id wb (At 12) 256
+  Check 'wb: refuses a value wider than a byte' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $r = Tool cmd --pid $b.id wf (At 16) nan
+  Check 'wf: refuses what is not a finite number' ($r.code -ne 0 -and $r.json.ok -eq $false -and (Bytes $b.id (At 16) 4) -eq '0000003F')
+  $blockLe = (@(for ($i = 0; $i -lt 8; $i++) { '{0:X2}' -f (($blockAt -shr (8 * $i)) -band 0xFF) }) -join '')
+  $r = Tool cmd --pid $b.id wptr (At 24) $block
+  Check 'wptr: writes a pointer to readable memory' ($r.code -eq 0 -and $r.json.ok -eq $true -and (Bytes $b.id (At 24) 8) -eq $blockLe)
+  $r = Tool cmd --pid $b.id wptr (At 24) 0x10
+  Check 'wptr: refuses a value that points nowhere readable, and writes nothing' ($r.code -ne 0 -and "$($r.json.error)" -match 'readable' -and (Bytes $b.id (At 24) 8) -eq $blockLe)
+  $r = Tool cmd --pid $b.id wptr (At 24) 0
+  Check 'wptr: null is a pointer' ($r.code -eq 0 -and $r.json.after -eq '0x0' -and (Bytes $b.id (At 24) 8) -eq ('00' * 8))
+  $r = Tool cmd --pid $b.id wq 0x10 1
+  Check 'wq: unwritable address is an error, not a crash' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $r = Tool cmd --pid $b.id wq $block
+  Check 'wq without a value is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
+  $r = Tool cmd --pid $b.id mem list
+  Check 'mem list: names the block' ($r.code -eq 0 -and (@($r.json.blocks | ForEach-Object { $_.addr }) -contains $block))
+  $r = Tool cmd --pid $b.id mem free 0x10
+  Check 'mem free: refuses what the plugin did not give out' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $r = Tool cmd --pid $b.id mem free $block
+  Check 'mem free: gives a block back' ($r.code -eq 0 -and $r.json.ok -eq $true)
+  $r = Tool cmd --pid $b.id mem list
+  Check 'mem list: the block is gone' ($r.code -eq 0 -and -not (@($r.json.blocks | ForEach-Object { $_.addr }) -contains $block))
+  $r = Tool cmd --pid $b.id r $block 8
+  Check 'mem free: the memory is gone' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $r = Tool cmd --pid $b.id mem alloc 0
+  Check 'mem alloc: refuses nothing' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $r = Tool cmd --pid $b.id mem alloc 2000000
+  Check 'mem alloc: refuses more than a megabyte' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $r = Tool cmd --pid $b.id mem alloc 100
+  Check 'mem alloc: a block left in place at unload' ($r.code -eq 0 -and $r.json.ok -eq $true)
+  Check 'stand-in survived the typed writes' (-not $b.proc.HasExited)
 
   $r = Tool cmd --pid $b.id info
   Check 'info names the host executable' ($r.json.ok -eq $true -and $r.json.exe -eq 'host_stub.exe')
@@ -965,7 +1073,9 @@ try {
   $png = Join-Path $scratch 'shot.png'
   Remove-Item $png -ErrorAction SilentlyContinue
   $r = Tool shot --pid $shotPid --out $png
-  Check 'shot: a window gives its own picture' ($r.code -eq 0 -and $r.json.source -eq 'window' -and (Test-Path $png))
+  $shotOk = $r.code -eq 0 -and $r.json.source -eq 'window' -and (Test-Path $png)
+  Check 'shot: a window gives its own picture' $shotOk
+  if (-not $shotOk) { Write-Host "  bf6d shot said: $($r.raw)" }
   Remove-Item $png -ErrorAction SilentlyContinue
   $r = Tool shot --pid $shotPid --out $png --screen
   Check 'shot: the screen is not copied for a window that is not in front' ($r.code -ne 0 -and

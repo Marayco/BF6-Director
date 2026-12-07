@@ -97,23 +97,42 @@ void TestAutoScale() {
 
 void TestFullHd() {
   const Layout l = ComputeLayout(1920, 1080, 1.0f, PanelState{});
-  CHECK(l.top.h == 44 && l.top.w == 1920 && l.top.y == 0);
+  CHECK(l.top.h == 32 && l.top.w == 1920 && l.top.y == 0);
   CHECK(l.status.h == 26 && l.status.bottom() == 1080);
   CHECK(l.timeline.h == 270 && l.timeline.w == 1920 && l.timeline.bottom() == l.status.y);
-  CHECK(l.left.w == 280 && l.left.x == 0 && l.left.y == 44);
+  CHECK(l.left.w == 280 && l.left.x == 0 && l.left.y == 32);
   CHECK(l.right.w == 346 && l.right.right() == 1920);
-  CHECK(l.picture.x == 280 && l.picture.y == 44 && l.picture.w == 1920 - 280 - 346 && l.picture.h == 1080 - 44 - 26 - 270);
+  CHECK(l.picture.x == 280 && l.picture.y == 32 && l.picture.w == 1920 - 280 - 346 && l.picture.h == 1080 - 32 - 26 - 270);
+  CheckTiling(l, 1920, 1080);
+}
+
+// The top bar, the window's title bar in the game, is as thin as the caption Windows 11 gives a
+// window: 32 units (user, 2026-12-07, beside After Effects: "our title bar is EXTREMELY thick
+// IMO, it doesnt look natural"). It was 44. It keeps that height with a frame to fit and with
+// the panels hidden, and only clean view, which has no bar, takes it away.
+void TestTopBarIsAsThinAsACaption() {
+  CHECK(ComputeLayout(1920, 1080, 1.0f, PanelState{}).top.h == 32);
+  CHECK(ComputeLayout(1782, 903, AutoScale(1782, 903), PanelState{}).top.h == 27);   // the user's window, at 0.85
+  CHECK(ComputeLayout(1280, 720, AutoScale(1280, 720), PanelState{}).top.h == 22);
+  CHECK(ComputeLayout(3840, 2160, AutoScale(3840, 2160), PanelState{}).top.h == 64);
+  CHECK(ComputeLayout(1782, 903, 0.85f, PanelState{}, 1782.0f / 903.0f, kWellPad).top.h == 27);
+  PanelState bare;
+  bare.left = false;
+  bare.right = false;
+  bare.timeline = false;
+  const Layout l = ComputeLayout(1920, 1080, 1.0f, bare, 1920.0f / 1080.0f, kWellPad);
+  CHECK(l.top.h == 32 && l.picture.y == 32 && l.left.y == 32 && l.right.y == 32);
   CheckTiling(l, 1920, 1080);
 }
 
 void TestSmallAndLarge() {
   const Layout small = ComputeLayout(1280, 720, AutoScale(1280, 720), PanelState{});
   CHECK(small.left.w == 192 && small.right.w == 230);   // 15% and 18% of the width, as at 1080p
-  CHECK(small.top.h == 31 && small.status.h == 18 && small.timeline.h == 180);
+  CHECK(small.top.h == 22 && small.status.h == 18 && small.timeline.h == 180);
   CheckTiling(small, 1280, 720);
 
   const Layout big = ComputeLayout(3840, 2160, AutoScale(3840, 2160), PanelState{});
-  CHECK(big.top.h == 88 && big.status.h == 52 && big.left.w == 560 && big.timeline.h == 540);
+  CHECK(big.top.h == 64 && big.status.h == 52 && big.left.w == 560 && big.timeline.h == 540);
   CheckTiling(big, 3840, 2160);
 }
 
@@ -275,8 +294,8 @@ void TestUsersWindowShowsTheWholeFrame() {
   const float w = 1552;
   const float h = 930;
   const Layout l = ComputeLayout(w, h, AutoScale(w, h), PanelState{}, w / h, kWellPad);
-  CHECK(l.timeline.h == 237 && l.left.w == 224 && l.right.w == 280);
-  CHECK(l.monitor.x == 235 && l.monitor.y == 46 && l.monitor.w >= 1026 && l.monitor.h >= 615);
+  CHECK(l.timeline.h == 246 && l.left.w == 224 && l.right.w == 280);
+  CHECK(l.monitor.x == 235 && l.monitor.y == 37 && l.monitor.w >= 1026 && l.monitor.h >= 615);
   float across = 0;
   float along = 0;
   BarsOf(l, &across, &along);
@@ -297,12 +316,15 @@ void TestCollapsedTimelineKeepsTheWholeFrame() {
   CheckTiling(l, 1552, 930);
 }
 
-// At 1080p the editor keeps the proportions it had: they already fit the 16:9 frame.
-void TestFittingKeepsFullHd() {
+// At 1080p the side panels keep the widths they have without a frame to fit, and the monitor
+// is 1266 x 712, a well's margin under the bar. The timeline takes the height the 16:9 frame
+// does not need: 282, a little more than its quarter of the window.
+void TestFittingAtFullHd() {
   const Layout plain = ComputeLayout(1920, 1080, 1.0f, PanelState{});
   const Layout fitted = ComputeLayout(1920, 1080, 1.0f, PanelState{}, 1920.0f / 1080.0f, kWellPad);
-  CHECK(fitted.timeline.h == plain.timeline.h && fitted.left.w == plain.left.w && fitted.right.w == plain.right.w);
-  CHECK(fitted.monitor.x == 294 && fitted.monitor.y == 58 && fitted.monitor.w == 1266 && fitted.monitor.h == 712);
+  CHECK(fitted.left.w == plain.left.w && fitted.right.w == plain.right.w);
+  CHECK(fitted.timeline.h == 282 && plain.timeline.h == 270);
+  CHECK(fitted.monitor.x == 294 && fitted.monitor.y == 46 && fitted.monitor.w == 1266 && fitted.monitor.h == 712);
 }
 
 // A window too wide for its height, with a frame of its shape: the timeline stops at its
@@ -517,6 +539,7 @@ void TestPageTabsFitAtAnySize() {
 int main() {
   TestAutoScale();
   TestFullHd();
+  TestTopBarIsAsThinAsACaption();
   TestSmallAndLarge();
   TestSameShareAtEverySize();
   TestFloorWindow();
@@ -527,7 +550,7 @@ int main() {
   TestNoBarsAtAnySize();
   TestUsersWindowShowsTheWholeFrame();
   TestCollapsedTimelineKeepsTheWholeFrame();
-  TestFittingKeepsFullHd();
+  TestFittingAtFullHd();
   TestWideWindowWidensThePanels();
   TestTallWindowKeepsTheTimelineBounded();
   TestFittingWithHiddenPanels();

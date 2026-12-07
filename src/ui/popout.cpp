@@ -3,12 +3,39 @@
 #include <algorithm>
 #include <cmath>
 
+#include "core/motion.h"
+#include "imgui_internal.h"
 #include "ui/director_ui.h"
 
 namespace bf6d::ui {
 
+namespace {
+
+// Draws what a window drew this frame at `scale` of its size about `origin`, `alpha` as solid:
+// its points and the rectangles they are clipped to alike, so what shows is the window itself
+// made smaller, its shadow (which lies outside it, in the same list) with it. The windows inside
+// it draw into lists of their own (Dear ImGui's DC.ChildWindows) and go the same way.
+void DrawOpening(ImGuiWindow* window, ImVec2 origin, float scale, float alpha) {
+  ImDrawList* list = window->DrawList;
+  for (ImDrawVert& vertex : list->VtxBuffer) {
+    vertex.pos.x = origin.x + (vertex.pos.x - origin.x) * scale;
+    vertex.pos.y = origin.y + (vertex.pos.y - origin.y) * scale;
+  }
+  for (ImDrawCmd& command : list->CmdBuffer) {
+    ImVec4& clip = command.ClipRect;
+    clip.x = origin.x + (clip.x - origin.x) * scale;
+    clip.y = origin.y + (clip.y - origin.y) * scale;
+    clip.z = origin.x + (clip.z - origin.x) * scale;
+    clip.w = origin.y + (clip.w - origin.y) * scale;
+  }
+  Fade(list, 0, alpha);
+  for (ImGuiWindow* child : window->DC.ChildWindows) DrawOpening(child, origin, scale, alpha);
+}
+
+}  // namespace
+
 bool DirectorUi::BeginPopOut(const char* id, const char* title, ImVec2 first_size, ImVec2 smallest, bool* open,
-                             bool focus, Rect* content, const ImVec2* anchor) {
+                             bool focus, Rect* content, const ImVec2* anchor, const ImVec2* from) {
   const ImVec2 first(std::min(first_size.x, in_->width), std::min(first_size.y, in_->height));
   ImGui::SetNextWindowSize(first, ImGuiCond_FirstUseEver);
   if (anchor) {
@@ -38,6 +65,16 @@ bool DirectorUi::BeginPopOut(const char* id, const char* title, ImVec2 first_siz
   ImGui::PopStyleColor(3);
   ImGui::PopStyleVar(3);
   ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
+
+  // As it opens it pops out of what opened it; EndPopOut draws it so. A window that was open
+  // already and only comes to the front again does not.
+  PopOutOpening& opening = openings_[ImGui::GetCurrentWindowRead()->ID];
+  if (ImGui::IsWindowAppearing()) {
+    opening.seconds = settings_.motion ? 0.0f : kOpenSeconds;
+    opening.from_button = from != nullptr;
+    if (from) opening.from = *from;
+  }
+  opening.seconds = OpeningTime(opening.seconds, in_->dt);
 
   const ImVec2 pos = ImGui::GetWindowPos();
   const ImVec2 size = ImGui::GetWindowSize();
@@ -77,6 +114,21 @@ bool DirectorUi::BeginPopOut(const char* id, const char* title, ImVec2 first_siz
 
 void DirectorUi::EndPopOut() {
   ImGui::PopStyleVar();
+  // While it opens, all it drew is drawn smaller and fainter about the point it comes out of: the
+  // point of it nearest the button that opened it, or its middle. The pointer finds its controls
+  // where they will be once it is open.
+  ImGuiWindow* window = ImGui::GetCurrentWindowRead();
+  const auto opening = openings_.find(window->ID);
+  if (settings_.motion && opening != openings_.end()) {
+    const Opening look = OpeningAt(opening->second.seconds);
+    if (!look.done()) {
+      const ImVec2 min = window->Pos;
+      const ImVec2 max(min.x + window->Size.x, min.y + window->Size.y);
+      const ImVec2 origin = opening->second.from_button ? ImClamp(opening->second.from, min, max)
+                                                        : ImVec2((min.x + max.x) * 0.5f, (min.y + max.y) * 0.5f);
+      DrawOpening(window, origin, look.scale, look.alpha);
+    }
+  }
   ImGui::End();
 }
 
