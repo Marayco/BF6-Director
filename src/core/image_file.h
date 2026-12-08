@@ -15,8 +15,15 @@ namespace bf6d {
 bool WritePngFile(const std::wstring& path, const uint8_t* rgb, uint32_t width, uint32_t height, uint32_t stride,
                   std::string* error);
 
+// The same at 16 bits a channel (a 16-bit PNG): every shade of the game's 10-bit picture is kept.
+bool WritePng16File(const std::wstring& path, const uint16_t* rgb, uint32_t width, uint32_t height, uint32_t stride,
+                    std::string* error);
+
 // Reads any picture Windows can (a PNG among them) as red, green, blue, 8 bits each.
 bool ReadImageFile(const std::wstring& path, uint32_t* width, uint32_t* height, std::vector<uint8_t>* rgb,
                    std::string* error);
+// And at 16 bits each: an 8-bit picture comes as 257 times its values.
+bool ReadImageFile16(const std::wstring& path, uint32_t* width, uint32_t* height, std::vector<uint16_t>* rgb,
+                     std::string* error);
 
 }  // namespace bf6d

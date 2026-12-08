@@ -102,6 +102,10 @@ void TickSkipped();
 // pixels come back too (8 bits a channel: red, green, blue, rows top to bottom); with
 // `with_editor`, the frame is taken after the editor has been drawn into it (when it is up).
 bool Measure(Stats* out, std::string* error, std::vector<uint8_t>* pixels = nullptr, bool with_editor = false);
+// The same with the game's frame at 16 bits a channel (red, green, blue, rows top to bottom): its
+// own 10 bits each, widened (core/export_settings.h Widen10), none rounded away. For a still or a
+// video's frames at their best.
+bool MeasureDeep(Stats* out, std::string* error, std::vector<uint16_t>* rgb16);
 
 // The depth of the frame, as the game tagged it for DLSS (plugin/sl_tap.h, which must be on),
 // copied out on the presenting thread before the frame is presented.

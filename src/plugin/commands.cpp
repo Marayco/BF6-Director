@@ -12,6 +12,7 @@
 #include "core/anim_names.h"
 #include "core/clip_fit.h"
 #include "core/export_settings.h"
+#include "core/still_settings.h"
 #include "core/performance.h"
 #include "core/png_writer.h"
 #include "core/pointer_census.h"
@@ -1350,7 +1351,7 @@ std::string Rest(const Tokens& t, size_t from) {
 // into a video file: its size, rate and frames counted by decoding them; one of its frames as a
 // PNG beside it; how much two of its frames differ (the mean over every pixel and channel, 0 to 1).
 std::string VideoCommand(const Tokens& t) {
-  const std::string usage = "usage: video export [preset|range|in|out|fps|height|format|quality|interface|settle=<value> ...] [path] | video state | video cancel | video info <path> | "
+  const std::string usage = "usage: video export [preset|range|in|out|fps|height|format|quality|interface|settle|supersample=<value> ...] [path] | video state | video cancel | video info <path> | "
                             "video frame <n> <path> | video diff <a> <b> <path>";
   if (t.size() < 2) return protocol::Error(usage);
   std::string error;
@@ -1442,6 +1443,39 @@ std::string VideoCommand(const Tokens& t) {
       .Raw("ms_read", Number(static_cast<float>(video.ms_read)))
       .Raw("ms_resize", Number(static_cast<float>(video.ms_resize)))
       .Raw("ms_write", Number(static_cast<float>(video.ms_write)))
+      .Done();
+}
+
+// still export [key=value ...] [path] | still state: a still of the game's picture (director.h
+// ExportStill; core/still_settings.h ApplyStillOption), and how the last one went.
+std::string StillCommand(const Tokens& t) {
+  const std::string usage = "usage: still export [preset|format|supersample|height|interface=<value> ...] [path] | still state";
+  if (t.size() < 2) return protocol::Error(usage);
+  std::string error;
+  if (t[1] == "export") {
+    StillSettings settings;
+    size_t at = 2;
+    for (; at < t.size(); ++at) {
+      const size_t equals = t[at].find('=');
+      if (equals == std::string::npos) break;
+      if (!ApplyStillOption(std::string_view(t[at]).substr(0, equals), std::string_view(t[at]).substr(equals + 1), &settings,
+                            &error)) {
+        return protocol::Error(error);
+      }
+    }
+    if (!director::ExportStill(Rest(t, at), settings, &error)) return protocol::Error(error);
+  } else if (t[1] != "state" || t.size() != 2) {
+    return protocol::Error(usage);
+  }
+  const ui::StillNow still = director::StillState();
+  return Reply()
+      .Bool("ok", true)
+      .Bool("busy", still.busy)
+      .Bool("supersample", still.supersample)
+      .U64("serial", still.serial)
+      .Bool("failed", still.failed)
+      .Str("note", still.note)
+      .Str("path", still.path)
       .Done();
 }
 
@@ -3085,6 +3119,7 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "window") return WindowCommand(t);
   if (name == "film") return FilmCommand(t);
   if (name == "video") return VideoCommand(t);
+  if (name == "still") return StillCommand(t);
   if (name == "booth") return BoothCommand(t);
   if (name == "cast") return CastCommand(t);
   if (name == "look") return Look(t);

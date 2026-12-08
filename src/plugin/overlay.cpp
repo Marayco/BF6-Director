@@ -20,6 +20,7 @@
 
 #include "backends/imgui_impl_dx12.h"
 #include "core/director_keys.h"
+#include "core/export_settings.h"
 #include "core/portrait.h"
 #include "core/portrait_pack.h"
 #include "core/screen_pointer.h"
@@ -139,6 +140,10 @@ std::atomic<bool> g_measure_wanted{false};
 std::vector<uint8_t> g_measure_pixels;
 std::atomic<bool> g_measure_keep{false};
 std::atomic<bool> g_measure_editor{false};
+// Or, for a still or a video's frames at their best (MeasureDeep): 16 bits a channel, the
+// picture's own 10 bits widened, instead of the 8-bit pixels.
+std::vector<uint16_t> g_measure_deep_pixels;
+std::atomic<bool> g_measure_deep{false};
 // Or, asked for by `frame save <name> depth`: the frame's depth instead of its colour.
 std::atomic<bool> g_measure_depth{false};
 DepthStats g_depth_stats;
@@ -995,12 +1000,33 @@ bool Pixel(const uint8_t* row, UINT x, DXGI_FORMAT format, double c[3]) {
   }
 }
 
+// One pixel as 16 bits a channel, from the picture's own values: nothing rounded away.
+void Pixel16(const uint8_t* row, UINT x, DXGI_FORMAT format, uint16_t c[3]) {
+  switch (format) {
+    case DXGI_FORMAT_R10G10B10A2_UNORM: {
+      uint32_t v = 0;
+      std::memcpy(&v, row + static_cast<size_t>(x) * 4, 4);
+      c[0] = Widen10(v & 1023);
+      c[1] = Widen10((v >> 10) & 1023);
+      c[2] = Widen10((v >> 20) & 1023);
+      return;
+    }
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+      for (int i = 0; i < 3; ++i) c[i] = Widen8(row[static_cast<size_t>(x) * 4 + 2 - i]);
+      return;
+    default:   // R8G8B8A8, the only other read (Pixel answered for the format before)
+      for (int i = 0; i < 3; ++i) c[i] = Widen8(row[static_cast<size_t>(x) * 4 + i]);
+      return;
+  }
+}
+
 double Luma(const double c[3]) { return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; }
 
 // Reads a copy of the frame: its mean colour, its detail, and how it changed since the last
 // one measured.
 bool Average(const uint8_t* data, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint, DXGI_FORMAT format, Stats* out,
-             std::vector<uint8_t>* pixels, std::string* error) {
+             std::vector<uint8_t>* pixels, std::vector<uint16_t>* deep, std::string* error) {
   const UINT width = footprint.Footprint.Width;
   const UINT height = footprint.Footprint.Height;
   double probe[3] = {};
@@ -1069,13 +1095,21 @@ bool Average(const uint8_t* data, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& foot
       }
     }
   }
+  if (deep) {
+    deep->resize(static_cast<size_t>(width) * height * 3);
+    for (UINT y = 0; y < height; ++y) {
+      const uint8_t* row = data + static_cast<size_t>(y) * footprint.Footprint.RowPitch;
+      uint16_t* to = deep->data() + static_cast<size_t>(y) * width * 3;
+      for (UINT x = 0; x < width; ++x) Pixel16(row, x, format, to + static_cast<size_t>(x) * 3);
+    }
+  }
   return true;
 }
 
 // Copies the buffer (in COPY_SOURCE) to memory the processor can read, waits for it, and
 // measures it. Runs on the presenting thread, once for each measurement asked for.
 bool MeasureBuffer(Renderer& r, ID3D12Resource* buffer, FrameSlot& slot, Stats* out, std::vector<uint8_t>* pixels,
-                   std::string* error) {
+                   std::vector<uint16_t>* deep, std::string* error) {
   const D3D12_RESOURCE_DESC desc = buffer->GetDesc();
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
   UINT64 total = 0;
@@ -1125,7 +1159,7 @@ bool MeasureBuffer(Renderer& r, ID3D12Resource* buffer, FrameSlot& slot, Stats* 
       *error = "the copy of the picture cannot be read";
       ok = false;
     } else {
-      ok = Average(static_cast<const uint8_t*>(mapped), footprint, desc.Format, out, pixels, error);
+      ok = Average(static_cast<const uint8_t*>(mapped), footprint, desc.Format, out, pixels, deep, error);
       const D3D12_RANGE none{0, 0};
       readback->Unmap(0, &none);
     }
@@ -1134,11 +1168,13 @@ bool MeasureBuffer(Renderer& r, ID3D12Resource* buffer, FrameSlot& slot, Stats* 
   return ok;
 }
 
-void FinishMeasure(bool ok, const Stats& stats, std::vector<uint8_t> pixels, const std::string& error) {
+void FinishMeasure(bool ok, const Stats& stats, std::vector<uint8_t> pixels, const std::string& error,
+                   std::vector<uint16_t> deep = {}) {
   std::lock_guard<std::mutex> lock(g_measure_mutex);
   if (g_measure_phase != 1) return;
   g_measure = stats;
   g_measure_pixels = std::move(pixels);
+  g_measure_deep_pixels = std::move(deep);
   g_measure_error = error;
   g_measure_phase = ok ? 2 : 3;
   g_measure_wanted.store(false);
@@ -1358,9 +1394,11 @@ void TakeMeasure(Renderer& r, ID3D12Resource* buffer, FrameSlot& slot) {
   Stats stats;
   std::string error;
   std::vector<uint8_t> pixels;
+  std::vector<uint16_t> deep;
   const bool keep = g_measure_keep.load(std::memory_order_acquire);
-  const bool ok = MeasureBuffer(r, buffer, slot, &stats, keep ? &pixels : nullptr, &error);
-  FinishMeasure(ok, stats, std::move(pixels), error);
+  const bool want_deep = g_measure_deep.load(std::memory_order_acquire);
+  const bool ok = MeasureBuffer(r, buffer, slot, &stats, keep ? &pixels : nullptr, want_deep ? &deep : nullptr, &error);
+  FinishMeasure(ok, stats, std::move(pixels), error, std::move(deep));
 }
 
 bool DrawFrame(IDXGISwapChain* swap) {
@@ -1702,7 +1740,8 @@ void SetRecording(bool on) {
 
 namespace {
 
-bool MeasureNext(Stats* out, std::string* error, std::vector<uint8_t>* pixels, bool with_editor, bool depth) {
+bool MeasureNext(Stats* out, std::string* error, std::vector<uint8_t>* pixels, bool with_editor, bool depth,
+                 std::vector<uint16_t>* deep = nullptr) {
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_hooked.load()) {
@@ -1720,7 +1759,9 @@ bool MeasureNext(Stats* out, std::string* error, std::vector<uint8_t>* pixels, b
   }
   g_measure_phase = 1;
   g_measure_pixels.clear();
+  g_measure_deep_pixels.clear();
   g_measure_keep.store(pixels != nullptr, std::memory_order_release);
+  g_measure_deep.store(deep != nullptr, std::memory_order_release);
   g_measure_editor.store(with_editor, std::memory_order_release);
   g_measure_depth.store(depth, std::memory_order_release);
   g_measure_wanted.store(true, std::memory_order_release);
@@ -1738,7 +1779,9 @@ bool MeasureNext(Stats* out, std::string* error, std::vector<uint8_t>* pixels, b
   }
   *out = g_measure;
   if (pixels) *pixels = std::move(g_measure_pixels);
+  if (deep) *deep = std::move(g_measure_deep_pixels);
   g_measure_pixels.clear();
+  g_measure_deep_pixels.clear();
   return true;
 }
 
@@ -1746,6 +1789,10 @@ bool MeasureNext(Stats* out, std::string* error, std::vector<uint8_t>* pixels, b
 
 bool Measure(Stats* out, std::string* error, std::vector<uint8_t>* pixels, bool with_editor) {
   return MeasureNext(out, error, pixels, with_editor, false);
+}
+
+bool MeasureDeep(Stats* out, std::string* error, std::vector<uint16_t>* rgb16) {
+  return MeasureNext(out, error, nullptr, false, false, rgb16);
 }
 
 bool MeasureDepth(DepthStats* out, std::string* error, std::vector<uint8_t>* pixels) {

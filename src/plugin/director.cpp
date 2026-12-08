@@ -36,6 +36,7 @@
 #include "core/portrait.h"
 #include "core/portrait_pack.h"
 #include "core/root_motion.h"
+#include "core/still_settings.h"
 #include "core/take.h"
 #include "core/time_control.h"
 #include "core/video_writer.h"
@@ -2215,6 +2216,162 @@ ui::BoothNow BoothNowLocked() {
   return out;
 }
 
+// --- exports drawn larger ---
+
+// Render.ResolutionScale (+0xF8 of the "Render" settings group, the game's own 1.0): an export
+// drawn at 1.5 or 2 times the picture's size (core/export_settings.h kSupersamples, where what it
+// does and costs is measured). Under g_mutex. Put back after each export, when the free camera is
+// left (RestoreLook) and on unload.
+constexpr uint32_t kResolutionScale = 0xF8;
+struct HeldScale {
+  bool held = false;
+  uintptr_t address = 0;
+  float game = 1.0f;   // what the game had there
+};
+HeldScale g_render_scale;
+
+bool SetRenderScaleLocked(float scale) {
+  if (!g_supported || !std::isfinite(scale) || scale < 0.5f || scale > 2.0f) return false;
+  const uintptr_t instance = settings::Find("Render");
+  if (!instance) return false;
+  const uintptr_t address = instance + kResolutionScale;
+  if (!g_render_scale.held || g_render_scale.address != address) {
+    float game = 0;
+    if (!xhook::memory::ReadValue(address, &game) || !std::isfinite(game) || game < 0.25f || game > 4.0f) return false;
+    g_render_scale = {true, address, game};
+  }
+  return xhook::memory::WriteSafe(address, &scale, sizeof(scale));
+}
+
+void PutRenderScaleBackLocked() {
+  if (!g_render_scale.held) return;
+  const uintptr_t instance = g_supported ? settings::Find("Render") : 0;
+  if (instance && instance + kResolutionScale == g_render_scale.address) {
+    xhook::memory::WriteSafe(g_render_scale.address, &g_render_scale.game, sizeof(g_render_scale.game));
+  }
+  g_render_scale.held = false;
+}
+
+// Waits, without a lock, until the game has presented `count` frames since it had presented `since`
+// (overlay::State::presents), at most `most` seconds. False when it drew fewer.
+bool WaitForPresents(uint64_t since, uint64_t count, double most) {
+  const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(most);
+  while (overlay::Get().presents < since + count) {
+    if (std::chrono::steady_clock::now() >= end) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return true;
+}
+
+// After the supersample changed: the game makes its buffers again (its first frame came 1-2.5 s
+// later at 2x) and its anti-aliasing gathers a history. Then how many frames a second it draws now.
+double SettleSupersample(std::string* error) {
+  const uint64_t since = overlay::Get().presents;
+  if (!WaitForPresents(since, kSupersampleSettleFrames, 20.0)) {
+    *error = "the game drew too few frames at the larger size";
+    return 0;
+  }
+  const auto started = std::chrono::steady_clock::now();
+  const uint64_t counted = overlay::Get().presents;
+  WaitForPresents(counted, 6, 3.0);
+  const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  const uint64_t drawn = overlay::Get().presents - counted;
+  return seconds > 0 && drawn > 0 ? drawn / seconds : 1.0;
+}
+
+// --- a still ---
+
+// File > Export still (core/still_settings.h): the game's next frame, without the editor, at 16 bits
+// a channel or 8, drawn larger when asked and made smaller when asked. On its own thread.
+void TakeStill(const std::string& path, StillSettings settings) {
+  using Clock = std::chrono::steady_clock;
+  const Clock::time_point began = Clock::now();
+  const float supersample = NearestSupersample(settings.supersample);
+  std::string error;
+  bool interface_hidden = false;
+  bool scaled = false;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_exporting.load()) {
+      error = "a video is being made";
+    } else {
+      size_t field = 0;
+      if (settings.hide_interface && g_supported && g_interface_shown && FieldOf(Knob::WorldInterface, &field)) {
+        WriteField(field, 0.0f);
+        interface_hidden = true;
+      }
+      if (supersample > 1.0f) {
+        scaled = SetRenderScaleLocked(supersample);
+        if (!scaled) error = "the game's render scale cannot be reached (choose 1x)";
+      }
+    }
+  }
+  if (error.empty() && scaled) {
+    SettleSupersample(&error);
+  } else if (error.empty() && interface_hidden) {
+    WaitForPresents(overlay::Get().presents, 3, 2.0);   // a frame drawn without it
+  }
+  overlay::Stats stats;
+  std::vector<uint16_t> deep;
+  std::string why;
+  if (error.empty() && !overlay::MeasureDeep(&stats, &why, &deep)) error = "the frame could not be read (" + why + ")";
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (scaled) PutRenderScaleBackLocked();
+    size_t field = 0;
+    if (interface_hidden && g_interface_shown && FieldOf(Knob::WorldInterface, &field)) RestoreField(field);
+  }
+  uint32_t width = 0, height = 0;
+  if (error.empty()) {
+    ExportSize(stats.width, stats.height, settings.height, false, &width, &height);
+    const uint16_t* pixels = deep.data();
+    uint32_t stride = stats.width;
+    std::vector<uint16_t> smaller;
+    if (width < stats.width || height < stats.height) {
+      ShrinkRgb16(deep.data(), stats.width, stats.height, stats.width, width, height, &smaller);
+      pixels = smaller.data();
+      stride = width;
+    }
+    const std::wstring file = std::filesystem::u8path(path).wstring();
+    bool ok = false;
+    if (settings.format == StillFormat::Png16) {
+      ok = WritePng16File(file, pixels, width, height, stride, &why);
+    } else {
+      std::vector<uint8_t> narrow;
+      NarrowRgb16(pixels, width, height, stride, &narrow);
+      ok = WritePngFile(file, narrow.data(), width, height, width, &why);
+    }
+    if (!ok) error = "it could not be written (" + why + ")";
+  }
+  const size_t slash = path.find_last_of("\\/");
+  const std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+  char detail[160];
+  std::snprintf(detail, sizeof(detail), " (%u x %u, %d bits a channel%s; it took %.1f s)", width, height,
+                settings.format == StillFormat::Png16 ? 16 : 8,
+                scaled ? (supersample >= 2.0f ? ", drawn at 2x" : ", drawn at 1.5x") : "",
+                std::chrono::duration<double>(Clock::now() - began).count());
+  std::lock_guard<std::mutex> lock(g_still_mutex);
+  g_still.busy = false;
+  g_still.failed = !error.empty();
+  const std::string where = SavedWhere(path, ui::StillsFolder(), "Documents\\BF6 Director\\Stills");
+  g_still.note = error.empty() ? "Saved the still " + name + " " + where + detail + "."
+                               : "The still could not be saved: " + error + ".";
+  g_still.path = error.empty() ? path : std::string();
+  ++g_still.serial;
+  log::Line("still: %s", g_still.note.c_str());
+}
+
+// Starts a still on its thread; false when one is being taken.
+bool StartStill(const std::string& path, const StillSettings& settings) {
+  std::lock_guard<std::mutex> lock(g_still_mutex);
+  if (g_still.busy) return false;
+  if (g_still_thread.joinable()) g_still_thread.join();
+  g_still.busy = true;
+  // Not on the caller's: the frame is read on the presenting thread, which may be drawing the call.
+  g_still_thread = std::thread([path, settings]() { TakeStill(path, settings); });
+  return true;
+}
+
 // --- a video of the camera's path ---
 
 void VideoDone(bool ok, const std::string& note) {
@@ -2242,6 +2399,7 @@ double VideoFrameSeconds(const ExportSettings& settings) {
 // that is a folder of frames has no extension.
 struct VideoOut {
   bool png = false;
+  bool deep = false;                // png: 16 bits a channel
   std::string path;
   VideoWriter mp4;
   bool opened = false;
@@ -2285,6 +2443,13 @@ bool WriteVideoFrame(VideoOut* out, const uint8_t* rgb, uint32_t stride, int ind
                       error);
 }
 
+bool WriteVideoFrame16(VideoOut* out, const uint16_t* rgb, uint32_t stride, int index, std::string* error) {
+  char number[16];
+  std::snprintf(number, sizeof(number), "%06d", index + 1);
+  return WritePng16File(std::filesystem::u8path(out->stem + number + ".png").wstring(), rgb, out->width, out->height, stride,
+                        error);
+}
+
 bool CloseVideoOut(VideoOut* out, const ExportPlan& plan, int written, double film_fps, double speed, std::string* error) {
   if (!out->opened) return true;
   if (!out->png) return out->mp4.Close(error);
@@ -2294,6 +2459,7 @@ bool CloseVideoOut(VideoOut* out, const ExportPlan& plan, int written, double fi
   timing.Set("width", json::Value::Number(out->width));
   timing.Set("height", json::Value::Number(out->height));
   timing.Set("frames", json::Value::Number(written));
+  timing.Set("bits", json::Value::Number(out->deep ? 16 : 8));
   timing.Set("first_film_frame", json::Value::Number(plan.first));
   timing.Set("last_film_frame", json::Value::Number(plan.last));
   timing.Set("film_fps", json::Value::Number(film_fps));
@@ -2311,7 +2477,14 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
   bool on_path = false; // the camera has keys: it is put on its path at each frame
   FreePose own;         // the director's own camera, to go back to when the view is not the film's
   bool interface_hidden = false;
+  bool scaled = false;  // drawn larger (ExportSettings::supersample) until the end
+  const float supersample = NearestSupersample(settings.supersample);
   std::string error;
+  bool still_busy = false;
+  {
+    std::lock_guard<std::mutex> lock(g_still_mutex);
+    still_busy = g_still.busy;
+  }
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     Ensure();
@@ -2329,7 +2502,12 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
       error = "the free camera is off";
     } else if (g_booth.open) {
       error = "the catalog is open";
+    } else if (still_busy) {
+      error = "a still is being taken";
+    } else if (supersample > 1.0f && !(scaled = SetRenderScaleLocked(supersample))) {
+      error = "the game's render scale cannot be reached (choose 1x)";
     } else {
+      g_exporting.store(true);   // from here, until everything is put back below
       film_fps = source.film_fps;
       speed = source.film_speed;
       on_path = !source.camera_keys.empty();
@@ -2360,14 +2538,21 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
     VideoDone(false, "No video: " + error + ".");
     return;
   }
-  const double frame_seconds = VideoFrameSeconds(settings);
+  // Drawn larger, the game first makes its buffers again, and then draws far fewer frames a second:
+  // each frame of the video is given time for several of them. Should it fail, no frame is made and
+  // everything is put back below as after any video.
+  double frame_seconds = VideoFrameSeconds(settings);
+  if (scaled) {
+    const double rate = SettleSupersample(&error);
+    if (rate > 0) frame_seconds = std::max(frame_seconds, kExportFramesEach / rate * 1.15 + kVideoAfterSettle);
+  }
   const double settle_seconds = std::clamp(settings.settle_ms, kExportSettleLeast, kExportSettleMost) / 1000.0;
   {
     std::lock_guard<std::mutex> lock(g_video_mutex);
     g_video.frame = 0;
     g_video.frames = plan.frames;
     g_video.fps = plan.fps;
-    g_video.png = settings.format == ExportFormat::PngSequence;
+    g_video.png = settings.format != ExportFormat::Mp4;
     g_video.seconds_left = plan.estimate;
     g_video.ms_wait = g_video.ms_read = g_video.ms_resize = g_video.ms_write = 0;
     g_video.hardware = false;
@@ -2387,15 +2572,16 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
     std::string ignored;
     world_time::SetScale(static_cast<float>(speed_before / (plan.fps * frame_seconds)), &ignored);
   }
-  g_exporting.store(true);
   VideoOut out;
-  out.png = settings.format == ExportFormat::PngSequence;
+  out.png = settings.format != ExportFormat::Mp4;
+  out.deep = settings.format == ExportFormat::Png16Sequence;
   out.path = path;
   uint32_t picture_width = 0, picture_height = 0;
   int written = 0;
   bool cancelled = false;
   double sum_wait = 0, sum_read = 0, sum_resize = 0, sum_write = 0;
   std::vector<uint8_t> smaller;
+  std::vector<uint16_t> smaller_deep;
   const auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
   const Clock::time_point began = Clock::now();
   Clock::time_point due = began;
@@ -2428,14 +2614,18 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
       // 30 frames a second), too slow for the game's cues: they are posed frame by frame then.
       FollowClips(frame, running ? RunningPace(world_time::Get()) : FilmPace::ThroughFrozen);
     }
+    const uint64_t placed_presents = overlay::Get().presents;
     // A frame that took longer than its share starts the clock again from here.
     if (Clock::now() > due + std::chrono::milliseconds(40)) due = Clock::now();
     std::this_thread::sleep_until(due + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(settle_seconds)));
+    // And the game has drawn the new place a few times: at 2x it draws about five frames a second.
+    WaitForPresents(placed_presents, kExportFramesEach, 5.0);
     const Clock::time_point settled = Clock::now();
     overlay::Stats stats;
     std::vector<uint8_t> pixels;
+    std::vector<uint16_t> deep;
     std::string why;
-    if (!overlay::Measure(&stats, &why, &pixels, false)) {
+    if (!(out.deep ? overlay::MeasureDeep(&stats, &why, &deep) : overlay::Measure(&stats, &why, &pixels, false))) {
       error = "the game's frame could not be read (" + why + ")";
       break;
     }
@@ -2458,15 +2648,21 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
     // Smaller than the picture: made so in linear light. An MP4 of the picture's size takes it as it
     // is (the writer leaves an odd column or row out).
     const uint8_t* frame_pixels = pixels.data();
+    const uint16_t* frame_deep = deep.data();
     uint32_t stride = stats.width;
     const bool resized = out.height < (stats.height & ~1u) || out.width < (stats.width & ~1u);
-    if (resized) {
+    if (resized && out.deep) {
+      ShrinkRgb16(deep.data(), stats.width, stats.height, stats.width, out.width, out.height, &smaller_deep);
+      frame_deep = smaller_deep.data();
+      stride = out.width;
+    } else if (resized) {
       ShrinkRgb(pixels.data(), stats.width, stats.height, stats.width, out.width, out.height, &smaller);
       frame_pixels = smaller.data();
       stride = out.width;
     }
     const Clock::time_point shrunk = Clock::now();
-    if (!WriteVideoFrame(&out, frame_pixels, stride, written, &why)) {
+    if (!(out.deep ? WriteVideoFrame16(&out, frame_deep, stride, written, &why)
+                   : WriteVideoFrame(&out, frame_pixels, stride, written, &why))) {
       error = "a frame could not be written (" + why + ")";
       break;
     }
@@ -2509,6 +2705,7 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_exporting.store(false);
     Unforce();
+    if (scaled) PutRenderScaleBackLocked();
     size_t field = 0;
     if (interface_hidden && g_interface_shown && FieldOf(Knob::WorldInterface, &field)) {
       RestoreField(field);
@@ -2525,6 +2722,7 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
   const size_t slash = path.find_last_of("\\/");
   const std::string file = slash == std::string::npos ? path : path.substr(slash + 1);
   const std::string what = out.png ? "frames" : "video";
+  const std::string where = SavedWhere(path, ui::VideosFolder(), "Documents\\BF6 Director\\Videos");
   const double took = std::chrono::duration<double>(Clock::now() - began).count();
   if (!error.empty()) {
     VideoDone(false, written > 0 ? "The " + what + " stopped at frame " + std::to_string(written) + " of " +
@@ -2532,14 +2730,14 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
                                  : "No video: " + error + ".");
   } else if (cancelled) {
     VideoDone(true, written > 0 ? "Stopped. The first " + std::to_string(written) + " of " + std::to_string(plan.frames) +
-                                      " frames are in " + file + " in Documents\\BF6 Director\\Videos."
+                                      " frames are in " + file + " " + where + "."
                                 : "Stopped before the first frame: no video.");
   } else {
-    char text[200];
-    std::snprintf(text, sizeof(text), " (%d frames, %ux%u, %d fps, %.1f s; it took %.0f s)", written, out.width, out.height,
-                  plan.fps, static_cast<double>(written) / plan.fps, took);
-    VideoDone(true, (out.png ? "Saved the frames in " : "Saved the video ") + file + " in Documents\\BF6 Director\\Videos" +
-                        text + ".");
+    char text[240];
+    std::snprintf(text, sizeof(text), " (%d frames, %ux%u, %d fps, %.1f s%s%s; it took %.0f s)", written, out.width, out.height,
+                  plan.fps, static_cast<double>(written) / plan.fps, out.deep ? ", 16 bits a channel" : "",
+                  scaled ? (supersample >= 2.0f ? ", drawn at 2x" : ", drawn at 1.5x") : "", took);
+    VideoDone(true, (out.png ? "Saved the frames in " : "Saved the video ") + file + " " + where + text + ".");
   }
 }
 
@@ -3213,37 +3411,12 @@ class GameHost : public ui::Host {
   ui::StillNow StillState() const override {
     std::lock_guard<std::mutex> lock(g_still_mutex);
     ui::StillNow out = g_still;
-    out.can = g_supported;
+    out.can = true;                  // any host that presents (the stand-in too)
+    out.supersample = g_supported;   // drawing larger needs the game's settings
     return out;
   }
 
-  void ExportStill(const std::string& path) override {
-    std::lock_guard<std::mutex> lock(g_still_mutex);
-    if (g_still.busy) return;
-    if (g_still_thread.joinable()) g_still_thread.join();
-    g_still.busy = true;
-    // Not here: the frame is read on the presenting thread, which is drawing this very call.
-    g_still_thread = std::thread([path]() {
-      overlay::Stats stats;
-      std::string error;
-      std::vector<uint8_t> pixels;
-      bool ok = overlay::Measure(&stats, &error, &pixels, false);
-      if (ok) {
-        const std::vector<uint8_t> png = EncodePng(stats.width, stats.height, pixels);
-        ok = !png.empty() && ui::WriteText(path, std::string(png.begin(), png.end()), &error);
-        if (png.empty()) error = "the frame came back without its pixels";
-      }
-      std::lock_guard<std::mutex> inner(g_still_mutex);
-      g_still.busy = false;
-      g_still.failed = !ok;
-      const size_t slash = path.find_last_of("\\/");
-      const std::string file = slash == std::string::npos ? path : path.substr(slash + 1);
-      g_still.note = ok ? "Saved the still " + file + " in Documents\\BF6 Director\\Stills."
-                        : "The still could not be saved: " + error + ".";
-      ++g_still.serial;
-      log::Line("still: %s", g_still.note.c_str());
-    });
-  }
+  void ExportStill(const std::string& path, const StillSettings& settings) override { StartStill(path, settings); }
 
   bool HasWindow() const override { return game_window::Found(); }
   // Requests only. The window belongs to the game's own thread, and the drawing call must
@@ -3416,6 +3589,7 @@ void Shutdown() {
 void RestoreLook() {
   std::lock_guard<std::mutex> lock(g_mutex);
   for (size_t i = 0; i < kFieldCount; ++i) RestoreField(i);
+  PutRenderScaleBackLocked();   // an export drawn larger ends drawn at the game's own size
   // The grain's colour goes with the grain: the game's own is grey.
   g_grain_saturation = 0;
   g_grain_hue = kGrainHueDefault;
@@ -3635,6 +3809,9 @@ std::vector<std::string> PopOuts() {
   std::vector<std::string> out;
   if (!g_ui) return out;
   for (const Knob knob : g_ui->popouts()) out.push_back(knob == Knob::Count ? "animations" : KnobName(knob));
+  // The export windows are not knobs' windows; named after their ids ("##export", "##still").
+  if (g_ui->export_open()) out.push_back("export");
+  if (g_ui->still_open()) out.push_back("still");
   return out;
 }
 
@@ -4226,6 +4403,26 @@ bool ExportVideo(const std::string& path, const ExportSettings& settings, std::s
 }
 
 ui::VideoNow VideoState() { return g_host.VideoState(); }
+
+bool ExportStill(const std::string& path, const StillSettings& settings, std::string* error) {
+  std::string to = path;
+  if (to.empty()) {
+    const std::string folder = ui::StillsFolder();
+    if (folder.empty()) {
+      *error = "Windows did not say where Documents is";
+      return false;
+    }
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch());
+    to = folder + "\\Still " + std::to_string(now.count()) + ".png";
+  }
+  if (!StartStill(to, settings)) {
+    *error = "a still is being taken";
+    return false;
+  }
+  return true;
+}
+
+ui::StillNow StillState() { return g_host.StillState(); }
 
 void CancelVideo() { g_video_cancel.store(true); }
 

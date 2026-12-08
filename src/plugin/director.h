@@ -234,6 +234,12 @@ bool ExportVideo(const std::string& path, const ExportSettings& settings, std::s
 ui::VideoNow VideoState();
 void CancelVideo();
 
+// A still as `settings` say (ui::Host::ExportStill; core/still_settings.h). With no path it goes to
+// Documents\BF6 Director\Stills under the time. False when one is being taken; how it went is the
+// outcome (StillState).
+bool ExportStill(const std::string& path, const StillSettings& settings, std::string* error);
+ui::StillNow StillState();
+
 // The catalog's booth, as the editor sees it.
 ui::BoothNow BoothState();
 // For the commands: its spot, its camera and who stands there.

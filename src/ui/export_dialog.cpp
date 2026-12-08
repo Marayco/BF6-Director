@@ -21,8 +21,13 @@ namespace {
 
 constexpr Choice kPresets[] = {
     {0, "Quick", "An MP4 of the picture as it is: the fastest"},
-    {1, "Best", "An MP4 at its best quality, each frame given longer to settle"},
-    {2, "For editing", "A folder of PNG frames, without loss, for an editing program"},
+    {1, "Best", "An MP4 at its best quality, drawn at twice the size: slow"},
+    {2, "For editing", "16-bit PNG frames drawn at twice the size, without loss, for an editing program: slow"},
+};
+constexpr Choice kDetail[] = {
+    {1.0f, "1x", "The picture as the game draws it"},
+    {1.5f, "1.5x", "Drawn at 1.5 times the size and made smaller by the game: finer, about four times as slow"},
+    {2.0f, "2x", "Drawn at twice the size: the finest, about ten times as slow"},
 };
 constexpr Choice kRanges[] = {
     {0, "Camera keys", "The camera's path, from its first key to its last"},
@@ -38,6 +43,7 @@ constexpr Choice kRates[] = {
 constexpr Choice kFiles[] = {
     {0, "MP4", "H.264 in an MP4: plays anywhere"},
     {1, "PNG frames", "A folder of numbered pictures and timing.json, without loss"},
+    {2, "PNG 16-bit", "The same with every shade the game drew (it draws 10 bits), for grading"},
 };
 constexpr Choice kQualities[] = {
     {0, "Good", "A small file"},
@@ -92,7 +98,8 @@ void DirectorUi::DrawExportDialog() {
   const ExportPlan plan = PlanExport(chosen, source);
   const bool mp4 = chosen.format == ExportFormat::Mp4;
   const bool custom = chosen.range == ExportRange::Custom;
-  const int rows = 6 + (custom ? 2 : 0) + (mp4 ? 1 : 0);
+  const bool larger = host_->StillState().supersample;   // drawing larger needs the game's settings
+  const int rows = 7 + (custom ? 2 : 0) + (mp4 ? 1 : 0);
   const float strip = px(46);
   const float width = px(440);
   const float height = strip + px(10) + px(34) * static_cast<float>(rows) + px(12) + px(40) + px(32) + px(18);
@@ -161,8 +168,15 @@ void DirectorUi::DrawExportDialog() {
     if (rate >= 0) chosen.fps = static_cast<int>(kRates[rate].value);
 
     row();
-    const int file = ChoiceField("File", kFiles, 2, chosen.format == ExportFormat::PngSequence ? 1.0f : 0.0f);
-    if (file >= 0) chosen.format = file == 1 ? ExportFormat::PngSequence : ExportFormat::Mp4;
+    const int detail = ChoiceField("Detail", kDetail, larger ? 3 : 1, NearestSupersample(chosen.supersample));
+    if (detail >= 0) chosen.supersample = kDetail[detail].value;
+
+    row();
+    const float file_lit = chosen.format == ExportFormat::Png16Sequence ? 2.0f : chosen.format == ExportFormat::PngSequence ? 1.0f : 0.0f;
+    const int file = ChoiceField("File", kFiles, 3, file_lit);
+    if (file >= 0) {
+      chosen.format = file == 2 ? ExportFormat::Png16Sequence : file == 1 ? ExportFormat::PngSequence : ExportFormat::Mp4;
+    }
     if (mp4) {
       row();
       const int quality = ChoiceField("Quality", kQualities, 3, static_cast<float>(static_cast<int>(chosen.quality)));
@@ -205,7 +219,9 @@ void DirectorUi::DrawExportDialog() {
 void DirectorUi::StartExport() {
   const VideoNow video = host_->VideoState();
   if (!video.can || video.busy) return;
-  const ExportPlan plan = PlanExport(settings_.video, ExportSourceNow());
+  ExportSettings settings = settings_.video;
+  if (!host_->StillState().supersample) settings.supersample = 1.0f;   // only the game draws larger
+  const ExportPlan plan = PlanExport(settings, ExportSourceNow());
   if (!plan.ok) {
     Notify(plan.problem, 2);
     return;
@@ -224,9 +240,9 @@ void DirectorUi::StartExport() {
   StopPlayback();
   if (catalog_open_) CloseCatalog();
   EndPlacing(true);   // one carried stays where he stands; one not there yet is not added
-  const bool mp4 = settings_.video.format == ExportFormat::Mp4;
+  const bool mp4 = settings.format == ExportFormat::Mp4;
   host_->ExportVideo(folder + "\\" + (name.empty() ? std::string("Video") : name) + " " + stamp + (mp4 ? ".mp4" : ""),
-                     settings_.video);
+                     settings);
 }
 
 }  // namespace bf6d::ui

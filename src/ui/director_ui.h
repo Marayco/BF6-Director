@@ -233,10 +233,12 @@ struct ClearNow {
 // How the last still went (Host::StillState).
 struct StillNow {
   bool can = false;           // the host can take one at all
+  bool supersample = false;   // and draw it larger (core/still_settings.h)
   bool busy = false;
   uint64_t serial = 0;        // counts finished stills, so the editor sees a new outcome
   bool failed = false;
   std::string note;           // the outcome, as a sentence
+  std::string path;           // the file the last one went to, when it was saved
 };
 struct AnimListing {
   bool can_read = false;      // the host can find the level's clips at all
@@ -339,10 +341,11 @@ class Host {
   // The film's marks changed (an actor placed or moved, Item::marked): the host keeps the soldiers
   // on them from now on, rather than from its next look. The film says where; the host holds them.
   virtual void MarksChanged() {}
-  // A still: the game's next frame, without the editor, written as a PNG to `path`. Only a request:
-  // StillNow says how it went.
+  // A still: the game's next frame, without the editor, written as a PNG to `path` as `settings`
+  // say (core/still_settings.h: 8 or 16 bits a channel, drawn larger, made smaller). Only a
+  // request: StillNow says how it went.
   virtual StillNow StillState() const { return {}; }
-  virtual void ExportStill(const std::string& path) {}
+  virtual void ExportStill(const std::string& path, const StillSettings& settings) {}
   // A video of the film: the stretch, rate, size and file `settings` say (core/export_settings.h),
   // frame by frame, without the editor, written to `path` (an MP4, or a folder of PNG frames). Only
   // a request: it takes far longer than the film is, VideoNow says how far it is, and CancelVideo
@@ -440,6 +443,9 @@ class DirectorUi {
   // The windows of their own that are open, the one in front last; Knob::Count is the
   // animation browser.
   const std::vector<Knob>& popouts() const { return popouts_; }
+  // File > Export video's and File > Export still's windows.
+  bool export_open() const { return export_open_; }
+  bool still_open() const { return still_open_; }
   // How far, in pixels, what each window of its own drew the last time it was drawn reached past
   // its content's left, right or bottom edge (0: nothing did), by the window's id without "##"
   // (regression, 2026-12-08: the export window's rows under the first fell off its left edge).
@@ -605,7 +611,10 @@ class DirectorUi {
   void DrawFacing(const Item& item, const std::string& name);
   // The heading an actor is drawn and kept with: its facing once set, else its soldier's. Radians.
   bool ActorHeading(const Item& item, float* out) const;
-  void ExportStill();
+  // still_dialog.cpp: File > Export still, a small window of its own (core/still_settings.h).
+  void OpenStillDialog();
+  void DrawStillDialog();
+  void StartStill();                   // as the window's choices (settings_.still) say
   void DrawVideoProgress();            // over the workspace while a video is written
   // export_dialog.cpp: File > Export video, a small window of its own (core/export_settings.h).
   void OpenExportDialog();
@@ -896,6 +905,8 @@ class DirectorUi {
   Settings settings_;                  // the person's, as the host last gave them
   bool export_open_ = false;           // File > Export video's window
   bool export_focus_ = false;          // brought to the front on its next frame
+  bool still_open_ = false;            // File > Export still's window
+  bool still_focus_ = false;
   uint64_t settings_revision_ = ~0ull; // the host's revision of them; ~0 before the first frame
   bool settings_window_open_ = false;
   bool settings_window_focus_ = false; // it comes to the front in its next frame

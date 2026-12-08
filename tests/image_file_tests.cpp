@@ -75,6 +75,62 @@ void AFrameReadsBackExactly() {
   DeleteFileW(path.c_str());
 }
 
+// The bit depth a PNG says it holds (IHDR: signature 8 bytes, length 4, "IHDR" 4, width 4, height 4).
+int BitDepthOf(const std::wstring& path) {
+  FILE* file = nullptr;
+  if (_wfopen_s(&file, path.c_str(), L"rb") != 0 || !file) return -1;
+  uint8_t head[25] = {};
+  const size_t read = std::fread(head, 1, sizeof(head), file);
+  std::fclose(file);
+  return read == sizeof(head) ? head[24] : -1;
+}
+
+// A still at 16 bits a channel: the file is a 16-bit PNG, and every value of every channel reads
+// back exactly, the low bits too.
+void ADeepPictureReadsBackExactly() {
+  const uint32_t width = 29, height = 17, stride = 31;
+  std::vector<uint16_t> rgb(static_cast<size_t>(stride) * height * 3, 0);
+  for (uint32_t y = 0; y < height; ++y) {
+    for (uint32_t x = 0; x < stride; ++x) {
+      uint16_t* p = rgb.data() + (static_cast<size_t>(y) * stride + x) * 3;
+      p[0] = static_cast<uint16_t>(x * 2251 + y * 7);
+      p[1] = static_cast<uint16_t>(y * 3853 + 1);
+      p[2] = static_cast<uint16_t>((x * 977 + y * 1361) ^ 0x5A5A);
+      if (x >= width) p[0] = p[1] = p[2] = 65535;   // past the picture: never written
+    }
+  }
+  const std::wstring path = TempFile(L"bf6d-image-file-deep.png");
+  std::string error;
+  const bool wrote = WritePng16File(path, rgb.data(), width, height, stride, &error);
+  CHECK(wrote);
+  if (!wrote) std::printf("  %s\n", error.c_str());
+  CHECK(BitDepthOf(path) == 16);
+  uint32_t w = 0, h = 0;
+  std::vector<uint16_t> back;
+  const bool read = ReadImageFile16(path, &w, &h, &back, &error);
+  CHECK(read);
+  CHECK(w == width && h == height);
+  bool same = read && back.size() == static_cast<size_t>(width) * height * 3;
+  for (uint32_t y = 0; same && y < height; ++y) {
+    for (uint32_t x = 0; same && x < width * 3; ++x) {
+      same = back[static_cast<size_t>(y) * width * 3 + x] == rgb[static_cast<size_t>(y) * stride * 3 + x];
+    }
+  }
+  CHECK(same);
+  DeleteFileW(path.c_str());
+
+  // An 8-bit picture read at 16 bits: each value 257 times itself.
+  const uint8_t small[6] = {0, 1, 128, 200, 254, 255};
+  CHECK(WritePngFile(path, small, 2, 1, 2, &error));
+  CHECK(BitDepthOf(path) == 8);
+  CHECK(ReadImageFile16(path, &w, &h, &back, &error) && back.size() == 6);
+  bool widened = back.size() == 6;
+  for (size_t i = 0; widened && i < 6; ++i) widened = back[i] == small[i] * 257;
+  CHECK(widened);
+  DeleteFileW(path.c_str());
+  CHECK(!WritePng16File(path, nullptr, 1, 1, 1, &error));
+}
+
 void BadRequestsAreRefused() {
   std::string error;
   const uint8_t pixel[3] = {1, 2, 3};
@@ -90,6 +146,7 @@ void BadRequestsAreRefused() {
 
 int main() {
   AFrameReadsBackExactly();
+  ADeepPictureReadsBackExactly();
   BadRequestsAreRefused();
   return test::Finish("image_file_tests");
 }

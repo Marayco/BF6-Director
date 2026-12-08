@@ -109,7 +109,7 @@ void DirectorUi::DrawMenu(int menu) {
       MenuAction("show-films");
       ImGui::Separator();
       const StillNow still = host_->StillState();
-      MenuAction("export-still", still.busy ? "Taking a still..." : "Export a still", false, still.can && !still.busy);
+      MenuAction("export-still", still.busy ? "Taking a still..." : "Export still...", false, still.can);
       MenuAction("show-stills");
       const VideoNow video = host_->VideoState();
       MenuAction("export-video", video.busy ? "Exporting a video..." : "Export video...", false, video.can && !video.busy);

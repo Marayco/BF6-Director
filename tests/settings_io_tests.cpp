@@ -213,9 +213,27 @@ void TestTheExportsChoicesComeBack() {
   chosen.video.height = 720;
   const Settings back = Read(SettingsToText(chosen), &ok);
   CHECK(ok);
-  CHECK(back.video.format == ExportFormat::PngSequence && back.video.range == ExportRange::Custom);
+  CHECK(back.video.format == ExportFormat::Png16Sequence && back.video.range == ExportRange::Custom);
   CHECK(back.video.in == 30 && back.video.out == 240 && back.video.fps == 24 && back.video.height == 720);
   CHECK(PresetOf(back.video, &preset) && preset == ExportPreset::Editing);
+}
+
+// File > Export still keeps its last choices too ("still" in the file); a file without them gives
+// the best still: 16 bits a channel, drawn at twice the size.
+void TestTheStillsChoicesComeBack() {
+  bool ok = false;
+  const Settings old = Read(R"({"format": "bf6-director-settings", "version": 2})", &ok);
+  CHECK(ok);
+  StillPreset preset = StillPreset::Quick;
+  CHECK(StillPresetOf(old.still, &preset) && preset == StillPreset::Best);
+  Settings chosen;
+  ApplyStillPreset(StillPreset::Quick, &chosen.still);
+  chosen.still.supersample = 1.5f;
+  chosen.still.height = 1080;
+  chosen.still.hide_interface = false;
+  const Settings back = Read(SettingsToText(chosen), &ok);
+  CHECK(ok);
+  CHECK(back.still == chosen.still);
 }
 
 // The accent (Settings > Editor) is amber until another is chosen, is kept as #RRGGBB, and comes
@@ -335,5 +353,6 @@ int main() {
   TestHowRTurnsActorsComesBack();
   TestTheCatalogsPreviewComesBack();
   TestTheExportsChoicesComeBack();
+  TestTheStillsChoicesComeBack();
   return test::Finish("settings_io_tests");
 }

@@ -19,8 +19,9 @@ enum class ExportRange {
   Custom,       // from `in` to `out`, frames of the film
 };
 enum class ExportFormat {
-  Mp4,           // H.264 in an MP4: plays anywhere
-  PngSequence,   // a folder of numbered pictures, without loss, for an editing program
+  Mp4,             // H.264 in an MP4: plays anywhere
+  PngSequence,     // a folder of numbered pictures, without loss, for an editing program
+  Png16Sequence,   // the same at 16 bits a channel: every shade the game drew (it draws 10)
 };
 enum class ExportQuality { Good, High, Best };
 enum class ExportPreset { Quick, Best, Editing };
@@ -35,11 +36,12 @@ struct ExportSettings {
   ExportQuality quality = ExportQuality::High;
   bool hide_interface = true;   // the game's HUD off while it is made, put back after
   int settle_ms = 75;           // how long the game has to draw a frame once it is placed
+  float supersample = 1.0f;     // the game draws at this many times the picture's size: 1, 1.5 or 2
 
   bool operator==(const ExportSettings& other) const {
     return range == other.range && in == other.in && out == other.out && fps == other.fps && height == other.height &&
            format == other.format && quality == other.quality && hide_interface == other.hide_interface &&
-           settle_ms == other.settle_ms;
+           settle_ms == other.settle_ms && supersample == other.supersample;
   }
   bool operator!=(const ExportSettings& other) const { return !(*this == other); }
 };
@@ -52,6 +54,25 @@ inline constexpr int kExportFpsMost = 240;
 inline constexpr int kExportSettleLeast = 40;
 inline constexpr int kExportSettleMost = 1000;
 
+// Supersampling: the game draws its picture at this many times its size and makes it smaller itself
+// (Render.ResolutionScale, +0xF8 of the settings group, the game's own 1.0). Measured live
+// 2026-12-08 at 1920 x 1030: the picture's fine detail (overlay `frame stats`) rose from
+// 0.0212-0.0229 to 0.0257 at 1.5x and to 0.0288-0.0298 at 2x, foliage visibly crisper; the game
+// drew about 50 frames a second at 1x, 11 at 1.5x and 5 at 2x while it lasted.
+inline constexpr float kSupersamples[] = {1.0f, 1.5f, 2.0f};
+// The supersample offered nearest `value`.
+float NearestSupersample(float value);
+// One of those offered, from "1", "1.5", "2" (or with an x after it). False for anything else.
+bool ParseSupersample(std::string_view text, float* out);
+// Frames a second the game drew at a supersample, as measured above: for estimates only.
+double ExpectedPresentRate(float supersample);
+// Frames the game is given to draw after the supersample changes before a frame is taken: it makes
+// its buffers again (the first frame came 1-2.5 s later) and its anti-aliasing gathers a history.
+inline constexpr int kSupersampleSettleFrames = 10;
+// Frames the game draws for each frame of a video, at least, after the camera was placed: so that a
+// slow picture (5 frames a second at 2x) is never taken before it shows the new place.
+inline constexpr int kExportFramesEach = 3;
+
 // A preset sets the file, its quality, how long each frame settles and the interface; the stretch,
 // the rate and the size stay the person's.
 void ApplyPreset(ExportPreset preset, ExportSettings* settings);
@@ -60,7 +81,7 @@ bool PresetOf(const ExportSettings& settings, ExportPreset* out);
 
 const char* ExportPresetName(ExportPreset preset);     // "Quick", "Best", "For editing"
 const char* ExportRangeName(ExportRange range);        // "camera", "film", "custom": as commands and files say
-const char* ExportFormatName(ExportFormat format);     // "mp4", "png"
+const char* ExportFormatName(ExportFormat format);     // "mp4", "png", "png16"
 const char* ExportQualityName(ExportQuality quality);  // "good", "high", "best"
 
 // What the film is, for a plan.
@@ -104,8 +125,9 @@ ExportBand BandOf(const ExportSettings& settings, const ExportPlan& plan, int fi
 std::string ExportSummary(const ExportPlan& plan);
 
 // One option of `video export key=value ...`: range=camera|film|custom, in=<frame>, out=<frame>,
-// fps=<1-240|film>, height=<pixels|picture>, format=mp4|png, quality=good|high|best,
-// interface=hide|show, settle=<ms>, preset=quick|best|editing (sets them all, so it comes first).
+// fps=<1-240|film>, height=<pixels|picture>, format=mp4|png|png16, quality=good|high|best,
+// interface=hide|show, settle=<ms>, supersample=1|1.5|2, preset=quick|best|editing (sets them all,
+// so it comes first).
 // False with a reason when the key or the value is not one.
 bool ApplyExportOption(std::string_view key, std::string_view value, ExportSettings* settings, std::string* error);
 
@@ -123,5 +145,24 @@ void ExportSize(uint32_t width, uint32_t height, int height_wanted, bool even, u
 // linear light (so that a fine pattern of light and dark keeps its brightness).
 void ShrinkRgb(const uint8_t* rgb, uint32_t width, uint32_t height, uint32_t stride, uint32_t out_width, uint32_t out_height,
                std::vector<uint8_t>* out);
+
+// The same at 16 bits a channel.
+void ShrinkRgb16(const uint16_t* rgb, uint32_t width, uint32_t height, uint32_t stride, uint32_t out_width,
+                 uint32_t out_height, std::vector<uint16_t>* out);
+
+// A channel of the game's picture as 16 bits: 10 bits (its R10G10B10A2 buffer) or 8, black 0 and
+// white 65535, each shade on its own value (narrowed to 10 bits again it is what it was).
+inline uint16_t Widen10(uint32_t value) {
+  return static_cast<uint16_t>(((value & 1023u) * 65535u + 511u) / 1023u);
+}
+inline uint16_t Widen8(uint8_t value) { return static_cast<uint16_t>(value * 257u); }
+
+// A 16-bit picture (`stride` pixels to a row) as 8 bits a channel, rounded, `width` pixels to a row.
+void NarrowRgb16(const uint16_t* rgb, uint32_t width, uint32_t height, uint32_t stride, std::vector<uint8_t>* out);
+
+// Where a saved file or folder of frames went, for its note: "in <shown>" when it lies right in
+// `folder` (the editor's own, e.g. Documents\BF6 Director\Stills; case and slashes ignored) or is a
+// bare name, otherwise "in " + the folder that holds it.
+std::string SavedWhere(const std::string& path, const std::string& folder, const std::string& shown);
 
 }  // namespace bf6d

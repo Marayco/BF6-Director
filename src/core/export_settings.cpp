@@ -4,6 +4,8 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <string>
 
 namespace bf6d {
 
@@ -13,17 +15,19 @@ struct PresetValues {
   ExportFormat format;
   ExportQuality quality;
   int settle_ms;
+  float supersample;
 };
 
+// Best and For editing are drawn at twice the size; For editing keeps every shade the game drew.
 PresetValues ValuesOf(ExportPreset preset) {
   switch (preset) {
     case ExportPreset::Best:
-      return {ExportFormat::Mp4, ExportQuality::Best, 150};
+      return {ExportFormat::Mp4, ExportQuality::Best, 150, 2.0f};
     case ExportPreset::Editing:
-      return {ExportFormat::PngSequence, ExportQuality::Best, 150};
+      return {ExportFormat::Png16Sequence, ExportQuality::Best, 150, 2.0f};
     case ExportPreset::Quick:
     default:
-      return {ExportFormat::Mp4, ExportQuality::High, 75};
+      return {ExportFormat::Mp4, ExportQuality::High, 75, 1.0f};
   }
 }
 
@@ -57,6 +61,25 @@ uint8_t FromLinear(double c) {
   return static_cast<uint8_t>(std::lround(std::clamp(s, 0.0, 1.0) * 255));
 }
 
+// 16 bits a channel, to linear light and back.
+const std::vector<float>& LinearTable16() {
+  static const std::vector<float> table = [] {
+    std::vector<float> out(65536);
+    for (size_t i = 0; i < out.size(); ++i) {
+      const double c = static_cast<double>(i) / 65535.0;
+      out[i] = static_cast<float>(c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4));
+    }
+    return out;
+  }();
+  return table;
+}
+
+uint16_t FromLinear16(double c) {
+  c = std::clamp(c, 0.0, 1.0);
+  const double s = c <= 0.0031308 ? c * 12.92 : 1.055 * std::pow(c, 1 / 2.4) - 0.055;
+  return static_cast<uint16_t>(std::lround(std::clamp(s, 0.0, 1.0) * 65535));
+}
+
 // For each pixel of the new row (or column), the old ones it covers and how much of each.
 struct Cover {
   uint32_t first = 0;
@@ -80,11 +103,44 @@ std::vector<Cover> Covers(uint32_t from, uint32_t to) {
 
 }  // namespace
 
+float NearestSupersample(float value) {
+  if (!std::isfinite(value)) return 1.0f;
+  float best = kSupersamples[0];
+  for (const float choice : kSupersamples) {
+    if (std::fabs(choice - value) < std::fabs(best - value)) best = choice;
+  }
+  return best;
+}
+
+bool ParseSupersample(std::string_view text, float* out) {
+  if (!text.empty() && (text.back() == 'x' || text.back() == 'X')) text.remove_suffix(1);
+  if (text.empty() || text.size() > 8) return false;
+  const std::string copy(text);
+  char* end = nullptr;
+  const double value = std::strtod(copy.c_str(), &end);
+  if (end != copy.c_str() + copy.size() || !std::isfinite(value)) return false;
+  for (const float choice : kSupersamples) {
+    if (std::fabs(choice - value) < 0.01) {
+      *out = choice;
+      return true;
+    }
+  }
+  return false;
+}
+
+double ExpectedPresentRate(float supersample) {
+  // Measured (see the header), joined by straight lines between.
+  const float s = std::clamp(supersample, 1.0f, 2.0f);
+  if (s <= 1.5f) return 50.0 + (s - 1.0f) / 0.5f * (11.0 - 50.0);
+  return 11.0 + (s - 1.5f) / 0.5f * (5.0 - 11.0);
+}
+
 void ApplyPreset(ExportPreset preset, ExportSettings* settings) {
   const PresetValues values = ValuesOf(preset);
   settings->format = values.format;
   settings->quality = values.quality;
   settings->settle_ms = values.settle_ms;
+  settings->supersample = values.supersample;
   settings->hide_interface = true;
 }
 
@@ -92,7 +148,7 @@ bool PresetOf(const ExportSettings& settings, ExportPreset* out) {
   for (const ExportPreset preset : {ExportPreset::Quick, ExportPreset::Best, ExportPreset::Editing}) {
     const PresetValues values = ValuesOf(preset);
     if (settings.format == values.format && settings.quality == values.quality &&
-        settings.settle_ms == values.settle_ms && settings.hide_interface) {
+        settings.settle_ms == values.settle_ms && settings.supersample == values.supersample && settings.hide_interface) {
       *out = preset;
       return true;
     }
@@ -122,7 +178,16 @@ const char* ExportRangeName(ExportRange range) {
   }
 }
 
-const char* ExportFormatName(ExportFormat format) { return format == ExportFormat::PngSequence ? "png" : "mp4"; }
+const char* ExportFormatName(ExportFormat format) {
+  switch (format) {
+    case ExportFormat::PngSequence:
+      return "png";
+    case ExportFormat::Png16Sequence:
+      return "png16";
+    default:
+      return "mp4";
+  }
+}
 
 const char* ExportQualityName(ExportQuality quality) {
   switch (quality) {
@@ -185,7 +250,12 @@ ExportPlan PlanExport(const ExportSettings& settings, const ExportSource& source
   ExportSize(source.picture_width, source.picture_height, settings.height, settings.format == ExportFormat::Mp4,
              &plan.width, &plan.height);
   const double settle = std::clamp(settings.settle_ms, kExportSettleLeast, kExportSettleMost) / 1000.0;
-  plan.estimate = plan.frames * std::max(0.12, settle + 0.045);
+  // Each frame waits for its settling and for the game to draw it a few times; drawn larger, the
+  // game draws far fewer frames a second, and it first takes a while to make its buffers again.
+  const float supersample = NearestSupersample(settings.supersample);
+  const double rate = ExpectedPresentRate(supersample);
+  const double each = std::max({0.12, settle + 0.045, kExportFramesEach / rate + 0.045});
+  plan.estimate = plan.frames * each + (supersample > 1.0f ? 2.0 + kSupersampleSettleFrames / rate : 0.0);
   plan.ok = true;
   return plan;
 }
@@ -261,7 +331,12 @@ bool ApplyExportOption(std::string_view key, std::string_view value, ExportSetti
   if (key == "format") {
     if (value == "mp4") settings->format = ExportFormat::Mp4;
     else if (value == "png") settings->format = ExportFormat::PngSequence;
-    else return wrong("mp4 or png");
+    else if (value == "png16") settings->format = ExportFormat::Png16Sequence;
+    else return wrong("mp4, png or png16");
+    return true;
+  }
+  if (key == "supersample") {
+    if (!ParseSupersample(value, &settings->supersample)) return wrong("1, 1.5 or 2");
     return true;
   }
   if (key == "quality") {
@@ -285,7 +360,7 @@ bool ApplyExportOption(std::string_view key, std::string_view value, ExportSetti
     return true;
   }
   *error = "no option " + std::string(key) +
-           " (preset, range, in, out, fps, height, format, quality, interface, settle)";
+           " (preset, range, in, out, fps, height, format, quality, interface, settle, supersample)";
   return false;
 }
 
@@ -300,6 +375,7 @@ json::Value ExportSettingsValue(const ExportSettings& settings) {
   value.Set("quality", json::Value::String(ExportQualityName(settings.quality)));
   value.Set("interface", json::Value::String(settings.hide_interface ? "hide" : "show"));
   value.Set("settle", json::Value::Number(settings.settle_ms));
+  value.Set("supersample", json::Value::Number(settings.supersample));
   return value;
 }
 
@@ -312,6 +388,12 @@ void ReadExportSettings(const json::Value& value, ExportSettings* settings) {
       ApplyExportOption(key, member.as_string(), settings, &ignored);
     } else if (member.is_number()) {
       const double n = member.as_number();
+      if (key == "supersample") {   // 1.5 is no whole number
+        char text[32];
+        std::snprintf(text, sizeof(text), "%g", n);
+        ParseSupersample(text, &settings->supersample);
+        continue;
+      }
       if (std::floor(n) != n || std::fabs(n) > 1e6) continue;
       // 0 is what the file says for "the film's" rate and "the picture's" height.
       if ((key == "fps" || key == "height") && n == 0) {
@@ -360,6 +442,73 @@ void ShrinkRgb(const uint8_t* rgb, uint32_t width, uint32_t height, uint32_t str
     uint8_t* to = out->data() + static_cast<size_t>(oy) * out_width * 3;
     for (size_t i = 0; i < row.size(); ++i) to[i] = FromLinear(row[i] / total_y);
   }
+}
+
+void ShrinkRgb16(const uint16_t* rgb, uint32_t width, uint32_t height, uint32_t stride, uint32_t out_width,
+                 uint32_t out_height, std::vector<uint16_t>* out) {
+  out->assign(static_cast<size_t>(out_width) * out_height * 3, 0);
+  if (!rgb || !width || !height || !out_width || !out_height) return;
+  const std::vector<float>& linear = LinearTable16();
+  const std::vector<Cover> across = Covers(width, out_width);
+  const std::vector<Cover> down = Covers(height, out_height);
+  std::vector<double> row(static_cast<size_t>(out_width) * 3);
+  for (uint32_t oy = 0; oy < out_height; ++oy) {
+    std::fill(row.begin(), row.end(), 0.0);
+    double total_y = 0;
+    const Cover& cy = down[oy];
+    for (size_t j = 0; j < cy.weights.size(); ++j) {
+      const double wy = cy.weights[j];
+      if (wy <= 0) continue;
+      total_y += wy;
+      const uint16_t* line = rgb + static_cast<size_t>(cy.first + j) * stride * 3;
+      for (uint32_t ox = 0; ox < out_width; ++ox) {
+        const Cover& cx = across[ox];
+        double sum[3] = {0, 0, 0};
+        double total_x = 0;
+        for (size_t i = 0; i < cx.weights.size(); ++i) {
+          const double wx = cx.weights[i];
+          if (wx <= 0) continue;
+          total_x += wx;
+          const uint16_t* p = line + static_cast<size_t>(cx.first + i) * 3;
+          for (int c = 0; c < 3; ++c) sum[c] += wx * linear[p[c]];
+        }
+        if (total_x <= 0) continue;
+        for (int c = 0; c < 3; ++c) row[ox * 3 + c] += wy * sum[c] / total_x;
+      }
+    }
+    if (total_y <= 0) continue;
+    uint16_t* to = out->data() + static_cast<size_t>(oy) * out_width * 3;
+    for (size_t i = 0; i < row.size(); ++i) to[i] = FromLinear16(row[i] / total_y);
+  }
+}
+
+void NarrowRgb16(const uint16_t* rgb, uint32_t width, uint32_t height, uint32_t stride, std::vector<uint8_t>* out) {
+  out->assign(static_cast<size_t>(width) * height * 3, 0);
+  if (!rgb || stride < width) return;
+  for (uint32_t y = 0; y < height; ++y) {
+    const uint16_t* from = rgb + static_cast<size_t>(y) * stride * 3;
+    uint8_t* to = out->data() + static_cast<size_t>(y) * width * 3;
+    for (size_t i = 0; i < static_cast<size_t>(width) * 3; ++i) {
+      to[i] = static_cast<uint8_t>((from[i] * 255u + 32767u) / 65535u);
+    }
+  }
+}
+
+std::string SavedWhere(const std::string& path, const std::string& folder, const std::string& shown) {
+  const size_t slash = path.find_last_of("\\/");
+  if (slash == std::string::npos) return "in " + shown;
+  const std::string parent = path.substr(0, slash);
+  // A folder as Windows compares it: one kind of slash, no case, no slash at the end.
+  const auto same = [](std::string text) {
+    for (char& c : text) {
+      if (c == '/') c = '\\';
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    while (!text.empty() && text.back() == '\\') text.pop_back();
+    return text;
+  };
+  if (!folder.empty() && same(parent) == same(folder)) return "in " + shown;
+  return "in " + parent;
 }
 
 }  // namespace bf6d

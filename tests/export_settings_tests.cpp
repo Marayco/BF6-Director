@@ -116,7 +116,7 @@ void PresetsSetTheFileAndTheCare() {
   settings.range = ExportRange::WholeFilm;
   settings.fps = 30;
   ApplyPreset(ExportPreset::Editing, &settings);
-  CHECK(settings.format == ExportFormat::PngSequence);
+  CHECK(settings.format == ExportFormat::Png16Sequence);
   CHECK(settings.range == ExportRange::WholeFilm && settings.fps == 30);   // the stretch and rate stay
   ExportPreset seen = ExportPreset::Quick;
   CHECK(PresetOf(settings, &seen) && seen == ExportPreset::Editing);
@@ -135,7 +135,7 @@ void OptionsByCommand() {
   ExportSettings settings;
   std::string error;
   CHECK(ApplyExportOption("preset", "editing", &settings, &error));
-  CHECK(settings.format == ExportFormat::PngSequence);
+  CHECK(settings.format == ExportFormat::Png16Sequence);
   CHECK(ApplyExportOption("range", "custom", &settings, &error) && settings.range == ExportRange::Custom);
   CHECK(ApplyExportOption("in", "12", &settings, &error) && settings.in == 12);
   CHECK(ApplyExportOption("out", "48", &settings, &error) && settings.out == 48);
@@ -214,6 +214,115 @@ void AFrameMadeSmaller() {
   for (const uint8_t v : out) CHECK(v == 255);
 }
 
+// A video may be drawn at 1.5 or 2 times the picture's size (the game makes it smaller itself), and
+// its frames written with every shade the game drew (16-bit PNG).
+void TheBestIsDrawnLargerAndKeepsEveryShade() {
+  ExportSettings settings;
+  CHECK_NEAR(settings.supersample, 1.0, 1e-9);   // the default stays Quick
+  ApplyPreset(ExportPreset::Best, &settings);
+  CHECK_NEAR(settings.supersample, 2.0, 1e-9);
+  CHECK(settings.format == ExportFormat::Mp4);
+  ApplyPreset(ExportPreset::Editing, &settings);
+  CHECK(settings.format == ExportFormat::Png16Sequence && settings.supersample == 2.0f);
+  ExportPreset seen = ExportPreset::Quick;
+  CHECK(PresetOf(settings, &seen) && seen == ExportPreset::Editing);
+  settings.supersample = 1.0f;   // one's own
+  CHECK(!PresetOf(settings, &seen));
+  ApplyPreset(ExportPreset::Quick, &settings);
+  CHECK_NEAR(settings.supersample, 1.0, 1e-9);
+
+  std::string error;
+  CHECK(ApplyExportOption("supersample", "1.5", &settings, &error) && settings.supersample == 1.5f);
+  CHECK(ApplyExportOption("supersample", "2x", &settings, &error) && settings.supersample == 2.0f);
+  CHECK(!ApplyExportOption("supersample", "4", &settings, &error) && settings.supersample == 2.0f);
+  CHECK(ApplyExportOption("format", "png16", &settings, &error) && settings.format == ExportFormat::Png16Sequence);
+  CHECK_EQ(std::string(ExportFormatName(ExportFormat::Png16Sequence)), std::string("png16"));
+
+  ExportSettings back;
+  ReadExportSettings(ExportSettingsValue(settings), &back);
+  CHECK(back == settings);
+  json::Value wrong = json::Value::Object();
+  wrong.Set("supersample", json::Value::Number(9));
+  ExportSettings kept = settings;
+  ReadExportSettings(wrong, &kept);
+  CHECK(kept.supersample == 2.0f);
+
+  // A 16-bit PNG frame need not be of even size; drawn larger, it takes longer to make.
+  ExportSource odd = Source();
+  odd.picture_width = 1921;
+  odd.picture_height = 1031;
+  ExportSettings deep;
+  deep.format = ExportFormat::Png16Sequence;
+  ExportPlan plan = PlanExport(deep, odd);
+  CHECK(plan.ok && plan.width == 1921 && plan.height == 1031);
+  const double plain = plan.estimate;
+  deep.supersample = 2.0f;
+  plan = PlanExport(deep, odd);
+  CHECK(plan.estimate > plain * 2);
+  CHECK(ExpectedPresentRate(1.0f) > ExpectedPresentRate(1.5f) && ExpectedPresentRate(1.5f) > ExpectedPresentRate(2.0f));
+  CHECK_NEAR(NearestSupersample(1.4f), 1.5, 1e-9);
+  CHECK_NEAR(NearestSupersample(0.2f), 1.0, 1e-9);
+  CHECK_NEAR(NearestSupersample(9.0f), 2.0, 1e-9);
+}
+
+// The game's 10 bits a channel as 16: black is 0, white 65535, and each of the 1024 shades comes
+// back exactly when narrowed again.
+void TenBitsWidenedLoseNothing() {
+  CHECK_EQ(Widen10(0), 0);
+  CHECK_EQ(Widen10(1023), 65535);
+  CHECK_EQ(Widen8(0), 0);
+  CHECK_EQ(Widen8(255), 65535);
+  CHECK_EQ(Widen8(128), 128 * 257);
+  bool exact = true;
+  uint16_t last = 0;
+  for (uint32_t v = 0; v < 1024; ++v) {
+    const uint16_t wide = Widen10(v);
+    if ((wide * 1023u + 32767u) / 65535u != v) exact = false;
+    if (v > 0 && wide <= last) exact = false;
+    last = wide;
+  }
+  CHECK(exact);
+  // To 8 bits: rounded, and a row longer than the picture is read as wide as the picture.
+  const uint16_t rgb[] = {0, 65535, 257 * 77, 128, 129, 32896, 9, 9, 9};
+  std::vector<uint8_t> narrow;
+  NarrowRgb16(rgb, 2, 1, 3, &narrow);
+  CHECK_EQ(narrow.size(), size_t{6});
+  CHECK(narrow.size() == 6 && narrow[0] == 0 && narrow[1] == 255 && narrow[2] == 77 && narrow[3] == 0 && narrow[4] == 1 &&
+        narrow[5] == 128);
+}
+
+// Made smaller at 16 bits, as at 8: in linear light, a fine pattern of black and white is a grey as
+// bright as the pattern.
+void ADeepFrameMadeSmaller() {
+  std::vector<uint16_t> checker(4 * 4 * 3);
+  for (uint32_t y = 0; y < 4; ++y) {
+    for (uint32_t x = 0; x < 4; ++x) {
+      const uint16_t v = (x + y) % 2 ? 65535 : 0;
+      for (int c = 0; c < 3; ++c) checker[(y * 4 + x) * 3 + c] = v;
+    }
+  }
+  std::vector<uint16_t> out;
+  ShrinkRgb16(checker.data(), 4, 4, 4, 2, 2, &out);
+  CHECK_EQ(out.size(), size_t{2 * 2 * 3});
+  for (const uint16_t v : out) CHECK(std::abs(static_cast<int>(v) - 48195) <= 40);
+  std::vector<uint16_t> flat(5 * 3 * 3);
+  for (size_t i = 0; i < flat.size(); i += 3) {
+    flat[i] = 51400;
+    flat[i + 1] = 10280;
+    flat[i + 2] = 23130;
+  }
+  ShrinkRgb16(flat.data(), 5, 3, 5, 3, 2, &out);
+  for (size_t i = 0; i < out.size(); i += 3) {
+    CHECK(std::abs(out[i] - 51400) <= 2 && std::abs(out[i + 1] - 10280) <= 2 && std::abs(out[i + 2] - 23130) <= 2);
+  }
+  std::vector<uint16_t> wide(6 * 2 * 3, 65535);
+  for (uint32_t y = 0; y < 2; ++y) {
+    for (int c = 0; c < 3; ++c) wide[(y * 6 + 4) * 3 + c] = wide[(y * 6 + 5) * 3 + c] = 0;   // past the width
+  }
+  ShrinkRgb16(wide.data(), 4, 2, 6, 2, 1, &out);
+  for (const uint16_t v : out) CHECK(v == 65535);
+}
+
 // The band on the timeline's ruler: where the export goes from and to.
 void TheBandOnTheTimeline() {
   ExportSettings settings;
@@ -243,9 +352,29 @@ void TheBandOnTheTimeline() {
   CHECK(!BandOf(ExportSettings{}, PlanExport(ExportSettings{}, one), 600, true).shown);
 }
 
+// Where a saved file went, as its note says it (regression, 2026-12-08: a still saved by command in
+// another folder was said to be "in Documents\BF6 Director\Stills").
+void TheNoteNamesTheFolderItWentTo() {
+  const std::string stills = "C:\\Users\\someone\\Documents\\BF6 Director\\Stills";
+  const std::string shown = "Documents\\BF6 Director\\Stills";
+  CHECK_EQ(SavedWhere(stills + "\\Still 1.png", stills, shown), "in Documents\\BF6 Director\\Stills");
+  // Case and the kind of slash do not matter on Windows.
+  CHECK_EQ(SavedWhere("c:/users/someone/documents/bf6 director/stills/Still 1.png", stills, shown),
+           "in Documents\\BF6 Director\\Stills");
+  // Anywhere else: that folder, whole.
+  CHECK_EQ(SavedWhere("D:\\Renders\\shot.png", stills, shown), "in D:\\Renders");
+  CHECK_EQ(SavedWhere(stills + "\\deeper\\shot.png", stills, shown), "in " + stills + "\\deeper");
+  // A folder of frames is named as it is, wherever it lies.
+  CHECK_EQ(SavedWhere("D:\\Renders\\frames", "C:\\Videos", "Documents\\BF6 Director\\Videos"), "in D:\\Renders");
+  // A bare name and an unknown home: nothing to say but the known folder's name.
+  CHECK_EQ(SavedWhere("shot.png", stills, shown), "in Documents\\BF6 Director\\Stills");
+  CHECK_EQ(SavedWhere("D:\\Renders\\shot.png", "", shown), "in D:\\Renders");
+}
+
 }  // namespace
 
 int main() {
+  TheNoteNamesTheFolderItWentTo();
   TheBandOnTheTimeline();
   TheDefaultIsTheCamerasPath();
   TheStretchIsChosen();
@@ -255,5 +384,8 @@ int main() {
   OptionsByCommand();
   KeptInTheSettingsFile();
   AFrameMadeSmaller();
+  TheBestIsDrawnLargerAndKeepsEveryShade();
+  TenBitsWidenedLoseNothing();
+  ADeepFrameMadeSmaller();
   return test::Finish("export_settings_tests");
 }

@@ -11,6 +11,7 @@
 #include "core/accent.h"
 #include "core/export_settings.h"
 #include "core/keymap.h"
+#include "core/still_settings.h"
 
 namespace bf6d {
 
@@ -34,6 +35,8 @@ struct Settings {
   bool catalog_preview = false;
   // The last choices of File > Export video (core/export_settings.h), "export" in the file.
   ExportSettings video;
+  // And of File > Export still (core/still_settings.h), "still" in the file.
+  StillSettings still;
 };
 
 // The editor's scale: the one it takes by itself at the window's size (core/ui_layout.h

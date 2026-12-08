@@ -111,6 +111,24 @@ function FlyStateWhen([int]$id, [scriptblock]$when) {
 
 function Near($a, $b) { $null -ne $a -and [math]::Abs([double]$a - [double]$b) -lt 0.001 }
 
+# `still state` once the still asked for is done (busy no more), looked at every 100 ms for up to 10 s.
+function StillWhenDone([int]$id) {
+  $deadline = (Get-Date).AddSeconds(10)
+  do {
+    Start-Sleep -Milliseconds 100
+    $r = Tool cmd --pid $id still state
+  } while ($r.json.busy -and (Get-Date) -lt $deadline)
+  $r
+}
+
+# The bits a channel a PNG says it holds (its IHDR's bit depth, byte 24), or -1.
+function PngBitDepth([string]$path) {
+  if (-not (Test-Path -LiteralPath $path)) { return -1 }
+  $bytes = [IO.File]::ReadAllBytes($path)
+  if ($bytes.Length -lt 25) { return -1 }
+  [int]$bytes[24]
+}
+
 # An address a number of bytes further on.
 function Offset([string]$address, [int]$bytes) { '0x{0:X}' -f ([Convert]::ToUInt64($address.Substring(2), 16) + $bytes) }
 
@@ -1174,10 +1192,51 @@ try {
     Write-Host "  export window: past its content left $($spill.left), right $($spill.right), bottom $($spill.bottom) px"
     # Edges are smoothed (under a pixel) and the Export button glows a few pixels past the right
     # and bottom; a row that starts at the window's edge reaches 8 px or more past the left.
-    Check 'export window: its rows stay inside it' ($r.code -eq 0 -and $null -ne $spill -and [double]$spill.left -le 1.5 -and
-      [double]$spill.right -le 5.0 -and [double]$spill.bottom -le 5.0)
+    Check 'export window: its rows stay inside it' ($r.code -eq 0 -and (@($r.json.popouts) -contains 'export') -and
+      $null -ne $spill -and [double]$spill.left -le 1.5 -and [double]$spill.right -le 5.0 -and [double]$spill.bottom -le 5.0)
     $null = Tool cmd --pid $g.id ui run export-video
     Start-Sleep -Milliseconds 200
+    $r = Tool cmd --pid $g.id ui state
+    Check 'export window: the same action closes it' ($r.code -eq 0 -and -not (@($r.json.popouts) -contains 'export'))
+    # File > Export still: a small window of its own too, its rows inside it.
+    $null = Tool cmd --pid $g.id ui run export-still
+    Start-Sleep -Milliseconds 300
+    $r = Tool cmd --pid $g.id ui state
+    $spill = $r.json.popout_spill.still
+    Write-Host "  still window: past its content left $($spill.left), right $($spill.right), bottom $($spill.bottom) px"
+    Check 'still window: it opens, its rows inside it' ($r.code -eq 0 -and (@($r.json.popouts) -contains 'still') -and
+      $null -ne $spill -and [double]$spill.left -le 1.5 -and [double]$spill.right -le 5.0 -and [double]$spill.bottom -le 5.0)
+    $null = Tool cmd --pid $g.id ui run export-still
+    Start-Sleep -Milliseconds 200
+    $r = Tool cmd --pid $g.id ui state
+    Check 'still window: the same action closes it' ($r.code -eq 0 -and -not (@($r.json.popouts) -contains 'still'))
+
+    # Stills (core/still_settings.h): a 16-bit PNG keeps the picture's shades, an 8-bit one made
+    # smaller is the size asked for, and drawing larger is refused where the game's settings are not.
+    $still = Join-Path $scratch 'loop still.png'
+    Remove-Item -LiteralPath $still -ErrorAction SilentlyContinue
+    $r = Tool cmd --pid $g.id still state
+    Check 'still: the stand-in cannot draw larger' ($r.code -eq 0 -and $r.json.busy -eq $false -and $r.json.supersample -eq $false)
+    $r = Tool cmd --pid $g.id still export supersample=1 format=png16 $still
+    Check 'still: one starts' ($r.code -eq 0 -and $r.json.busy -eq $true)
+    $r2 = Tool cmd --pid $g.id still export supersample=1 $still
+    Check 'still: one at a time' ($r2.code -ne 0 -and "$($r2.json.error)" -match 'being taken')
+    $r = StillWhenDone $g.id
+    Check 'still: a 16-bit PNG of the picture' ($r.json.failed -eq $false -and (Test-Path -LiteralPath $still) -and
+      (PngBitDepth $still) -eq 16 -and "$($r.json.note)" -match '1280 x 720, 16 bits' -and "$($r.json.path)" -eq $still)
+    if ($r.json.failed) { Write-Host "  still: $($r.json.note)" }
+    # Its note names the folder it went to (regression, 2026-12-08: always "Documents\BF6 Director\Stills").
+    Check 'still: the note names the folder it went to' ("$($r.json.note)" -match [regex]::Escape("in $(Split-Path -Parent $still) ("))
+    $null = Tool cmd --pid $g.id still export preset=quick height=360 $still
+    $r = StillWhenDone $g.id
+    Check 'still: an 8-bit PNG made smaller' ($r.json.failed -eq $false -and (PngBitDepth $still) -eq 8 -and
+      "$($r.json.note)" -match '640 x 360, 8 bits')
+    $null = Tool cmd --pid $g.id still export supersample=2 $still
+    $r = StillWhenDone $g.id
+    Check 'still: drawn larger only where the game''s settings are' ($r.json.failed -eq $true -and "$($r.json.note)" -match 'render scale')
+    $r = Tool cmd --pid $g.id still export supersample=3 $still
+    Check 'still: a supersample not offered is an error' ($r.code -ne 0 -and "$($r.json.error)" -match '1, 1.5 or 2')
+    Remove-Item -LiteralPath $still -ErrorAction SilentlyContinue
     $r = Tool cmd --pid $g.id ui run sideways
     Check 'ui run: an unknown action is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'no such action')
     $r = Tool cmd --pid $g.id frame save ..\escape
@@ -1256,6 +1315,24 @@ try {
       [math]::Abs($r.json.g - 0.4) -lt 0.03 -and [math]::Abs($r.json.b - 0.6) -lt 0.03)
     if ($png -ne '' -and (Test-Path -LiteralPath $png)) { Remove-Item -LiteralPath $png }
     Remove-Item -LiteralPath $video -ErrorAction SilentlyContinue
+    # The path again as 16-bit PNG frames (For editing, 2026-12-08): every frame, each a 16-bit PNG,
+    # and timing.json says so.
+    $frames = Join-Path $scratch 'loop frames16'
+    Remove-Item -LiteralPath $frames -Recurse -ErrorAction SilentlyContinue
+    $r = Tool cmd --pid $g.id video export format=png16 $frames
+    Check 'video png16: an export starts' ($r.code -eq 0 -and $r.json.busy -eq $true)
+    $deadline = (Get-Date).AddSeconds(30)
+    do {
+      Start-Sleep -Milliseconds 200
+      $r = Tool cmd --pid $g.id video state
+    } while ($r.json.busy -and (Get-Date) -lt $deadline)
+    $pngs = @(Get-ChildItem -LiteralPath $frames -Filter *.png -File -ErrorAction SilentlyContinue)
+    $timing = $null
+    if (Test-Path -LiteralPath (Join-Path $frames 'timing.json')) { $timing = Get-Content -Raw (Join-Path $frames 'timing.json') | ConvertFrom-Json }
+    Check 'video png16: every frame of the path, each a 16-bit PNG' ($r.json.failed -eq $false -and $pngs.Count -eq 10 -and
+      (PngBitDepth $pngs[0].FullName) -eq 16 -and $null -ne $timing -and $timing.bits -eq 16 -and "$($r.json.note)" -match '16 bits')
+    if ($r.json.failed) { Write-Host "  video png16: $($r.json.note)" }
+    Remove-Item -LiteralPath $frames -Recurse -ErrorAction SilentlyContinue
     $r = Tool cmd --pid $g.id film clip list
     Check 'film clip: no performances in a film without actors' ($r.code -eq 0 -and @($r.json.clips).Count -eq 0)
     $r = Tool cmd --pid $g.id film clip add 99 0 0 Some_Cue

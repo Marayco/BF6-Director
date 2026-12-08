@@ -313,7 +313,9 @@ void DirectorUi::BuildActions() {
   add("save-film-as", "Save the film as", "File", ImGuiKey_S, 3, false, [this] { SaveFilmAs(AfterSave::Nothing); });
   add("show-films", "Show the films folder", "File", ImGuiKey_None, 0, false, [this] { ShowFilmsFolder(); });
   // A still of the picture as it is, without the editor, into Documents\BF6 Director\Stills.
-  add("export-still", "Export a still of the picture", "File", ImGuiKey_None, 0, false, [this] { ExportStill(); });
+  add("export-still", "Export still", "File", ImGuiKey_None, 0, false, [this] { OpenStillDialog(); });
+  add("take-still", "Take a still now, as Export still's window says", "File", ImGuiKey_None, 0, false,
+      [this] { StartStill(); });
   add("show-stills", "Show the stills folder", "File", ImGuiKey_None, 0, false, [this] {
     const std::string folder = StillsFolder();
     std::string error;
@@ -1357,28 +1359,6 @@ void DirectorUi::DrawGhost(ImDrawList* list, const CameraView& view, float aspec
   list->AddCircle(head, radius, line, 24, px(2.0f));
 }
 
-void DirectorUi::ExportStill() {
-  const StillNow still = host_->StillState();
-  if (!still.can) {
-    Notify("A still can only be taken from the game.", 2);
-    return;
-  }
-  if (still.busy) return;
-  const std::string folder = StillsFolder();
-  if (folder.empty()) {
-    Notify("Windows did not say where Documents is: the still has nowhere to go.", 2);
-    return;
-  }
-  const std::time_t seconds = std::time(nullptr);
-  std::tm now = {};
-  localtime_s(&now, &seconds);
-  char stamp[32];
-  std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H-%M-%S", &now);
-  const std::string name = SafeFileName(FilmName());
-  host_->ExportStill(folder + "\\" + (name.empty() ? std::string("Still") : name) + " " + stamp + ".png");
-  Notify("Taking a still...");
-}
-
 // While a video is written the editor waits behind a panel that says how far it is: the camera is
 // the exporter's, frame after frame.
 void DirectorUi::DrawVideoProgress() {
@@ -1736,6 +1716,7 @@ void DirectorUi::Frame(const FrameInput& input) {
   DrawCatalog();
   DrawSettingsWindow();
   DrawExportDialog();
+  DrawStillDialog();
   DrawVideoProgress();
   DrawToasts();
   DrawPalette();
