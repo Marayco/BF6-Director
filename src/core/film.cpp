@@ -463,7 +463,10 @@ bool Document::KeyCamera(int item_id, const CameraView& view, std::string_view g
   const auto at = std::lower_bound(item->keys.begin(), item->keys.end(), playhead_);
   const auto index = at - item->keys.begin();
   if (present) {
-    item->views[static_cast<size_t>(index)] = view;
+    CameraView& seen = item->views[static_cast<size_t>(index)];
+    const KeyEase ease = seen.ease;      // the key's own: seen anew, it is come to and left as before
+    seen = view;
+    seen.ease = ease;
   } else {
     item->keys.insert(at, playhead_);
     item->views.insert(item->views.begin() + index, view);
@@ -511,6 +514,84 @@ bool Document::MoveKey(int item_id, int from, int to, std::string_view gesture) 
   const auto index = at - item->keys.begin();
   item->keys.insert(at, to);
   if (camera) item->views.insert(item->views.begin() + index, view);
+  return true;
+}
+
+int Document::MoveKeys(int item_id, const std::vector<int>& frames, int delta, std::string_view gesture) {
+  const Item* current = FindItem(item_id);
+  if (!current || delta == 0) return 0;
+  const auto asked = [&frames](int frame) { return std::find(frames.begin(), frames.end(), frame) != frames.end(); };
+  int first = -1, last = -1, count = 0;                 // the first and the last key that moves
+  for (const int key : current->keys) {
+    if (!asked(key)) continue;
+    if (first < 0) first = key;
+    last = key;
+    ++count;
+  }
+  if (count == 0) return 0;
+  // Together, as far as the shot lets all of them go.
+  delta = std::max(-first, std::min(delta, std::max(0, shot().length - 1 - last)));
+  if (delta == 0) return 0;
+  // A key that stays behind keeps its frame to itself.
+  for (const int key : current->keys) {
+    if (!asked(key) && asked(key - delta) && std::binary_search(current->keys.begin(), current->keys.end(), key - delta)) {
+      return 0;
+    }
+  }
+  BeginEdit(count == 1 ? "Move key" : "Move keys", gesture);
+  Item* item = FindItem(item_id);
+  const bool camera = item->kind == ItemKind::Camera;
+  struct Key {
+    int frame;
+    CameraView view;
+  };
+  std::vector<Key> keys;
+  keys.reserve(item->keys.size());
+  for (size_t i = 0; i < item->keys.size(); ++i) {
+    const int frame = item->keys[i];
+    keys.push_back({asked(frame) ? frame + delta : frame, camera && i < item->views.size() ? item->views[i] : CameraView{}});
+  }
+  std::stable_sort(keys.begin(), keys.end(), [](const Key& a, const Key& b) { return a.frame < b.frame; });
+  for (size_t i = 0; i < keys.size(); ++i) {
+    item->keys[i] = keys[i].frame;
+    if (camera && i < item->views.size()) item->views[i] = keys[i].view;
+  }
+  return delta;
+}
+
+int Document::RemoveKeys(int item_id, const std::vector<int>& frames) {
+  const Item* current = FindItem(item_id);
+  if (!current) return 0;
+  const auto asked = [&frames](int frame) { return std::find(frames.begin(), frames.end(), frame) != frames.end(); };
+  const int count = static_cast<int>(std::count_if(current->keys.begin(), current->keys.end(), asked));
+  if (count == 0) return 0;
+  BeginEdit(count == 1 ? "Remove key" : "Remove keys", {});
+  Item* item = FindItem(item_id);
+  const bool camera = item->kind == ItemKind::Camera;
+  size_t kept = 0;
+  for (size_t i = 0; i < item->keys.size(); ++i) {
+    if (asked(item->keys[i])) continue;
+    item->keys[kept] = item->keys[i];
+    if (camera && i < item->views.size() && kept < item->views.size()) item->views[kept] = item->views[i];
+    ++kept;
+  }
+  item->keys.resize(kept);
+  if (camera) item->views.resize(kept);
+  return count;
+}
+
+bool Document::SetKeyEase(int item_id, const std::vector<int>& frames, KeyEase ease, std::string_view gesture) {
+  const Item* current = FindItem(item_id);
+  if (!current || current->kind != ItemKind::Camera) return false;
+  std::vector<size_t> changed;
+  for (size_t i = 0; i < current->keys.size() && i < current->views.size(); ++i) {
+    if (current->views[i].ease == ease) continue;
+    if (std::find(frames.begin(), frames.end(), current->keys[i]) != frames.end()) changed.push_back(i);
+  }
+  if (changed.empty()) return false;
+  BeginEdit(changed.size() == 1 ? "Ease key" : "Ease keys", gesture);
+  Item* item = FindItem(item_id);
+  for (const size_t index : changed) item->views[index].ease = ease;
   return true;
 }
 

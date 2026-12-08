@@ -9,7 +9,7 @@ Fly the engine's own free camera through a level, key camera paths on a timeline
   <img src="https://img.shields.io/badge/game-Battlefield_6_campaign_1.0.387-4b6b3c.svg" alt="Game: Battlefield 6 campaign 1.0.387">
   <img src="https://img.shields.io/badge/graphics-Direct3D_12-555555.svg" alt="Graphics: Direct3D 12">
   <img src="https://img.shields.io/badge/editor-Dear_ImGui_1.88-8A2BE2.svg" alt="Editor: Dear ImGui 1.88">
-  <img src="https://img.shields.io/badge/plugin-0.17.0-c98a1b.svg" alt="Plugin 0.17.0">
+  <img src="https://img.shields.io/badge/plugin-0.18.0-c98a1b.svg" alt="Plugin 0.18.0">
 </p>
 
 <p align="center">

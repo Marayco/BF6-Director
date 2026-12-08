@@ -74,6 +74,10 @@ struct Options {
   bool click = false;
   float click_x = 0;
   float click_y = 0;
+  // --script "move 100,190; down; move 100,238; up; ctrl on; run unkey": what a person does with
+  // the pointer and the keys before the shot, a step a frame. Steps: move x,y; down; up; ctrl
+  // on|off; shift on|off; run <editor action>; wait.
+  std::vector<std::string> script;
   bool accent_given = false;
   uint32_t accent = 0;     // --accent: #RRGGBB, RRGGBB or a choice's name (core/accent.h)
 };
@@ -684,6 +688,14 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     host->view_.yaw += 0.2f;   // the camera has been flown since this key
   }
   if (state == "onkey") doc->SetPlayhead(150);
+  if (state == "eased") {
+    // The second key is come to and left at rest, the third holds its view until the fourth.
+    const int camera = doc->selected_id();
+    doc->SetKeyEase(camera, {150}, KeyEase::Ease);
+    doc->SetKeyEase(camera, {330}, KeyEase::Hold);
+    doc->EndGesture();
+    doc->SetPlayhead(150);
+  }
   if (state == "look") editor->ShowPage(ui::DirectorUi::Page::Look);
   if (state == "world") editor->ShowPage(ui::DirectorUi::Page::World);
   if (state == "actor" || state == "actors") {
@@ -875,6 +887,23 @@ bool ParseOptions(int argc, wchar_t** argv, Options* options) {
     } else if (arg == L"--click" && has_value) {
       if (swscanf_s(argv[++i], L"%f,%f", &options->click_x, &options->click_y) != 2) return false;
       options->click = true;
+    } else if (arg == L"--script" && has_value) {
+      // Steps apart by ';', each without the blanks around it.
+      std::string step;
+      const auto end_step = [&] {
+        const size_t first = step.find_first_not_of(' ');
+        const size_t last = step.find_last_not_of(' ');
+        if (first != std::string::npos) options->script.push_back(step.substr(first, last - first + 1));
+        step.clear();
+      };
+      for (const wchar_t c : std::wstring(argv[++i])) {
+        if (c == L';') {
+          end_step();
+        } else {
+          step.push_back(c < 128 ? static_cast<char>(c) : '?');
+        }
+      }
+      end_step();
     } else if (arg == L"--accent" && has_value) {
       std::string text;
       for (const wchar_t c : std::wstring(argv[++i])) text.push_back(c < 128 ? static_cast<char>(c) : '?');
@@ -895,8 +924,9 @@ int wmain(int argc, wchar_t** argv) {
     std::fprintf(stderr,
                  "usage: bf6-ui-lab [--shot out.png] [--size WxH] [--scale S] [--state name]\n"
                  "                  [--backdrop picture.png] [--hover x,y] [--click x,y]\n"
+                 "                  [--script \"move x,y; down; up; ctrl on|off; shift on|off; run <action>; wait\"]\n"
                  "                  [--accent RRGGBB or a name: amber lime cyan blue violet pink]\n"
-                 "states: camera onkey update look look-dof look-settings look-grain world actor browser browser-all\n"
+                 "states: camera onkey eased update look look-dof look-settings look-grain world actor browser browser-all\n"
                  "        frozen window window-full window-resizing playing palette shortcuts clean collapsed empty toast\n"
                  "        settings settings-editor save-as label-off\n"
                  "        look-dof-opening browser-opening settings-opening\n");
@@ -1001,13 +1031,20 @@ int wmain(int argc, wchar_t** argv) {
     const float height = static_cast<float>(options.height);
     set_scale(options.scale > 0 ? options.scale : EditorScale(AutoScale(width, height), host.interface_size()));
     ApplyState(options.state, &document, &host, &editor);
-    // A few frames: scroll regions and popups take one to measure themselves.
+    // A few frames: scroll regions and popups take one to measure themselves. A script takes two
+    // to begin with, one for each of its steps and three to come to rest.
+    const bool scripted = !options.script.empty();
+    constexpr int kWarmUp = 2;
+    const int frames = scripted ? kWarmUp + static_cast<int>(options.script.size()) + 3 : 6;
     bool opened_late = false;
-    for (int i = 0; i < 6; ++i) {
+    bool script_failed = false;
+    for (int i = 0; i < frames; ++i) {
       ImGui_ImplDX11_NewFrame();
       ImGui_ImplWin32_NewFrame();
       io.DisplaySize = ImVec2(width, height);
-      io.DeltaTime = 0.1f;   // long enough for a hovered control to show its tooltip
+      // Long enough for a hovered control to show its tooltip; a script's steps are 50 ms apart,
+      // so that two clicks of it are a double click.
+      io.DeltaTime = scripted ? 0.05f : 0.1f;
       if (options.hover) io.AddMousePosEvent(options.hover_x, options.hover_y);
       if (options.click) {
         // Down in one frame and up in the next: a button acts on the release.
@@ -1015,7 +1052,31 @@ int wmain(int argc, wchar_t** argv) {
         if (i == 1) io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
         if (i == 2) io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
       }
+      std::string run;
+      if (scripted && i >= kWarmUp && i < kWarmUp + static_cast<int>(options.script.size())) {
+        const std::string& step = options.script[static_cast<size_t>(i - kWarmUp)];
+        float x = 0, y = 0;
+        if (sscanf_s(step.c_str(), "move %f,%f", &x, &y) == 2) {
+          io.AddMousePosEvent(x, y);
+        } else if (step == "down" || step == "up") {
+          io.AddMouseButtonEvent(ImGuiMouseButton_Left, step == "down");
+        } else if (step == "ctrl on" || step == "ctrl off") {
+          io.AddKeyEvent(ImGuiKey_ModCtrl, step == "ctrl on");
+        } else if (step == "shift on" || step == "shift off") {
+          io.AddKeyEvent(ImGuiKey_ModShift, step == "shift on");
+        } else if (step.rfind("run ", 0) == 0) {
+          run = step.substr(4);
+        } else if (step != "wait") {
+          std::fprintf(stderr, "not a step of a script: %s\n", step.c_str());
+          script_failed = true;
+        }
+      }
       ImGui::NewFrame();
+      // An action of the editor, as its key or its menu runs it.
+      if (!run.empty() && !editor.RunAction(run)) {
+        std::fprintf(stderr, "not an action of the editor: %s\n", run.c_str());
+        script_failed = true;
+      }
       // "page-change": the Look page is chosen one frame before the shot and caught on its way
       // in, 60 ms later: the page fading up and the tab's raised face between the two tabs.
       const bool page_change = options.state == "page-change";
@@ -1023,8 +1084,11 @@ int wmain(int argc, wchar_t** argv) {
       // The "-opening" states: the window opens one frame before the shot and is caught 30 ms
       // later, a sixth of the way through its opening: smaller and faint, growing.
       if (i == 4) opened_late = OpenLate(options.state, &host, &editor);
-      draw(width, height, (page_change && i == 5) ? 0.06f : (opened_late && i == 5) ? 0.03f : i == 3 ? 0.5f : 0.0f);
+      // Half a second once, so that what moves has come to rest in the shot: at the end of a script.
+      const float settle = scripted ? (i == frames - 1 ? 0.5f : 0.0f) : i == 3 ? 0.5f : 0.0f;
+      draw(width, height, (page_change && i == 5) ? 0.06f : (opened_late && i == 5) ? 0.03f : settle);
     }
+    if (script_failed) return 2;
     D3D11_TEXTURE2D_DESC desc{};
     g_gpu.offscreen->GetDesc(&desc);
     desc.Usage = D3D11_USAGE_STAGING;
@@ -1051,10 +1115,26 @@ int wmain(int argc, wchar_t** argv) {
         if (SavePng(options.shot, bgra.data(), options.width, options.height, options.width * 4)) {
           // The settings as the host holds them after the shot, as the plugin's file would.
           const Settings kept = host.GetSettings();
+          // The film as the shot left it: where the playhead is, the keys of the camera in use
+          // with how each is come to, and which of them are picked.
+          std::string keys, eases, picked;
+          if (const Item* camera = document.selected(); camera && camera->kind == ItemKind::Camera) {
+            for (size_t k = 0; k < camera->keys.size(); ++k) {
+              keys += (k ? "," : "") + std::to_string(camera->keys[k]);
+              const KeyEase ease = k < camera->views.size() ? camera->views[k].ease : KeyEase::Smooth;
+              eases += std::string(k ? "," : "") + "\"" + KeyEaseName(ease) + "\"";
+            }
+          }
+          for (size_t k = 0; k < editor.key_picks().frames.size(); ++k) {
+            picked += (k ? "," : "") + std::to_string(editor.key_picks().frames[k]);
+          }
           std::printf("{\"ok\":true,\"width\":%d,\"height\":%d,\"scale\":%.2f,\"state\":\"%s\",\"accent\":\"%s\","
-                      "\"camera_label\":%s}\n",
+                      "\"camera_label\":%s,\"playhead\":%d,\"playing\":%s,\"frozen\":%s,\"keys\":[%s],\"eases\":[%s],"
+                      "\"picked\":[%s],\"can_undo\":%s}\n",
                       options.width, options.height, static_cast<double>(scale), options.state.c_str(),
-                      AccentText(kept.accent).c_str(), kept.camera_label ? "true" : "false");
+                      AccentText(kept.accent).c_str(), kept.camera_label ? "true" : "false", document.playhead(),
+                      document.playing() ? "true" : "false", host.Get(ui::Knob::WorldFrozen) > 0.5f ? "true" : "false",
+                      keys.c_str(), eases.c_str(), picked.c_str(), document.CanUndo() ? "true" : "false");
           result = 0;
         } else {
           std::printf("{\"ok\":false,\"error\":\"cannot write the PNG\"}\n");

@@ -60,6 +60,19 @@ void TestTheKeysOfACameraAreItsPath() {
   CHECK(path.Sample(60.0f, &pose, &fov) && Near(pose.position[0], 8) && Near(fov, 70));   // after the last: held
 }
 
+void TestAKeysEaseGoesIntoThePath() {
+  Item camera = Camera();
+  camera.keys = {0, 60, 120};
+  camera.views = {Seen(0, 0, 0, 0, 0, 0, 55), Seen(4, 0, 0, 0, 0, 0, 40), Seen(8, 0, 0, 0, 0, 0, 70)};
+  camera.views[1].ease = KeyEase::Hold;
+  const CameraPath path = PathOf(camera, 60);
+  CHECK(path.size() == 3 && path.keys()[0].ease == KeyEase::Smooth && path.keys()[1].ease == KeyEase::Hold);
+  FlyPose pose;
+  float fov = 0;
+  CHECK(path.Sample(1.5f, &pose, &fov));              // held: halfway to the third key it is still the second's view
+  CHECK(Near(pose.position[0], 4) && Near(fov, 40));
+}
+
 void TestACameraWithoutKeysHasNoPath() {
   const Item camera = Camera();
   CHECK(PathOf(camera, 60).size() == 0);
@@ -100,6 +113,7 @@ void TestWhereAKeyFromTheFlightGoes() {
 int main() {
   TestAViewIsAPoseAndALens();
   TestTheKeysOfACameraAreItsPath();
+  TestAKeysEaseGoesIntoThePath();
   TestACameraWithoutKeysHasNoPath();
   TestKeysWithoutViewsAreLeftOut();
   TestWhereAKeyFromTheFlightGoes();

@@ -8,18 +8,23 @@
 #include <string_view>
 #include <vector>
 
+#include "core/key_ease.h"
+
 namespace bf6d {
 
 enum class ItemKind { Actor, Vehicle, Camera, World };
 
 // What a camera sees from: where it is, the way it faces, and its lens. The angles are the
-// fly camera's (core/fly_camera.h), in radians; the field of view is in degrees.
+// fly camera's (core/fly_camera.h), in radians; the field of view is in degrees. As a key of a
+// camera it also says how the camera comes to this view and leaves it (`ease`), which is the
+// key's own: seeing the key anew keeps it.
 struct CameraView {
   float position[3] = {0, 0, 0};
   float yaw = 0;
   float pitch = 0;
   float roll = 0;
   float fov = 55.0f;
+  KeyEase ease = KeyEase::Smooth;
 };
 
 // True when two views are the same picture: less than a millimetre and a hundredth of a
@@ -147,6 +152,15 @@ class Document {
   // Moves a key to another frame of the shot; a camera's key keeps its view. False when
   // there is no key at `from`, when another key is at `to`, or when it would not move.
   bool MoveKey(int item_id, int from, int to, std::string_view gesture = {});
+  // Moves the keys at `frames` by `delta` frames together, each keeping its view; frames without
+  // a key are skipped. They go as far as the shot lets all of them go. Returns the frames they
+  // moved by: 0 when they would not move, or when one would land on a key that stays behind.
+  int MoveKeys(int item_id, const std::vector<int>& frames, int delta, std::string_view gesture = {});
+  // Takes the keys at `frames` away in one step. Returns how many there were.
+  int RemoveKeys(int item_id, const std::vector<int>& frames);
+  // How a camera comes to its keys at `frames` and leaves them. False when nothing changes: no
+  // camera, no key at any of the frames, or every one eased that way already.
+  bool SetKeyEase(int item_id, const std::vector<int>& frames, KeyEase ease, std::string_view gesture = {});
 
   // Playing. None of these is an edit. A playing film moves on by the seconds it is given
   // and stops on its last frame; playing from there starts over.

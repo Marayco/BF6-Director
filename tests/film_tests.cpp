@@ -515,6 +515,100 @@ void TestSettingTheTime() {
   CHECK(doc.time() <= static_cast<double>(doc.shot().length - 1));
 }
 
+// A camera with keys at 0, 30, 60 and 80, seen from x = 1, 2, 3 and 4.
+Document FourKeys() {
+  Document doc(TwoShots());                           // the shot is 100 frames long
+  doc.Select(3);
+  const int frames[] = {0, 30, 60, 80};
+  for (int i = 0; i < 4; ++i) {
+    doc.SetPlayhead(frames[i]);
+    doc.KeyCamera(3, Seen(static_cast<float>(i + 1)));
+  }
+  doc.EndGesture();
+  doc.SetPlayhead(0);
+  return doc;
+}
+
+void TestAKeyKeepsItsEase() {
+  Document doc(TwoShots());                           // the camera, id 3, has keys at 0 and 60
+  doc.Select(3);
+  CHECK(doc.selected()->views[0].ease == KeyEase::Smooth && doc.selected()->views[1].ease == KeyEase::Smooth);
+  CHECK(doc.SetKeyEase(3, {60}, KeyEase::Ease));
+  CHECK(doc.selected()->views[1].ease == KeyEase::Ease && doc.selected()->views[0].ease == KeyEase::Smooth);
+  CHECK(doc.UndoLabel() == "Ease key");
+  CHECK(!doc.SetKeyEase(3, {60}, KeyEase::Ease));     // it is that already: nothing to undo
+  CHECK(!doc.SetKeyEase(3, {61}, KeyEase::Hold));     // there is no key at 61
+  CHECK(!doc.SetKeyEase(2, {10}, KeyEase::Hold));     // an actor's keys are not flown
+  CHECK(!doc.SetKeyEase(999, {0}, KeyEase::Hold));
+  CHECK(doc.UndoLabel() == "Ease key");
+
+  doc.SetPlayhead(60);
+  CHECK(doc.KeyCamera(3, Seen(7.0f)));                // seen anew, the key keeps its ease
+  CHECK(doc.selected()->views[1].position[0] == 7.0f && doc.selected()->views[1].ease == KeyEase::Ease);
+  CHECK(doc.MoveKey(3, 60, 20, {}));                  // and takes it along when it is moved
+  CHECK(doc.selected()->keys == std::vector<int>({0, 20}) && doc.selected()->views[1].ease == KeyEase::Ease);
+
+  CHECK(doc.SetKeyEase(3, {0, 20, 55}, KeyEase::Linear));   // several keys: one step, frames without a key skipped
+  CHECK(doc.selected()->views[0].ease == KeyEase::Linear && doc.selected()->views[1].ease == KeyEase::Linear);
+  CHECK(doc.UndoLabel() == "Ease keys");
+  CHECK(doc.Undo());
+  CHECK(doc.selected()->views[0].ease == KeyEase::Smooth && doc.selected()->views[1].ease == KeyEase::Ease);
+
+  // Dragging through the choices is one step to undo.
+  CHECK(doc.SetKeyEase(3, {0}, KeyEase::Hold, "ease"));
+  CHECK(doc.SetKeyEase(3, {0}, KeyEase::EaseOut, "ease"));
+  doc.EndGesture();
+  CHECK(doc.Undo() && doc.selected()->views[0].ease == KeyEase::Smooth);
+}
+
+void TestMovingSeveralKeysTogether() {
+  Document doc = FourKeys();
+  CHECK(doc.MoveKeys(3, {30, 60}, 5, "drag") == 5);
+  CHECK(doc.selected()->keys == std::vector<int>({0, 35, 65, 80}));
+  CHECK(doc.selected()->views[1].position[0] == 2.0f && doc.selected()->views[2].position[0] == 3.0f);
+  CHECK(doc.MoveKeys(3, {35, 65}, 10, "drag") == 10);       // the same drag goes on
+  CHECK(doc.selected()->keys == std::vector<int>({0, 45, 75, 80}));
+  CHECK(doc.MoveKeys(3, {45, 75}, 5, "drag") == 0);         // 80 is another key's frame: nothing moves
+  CHECK(doc.selected()->keys == std::vector<int>({0, 45, 75, 80}));
+  CHECK(doc.MoveKeys(3, {45, 75}, 10, "drag") == 10);       // past it: the keys keep their own views
+  CHECK(doc.selected()->keys == std::vector<int>({0, 55, 80, 85}));
+  CHECK(doc.selected()->views[1].position[0] == 2.0f && doc.selected()->views[2].position[0] == 4.0f &&
+        doc.selected()->views[3].position[0] == 3.0f);
+  doc.EndGesture();
+  CHECK(doc.Undo());                                        // the whole drag is one step
+  CHECK(doc.selected()->keys == std::vector<int>({0, 30, 60, 80}));
+  CHECK(doc.selected()->views[2].position[0] == 3.0f);
+  CHECK(doc.Redo());
+
+  CHECK(doc.MoveKeys(3, {55, 85}, 500, {}) == 14);          // together, as far as the shot goes: 85 ends on 99
+  CHECK(doc.selected()->keys == std::vector<int>({0, 69, 80, 99}));
+  CHECK(doc.MoveKeys(3, {69, 80}, -500, {}) == 0);          // 69 back by 69 would land on the key at 0
+  CHECK(doc.MoveKeys(3, {0, 69}, -30, {}) == 0);            // the first is at the start already
+  CHECK(doc.MoveKeys(3, {0, 69, 80, 99}, -30, {}) == 0);
+  CHECK(doc.MoveKeys(3, {70, 71}, 3, {}) == 0);             // no keys there
+  CHECK(doc.MoveKeys(3, {}, 3, {}) == 0);
+  CHECK(doc.MoveKeys(3, {69}, 0, {}) == 0);
+  CHECK(doc.MoveKeys(999, {0}, 3, {}) == 0);
+  CHECK(doc.selected()->keys == std::vector<int>({0, 69, 80, 99}));
+  CHECK(doc.MoveKeys(2, {10, 40}, 2, {}) == 2);             // an actor's keys move the same way
+  doc.Select(2);
+  CHECK(doc.selected()->keys == std::vector<int>({12, 42}) && doc.selected()->views.empty());
+}
+
+void TestRemovingSeveralKeys() {
+  Document doc = FourKeys();
+  CHECK(doc.RemoveKeys(3, {30, 80, 81}) == 2);              // 81 has no key
+  CHECK(doc.selected()->keys == std::vector<int>({0, 60}));
+  CHECK(doc.selected()->views.size() == 2 && doc.selected()->views[0].position[0] == 1.0f &&
+        doc.selected()->views[1].position[0] == 3.0f);
+  CHECK(doc.UndoLabel() == "Remove keys");
+  CHECK(doc.Undo() && doc.selected()->keys.size() == 4 && doc.selected()->views[3].position[0] == 4.0f);
+  CHECK(doc.RemoveKeys(3, {5, 6}) == 0);                    // nothing there: no step either
+  CHECK(doc.UndoLabel() != "Remove keys");
+  CHECK(doc.RemoveKeys(3, {60}) == 1 && doc.UndoLabel() == "Remove key");
+  CHECK(doc.RemoveKeys(999, {0}) == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -540,5 +634,8 @@ int main() {
   TestPlayingTheCinematic();
   TestGameFilm();
   TestADocumentIsToldApartFromTheOneItReplaces();
+  TestAKeyKeepsItsEase();
+  TestMovingSeveralKeysTogether();
+  TestRemovingSeveralKeys();
   return test::Finish("film_tests");
 }

@@ -55,4 +55,16 @@ TimeControl StepTimeScale(TimeControl time, int steps) {
   return time;
 }
 
+PauseStep PauseOrUnpause(bool world_frozen, bool film_playing, bool film_held, bool film_at_end) {
+  PauseStep step;
+  const bool moving = !world_frozen || (film_playing && !film_held);
+  if (moving) {
+    step.world_frozen = true;
+    step.film_held = film_playing;
+    return step;
+  }
+  step.film_starts = !film_playing && !film_at_end;
+  return step;
+}
+
 }  // namespace bf6d

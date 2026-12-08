@@ -24,7 +24,8 @@ bool Same(const CameraView& a, const CameraView& b) {
   for (int i = 0; i < 3; ++i) {
     if (!Exact(a.position[i], b.position[i])) return false;
   }
-  return Exact(a.yaw, b.yaw) && Exact(a.pitch, b.pitch) && Exact(a.roll, b.roll) && Exact(a.fov, b.fov);
+  return Exact(a.yaw, b.yaw) && Exact(a.pitch, b.pitch) && Exact(a.roll, b.roll) && Exact(a.fov, b.fov) &&
+         a.ease == b.ease;
 }
 
 bool Same(const Clip& a, const Clip& b) { return a.start == b.start && a.length == b.length && a.label == b.label; }
@@ -112,6 +113,8 @@ Film Sample() {
   camera.views = {Seen(0.1f, 1.62f, -3.75f, 0.5f, -0.25f, 0.0f, 55.0f),
                   Seen(1.0f / 3.0f, 123456.789f, -0.0f, -3.14159265f, 1e-3f, 0.125f, 40.0f),
                   Seen(kMost, -kMost, kLeast, 6.02214076e23f, -1e-7f, 2.0f, 150.0f)};
+  camera.views[1].ease = KeyEase::EaseIn;
+  camera.views[2].ease = KeyEase::Hold;
   camera.clips = {{0, 240, "Dolly back"}};
   camera.focal_mm = 50.0f;
   camera.aperture = 2.8f;
@@ -471,6 +474,35 @@ void TestClipsAreKeptAsTheyAre() {
         actor.clips[1].label.empty());
 }
 
+void TestAKeysEaseIsWrittenByName() {
+  Film film = GameFilm();
+  Item& camera = film.shots[0].items[0];
+  camera.keys = {0, 30};
+  camera.views.resize(2);
+  camera.views[1].ease = KeyEase::EaseOut;
+  const std::string text = FilmToText(film);
+  CHECK(Has(text, "\"ease\": \"smooth\"") && Has(text, "\"ease\": \"ease-out\""));
+  const Film back = Opened(text);
+  CHECK(ItemOf(back, 0, 0).views.size() == 2 && ItemOf(back, 0, 0).views[0].ease == KeyEase::Smooth &&
+        ItemOf(back, 0, 0).views[1].ease == KeyEase::EaseOut);
+}
+
+void TestAnEaseThatIsNoneIsSmooth() {
+  // A film from before keys had an ease, and eases no version knows: flown as they always were.
+  const Film film = Opened(OneShot(
+      "{\"id\": 2, \"kind\": \"camera\", \"keys\": [0, 10, 20, 30, 40], \"views\": [{\"fov\": 40}, "
+      "{\"fov\": 41, \"ease\": \"hold\"}, {\"fov\": 42, \"ease\": \"bouncy\"}, {\"fov\": 43, \"ease\": 3}, "
+      "{\"fov\": 44, \"ease\": \"LINEAR\"}]}"));
+  const Item& camera = ItemOf(film, 0, 0);
+  CHECK(camera.views.size() == 5);
+  if (camera.views.size() == 5) {
+    CHECK(camera.views[0].ease == KeyEase::Smooth && camera.views[1].ease == KeyEase::Hold);
+    CHECK(camera.views[2].ease == KeyEase::Smooth && camera.views[3].ease == KeyEase::Smooth &&
+          camera.views[4].ease == KeyEase::Smooth);
+    CHECK(camera.views[4].fov == 44.0f);                 // the rest of such a view is kept
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -490,5 +522,7 @@ int main() {
   TestTheRateIsHeldInRange();
   TestMissingFieldsAreDefaults();
   TestClipsAreKeptAsTheyAre();
+  TestAKeysEaseIsWrittenByName();
+  TestAnEaseThatIsNoneIsSmooth();
   return test::Finish("film_io_tests");
 }

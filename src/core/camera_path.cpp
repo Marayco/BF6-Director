@@ -17,16 +17,42 @@ struct Span {
   float a, b, c, d;
 };
 
+// The segment from b to c: the times of the four keys around it, and whether b is left, and c
+// come to, in a straight line (a linear key) rather than along the curve.
+struct Leg {
+  Span t;
+  bool straight_out = false;
+  bool straight_in = false;
+};
+
 // The curve from b to c: it leaves b and arrives at c with the speed the neighbours give
-// (from a to c, and from b to d, each over the time between them). `u` runs 0..1 from b to
-// c, `t` holds the four times. With evenly spaced keys this is the Catmull-Rom curve.
-float Curve(const Span& v, const Span& t, float u) {
+// (from a to c, and from b to d, each over the time between them), or straight for the other
+// key where the leg says so. `u` runs 0..1 from b to c. With evenly spaced keys and no
+// straight ends this is the Catmull-Rom curve.
+float Curve(const Span& v, const Leg& leg, float u) {
+  const Span& t = leg.t;
   const float span = t.c - t.b;
-  const float out_of_b = (v.c - v.a) / (t.c - t.a) * span;
-  const float into_c = (v.d - v.b) / (t.d - t.b) * span;
+  const float out_of_b = leg.straight_out ? v.c - v.b : (v.c - v.a) / (t.c - t.a) * span;
+  const float into_c = leg.straight_in ? v.c - v.b : (v.d - v.b) / (t.d - t.b) * span;
   const float u2 = u * u, u3 = u2 * u;
   return (2.0f * u3 - 3.0f * u2 + 1.0f) * v.b + (u3 - 2.0f * u2 + u) * out_of_b + (-2.0f * u3 + 3.0f * u2) * v.c +
          (u3 - u2) * into_c;
+}
+
+// How far along a segment the camera is, `u` of the way through its time. Between keys it
+// passes at speed that is u itself. A key it rests on has it slow to nothing there: the same
+// line through space, flown late out of that key or early into it, and at the other key the
+// speed is what it would have been, so nothing jumps there. It never runs backwards.
+float Eased(float u, bool rests_on_b, bool rests_on_c) {
+  const float out_of_b = rests_on_b ? 0.0f : 1.0f;
+  const float into_c = rests_on_c ? 0.0f : 1.0f;
+  const float u2 = u * u, u3 = u2 * u;
+  return (u3 - 2.0f * u2 + u) * out_of_b + (-2.0f * u3 + 3.0f * u2) + (u3 - u2) * into_c;
+}
+
+bool RestsBeforeLeaving(KeyEase ease) { return ease == KeyEase::Ease || ease == KeyEase::EaseOut; }
+bool RestsOnArriving(KeyEase ease) {
+  return ease == KeyEase::Ease || ease == KeyEase::EaseIn || ease == KeyEase::Hold;
 }
 
 // `angle` moved by whole turns to within half a turn of `near`.
@@ -42,12 +68,13 @@ void CameraPath::Add(const FlyPose& pose, float fov) {
   keys_.push_back(key);
 }
 
-void CameraPath::Set(float time, const FlyPose& pose, float fov) {
+void CameraPath::Set(float time, const FlyPose& pose, float fov, KeyEase ease) {
   if (!std::isfinite(time)) return;
   PathKey key;
   key.time = time;
   key.pose = pose;
   key.fov = fov;
+  key.ease = ease;
   auto at = std::lower_bound(keys_.begin(), keys_.end(), time - kSameTime,
                              [](const PathKey& other, float value) { return other.time < value; });
   if (at != keys_.end() && std::fabs(at->time - time) <= kSameTime) {
@@ -93,33 +120,47 @@ bool CameraPath::Sample(float time, FlyPose* pose, float* fov) const {
                                      [](float value, const PathKey& key) { return value < key.time; });
   const int segment = std::max(0, std::min(last - 1, static_cast<int>(next - keys_.begin()) - 1));
 
-  // The four keys around the segment; at the ends of the path the end key stands in for
-  // its missing neighbour, a segment's length away, which eases the flight in and out.
-  const PathKey& a = keys_[std::max(0, segment - 1)];
   const PathKey& b = keys_[segment];
   const PathKey& c = keys_[segment + 1];
-  const PathKey& d = keys_[std::min(last, segment + 2)];
+  // A held key keeps its view until the next key's time, and then the view is that key's: a cut.
+  if (b.ease == KeyEase::Hold) {
+    *pose = b.pose;
+    *fov = b.fov;
+    return true;
+  }
+
+  // The four keys around the segment. Where a flight begins or ends, the end key stands in for
+  // its missing neighbour, a segment's length away, which eases the flight in and out: at the
+  // ends of the path, at a held key (the flight ends there) and at the key after one (the view
+  // was cut to, so a new flight begins).
+  const bool flown_to_b = segment > 0 && keys_[segment - 1].ease != KeyEase::Hold;
+  const bool flown_past_c = segment + 2 <= last && c.ease != KeyEase::Hold;
+  const PathKey& a = flown_to_b ? keys_[segment - 1] : b;
+  const PathKey& d = flown_past_c ? keys_[segment + 2] : c;
   const float span = std::max(c.time - b.time, 1e-6f);
-  Span t;
-  t.b = b.time;
-  t.c = b.time + span;
-  t.a = segment > 0 ? std::min(a.time, t.b - 1e-6f) : t.b - span;
-  t.d = segment + 2 <= last ? std::max(d.time, t.c + 1e-6f) : t.c + span;
-  const float u = std::max(0.0f, std::min(1.0f, (time - b.time) / span));
+  Leg leg;
+  leg.t.b = b.time;
+  leg.t.c = b.time + span;
+  leg.t.a = flown_to_b ? std::min(a.time, leg.t.b - 1e-6f) : leg.t.b - span;
+  leg.t.d = flown_past_c ? std::max(d.time, leg.t.c + 1e-6f) : leg.t.c + span;
+  leg.straight_out = b.ease == KeyEase::Linear;
+  leg.straight_in = c.ease == KeyEase::Linear;
+  const float through = std::max(0.0f, std::min(1.0f, (time - b.time) / span));
+  const float u = Eased(through, RestsBeforeLeaving(b.ease), RestsOnArriving(c.ease));
 
   FlyPose out;
   for (int i = 0; i < 3; ++i) {
-    out.position[i] = Curve({a.pose.position[i], b.pose.position[i], c.pose.position[i], d.pose.position[i]}, t, u);
+    out.position[i] = Curve({a.pose.position[i], b.pose.position[i], c.pose.position[i], d.pose.position[i]}, leg, u);
   }
   // Angles: unwind the neighbours around the segment's start, so each turn is the short one.
   const float yaw_a = Beside(a.pose.yaw, b.pose.yaw), yaw_c = Beside(c.pose.yaw, b.pose.yaw);
-  out.yaw = Curve({yaw_a, b.pose.yaw, yaw_c, Beside(d.pose.yaw, yaw_c)}, t, u);
+  out.yaw = Curve({yaw_a, b.pose.yaw, yaw_c, Beside(d.pose.yaw, yaw_c)}, leg, u);
   const float roll_a = Beside(a.pose.roll, b.pose.roll), roll_c = Beside(c.pose.roll, b.pose.roll);
-  out.roll = Curve({roll_a, b.pose.roll, roll_c, Beside(d.pose.roll, roll_c)}, t, u);
-  out.pitch = Curve({a.pose.pitch, b.pose.pitch, c.pose.pitch, d.pose.pitch}, t, u);
+  out.roll = Curve({roll_a, b.pose.roll, roll_c, Beside(d.pose.roll, roll_c)}, leg, u);
+  out.pitch = Curve({a.pose.pitch, b.pose.pitch, c.pose.pitch, d.pose.pitch}, leg, u);
   *pose = out;
   // A curve through keys at the ends of the range swings past them: hold it inside.
-  *fov = std::max(kLongestLens, std::min(kWidestLens, Curve({a.fov, b.fov, c.fov, d.fov}, t, u)));
+  *fov = std::max(kLongestLens, std::min(kWidestLens, Curve({a.fov, b.fov, c.fov, d.fov}, leg, u)));
   return true;
 }
 

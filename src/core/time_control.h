@@ -25,4 +25,18 @@ TimeControl WithTimeScale(TimeControl time, float scale);
 // On a frozen world they change the speed it resumes at.
 TimeControl StepTimeScale(TimeControl time, int steps);
 
+// The pause key (N): the world and the film stop together and go together.
+struct PauseStep {
+  bool world_frozen = false;   // what the world is to be
+  bool film_held = false;      // a playing film waits where it is
+  bool film_starts = false;    // a film that was not playing plays from where it stands
+};
+
+// What the key does now. While anything moves (the world runs, or a film plays through a frozen
+// world) everything stops: the world freezes and a playing film is held. While nothing moves
+// everything goes: the world runs, a held film goes on, and a film that was not playing starts
+// from where it stands, unless it stands on its last frame (`film_at_end`), where there is
+// nothing left to play.
+PauseStep PauseOrUnpause(bool world_frozen, bool film_playing, bool film_held, bool film_at_end);
+
 }  // namespace bf6d

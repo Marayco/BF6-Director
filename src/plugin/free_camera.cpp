@@ -281,16 +281,15 @@ void Act(DirectorAction action) {
   if (!DirectorKeyActs(action, editor, editor && director::Typing(), right)) return;
   bool done = true;
   switch (action) {
-    case DirectorAction::TogglePause:
-      // The world and a film being played stop and go together. (A film started in a
-      // frozen world plays through it: starting one always lets it run.)
-      done = world_time::Toggle(&error);
-      if (done) {
-        const bool frozen = world_time::Get().frozen;
-        fly::PathPause(frozen);
-        director::HoldWithWorld(frozen);
-      }
+    case DirectorAction::TogglePause: {
+      // The world and the film stop together and go together: frozen with the film stopped, N
+      // sets the world going and plays the film from the playhead (core/time_control.h). A film
+      // started some other way in a frozen world still plays through it.
+      bool frozen = false;
+      done = director::TogglePause(&frozen, &error);
+      if (done) fly::PathPause(frozen);
       break;
+    }
     case DirectorAction::Slower:
       done = world_time::Step(-1, &error);
       break;

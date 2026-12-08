@@ -27,6 +27,7 @@
 #include "core/png_writer.h"
 #include "core/portrait.h"
 #include "core/take.h"
+#include "core/time_control.h"
 #include "core/video_writer.h"
 #include "plugin/actors.h"
 #include "plugin/stage.h"
@@ -896,7 +897,7 @@ bool SameKeys(const CameraPath& a, const CameraPath& b) {
   for (size_t i = 0; i < a.size(); ++i) {
     const PathKey& x = a.keys()[i];
     const PathKey& y = b.keys()[i];
-    if (x.time != y.time || x.fov != y.fov || x.pose.yaw != y.pose.yaw || x.pose.pitch != y.pose.pitch ||
+    if (x.time != y.time || x.fov != y.fov || x.ease != y.ease || x.pose.yaw != y.pose.yaw || x.pose.pitch != y.pose.pitch ||
         x.pose.roll != y.pose.roll || x.pose.position[0] != y.pose.position[0] ||
         x.pose.position[1] != y.pose.position[1] || x.pose.position[2] != y.pose.position[2]) {
       return false;
@@ -2440,6 +2441,22 @@ void HoldWithWorld(bool frozen) {
   HoldLocked(frozen);
 }
 
+bool TogglePause(bool* frozen, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  Document& doc = *g_doc;
+  const bool was_frozen = world_time::Get().frozen;
+  const PauseStep step = PauseOrUnpause(was_frozen, doc.playing(), g_held, doc.playhead() >= doc.shot().length - 1);
+  if (step.world_frozen != was_frozen && !(step.world_frozen ? world_time::Freeze(error) : world_time::Resume(error))) {
+    return false;
+  }
+  g_held = step.film_held;
+  if (step.film_starts) doc.Play();
+  *frozen = step.world_frozen;
+  Apply();
+  return true;
+}
+
 State Get() {
   std::lock_guard<std::mutex> lock(g_mutex);
   Ensure();
@@ -2456,6 +2473,7 @@ State Get() {
     state.camera = camera->id;
     state.camera_name = camera->name;
     state.keys = camera->keys;
+    for (const CameraView& view : camera->views) state.eases.push_back(view.ease);
   }
   return state;
 }
@@ -2501,6 +2519,19 @@ bool MoveKey(int from, int to, std::string* error) {
     *error = "cannot move a key from frame " + std::to_string(from) + " to " + std::to_string(to);
     return false;
   }
+  Apply();
+  return true;
+}
+
+bool EaseKey(int frame, KeyEase ease, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* camera = CameraInUse();
+  if (!camera || !std::binary_search(camera->keys.begin(), camera->keys.end(), frame)) {
+    *error = "no key of the camera at frame " + std::to_string(frame);
+    return false;
+  }
+  g_doc->SetKeyEase(camera->id, {frame}, ease);   // false when it is eased that way already
   Apply();
   return true;
 }

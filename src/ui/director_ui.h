@@ -30,6 +30,7 @@
 
 #include "core/anim_names.h"
 #include "core/film.h"
+#include "core/key_picks.h"
 #include "core/keymap.h"
 #include "core/motion.h"
 #include "core/settings_io.h"
@@ -367,6 +368,8 @@ class DirectorUi {
   PanelState& panels() { return panels_; }
   void ShowPage(Page page) { page_ = page; }
   Page page() const { return page_; }
+  // The keys picked in the outliner or on the timeline: one camera's, by frame.
+  const KeyPicks& key_picks() const { return key_picks_; }
   void OpenPalette(const std::string& query = {});
   void ShowShortcuts(bool show) { shortcuts_open_ = show; }
   void Notify(const std::string& text, int level = 0);   // 0 note, 1 done, 2 problem
@@ -735,8 +738,40 @@ class DirectorUi {
 
   char length_text_[32] = {};
   bool length_active_ = false;
-  int drag_item_ = 0;                  // the track whose key is being dragged, if any
-  int drag_key_ = 0;                   // the frame that key is at now
+  int drag_item_ = 0;                  // the track whose picked keys are being dragged, if any
+  int drag_key_ = 0;                   // the frame the key that was grabbed is at now
+
+  // The keys of a camera the person picked (core/key_picks.h). A click on a key, in the outliner or
+  // on the timeline, picks it and leaves the playhead where it is; a double click goes to it. Ctrl
+  // and Shift pick more, and so does a press on a key of the list dragged over its neighbours, or a
+  // drag over a camera's track that starts on no key ("make it possible to pick mulitple campaths
+  // via drag lef clicking"). The picked keys move together when one is dragged on the timeline,
+  // take the ease chosen on the Camera page, and go together with Delete.
+  KeyPicks key_picks_;
+  bool key_focus_ = false;             // the last click picked a key: Delete removes the picked ones
+  bool keys_open_ = true;              // the outliner lists the keys of the camera in use
+  int key_sweep_ = -1;                 // the frame of the key of the list a press began on; -1 none
+  bool key_sweep_left_ = false;        // that press has been dragged onto another row since
+  std::vector<int> sweep_beside_;      // what was picked when a sweep with Ctrl held began
+  bool key_press_picked_ = false;      // the key pressed on the timeline was among the picked already
+  bool key_press_moved_ = false;       // the press on a key has gone far enough to be a drag, not a click
+  float key_press_x_ = 0;              // where that press began
+  int key_press_grab_ = 0;             // how many frames past the key the pointer was then
+  int lane_sweep_item_ = 0;            // the camera whose track a drag from an empty place sweeps; 0 none
+  float lane_sweep_x_ = 0;             // where that drag began
+  bool lane_sweep_moved_ = false;      // it has gone far enough to be a sweep, not a click
+  void PickKey(int item_id, const std::vector<int>& keys, int frame, bool toggle, bool extend);
+  void PickedAKey();                   // a key was picked: Delete is the keys' now
+  void FollowKeyPicks();               // lets go of picks whose keys are gone from the film
+  void RemovePickedKeys();
+  // The keys the Camera page's ease is about: the picked ones of `camera`, else its key under
+  // the playhead; none when there is neither.
+  std::vector<int> KeysToEase(const Item& camera) const;
+  void DrawKeyEase(const Item& camera);
+  // A section's header that folds what is under it away: an arrow, the title and, folded, how
+  // much there is (`folded_note`). True when its + was clicked.
+  bool FoldHeader(const char* title, bool* open, const std::string& folded_note, bool with_add, const char* add_tip);
+  bool held_ = false;                  // a playing film waits for the frozen world, as of this frame
   float row_width_ = 0;                // properties content width for the current frame
   float label_share_ = 0.42f;          // of a row's width, what its label takes
 

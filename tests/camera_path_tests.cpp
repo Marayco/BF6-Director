@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <cmath>
+#include <string_view>
 
 #include "check.h"
 #include "core/camera_path.h"
@@ -252,6 +254,195 @@ void TestUnevenKeysKeepTheirSpeedThroughAKey() {
   }
 }
 
+// --- how a key is come to and left ------------------------------------------------------------
+
+float X(const CameraPath& path, float time) {
+  FlyPose pose;
+  float fov = 0;
+  path.Sample(time, &pose, &fov);
+  return pose.position[0];
+}
+
+// Metres a second along x over the short stretch that ends, or starts, at `time`.
+float SpeedInto(const CameraPath& path, float time) {
+  const float h = 0.002f;
+  return (X(path, time) - X(path, time - h)) / h;
+}
+float SpeedOutOf(const CameraPath& path, float time) {
+  const float h = 0.002f;
+  return (X(path, time + h) - X(path, time)) / h;
+}
+
+// Five keys two metres and one second apart along x, the middle one (4 m, 2 s) with `ease`.
+CameraPath LineWith(KeyEase ease) {
+  CameraPath path;
+  for (int i = 0; i < 5; ++i) {
+    path.Set(static_cast<float>(i), At(2.0f * static_cast<float>(i), 0, 0), 55.0f, i == 2 ? ease : KeyEase::Smooth);
+  }
+  return path;
+}
+
+void TestAKeyIsSmoothUnlessToldOtherwise() {
+  CameraPath path;
+  path.Add(At(0, 0, 0), 55.0f);
+  path.Set(4.0f, At(1, 0, 0), 55.0f);
+  CHECK(path.keys()[0].ease == KeyEase::Smooth && path.keys()[1].ease == KeyEase::Smooth);
+  path.Set(4.0f, At(1, 0, 0), 55.0f, KeyEase::Hold);
+  CHECK(path.size() == 2 && path.keys()[1].ease == KeyEase::Hold);
+}
+
+void TestAnEasedKeyIsReachedAtRest() {
+  const CameraPath path = LineWith(KeyEase::Ease);
+  CHECK(Near(X(path, 2.0f), 4.0f));                       // still passed through, on its time
+  CHECK(Near(SpeedInto(path, 2.0f), 0.0f, 0.05f));        // the camera comes to rest on it...
+  CHECK(Near(SpeedOutOf(path, 2.0f), 0.0f, 0.05f));       // ...and sets off from rest
+  // The keys either side are passed at the speed they always were: no jump there.
+  CHECK(Near(SpeedInto(path, 1.0f), 2.0f, 0.05f) && Near(SpeedOutOf(path, 1.0f), 2.0f, 0.05f));
+  CHECK(Near(SpeedInto(path, 3.0f), 2.0f, 0.05f) && Near(SpeedOutOf(path, 3.0f), 2.0f, 0.05f));
+  float before = X(path, 0.0f);
+  for (float t = 0.02f; t <= 4.0f; t += 0.02f) {          // and it never backs up on the way
+    const float now = X(path, t);
+    CHECK(now >= before - 1e-4f);
+    before = now;
+  }
+}
+
+void TestEaseInStopsOnlyTheArrival() {
+  const CameraPath path = LineWith(KeyEase::EaseIn);
+  CHECK(Near(X(path, 2.0f), 4.0f));
+  CHECK(Near(SpeedInto(path, 2.0f), 0.0f, 0.05f));
+  CHECK(Near(SpeedOutOf(path, 2.0f), 2.0f, 0.05f));
+}
+
+void TestEaseOutStopsOnlyTheDeparture() {
+  const CameraPath path = LineWith(KeyEase::EaseOut);
+  CHECK(Near(X(path, 2.0f), 4.0f));
+  CHECK(Near(SpeedInto(path, 2.0f), 2.0f, 0.05f));
+  CHECK(Near(SpeedOutOf(path, 2.0f), 0.0f, 0.05f));
+}
+
+void TestEasingChangesWhenNotWhere() {
+  // The same four keys round a corner, smooth and with the two middle keys eased.
+  const FlyPose keys[] = {At(0, 0, 0, 0.0f), At(4, 0, 0, 0.4f), At(4, 0, -6, 1.0f), At(9, 3, -6, 1.2f)};
+  const float fovs[] = {55.0f, 40.0f, 70.0f, 50.0f};
+  CameraPath smooth, eased;
+  for (int i = 0; i < 4; ++i) {
+    smooth.Set(static_cast<float>(i), keys[i], fovs[i]);
+    eased.Set(static_cast<float>(i), keys[i], fovs[i], i == 1 || i == 2 ? KeyEase::Ease : KeyEase::Smooth);
+  }
+  // Halfway in time between two eased keys is halfway along: the same view as the smooth path's.
+  FlyPose a, b;
+  float fov_a = 0, fov_b = 0;
+  smooth.Sample(1.5f, &a, &fov_a);
+  eased.Sample(1.5f, &b, &fov_b);
+  for (int i = 0; i < 3; ++i) CHECK(Near(a.position[i], b.position[i]));
+  CHECK(Near(a.yaw, b.yaw) && Near(fov_a, fov_b));
+  // Elsewhere it is early or late, but never off the smooth path's line through space.
+  for (float t : {1.1f, 1.25f, 1.8f}) {
+    eased.Sample(t, &b, &fov_b);
+    float nearest = 1e9f;
+    for (int step = 0; step <= 2000; ++step) {
+      smooth.Sample(1.0f + static_cast<float>(step) / 2000.0f, &a, &fov_a);
+      float d = 0;
+      for (int i = 0; i < 3; ++i) d += (a.position[i] - b.position[i]) * (a.position[i] - b.position[i]);
+      nearest = std::min(nearest, std::sqrt(d));
+    }
+    CHECK(nearest < 0.01f);
+  }
+  eased.Sample(1.1f, &b, &fov_b);
+  smooth.Sample(1.1f, &a, &fov_a);
+  CHECK(b.position[2] > a.position[2] + 0.2f);            // just out of an eased key it has gone less far (z falls)
+}
+
+void TestLinearKeysMakeStraightLegsAtASteadySpeed() {
+  CameraPath path;
+  path.Set(0.0f, At(0, 0, 0), 55.0f, KeyEase::Linear);
+  path.Set(1.0f, At(4, 0, 0), 40.0f, KeyEase::Linear);
+  path.Set(2.0f, At(4, 0, -6), 70.0f, KeyEase::Linear);   // a right-angle corner at the second key
+  FlyPose pose;
+  float fov = 0;
+  for (float t : {0.125f, 0.25f, 0.5f, 0.875f}) {         // steady from the first moment: no easing at the ends
+    path.Sample(t, &pose, &fov);
+    CHECK(Near(pose.position[0], 4.0f * t) && Near(pose.position[2], 0.0f) && Near(fov, 55.0f - 15.0f * t));
+  }
+  for (float t : {1.125f, 1.5f, 1.875f}) {                // and the second leg does not bulge round the corner
+    path.Sample(t, &pose, &fov);
+    CHECK(Near(pose.position[0], 4.0f) && Near(pose.position[2], -6.0f * (t - 1.0f)));
+  }
+}
+
+void TestALinearKeyBetweenSmoothOnesIsACorner() {
+  CameraPath path;
+  path.Set(0.0f, At(0, 0, 0), 55.0f);
+  path.Set(1.0f, At(2, 0, 0), 55.0f);
+  path.Set(2.0f, At(4, 0, 0), 55.0f, KeyEase::Linear);
+  path.Set(3.0f, At(4, 0, -2), 55.0f);
+  path.Set(4.0f, At(4, 0, -4), 55.0f);
+  FlyPose before, after;
+  float fov = 0;
+  const float h = 0.002f;
+  path.Sample(2.0f - h, &before, &fov);
+  path.Sample(2.0f + h, &after, &fov);
+  CHECK(Near(before.position[2], 0.0f, 1e-4f));           // it comes in along x, dead straight...
+  CHECK(Near(after.position[0], 4.0f, 1e-4f));            // ...and leaves along z
+  CHECK(Near((4.0f - before.position[0]) / h, 2.0f, 0.05f) && Near(-after.position[2] / h, 2.0f, 0.05f));
+}
+
+void TestAHeldKeyHoldsItsViewUntilTheNext() {
+  CameraPath path;
+  path.Set(0.0f, At(0, 0, 0), 55.0f);
+  path.Set(1.0f, At(4, 0, 0, 0.5f), 30.0f, KeyEase::Hold);
+  path.Set(2.0f, At(9, 0, -3, -0.2f), 70.0f);
+  path.Set(3.0f, At(12, 0, -3), 60.0f);
+  FlyPose pose;
+  float fov = 0;
+  for (float t : {1.0f, 1.25f, 1.5f, 1.999f}) {
+    CHECK(path.Sample(t, &pose, &fov));
+    CHECK(Near(pose.position[0], 4.0f) && Near(pose.position[2], 0.0f) && Near(pose.yaw, 0.5f) && Near(fov, 30.0f));
+  }
+  path.Sample(2.0f, &pose, &fov);                         // on the next key's time: a cut to its view
+  CHECK(Near(pose.position[0], 9.0f) && Near(pose.position[2], -3.0f) && Near(pose.yaw, -0.2f) && Near(fov, 70.0f));
+  CHECK(Near(SpeedInto(path, 1.0f), 0.0f, 0.05f));        // the camera comes to rest on the key it holds
+}
+
+void TestAHeldKeyEndsOneFlightAndTheNextKeyStartsAnother() {
+  CameraPath path;
+  path.Set(0.0f, At(0, 0, 0), 55.0f);
+  path.Set(1.0f, At(4, 0, 0), 55.0f, KeyEase::Hold);
+  path.Set(2.0f, At(9, 0, -3), 55.0f);
+  path.Set(3.0f, At(12, 4, -3), 55.0f);
+  FlyPose pose;
+  float fov = 0;
+  // The way to the held key is not bent towards the view it cuts to afterwards.
+  for (float t : {0.25f, 0.5f, 0.75f}) {
+    path.Sample(t, &pose, &fov);
+    CHECK(Near(pose.position[2], 0.0f, 1e-4f) && Near(pose.position[1], 0.0f, 1e-4f));
+  }
+  // And the flight on from the cut is the flight of those keys alone.
+  CameraPath alone;
+  alone.Set(2.0f, At(9, 0, -3), 55.0f);
+  alone.Set(3.0f, At(12, 4, -3), 55.0f);
+  for (float t : {2.25f, 2.5f, 2.75f}) {
+    FlyPose expected;
+    path.Sample(t, &pose, &fov);
+    alone.Sample(t, &expected, &fov);
+    for (int i = 0; i < 3; ++i) CHECK(Near(pose.position[i], expected.position[i]));
+  }
+}
+
+void TestAnEaseHasAName() {
+  const KeyEase all[] = {KeyEase::Smooth, KeyEase::Ease, KeyEase::EaseIn, KeyEase::EaseOut, KeyEase::Linear, KeyEase::Hold};
+  CHECK(sizeof(all) / sizeof(all[0]) == static_cast<size_t>(kKeyEaseCount));
+  for (KeyEase ease : all) {
+    KeyEase back = ease == KeyEase::Smooth ? KeyEase::Hold : KeyEase::Smooth;
+    CHECK(KeyEaseFromName(KeyEaseName(ease), &back) && back == ease);
+  }
+  CHECK(std::string_view(KeyEaseName(KeyEase::Smooth)) == "smooth" && std::string_view(KeyEaseName(KeyEase::EaseIn)) == "ease-in");
+  KeyEase kept = KeyEase::Linear;
+  CHECK(!KeyEaseFromName("bouncy", &kept) && kept == KeyEase::Linear);   // not an ease: left as it was
+  CHECK(!KeyEaseFromName("", &kept) && kept == KeyEase::Linear);
+}
+
 }  // namespace
 
 int main() {
@@ -272,5 +463,15 @@ int main() {
   TestUnevenKeysArePassedThroughToo();
   TestUnevenKeysInALineAreFlownAtASteadySpeed();
   TestUnevenKeysKeepTheirSpeedThroughAKey();
+  TestAKeyIsSmoothUnlessToldOtherwise();
+  TestAnEasedKeyIsReachedAtRest();
+  TestEaseInStopsOnlyTheArrival();
+  TestEaseOutStopsOnlyTheDeparture();
+  TestEasingChangesWhenNotWhere();
+  TestLinearKeysMakeStraightLegsAtASteadySpeed();
+  TestALinearKeyBetweenSmoothOnesIsACorner();
+  TestAHeldKeyHoldsItsViewUntilTheNext();
+  TestAHeldKeyEndsOneFlightAndTheNextKeyStartsAnother();
+  TestAnEaseHasAName();
   return test::Finish("camera_path_tests");
 }

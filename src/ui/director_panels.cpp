@@ -76,6 +76,23 @@ std::string KeyCount(size_t keys) {
   return keys == 1 ? "1 key" : std::to_string(keys) + " keys";
 }
 
+// How the camera comes to a key and leaves it, in the order of KeyEase.
+const Choice kEases[] = {
+    {0.0f, "Smooth", "Through the key at speed"},
+    {1.0f, "Ease", "Slows to rest on the key, and leaves it from rest"},
+    {2.0f, "In", "Ease in: slows to rest on the key, leaves it at speed"},
+    {3.0f, "Out", "Ease out: comes to the key at speed, leaves it from rest"},
+    {4.0f, "Linear", "Straight to the key and straight on, at a steady speed"},
+    {5.0f, "Hold", "The view stays on the key until the next one, then cuts to it"},
+};
+constexpr int kEaseChoices = sizeof(kEases) / sizeof(kEases[0]);
+static_assert(kEaseChoices == kKeyEaseCount, "one choice for each ease");
+
+const char* EaseLabel(KeyEase ease) {
+  const int index = static_cast<int>(ease);
+  return index >= 0 && index < kEaseChoices ? kEases[index].label : "";
+}
+
 // What each page shows. A row appears only when the host can reach its value; a row that
 // `needs` a switch is dimmed while that switch is off.
 struct KnobRow {
@@ -286,25 +303,95 @@ void DirectorUi::DrawOutliner() {
   ImGui::PopStyleVar();
 }
 
+// A section's header that folds the list under it away: an arrow that turns, the title and, while
+// folded, how much is in the list.
+bool DirectorUi::FoldHeader(const char* title, bool* open, const std::string& folded_note, bool with_add,
+                            const char* add_tip) {
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  const float width = ImGui::GetContentRegionAvail().x;
+  const float height = px(34);
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  // The whole header folds, but for its +.
+  const ImVec2 fold_min(at.x + px(6), at.y + px(6));
+  const ImVec2 fold_max(at.x + width - (with_add ? px(40) : px(6)), at.y + px(30));
+  ImGui::PushID(title);
+  ImGui::SetCursorScreenPos(fold_min);
+  if (ImGui::InvisibleButton("##fold", ImVec2(std::max(1.0f, fold_max.x - fold_min.x), fold_max.y - fold_min.y))) *open = !*open;
+  const bool hovered = ImGui::IsItemHovered();
+  const float turned = Eased(ImGui::GetItemID(), *open ? 1.0f : 0.0f, 0.12f);
+  ImGui::PopID();
+  if (hovered) {
+    list->AddRectFilled(fold_min, fold_max, color::kRaised, px(5));
+    Tooltip(*open ? "Fold this list away" : "Show this list", {});
+  }
+  // The arrow: to the right while folded, down while open.
+  const ImVec2 centre(at.x + px(18), at.y + px(13) + std::round(fonts_.caption->FontSize * 0.5f));
+  const float reach = px(3.5f);
+  const float angle = turned * 1.5707963f;
+  const float cs = std::cos(angle);
+  const float sn = std::sin(angle);
+  const auto turn = [&](float x, float y) { return ImVec2(centre.x + x * cs - y * sn, centre.y + x * sn + y * cs); };
+  const ImVec2 arrow[3] = {turn(-reach * 0.5f, -reach), turn(reach * 0.7f, 0), turn(-reach * 0.5f, reach)};
+  list->AddPolyline(arrow, 3, hovered ? color::kText : color::kTextFaint, 0, std::max(1.0f, px(1.4f)));
+  const float text_x = at.x + px(28);
+  float room = fold_max.x - px(8) - text_x;
+  if (!*open && !folded_note.empty()) {
+    const float note_width = TextWidth(fonts_.caption, folded_note);
+    list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(fold_max.x - px(8) - note_width, at.y + px(13)),
+                  color::kTextFaint, folded_note.c_str());
+    room -= note_width + px(8);
+  }
+  DrawTextFit(list, fonts_.caption, ImVec2(text_x, at.y + px(13)), room, hovered ? color::kTextDim : color::kTextFaint, title);
+  bool clicked = false;
+  if (with_add) clicked = IconButton(title, Icon::Plus, ImVec2(at.x + width - px(34), at.y + px(6)), px(24), add_tip, {});
+  ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + height));
+  ImGui::Dummy(ImVec2(width, 0));
+  return clicked;
+}
+
+// The keys of the camera in use. A press on one picks it and leaves the playhead where it is;
+// Ctrl adds it to the picked ones or lets it go, Shift picks the run from the last one clicked,
+// and a press dragged over the list picks every key it passes. A double click goes to the key.
 void DirectorUi::DrawKeyList(ImDrawList* list, float width, int fps, const Item& camera) {
   const std::string heading = "Keys of " + camera.name;
-  SectionHeader(heading.c_str(), false, nullptr);
+  FoldHeader(heading.c_str(), &keys_open_, KeyCount(camera.keys.size()), false, nullptr);
+  if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) key_sweep_ = -1;
+  if (!keys_open_) return;
+  const ImGuiIO& io = ImGui::GetIO();
   int remove_key = -1;
+  int go_to = -1;
   for (size_t i = 0; i < camera.keys.size(); ++i) {
     const int frame = camera.keys[i];
     const ImVec2 at = ImGui::GetCursorScreenPos();
     const float height = px(30);
     ImGui::PushID(frame);
-    if (ImGui::InvisibleButton("##key", ImVec2(width, height))) {
-      StopPlayback();
-      doc_->SetPlayhead(frame);
-    }
+    ImGui::InvisibleButton("##key", ImVec2(width, height));
     ImGui::SetItemAllowOverlap();
     const bool hovered = ImGui::IsMouseHoveringRect(at, ImVec2(at.x + width, at.y + height));
+    // The row's own button, which removes: a press on it is not a pick.
+    const ImVec2 remove_min(at.x + width - px(34), at.y + std::round((height - px(22)) * 0.5f));
+    const bool on_remove = key_sweep_ < 0 && ImGui::IsMouseHoveringRect(remove_min, ImVec2(remove_min.x + px(22), remove_min.y + px(22)));
+    if (ImGui::IsItemActivated() && !on_remove) {
+      const bool was_picked = Picked(key_picks_, camera.id, frame);
+      sweep_beside_ = io.KeyCtrl && key_picks_.item == camera.id ? key_picks_.frames : std::vector<int>();
+      PickKey(camera.id, camera.keys, frame, io.KeyCtrl, io.KeyShift);
+      // A sweep starts here, unless the press let a key go or picked a run already.
+      key_sweep_ = (io.KeyCtrl && was_picked) || io.KeyShift ? -1 : frame;
+      key_sweep_left_ = false;
+    }
+    if (hovered && !on_remove && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) go_to = frame;
+    if (key_sweep_ >= 0 && hovered && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+      if (frame != key_sweep_) key_sweep_left_ = true;
+      if (key_sweep_left_) {
+        SweepKeys(&key_picks_, camera.id, camera.keys, key_sweep_, frame, sweep_beside_);
+        PickedAKey();
+      }
+    }
     const bool here = frame == doc_->playhead();
-    RowPlate(list, ImVec2(at.x + px(6), at.y + px(1)), ImVec2(at.x + width - px(6), at.y + height - px(1)), here, hovered);
+    const bool picked = Picked(key_picks_, camera.id, frame);
+    RowPlate(list, ImVec2(at.x + px(6), at.y + px(1)), ImVec2(at.x + width - px(6), at.y + height - px(1)), picked, hovered);
     if (here) {
-      // Where you are: an amber bar.
+      // Where the playhead is: a bar in the accent colour.
       list->AddRectFilled(ImVec2(at.x + px(6), at.y + px(8)), ImVec2(at.x + px(9), at.y + height - px(8)), color::Accent(),
                           px(1.5f));
     }
@@ -315,18 +402,23 @@ void DirectorUi::DrawKeyList(ImDrawList* list, float width, int fps, const Item&
                   number.c_str());
     list->AddText(fonts_.body, fonts_.body->FontSize,
                   ImVec2(at.x + px(54), at.y + std::round((height - fonts_.body->FontSize) * 0.5f)),
-                  here ? color::kText : Hex(0xD0D0D0), FormatTimecode(frame, fps).c_str());
-    if (hovered) {
-      if (IconButton("remove", Icon::Close, ImVec2(at.x + width - px(34), at.y + std::round((height - px(22)) * 0.5f)), px(22),
-                     "Remove this key", "Del")) {
+                  here || picked ? color::kText : Hex(0xD0D0D0), FormatTimecode(frame, fps).c_str());
+    if (hovered && key_sweep_ < 0) {
+      const bool with_others = picked && key_picks_.frames.size() > 1;
+      if (IconButton("remove", Icon::Close, remove_min, px(22), with_others ? "Remove the picked keys" : "Remove this key", "Del")) {
         remove_key = frame;
       }
+      if (!ImGui::IsItemHovered()) {
+        Tooltip("Click to pick this key, Ctrl or Shift for more, or drag over the list. Double-click to go to it.", {});
+      }
     } else if (i < camera.views.size()) {
-      const std::string lens = Format("%.0f\xC2\xB0", camera.views[i].fov);
+      // How it is come to and left when that is not at speed, else its lens.
+      const KeyEase ease = camera.views[i].ease;
+      const std::string tag = ease == KeyEase::Smooth ? Format("%.0f\xC2\xB0", camera.views[i].fov) : std::string(EaseLabel(ease));
       list->AddText(fonts_.caption, fonts_.caption->FontSize,
-                    ImVec2(at.x + width - px(16) - TextWidth(fonts_.caption, lens),
+                    ImVec2(at.x + width - px(16) - TextWidth(fonts_.caption, tag),
                            at.y + std::round((height - fonts_.caption->FontSize) * 0.5f)),
-                    color::kTextFaint, lens.c_str());
+                    ease == KeyEase::Smooth ? color::kTextFaint : color::kTextDim, tag.c_str());
     }
     ImGui::PopID();
     ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + height));
@@ -340,8 +432,16 @@ void DirectorUi::DrawKeyList(ImDrawList* list, float width, int fps, const Item&
     ImGui::SetCursorScreenPos(ImVec2(at.x, ImGui::GetCursorScreenPos().y));
   }
   // Last: `camera` lies in the document, which removing a key changes.
+  if (go_to >= 0) {
+    StopPlayback();
+    doc_->SetPlayhead(go_to);
+  }
   if (remove_key >= 0) {
-    if (doc_->RemoveKey(camera.id, remove_key)) Notify("Key removed. Ctrl+Z brings it back.", 1);
+    if (Picked(key_picks_, camera.id, remove_key) && key_picks_.frames.size() > 1) {
+      RemovePickedKeys();
+    } else if (doc_->RemoveKey(camera.id, remove_key)) {
+      Notify("Key removed. Ctrl+Z brings it back.", 1);
+    }
   }
 }
 
@@ -353,11 +453,16 @@ void DirectorUi::DrawActorList(ImDrawList* list, float width) {
     const ImVec2 at = ImGui::GetCursorScreenPos();
     EtchH(list, at.x + px(14), at.x + width - px(14), at.y);
   }
-  if (SectionHeader("Actors", true,
-                    makes_soldiers_ ? "Add an actor: select your actor, then click the ground to place it"
-                                    : "Add the soldier in the middle of the picture")) {
+  int actors = 0;
+  for (const Item& item : doc_->shot().items) actors += item.kind == ItemKind::Actor ? 1 : 0;
+  const std::string count = actors == 0 ? "None" : actors == 1 ? "1 actor" : std::to_string(actors) + " actors";
+  if (FoldHeader("Actors", &actors_open_, count, true,
+                 makes_soldiers_ ? "Add an actor: select your actor, then click the ground to place it"
+                                 : "Add the soldier in the middle of the picture")) {
+    actors_open_ = true;   // the one added is to be seen
     RunAction("add-actor");
   }
+  if (!actors_open_) return;
   int remove = 0;
   uint64_t framed_soldier = 0;
   std::string framed_name;
@@ -753,6 +858,10 @@ void DirectorUi::DrawPage(Page page) {
     any = true;
     DrawKnobRow(i, true);
   }
+  // The camera page ends with its path: how the camera comes to a key and leaves it.
+  if (page == Page::Camera) {
+    if (const Item* camera = Camera()) DrawKeyEase(*camera);
+  }
   if (!any && page != Page::Camera) {
     const ImVec2 at = ImGui::GetCursorScreenPos();
     Note(fonts_.body, at.x, at.y + px(6), row_width_,
@@ -816,6 +925,46 @@ void DirectorUi::DrawKnobRow(size_t index, bool settings_button) {
   }
   ImGui::PopID();
   ImGui::SetCursorScreenPos(after);
+}
+
+// How the camera comes to a key and leaves it. It is about the picked keys, or else the key the
+// playhead stands on; with neither, the row waits dimmed and says what it needs.
+void DirectorUi::DrawKeyEase(const Item& camera) {
+  Section("Path", false);
+  const int camera_id = camera.id;
+  const std::vector<int> frames = KeysToEase(camera);
+  // What those keys share: nothing is lit when they differ.
+  float shared = NAN;
+  bool first = true;
+  for (size_t i = 0; i < camera.keys.size() && i < camera.views.size(); ++i) {
+    if (std::find(frames.begin(), frames.end(), camera.keys[i]) == frames.end()) continue;
+    const float ease = static_cast<float>(static_cast<int>(camera.views[i].ease));
+    if (first) {
+      shared = ease;
+      first = false;
+    } else if (ease != shared) {
+      shared = NAN;
+      break;
+    }
+  }
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  const int first_vertex = list->VtxBuffer.Size;
+  ImGui::BeginDisabled(frames.empty());
+  const int chosen = ChoiceField("Ease", kEases, kEaseChoices, shared);
+  ImGui::EndDisabled();
+  if (frames.empty()) Fade(list, first_vertex, 0.4f);
+  std::string about = "Pick a key, or stand on one, to choose how the camera comes to it and leaves it.";
+  if (frames.size() == 1) {
+    about = "The key at " + FormatTimecode(frames.front(), std::max(1, doc_->film().fps));
+  } else if (frames.size() > 1) {
+    about = std::to_string(frames.size()) + " picked keys";
+  }
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  Note(fonts_.caption, at.x, at.y, row_width_, about.c_str());
+  ImGui::SetCursorScreenPos(ImVec2(at.x, ImGui::GetCursorScreenPos().y + px(6)));
+  ImGui::Dummy(ImVec2(row_width_, 0));
+  // Last: `camera` lies in the document, which this changes.
+  if (chosen >= 0 && !frames.empty()) doc_->SetKeyEase(camera_id, frames, static_cast<KeyEase>(static_cast<int>(kEases[chosen].value)));
 }
 
 bool DirectorUi::HasSettings(Knob knob) const {
@@ -1597,32 +1746,90 @@ void DirectorUi::DrawTimeline() {
         }
       }
     }
+    // A press on a key picks it and leaves the playhead where it is; dragged, the picked keys move
+    // in time together. A press on an empty place of the track sweeps over the keys it is dragged
+    // past ("pick mulitple campaths via drag lef clicking"); let go where it began, it is a click
+    // that brings the playhead there.
+    const ImGuiIO& io = ImGui::GetIO();
     if (ImGui::IsItemActivated()) {
       doc_->Select(item.id);
-      StopPlayback();
+      drag_item_ = 0;
+      lane_sweep_item_ = 0;
       if (under >= 0) {
-        drag_item_ = item.id;
-        drag_key_ = under;
+        // One of the picked keys keeps the others picked, so that they can be moved together.
+        key_press_picked_ = Picked(key_picks_, item.id, under);
+        key_press_moved_ = false;
+        if (!key_press_picked_ || io.KeyCtrl || io.KeyShift) {
+          PickKey(item.id, item.keys, under, io.KeyCtrl, io.KeyShift);
+        } else {
+          PickedAKey();
+        }
+        if (Picked(key_picks_, item.id, under)) {   // not a key Ctrl has just let go
+          drag_item_ = item.id;
+          drag_key_ = under;
+          // A key is caught a few pixels to either side of it: it moves by as much as the pointer
+          // does from here on, and not at all for a click.
+          key_press_x_ = mouse.x;
+          key_press_grab_ = x_frame(mouse.x) - under;
+        }
+      } else {
+        lane_sweep_item_ = item.id;
+        lane_sweep_x_ = mouse.x;
+        lane_sweep_moved_ = false;
+        sweep_beside_ = io.KeyCtrl && key_picks_.item == item.id ? key_picks_.frames : std::vector<int>();
       }
     }
     if (ImGui::IsItemActive()) {
-      StopPlayback();
       if (drag_item_ == item.id) {
-        const int target = x_frame(mouse.x);
-        if (target != drag_key_ && doc_->MoveKey(item.id, drag_key_, target, "drag-key")) drag_key_ = target;
-        doc_->SetPlayhead(drag_key_);
-      } else {
-        doc_->SetPlayhead(x_frame(mouse.x));
+        if (std::fabs(mouse.x - key_press_x_) >= px(3)) key_press_moved_ = true;
+        if (key_press_moved_) {
+          const int moved =
+              doc_->MoveKeys(item.id, key_picks_.frames, x_frame(mouse.x) - key_press_grab_ - drag_key_, "drag-key");
+          if (moved != 0) {
+            ShiftPicks(&key_picks_, moved);
+            drag_key_ += moved;
+          }
+        }
+      } else if (lane_sweep_item_ == item.id) {
+        if (std::fabs(mouse.x - lane_sweep_x_) >= px(4)) lane_sweep_moved_ = true;
+        if (lane_sweep_moved_) {
+          SweepKeys(&key_picks_, item.id, item.keys, x_frame(lane_sweep_x_), x_frame(mouse.x), sweep_beside_);
+          if (key_picks_.frames.empty()) {
+            key_focus_ = false;
+          } else {
+            PickedAKey();
+          }
+        }
       }
     }
-    if (ImGui::IsItemDeactivated() && drag_item_ == item.id) {
-      doc_->EndGesture();
-      drag_item_ = 0;
+    if (ImGui::IsItemDeactivated()) {
+      if (drag_item_ == item.id) {
+        doc_->EndGesture();
+        // A click on one of several picked keys, not a drag: that one alone stays picked.
+        if (!key_press_moved_ && key_press_picked_ && !io.KeyCtrl && !io.KeyShift) {
+          PickKey(item.id, item.keys, drag_key_, false, false);
+        }
+        drag_item_ = 0;
+      } else if (lane_sweep_item_ == item.id) {
+        if (!lane_sweep_moved_) {
+          StopPlayback();
+          doc_->SetPlayhead(x_frame(mouse.x));
+          ClearPicks(&key_picks_);
+          key_focus_ = false;
+        }
+        lane_sweep_item_ = 0;
+      }
     }
     const bool dragging = drag_item_ == item.id;
-    if ((under >= 0 && lane_hovered) || dragging) {
+    const bool sweeping = lane_sweep_item_ == item.id && lane_sweep_moved_;
+    if ((under >= 0 && lane_hovered && !sweeping) || dragging) {
       ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-      if (!dragging) Tooltip("Drag to retime this key", {});
+      if (!dragging) {
+        Tooltip(Picked(key_picks_, item.id, under) && key_picks_.frames.size() > 1
+                    ? "Drag to move the picked keys in time"
+                    : "Click to pick this key, drag to move it in time",
+                {});
+      }
     }
     ImGui::PopID();
 
@@ -1651,11 +1858,26 @@ void DirectorUi::DrawTimeline() {
       const float x1 = frame_x(item.keys.back());
       rows->AddRectFilled(ImVec2(x0, cy - px(2)), ImVec2(x1, cy + px(2)), Tape(item.tape, current ? 120u : 70u), px(2));
     }
+    // What a sweep has covered so far.
+    if (sweeping) {
+      const ImVec2 sweep_min(std::max(lane_min.x, std::min(lane_sweep_x_, mouse.x)), at.y + px(3));
+      const ImVec2 sweep_max(std::min(lane_max.x, std::max(lane_sweep_x_, mouse.x)), at.y + row - px(3));
+      rows->AddRectFilled(sweep_min, sweep_max, WithAlpha(color::Accent(), 34), px(2));
+      rows->AddRect(sweep_min, sweep_max, WithAlpha(color::Accent(), 150), px(2), 0, Pixel());
+    }
     for (const int key : item.keys) {
       const bool here = key == doc_->playhead() && current;
-      const bool lifted = dragging && key == drag_key_;
-      const float r = lifted || (key == under && lane_hovered) ? px(6.5f) : px(5.5f);
-      KeyDiamond(rows, ImVec2(frame_x(key), cy), r, here || lifted ? color::kText : Tape(item.tape));
+      const bool picked = Picked(key_picks_, item.id, key);
+      const bool lifted = dragging && picked;
+      const float r = lifted || (key == under && lane_hovered && !sweeping) ? px(6.5f) : px(5.5f);
+      const ImVec2 centre(frame_x(key), cy);
+      if (picked) {
+        // A picked key: a rim in the accent colour around it.
+        const float rim = r + px(2.5f);
+        rows->AddQuadFilled(ImVec2(centre.x, centre.y - rim), ImVec2(centre.x + rim, centre.y), ImVec2(centre.x, centre.y + rim),
+                            ImVec2(centre.x - rim, centre.y), color::Accent());
+      }
+      KeyDiamond(rows, centre, r, here || lifted ? color::kText : Tape(item.tape));
     }
   }
 

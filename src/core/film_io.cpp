@@ -55,6 +55,7 @@ Value ViewValue(const CameraView& view) {
   out.Set("pitch", Value::Number(view.pitch));
   out.Set("roll", Value::Number(view.roll));
   out.Set("fov", Value::Number(view.fov));
+  out.Set("ease", Value::String(KeyEaseName(view.ease)));
   return out;
 }
 
@@ -166,6 +167,10 @@ CameraView ReadView(const Value& object) {
   view.pitch = FloatField(object, "pitch", defaults.pitch);
   view.roll = FloatField(object, "roll", defaults.roll);
   view.fov = FloatField(object, "fov", defaults.fov);
+  // An ease this version does not know, or none at all (a film from before keys had one), is
+  // flown as keys always were.
+  const Value* ease = object.Find("ease");
+  if (ease && ease->is_string()) KeyEaseFromName(ease->as_string(), &view.ease);
   return view;
 }
 

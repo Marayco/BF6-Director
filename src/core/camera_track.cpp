@@ -30,7 +30,7 @@ CameraPath PathOf(const Item& camera, int fps) {
   const float rate = static_cast<float>(std::max(1, fps));
   const size_t count = std::min(camera.keys.size(), camera.views.size());
   for (size_t i = 0; i < count; ++i) {
-    path.Set(static_cast<float>(camera.keys[i]) / rate, PoseOf(camera.views[i]), camera.views[i].fov);
+    path.Set(static_cast<float>(camera.keys[i]) / rate, PoseOf(camera.views[i]), camera.views[i].fov, camera.views[i].ease);
   }
   return path;
 }

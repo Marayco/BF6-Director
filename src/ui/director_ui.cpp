@@ -12,6 +12,7 @@
 #include "core/command_palette.h"
 #include "core/file_names.h"
 #include "core/motion.h"
+#include "core/time_control.h"
 #include "core/timecode.h"
 #include "core/window_frame.h"
 #include "imgui_internal.h"
@@ -119,14 +120,16 @@ void DirectorUi::BuildActions() {
       KeyCamera();
     }
   });
-  // Delete: the performance picked on the timeline, the picked actors when the last click picked
-  // one, else the camera's key.
-  add("unkey", "Remove the key at the playhead, the picked performance or the picked actors", "Camera", ImGuiKey_Delete, 0,
+  // Delete: the performance picked on the timeline, the picked actors or the picked keys when the
+  // last click picked one of them, else the camera's key at the playhead.
+  add("unkey", "Remove the picked keys, performance or actors, or the key at the playhead", "Camera", ImGuiKey_Delete, 0,
       false, [this] {
     if (clip_focus_ && clip_item_ != 0) {
       RemovePickedClip();
     } else if (actor_focus_ && !picks_.empty()) {
       RemovePickedActors();
+    } else if (key_focus_ && !key_picks_.frames.empty()) {
+      RemovePickedKeys();
     } else {
       RemoveKeyAtPlayhead();
     }
@@ -166,13 +169,20 @@ void DirectorUi::BuildActions() {
   add("rotate-actors", "Move or turn the picked actors in the picture", "Actor", ImGuiKey_R, 0, false,
       [this] { ToggleTurning(); });
 
-  add("freeze", "Freeze or unfreeze the world", "World", ImGuiKey_N, 0, false, [this] {
+  // N: the world and the film stop together and go together (core/time_control.h). The World page's
+  // switch freezes the world alone. In the game the key is the watcher's, which follows the same
+  // rule (plugin/director.h TogglePause).
+  add("freeze", "Pause or unpause the world and the film", "World", ImGuiKey_N, 0, false, [this] {
     if (!host_->Has(Knob::WorldFrozen)) {
       Notify("The world's clock is out of reach here.", 2);
       return;
     }
     const bool frozen = host_->Get(Knob::WorldFrozen) > 0.5f;
-    host_->Set(Knob::WorldFrozen, frozen ? 0.0f : 1.0f);
+    const PauseStep step =
+        PauseOrUnpause(frozen, doc_->playing(), held_, doc_->playhead() >= doc_->shot().length - 1);
+    // Told even when the world stays frozen: the host holds a film that plays through it.
+    host_->Set(Knob::WorldFrozen, step.world_frozen ? 1.0f : 0.0f);
+    if (step.film_starts) doc_->Play();
   });
 
   add("undo", "Undo", "Edit", ImGuiKey_Z, 1, true, [this] {
@@ -409,6 +419,47 @@ void DirectorUi::RemoveKeyAtPlayhead() {
     return;
   }
   Notify("Key removed. Ctrl+Z brings it back.", 1);
+}
+
+void DirectorUi::PickedAKey() {
+  key_focus_ = true;      // Delete is the keys' now
+  actor_focus_ = false;
+  clip_focus_ = false;
+}
+
+void DirectorUi::PickKey(int item_id, const std::vector<int>& keys, int frame, bool toggle, bool extend) {
+  ClickKey(&key_picks_, item_id, keys, frame, toggle, extend);
+  PickedAKey();
+}
+
+void DirectorUi::FollowKeyPicks() {
+  if (key_picks_.item == 0) return;
+  const std::vector<int> none;
+  const std::vector<int>* keys = &none;
+  for (const Item& item : doc_->shot().items) {
+    if (item.id == key_picks_.item && item.kind == ItemKind::Camera) keys = &item.keys;
+  }
+  KeepPicks(&key_picks_, *keys);
+  if (key_picks_.frames.empty()) key_focus_ = false;
+}
+
+void DirectorUi::RemovePickedKeys() {
+  const int count = doc_->RemoveKeys(key_picks_.item, key_picks_.frames);
+  ClearPicks(&key_picks_);
+  key_focus_ = false;
+  if (count == 0) {
+    Notify("No key is picked.");
+  } else if (count == 1) {
+    Notify("Key removed. Ctrl+Z brings it back.", 1);
+  } else {
+    Notify(std::to_string(count) + " keys removed. Ctrl+Z brings them back.", 1);
+  }
+}
+
+std::vector<int> DirectorUi::KeysToEase(const Item& camera) const {
+  if (key_picks_.item == camera.id && !key_picks_.frames.empty()) return key_picks_.frames;
+  if (std::binary_search(camera.keys.begin(), camera.keys.end(), doc_->playhead())) return {doc_->playhead()};
+  return {};
 }
 
 void DirectorUi::RemoveCamera(int item_id) {
@@ -1455,18 +1506,21 @@ void DirectorUi::Frame(const FrameInput& input) {
   window_ = host_->HasWindow() ? host_->WindowState() : WindowNow{};
   FollowSettings();
   SetAccent(settings_.accent);
+  held_ = input.held;
   Advance(input.dt);
   HandleShortcuts();
   // After the shortcuts, which rest while a key is awaited: the key read here is not also run.
   ReadCapturedKey();
+  FollowKeyPicks();   // an undo or a removed camera may have taken picked keys away
   // A click anywhere but on an actor (or on the Actor page) gives Delete back to the camera's keys;
-  // picking an actor in the drawing below takes it again.
+  // picking an actor in the drawing below takes it again. The picked keys keep it the same way
+  // through a click on the Camera page, where their ease is chosen.
   if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
     const ImVec2 at = ImGui::GetIO().MousePos;
     const Rect& right = layout_.right;
-    const bool on_actor_page = page_ == Page::Actor && at.x >= right.x && at.x < right.x + right.w && at.y >= right.y &&
-                               at.y < right.y + right.h;
-    if (!on_actor_page) actor_focus_ = false;
+    const bool on_page = at.x >= right.x && at.x < right.x + right.w && at.y >= right.y && at.y < right.y + right.h;
+    if (!(on_page && page_ == Page::Actor)) actor_focus_ = false;
+    if (!(on_page && page_ == Page::Camera)) key_focus_ = false;
     clip_focus_ = false;   // a click on a clip of the timeline, in the drawing below, takes it again
   }
   // The picture's region is cut to the shape of the game's frame, so the monitor shows all of it

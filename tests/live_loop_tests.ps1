@@ -633,6 +633,31 @@ try {
   Check 'film: halfway between two keys the camera is halfway' ($r.code -eq 0 -and [math]::Abs($s.x - 5) -lt 0.01 -and
     [math]::Abs($s.y) -lt 0.01 -and [math]::Abs($s.fov - 60) -lt 0.5)
   Check 'film: the host''s transform follows the playhead' ([BitConverter]::ToSingle([byte[]]((Bytes $b.id (Offset $b.camera 0x30) 4) -split '(..)' -ne '' | ForEach-Object { [Convert]::ToByte($_, 16) }), 0) -gt 4.99)
+  # How the camera comes to a key and leaves it. Come to at rest, the camera is past halfway
+  # there at half time; held, the view stays on the key until the next one's time.
+  $r = Tool cmd --pid $b.id film ease 60 ease
+  Check 'film ease: a key takes an ease by its name' ($r.code -eq 0 -and "$($r.json.eases)" -eq 'smooth ease')
+  $s = FlyStateWhen $b.id { param($f) $f.x -gt 6.3 -and $f.x -lt 6.8 }
+  if (-not ($s.x -gt 6.3 -and $s.x -lt 6.8)) { Write-Host "  eased: x $($s.x), y $($s.y)" }
+  Check 'film ease: come to at rest, the camera is past halfway at half time' ($s.x -gt 6.3 -and $s.x -lt 6.8 -and
+    [math]::Abs($s.y) -lt 0.01)
+  $r = Tool cmd --pid $b.id film ease 0 hold
+  $s = FlyStateWhen $b.id { param($f) [math]::Abs($f.x) -lt 0.01 }
+  Check 'film ease: a held key keeps its view until the next one' ($r.code -eq 0 -and "$($r.json.eases)" -eq 'hold ease' -and
+    [math]::Abs($s.x) -lt 0.01)
+  $r = Tool cmd --pid $b.id film ease 7 ease
+  Check 'film ease: no key at that frame is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'no key')
+  $r = Tool cmd --pid $b.id film ease 0 bouncy
+  Check 'film ease: an ease it does not know is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'not an ease')
+  $null = Tool cmd --pid $b.id film ease 0 smooth
+  $r = Tool cmd --pid $b.id film ease 60 smooth
+  $s = FlyStateWhen $b.id { param($f) [math]::Abs($f.x - 5) -lt 0.01 }
+  Check 'film ease: smooth again, the camera is halfway again' ($r.code -eq 0 -and "$($r.json.eases)" -eq 'smooth smooth' -and
+    [math]::Abs($s.x - 5) -lt 0.01)
+  # N's work by command. The stand-in has no world to freeze, so nothing may start either.
+  $r = Tool cmd --pid $b.id film pause
+  Check 'film pause: without a world to freeze it is an error and the film does not start' ($r.code -ne 0 -and
+    $r.json.ok -eq $false -and (Tool cmd --pid $b.id film state).json.playing -eq $false)
   $r = Tool cmd --pid $b.id film move 60 30
   Check 'film: a key can be moved' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0 30')
   $r = Tool cmd --pid $b.id film move 5 6

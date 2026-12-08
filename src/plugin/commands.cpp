@@ -1251,6 +1251,12 @@ std::string FilmReply() {
     keys += std::to_string(key);
   }
   keys.push_back(']');
+  std::string eases = "[";
+  for (const KeyEase ease : state.eases) {
+    if (eases.size() > 1) eases.push_back(',');
+    eases += std::string("\"") + KeyEaseName(ease) + "\"";
+  }
+  eases.push_back(']');
   return Reply()
       .Bool("ok", true)
       .U64("fps", static_cast<uint64_t>(state.fps))
@@ -1263,6 +1269,7 @@ std::string FilmReply() {
       .Str("camera_name", state.camera_name)
       .U64("cameras", static_cast<uint64_t>(state.cameras))
       .Raw("keys", keys)
+      .Raw("eases", eases)
       .Done();
 }
 
@@ -1440,7 +1447,8 @@ std::string BoothCommand(const Tokens& t) {
 
 std::string FilmCommand(const Tokens& t) {
   const std::string usage = "usage: film state | film key | film unkey [frame] | film playhead <frame> | "
-                            "film play [cinematic] | film stop | film clear | film length <frames> | film move <from> <to> | "
+                            "film play [cinematic] | film stop | film pause | film clear | film length <frames> | "
+                            "film move <from> <to> | film ease <frame> <smooth|ease|ease-in|ease-out|linear|hold> | "
                             "film clip list|add|remove";
   if (t.size() < 2) return protocol::Error(usage);
   if (t[1] == "clip") return FilmClips(t);
@@ -1466,6 +1474,11 @@ std::string FilmCommand(const Tokens& t) {
     done = director::PlayCinematic(&error);
   } else if (verb == "stop" && t.size() == 2) {
     director::Stop();
+  } else if (verb == "pause" && t.size() == 2) {
+    // What N does: the world and the film stop together and go together.
+    bool frozen = false;
+    done = director::TogglePause(&frozen, &error);
+    if (done) fly::PathPause(frozen);
   } else if (verb == "clear" && t.size() == 2) {
     director::Clear();
   } else if (verb == "length" && t.size() == 3) {
@@ -1474,6 +1487,11 @@ std::string FilmCommand(const Tokens& t) {
   } else if (verb == "move" && t.size() == 4) {
     if (!ParseFrame(t[2], &a) || !ParseFrame(t[3], &b)) return protocol::Error("not frames: " + t[2] + " " + t[3]);
     done = director::MoveKey(a, b, &error);
+  } else if (verb == "ease" && t.size() == 4) {
+    KeyEase ease = KeyEase::Smooth;
+    if (!ParseFrame(t[2], &a)) return protocol::Error("not a frame: " + t[2]);
+    if (!KeyEaseFromName(t[3], &ease)) return protocol::Error("not an ease: " + t[3]);
+    done = director::EaseKey(a, ease, &error);
   } else {
     return protocol::Error(usage);
   }

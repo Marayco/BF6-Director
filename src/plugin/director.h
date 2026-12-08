@@ -82,8 +82,12 @@ bool UnkeyLast(std::string* error);   // L: take the camera's last key away
 // F3, and the editor's Play cinematic: the camera's path once, first key to last.
 bool PlayCinematic(std::string* error);
 void Stop();
-// N: the world stops and goes, and a playing film waits for it.
+// The world stopped or goes on by some other way than N: a playing film waits for it.
 void HoldWithWorld(bool frozen);
+// N: the world and the film stop together and go together (core/time_control.h PauseOrUnpause).
+// `frozen`: what the world is afterwards. False, and nothing changed, when the world's clock is
+// out of reach.
+bool TogglePause(bool* frozen, std::string* error);
 
 // For commands and tests.
 struct State {
@@ -97,12 +101,15 @@ struct State {
   std::string camera_name;
   int cameras = 0;
   std::vector<int> keys;       // of the camera in use
+  std::vector<KeyEase> eases;  // how each of them is come to and left
 };
 State Get();
 bool SetPlayhead(int frame, std::string* error);
 bool Play(std::string* error);
 bool Unkey(int frame, std::string* error);
 bool MoveKey(int from, int to, std::string* error);
+// How the camera in use comes to its key at `frame` and leaves it.
+bool EaseKey(int frame, KeyEase ease, std::string* error);
 bool SetLength(int frames, std::string* error);
 void Clear();
 

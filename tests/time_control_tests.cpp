@@ -89,6 +89,31 @@ void TestTheSpeedKeysOnAFrozenWorldChangeWhatItResumesAt() {
   CHECK(Near(ResumeTime(time).scale, 0.5f));
 }
 
+// N: the world and the film stop together and go together.
+void TestPauseStopsAndStartsTheWorldAndTheFilmTogether() {
+  // Everything stands still: the world runs again and the film plays from where it is.
+  PauseStep step = PauseOrUnpause(true, false, false, false);
+  CHECK(!step.world_frozen && step.film_starts && !step.film_held);
+  // Both going: both stop, the film held where it is.
+  step = PauseOrUnpause(false, true, false, false);
+  CHECK(step.world_frozen && step.film_held && !step.film_starts);
+  // And on again from there: the held film goes on, it need not be started.
+  step = PauseOrUnpause(true, true, true, false);
+  CHECK(!step.world_frozen && !step.film_held && !step.film_starts);
+  // The world running and the film stopped: the world freezes, and the film stays as it is.
+  step = PauseOrUnpause(false, false, false, false);
+  CHECK(step.world_frozen && !step.film_held && !step.film_starts);
+  // A film on its last frame has nothing left to play: only the world goes on.
+  step = PauseOrUnpause(true, false, false, true);
+  CHECK(!step.world_frozen && !step.film_starts && !step.film_held);
+  // A film playing through a frozen world is something moving: it is what stops.
+  step = PauseOrUnpause(true, true, false, false);
+  CHECK(step.world_frozen && step.film_held && !step.film_starts);
+  // A held film on its last frame, the world frozen: the world goes on, the film is let go.
+  step = PauseOrUnpause(true, true, true, true);
+  CHECK(!step.world_frozen && !step.film_held && !step.film_starts);
+}
+
 void TestTheSettingsNameHashIsTheGames() {
   // Values from the running game's settings map (and tools/live/bf6live.py, which walks it).
   CHECK(SettingsNameHash("SimulationTime") == 0x1F808F83u);
@@ -111,6 +136,7 @@ int main() {
   TestTheSpeedKeysWalkThePresets();
   TestASpeedBetweenPresetsStepsToTheNextOne();
   TestTheSpeedKeysOnAFrozenWorldChangeWhatItResumesAt();
+  TestPauseStopsAndStartsTheWorldAndTheFilmTogether();
   TestTheSettingsNameHashIsTheGames();
   return test::Finish("time_control_tests");
 }
