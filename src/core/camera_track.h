@@ -25,9 +25,4 @@ bool ViewFromDrawnCamera(const float position[3], const float right[3], const fl
 // a view is left out.
 CameraPath PathOf(const Item& camera, int fps);
 
-// The frame a key placed from the flight goes on, as in MGSV Director: the playhead's, when
-// the camera has no key there; else one step after the camera's last key, so that keys placed
-// again and again make a path, `step_seconds` apart. The playhead goes with it.
-int FlightKeyFrame(const Item& camera, int playhead, int fps, float step_seconds);
-
 }  // namespace bf6d

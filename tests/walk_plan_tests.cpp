@@ -6,6 +6,8 @@
 
 #include "check.h"
 #include "core/cast.h"
+#include "core/anim_names.h"
+#include "core/performance.h"
 
 #define CHECK_EQ(a, b) CHECK((a) == (b))
 #define CHECK_NEAR(a, b, e) CHECK(std::fabs(static_cast<double>(a) - static_cast<double>(b)) <= (e))
@@ -470,6 +472,96 @@ void TheMeasuredGaitsTakeTheTimesMeasured() {
   CHECK(gaits.run.speed > gaits.walk.speed);
 }
 
+// Regression (2026-12-08): a walk he is glided along (scrubbed, frozen, slowed, off the navmesh)
+// moved him with his legs still. Its length on the timeline is now a clip of the gait's cycle for
+// the clip follower, after his own clips, so that one of his own over the walk comes first.
+void AGlidedWalkIsStridedThroughItsLength() {
+  const GaitTable table = Table();
+  std::vector<Walk> walks = {MakeWalk(30, Gait::Walk, {{6, 0, 0}}), MakeWalk(600, Gait::Run, {{6, 0, 12}})};
+  SettleWalks(&walks, {0, 0, 0}, 0.0f, 60, table);
+  CHECK(walks[0].gait == Gait::Walk);
+  Shot shot = ShotWith(walks);
+  Clip own;
+  own.start = 40;
+  own.length = 20;
+  own.label = "AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Back_01";
+  shot.items[0].clips.push_back(own);
+  Item camera;
+  camera.id = 9;
+  camera.kind = ItemKind::Camera;
+  shot.items.push_back(camera);
+  Strides strides;
+  strides.walk = "C_Walk";
+  strides.run = "C_Run";
+  const std::vector<WalkBlock> blocks = WalkBlocks(walks, {0, 0, 0}, 0.0f, 60, table);
+
+  const Shot all = WithStrides(shot, 60, table, strides, [](int, int) { return true; });
+  CHECK_EQ(all.items.size(), size_t{2});
+  const std::vector<Clip>& clips = all.items[0].clips;
+  CHECK_EQ(clips.size(), size_t{3});
+  CHECK_EQ(clips[0].label, own.label);
+  CHECK_EQ(clips[1].label, std::string("C_Walk"));
+  CHECK_EQ(clips[1].start, blocks[0].start);
+  CHECK_EQ(clips[1].length, blocks[0].frames);
+  CHECK_EQ(clips[2].label, std::string("C_Run"));
+  CHECK_EQ(clips[2].start, blocks[1].start);
+  CHECK_EQ(clips[2].length, blocks[1].frames);
+  CHECK(all.items[1].clips.empty());   // not an actor: nothing
+  // His own clip over the walk comes first; the stride before and after it.
+  CHECK_EQ(ClipAt(clips, 45), 0);
+  CHECK_EQ(ClipAt(clips, 35), 1);
+  CHECK_EQ(ClipAt(clips, 65), 1);
+  CHECK_EQ(ClipAt(clips, blocks[1].start + 1.0), 2);
+  CHECK_EQ(ClipAt(clips, blocks[1].start + blocks[1].frames + 1.0), -1);
+
+  // Only the walks the game does not walk him on: the one it gave up, say.
+  const Shot second = WithStrides(shot, 60, table, strides, [](int item, int walk) { return item == 7 && walk == 1; });
+  CHECK_EQ(second.items[0].clips.size(), size_t{2});
+  CHECK_EQ(second.items[0].clips[1].label, std::string("C_Run"));
+  const Shot none = WithStrides(shot, 60, table, strides, [](int, int) { return false; });
+  CHECK_EQ(none.items[0].clips.size(), size_t{1});
+  // A gait without a cycle has no stride.
+  Strides walk_only;
+  walk_only.walk = "C_Walk";
+  CHECK_EQ(WithStrides(shot, 60, table, walk_only, [](int, int) { return true; }).items[0].clips.size(), size_t{2});
+}
+
+// Which cycles are in memory changes as the game streams: in one reading the rifle's run was gone
+// and the sniper's there (2026-12-08). Each gait takes the first of its cycles that can be played.
+void TheFirstCycleInMemoryIsTaken() {
+  const StrideCycles cycles = GameStrideCycles();
+  CHECK(!cycles.walk.empty() && !cycles.run.empty());
+  CHECK_EQ(cycles.walk[0], std::string("Animations/Glacier/Assets/3P/Common/Rifle/Loco/C_3P_Rifle_Stand_Walk_Fwd_01"));
+  CHECK_EQ(cycles.run[0], std::string("Animations/Glacier/Assets/3P/Common/Rifle/Loco/C_3P_Rifle_Stand_Run_Fwd_01"));
+  CHECK_EQ(cycles.run[1], std::string("Animations/Glacier/Assets/3P/Common/Sniper/Loco/C_3P_Sniper_Stand_Run_Fwd_01"));
+  const Strides all = ChooseStrides(cycles, [](const std::string&) { return true; });
+  CHECK_EQ(all.walk, cycles.walk[0]);
+  CHECK_EQ(all.run, cycles.run[0]);
+  const Strides no_rifle_run = ChooseStrides(cycles, [&](const std::string& path) { return path != cycles.run[0]; });
+  CHECK_EQ(no_rifle_run.walk, cycles.walk[0]);
+  CHECK_EQ(no_rifle_run.run, cycles.run[1]);
+  const Strides none = ChooseStrides(cycles, [](const std::string&) { return false; });
+  CHECK(none.walk.empty() && none.run.empty());
+  CHECK(ChooseStrides(cycles, nullptr).walk.empty());
+  for (const std::string& path : cycles.walk) CHECK(ClipLoops(path));   // each starts over
+  for (const std::string& path : cycles.run) CHECK(ClipLoops(path));
+}
+
+// The walk the game gave up is the one glided while the film plays; the one it walks him on is his.
+void TheWalkTheGameGaveUpIsKnown() {
+  const GaitTable table = Table();
+  const Shot shot = ShotWith({MakeWalk(0, Gait::Walk, {{30, 0, 0}})});
+  WalkFollower follower;
+  CHECK_EQ(follower.GaveUp(7), -1);
+  follower.Tick(shot, 1, 60, true, Soldier, table);
+  CHECK_EQ(follower.GaveUp(7), -1);
+  follower.Refuse(7);
+  CHECK_EQ(follower.GaveUp(7), 0);
+  follower.Tick(shot, 900, 60, true, Soldier, table);   // asked again: his, until given up again
+  CHECK_EQ(follower.GaveUp(7), -1);
+  CHECK_EQ(follower.GaveUp(8), -1);
+}
+
 }  // namespace
 
 int main() {
@@ -491,5 +583,8 @@ int main() {
   TheNextWalkTakesOverAndLeavingLetsGo();
   AWalkTheGameGivesUpIsGlided();
   TheMeasuredGaitsTakeTheTimesMeasured();
+  AGlidedWalkIsStridedThroughItsLength();
+  TheWalkTheGameGaveUpIsKnown();
+  TheFirstCycleInMemoryIsTaken();
   return test::Finish("walk_plan_tests");
 }

@@ -53,7 +53,8 @@ const std::vector<std::string>& ClipChips();
 std::string FilterWithChips(const std::string& filter, const std::vector<std::string>& chips);
 
 // Whether a clip stretched on the film past its end starts over (an idle, a loop) rather than
-// holding its last moment: its short name has Idle or Loop as a word of its own.
+// holding its last moment: its short name has Idle or Loop as a word of its own, or begins with C_
+// (the game's own name for a cycle: a walk, a run, a crawl).
 bool ClipLoops(const std::string& name);
 
 // A folder of the animation browser's tree.

@@ -242,6 +242,19 @@ void TestAnIdleOrALoopStartsOverAndOthersHoldTheirEnd() {
   CHECK(!ClipLoops(""));
 }
 
+// The game names its cycles C_ (a walk, a run, a crawl: 91 of 1,264 clips read in the Prologue,
+// every one a cycle), its actions A_ and its turns and starts T_. A cycle starts over, so that a walk's
+// stride goes on for as long as the walk.
+void TestACycleStartsOver() {
+  CHECK(ClipLoops("Animations/Glacier/Assets/3P/Common/Rifle/Loco/C_3P_Rifle_Stand_Walk_Fwd_01"));
+  CHECK(ClipLoops("Animations/Glacier/Assets/3P/Common/Rifle/Loco/C_3P_Rifle_Stand_Run_Fwd_01"));
+  CHECK(ClipLoops("c_3p_rifle_prone_crawl_fwd_01"));
+  CHECK(!ClipLoops("Animations/Glacier/Assets/3P/Common/LMG/Loco/T_3P_LMG_Stand_Start_Walk_Fwd_01"));
+  CHECK(!ClipLoops("Animations/Glacier/Assets/3P/Common/LMG/Loco/A_3P_LMG_Stand_Jump_Run_Fwd_LF_01"));
+  CHECK(!ClipLoops("A/C_Folder/Reload_01"));   // the folder does not count
+  CHECK(!ClipLoops("Cover_Stand_Reload_01"));  // C on its own only
+}
+
 }  // namespace
 
 int main() {
@@ -268,5 +281,6 @@ int main() {
   TestNamesAreSortedWithTheirNumbersInOrder();
   TestChipsAreWordsOfTheSearch();
   TestAnIdleOrALoopStartsOverAndOthersHoldTheirEnd();
+  TestACycleStartsOver();
   return test::Finish("anim_names_tests");
 }

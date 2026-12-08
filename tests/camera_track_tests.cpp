@@ -91,24 +91,6 @@ void TestKeysWithoutViewsAreLeftOut() {
   CHECK(PathOf(camera, 0).size() == 1);               // and a frame rate of nothing does not divide
 }
 
-void TestWhereAKeyFromTheFlightGoes() {
-  Item camera = Camera();
-  // A camera without keys: the key goes where the playhead is.
-  CHECK(FlightKeyFrame(camera, 42, 60, 1.0f) == 42);
-  camera.keys = {0, 180};
-  camera.views.resize(2);
-  // A frame without a key, before, between or after the keys: there, and nowhere else.
-  CHECK(FlightKeyFrame(camera, 90, 60, 1.0f) == 90);
-  CHECK(FlightKeyFrame(camera, 300, 60, 1.0f) == 300);
-  CHECK(FlightKeyFrame(camera, 181, 60, 1.0f) == 181);
-  // A frame that has a key already: one step after the last key, so that keys placed again
-  // and again from the flight make a path, a step apart.
-  CHECK(FlightKeyFrame(camera, 180, 60, 1.0f) == 240);
-  CHECK(FlightKeyFrame(camera, 0, 60, 1.0f) == 240);
-  CHECK(FlightKeyFrame(camera, 0, 30, 2.0f) == 240);   // 180 and two seconds at 30
-  CHECK(FlightKeyFrame(camera, 0, 0, 1.0f) == 0);      // no frame rate: no step, the key there is seen anew
-}
-
 // Regression (2026-12-08): the game draws a frame with the camera of two ticks before (measured
 // live: 5 to 22 cm behind the flight's pose while it moved), so the editor draws over the picture
 // with that camera, as the game handed it to Streamline: its axes and lens.
@@ -166,7 +148,6 @@ int main() {
   TestAKeysEaseGoesIntoThePath();
   TestACameraWithoutKeysHasNoPath();
   TestKeysWithoutViewsAreLeftOut();
-  TestWhereAKeyFromTheFlightGoes();
   TestAViewFromTheAxesItWasDrawnWith();
   TestTheGamesOwnAxes();
   return test::Finish("camera_track_tests");

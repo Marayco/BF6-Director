@@ -424,4 +424,58 @@ void WalkFollower::Refuse(int item) {
   if (going != going_.end()) going->second.refused = true;
 }
 
+int WalkFollower::GaveUp(int item) const {
+  const auto going = going_.find(item);
+  return going != going_.end() && going->second.refused ? going->second.walk : -1;
+}
+
+// --- his legs along a walk he is glided along ---
+
+StrideCycles GameStrideCycles() {
+  const std::string loco = "Animations/Glacier/Assets/3P/Common/";
+  StrideCycles cycles;
+  for (const char* body : {"Rifle", "Sniper", "Unarmed"}) {
+    cycles.walk.push_back(loco + body + "/Loco/C_3P_" + body + "_Stand_Walk_Fwd_01");
+    cycles.run.push_back(loco + body + "/Loco/C_3P_" + body + "_Stand_Run_Fwd_01");
+  }
+  for (const char* body : {"Rifle", "Sniper", "Unarmed"}) {
+    for (const char* aside : {"FwdRight", "FwdLeft"}) {
+      cycles.walk.push_back(loco + body + "/Loco/C_3P_" + body + "_Stand_Walk_" + aside + "_01");
+      cycles.run.push_back(loco + body + "/Loco/C_3P_" + body + "_Stand_Run_" + aside + "_01");
+    }
+  }
+  return cycles;
+}
+
+Strides ChooseStrides(const StrideCycles& cycles, const std::function<bool(const std::string& path)>& loaded) {
+  const auto first = [&](const std::vector<std::string>& paths) {
+    for (const std::string& path : paths) {
+      if (loaded && loaded(path)) return path;
+    }
+    return std::string();
+  };
+  Strides strides;
+  strides.walk = first(cycles.walk);
+  strides.run = first(cycles.run);
+  return strides;
+}
+
+Shot WithStrides(const Shot& shot, int fps, const GaitTable& gaits, const Strides& strides, const GlidedWalk& glided) {
+  Shot seen = shot;
+  for (Item& item : seen.items) {
+    if (item.kind != ItemKind::Actor || item.walks.empty()) continue;
+    const std::vector<WalkBlock> blocks = WalkBlocksOf(item, fps, gaits);
+    for (size_t w = 0; w < blocks.size() && w < item.walks.size(); ++w) {
+      const std::string& cycle = strides[item.walks[w].gait];
+      if (cycle.empty() || (glided && !glided(item.id, static_cast<int>(w)))) continue;
+      Clip stride;
+      stride.start = blocks[w].start;
+      stride.length = std::max(1, blocks[w].frames);
+      stride.label = cycle;
+      item.clips.push_back(std::move(stride));
+    }
+  }
+  return seen;
+}
+
 }  // namespace bf6d

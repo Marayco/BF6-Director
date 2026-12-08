@@ -324,6 +324,24 @@ void Run() {
     by_name.emplace(clip.name, clips.size());
     clips.push_back(std::move(clip));
   }
+  // A reading of the working set finds only the pages the game touched lately (1,264 clips, then
+  // 1,052 and 1,182 in one level, 2026-12-08: the rifle's walk cycle came and went). A clip found
+  // before that still reads as itself where it stood is kept.
+  if (!from_table && !g_stop.load()) {
+    std::vector<Clip> before;
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      before = g_clips;
+    }
+    for (const Clip& old : before) {
+      if (by_name.count(old.name)) continue;
+      Clip now;
+      if (!ReadOne(old.asset, &now) || now.name != old.name) continue;
+      now.key = old.key;
+      by_name.emplace(now.name, clips.size());
+      clips.push_back(std::move(now));
+    }
+  }
   for (const Clip& clip : clips) {
     ++census.named;
     if (clip.loaded) ++census.loaded;

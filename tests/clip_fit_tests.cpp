@@ -81,6 +81,55 @@ void TestTheBrowserShowsByTheSwitches() {
   CHECK(!FitShown(ClipFit::NotLoaded, true, true));
 }
 
+ClipBody Named(const std::string& name) {
+  ClipBody clip = Clip(0, kFullBody);
+  clip.name = name;
+  return clip;
+}
+
+// Regression (2026-12-08, the user, of TAdtv_1P_Rifle_SprintToCrouch_Reload_01 and an AT4 reload:
+// "they are like completely morfing their bodies"): an additive clip (Adtv_, TAdtv_, CAdtv_, LAdtv_,
+// PAdtv_, PAdd_: 164 of the Prologue's 1,264) holds changes to be laid over a pose, and played as the
+// pose itself it bends the body out of shape. Its DofSetList is the full body's (read live: the same
+// list as a 3P walk), so the name is what tells it. Shown only with Every rig, named as what it is.
+void TestAnAdditiveClipIsNeverAFit() {
+  for (const char* name : {"Animations/Glacier/Assets/1P/Common/Rifle/Loco/TAdtv_1P_Rifle_SprintToCrouch_Reload_01",
+                           "Adtv_1P_Rifle_Stand_HitReaction_Head_Left_02", "CAdtv_1P_Pistol_Prone_Crawl_Left_01",
+                           "LAdtv_1P_LMG_ProneOnBack_Idle_Right_01", "PAdtv_1P_Pistol_Swim_AimUp_01",
+                           "3P/Common/Pistol/Swimming/PAdd_OMa_Pistol_Swim_Idle_Aim_Down_01",
+                           "a/b/padtv_3p_rifle_aim_01"}) {
+    CHECK(FitOf(Named(name), Soldier()) == ClipFit::Additive);
+    CHECK(FitOf(Named(name), ActorRig()) == ClipFit::Additive);   // without an actor too
+  }
+  CHECK(!FitShown(ClipFit::Additive, false, false));
+  CHECK(!FitShown(ClipFit::Additive, true, false));
+  CHECK(FitShown(ClipFit::Additive, false, true));
+  CHECK(std::string(FitLabel(ClipFit::Additive)) == "additive");
+  // Not additive: a word that only begins so, a folder so named.
+  CHECK(FitOf(Named("3P/Common/Rifle/Loco/C_3P_Rifle_Stand_Walk_Fwd_01"), Soldier()) == ClipFit::Fits);
+  CHECK(FitOf(Named("Adtv/A_3P_Rifle_Reload_01"), Soldier()) == ClipFit::Fits);
+  CHECK(FitOf(Named("A_3P_Adtvantage_01"), Soldier()) == ClipFit::Fits);
+  // One not loaded is that first.
+  ClipBody unloaded = Named("Adtv_1P_Rifle_Stand_Falling_01");
+  unloaded.loaded = false;
+  CHECK(FitOf(unloaded, Soldier()) == ClipFit::NotLoaded);
+}
+
+// A first-person clip (a 1P folder, or 1P as a word of its name) poses the arms and the gun of the
+// person's own view, not a soldier seen from outside: another rig, whatever its DofSetList says.
+void TestAFirstPersonClipIsAnotherRig() {
+  CHECK(FitOf(Named("Animations/Glacier/Assets/1P/Common/Rifle/Vaulting/1P_Rifle_Vault_Over_Low_01"), Soldier()) ==
+        ClipFit::OtherRig);
+  CHECK(FitOf(Named("Animations/Glacier/Assets/Campaign/1P/Loco/Unarmed/1P_SP_Loco_Unarmed_Stand_Walk_Fwd"), ActorRig()) ==
+        ClipFit::OtherRig);
+  CHECK(FitOf(Named("animations/glacier/assets/1p/common/rifle/Mounted/P_1P_Rifle_Crouch_Mounted_Up_Fwd_01"), Soldier()) ==
+        ClipFit::OtherRig);
+  CHECK(FitOf(Named("Kingston/Common/Pistol/PAdd_OMa_Pistol_Swim_Idle_Aim_Down_1P_01"), Soldier()) == ClipFit::Additive);
+  CHECK(FitOf(Named("Animations/Glacier/Assets/3P/Common/Rifle/Loco/C_3P_Rifle_Stand_Run_Fwd_01"), Soldier()) ==
+        ClipFit::Fits);
+  CHECK(FitOf(Named("Campaign/AI/Cover/AI_3P_SP_M136AT4_Cover_Stand_Left_Reload"), Soldier()) == ClipFit::Fits);
+}
+
 void TestEachFitHasAName() {
   CHECK(std::string(FitLabel(ClipFit::Fits)) == "fits");
   CHECK(std::string(FitLabel(ClipFit::Partial)) == "partial");
@@ -100,6 +149,8 @@ int main() {
   TestWithoutAnActorTheFitIsNotKnown();
   TestAnActorMayPlayClipsOfMoreThanOneRig();
   TestTheBrowserShowsByTheSwitches();
+  TestAnAdditiveClipIsNeverAFit();
+  TestAFirstPersonClipIsAnotherRig();
   TestEachFitHasAName();
   return test::Finish("clip_fit_tests");
 }

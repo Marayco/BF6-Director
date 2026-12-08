@@ -2271,7 +2271,7 @@ std::string Anim(const Tokens& t) {
       uint64_t soldier = 0;
       if (!protocol::ParseU64(t[3], &soldier)) return protocol::Error(usage);
       const ActorRig rig = stage::RigOf(static_cast<uintptr_t>(soldier));
-      const ClipFit fit = FitOf(ClipBody{clip.rig, clip.dofs, clip.loaded}, rig);
+      const ClipFit fit = FitOf(ClipBody{clip.rig, clip.dofs, clip.loaded, clip.name}, rig);
       reply.Str("fit", FitLabel(fit)).U64("his_rigs", rig.rigs.size()).U64("his_dofs", rig.dofs.size());
     }
     return reply.Done();

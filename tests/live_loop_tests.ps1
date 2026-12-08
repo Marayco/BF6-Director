@@ -625,20 +625,29 @@ try {
   # Looking through the film's camera: the view goes where the playhead is.
   $r = Tool cmd --pid $b.id film view camera
   Check 'film view: looks through the film''s camera' ($r.code -eq 0 -and $r.json.view -eq 'camera')
+  $null = Tool cmd --pid $b.id fly fov 50
+  $s = FlyStateWhen $b.id { param($f) [math]::Abs($f.fov - 50) -lt 0.01 }
+  $null = Tool cmd --pid $b.id fly to 3 0 0 0 0 0
+  $r = Tool cmd --pid $b.id film key
+  Check 'film: a key goes on the playhead, and the playhead stays' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0' -and
+    $r.json.playhead -eq 0)
+  # Keyed again on a frame that has a key: that key takes the new view. The halfway check below
+  # fails (6.5, not 5) if the first view stayed.
   $null = Tool cmd --pid $b.id fly fov 40
   $s = FlyStateWhen $b.id { param($f) [math]::Abs($f.fov - 40) -lt 0.01 }
   if ([math]::Abs($s.fov - 40) -ge 0.01) { Write-Host "  film: the field of view asked for (40) reads $($s.fov)" }
   $null = Tool cmd --pid $b.id fly to 0 0 0 0 0 0
   $r = Tool cmd --pid $b.id film key
-  Check 'film: a key goes on the playhead, and the playhead stays' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0' -and
+  Check 'film: keyed on a key, that key takes the view, no other is added' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0' -and
     $r.json.playhead -eq 0)
+  $null = Tool cmd --pid $b.id film playhead 60
+  Start-Sleep -Milliseconds 150
   $null = Tool cmd --pid $b.id fly fov 80
   $s = FlyStateWhen $b.id { param($f) [math]::Abs($f.fov - 80) -lt 0.01 }
   if ([math]::Abs($s.fov - 80) -ge 0.01) { Write-Host "  film: the field of view asked for (80) reads $($s.fov)" }
   $null = Tool cmd --pid $b.id fly to 10 0 0
   $r = Tool cmd --pid $b.id film key
-  Check 'film: keyed on a key, the next goes a second after the last, the playhead with it' ($r.code -eq 0 -and
-    "$($r.json.keys)" -eq '0 60' -and $r.json.playhead -eq 60)
+  Check 'film: a second key on its own frame' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0 60' -and $r.json.playhead -eq 60)
   $r = Tool cmd --pid $b.id film playhead 30
   $s = FlyStateWhen $b.id { param($f) [math]::Abs($f.x - 5) -lt 0.01 -and [math]::Abs($f.fov - 60) -lt 0.5 }
   if ([math]::Abs($s.x - 5) -ge 0.01 -or [math]::Abs($s.fov - 60) -ge 0.5) { Write-Host "  halfway: x $($s.x), y $($s.y), fov $($s.fov)" }

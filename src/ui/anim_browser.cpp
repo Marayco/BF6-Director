@@ -139,7 +139,7 @@ void DirectorUi::RefreshBrowserRig() {
 }
 
 ClipFit DirectorUi::FitFor(const AnimInfo& clip) const {
-  return FitOf(ClipBody{clip.rig, clip.dofs, clip.loaded}, browser_rig_);
+  return FitOf(ClipBody{clip.rig, clip.dofs, clip.loaded, clip.name}, browser_rig_);
 }
 
 int DirectorUi::TravelsOf(const std::string& path, bool ask) {
@@ -523,7 +523,7 @@ void DirectorUi::DrawClipRows(float width) {
       }
       const ClipFit fit = FitFor(clip);
       std::string tags = travels == 1 ? "travels" : travels == 0 ? "in place" : "";
-      if (fit == ClipFit::Partial || fit == ClipFit::OtherRig) tags += std::string(tags.empty() ? "" : " \xC2\xB7 ") + FitLabel(fit);
+      if (fit == ClipFit::Partial || fit == ClipFit::OtherRig || fit == ClipFit::Additive) tags += std::string(tags.empty() ? "" : " \xC2\xB7 ") + FitLabel(fit);
       const float tags_width = tags.empty() ? 0.0f : TextWidth(fonts_.caption, tags) + px(10);
       const float line_y = row.y + px(6) + fonts_.body->FontSize;
       if (!tags.empty()) {

@@ -8,12 +8,13 @@
 // timeline is planned from the path and the gait as the game's walk was measured to go (GaitTable),
 // and while the film's time stands (stopped, scrubbed, a frozen world, a pace the game's walk does
 // not keep) he stands where that plan has him (StandAt): the timeline shows a walk where it is.
-// Legs that stand still while scrubbing are the price of the plan, until a clip of a stride can be
-// posed.
+// While he is glided so, his legs take a cycle of the game's for the gait (WithStrides): posed at the
+// playhead, played while the film plays.
 
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <string>
 #include <vector>
 
 #include "core/film.h"
@@ -119,6 +120,34 @@ struct WalkPick {
 };
 WalkPick WalkPointAt(const std::vector<Walk>& walks, const CameraView& view, float aspect, float u, float v, float reach);
 
+// --- his legs along a walk he is glided along ---
+
+// The cycles of the game's (clip paths, core/anim_names ClipLoops: a C_ clip starts over) his legs
+// take along a walk the game does not walk him on: scrubbed, through a frozen or slowed world, or
+// off the navmesh. Empty: that gait has none.
+struct Strides {
+  std::string walk;
+  std::string run;
+  const std::string& operator[](Gait gait) const { return gait == Gait::Run ? run : walk; }
+};
+// The game's cycles a gait may take, best first: the rifle's, which every kind of the director's
+// carries, then the sniper's and the unarmed body's, forward, then a little aside. Which are in memory
+// changes as the game streams (2026-12-08, one level: the rifle's run there in one reading, gone in the
+// next, the sniper's in both).
+struct StrideCycles {
+  std::vector<std::string> walk;
+  std::vector<std::string> run;
+};
+StrideCycles GameStrideCycles();
+// For each gait the first of its cycles `loaded` says can be played; empty where none can.
+Strides ChooseStrides(const StrideCycles& cycles, const std::function<bool(const std::string& path)>& loaded);
+// Whether an actor's (item) walk (its index) is glided rather than walked by the game.
+using GlidedWalk = std::function<bool(int item, int walk)>;
+// The shot as the clip follower (core/performance.h) is to see it: each actor's walk that `glided`
+// names gets a clip of its gait's cycle, from the walk's start for its length on the timeline, after
+// his own clips, so that one of his own over the walk comes first (ClipAt takes the first it finds).
+Shot WithStrides(const Shot& shot, int fps, const GaitTable& gaits, const Strides& strides, const GlidedWalk& glided);
+
 // --- the game walking him while the film plays ---
 
 // Something the film asks of an actor's soldier about walking.
@@ -158,6 +187,9 @@ class WalkFollower {
   // keeper, and it is not asked of the game again unless the time is moved by hand or the next
   // walk comes.
   void Refuse(int item);
+  // The walk the game gave up for him (Refuse), -1 for none: the one he is glided along while the
+  // film plays.
+  int GaveUp(int item) const;
 
   static constexpr double kArriving = 0.5;   // seconds past a walk's end he is still the game's
   static constexpr double kJump = 0.5;       // seconds the time may move in a tick before it was moved by hand

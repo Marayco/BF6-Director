@@ -53,9 +53,6 @@ namespace {
 using ui::Knob;
 
 constexpr float kPi = 3.14159265358979f;
-// A key placed from the flight on a frame that has one goes this far after the last key, as
-// in MGSV Director; on a free frame it goes on the playhead.
-constexpr float kKeyStepSeconds = 1.0f;
 constexpr float kLensWithoutOne = 55.0f;
 constexpr float kDefaultSpeed = 6.0f;
 constexpr float kDofFocus = 5.0f;        // metres
@@ -1646,9 +1643,34 @@ void CarryWalks(const std::vector<WalkOrder>& orders) {
 
 // The film's walks, tick by tick (core/walk_plan.h WalkFollower): the game walks an actor while the
 // film plays at a pace its walk keeps; otherwise he stands where the plan has him (PlacementOf).
+bool GameWalks(FilmPace pace) { return g_supported && fly::Get().flying && pace == FilmPace::Running; }
+
+// The cycles a glided walk's legs take (core/walk_plan.h ChooseStrides), looked for again every two
+// seconds: the game streams them in and out. With a gait left without one, the level's clips are read
+// again, at most every fifteen seconds (a reading keeps what it found before, plugin/anim_library).
+Strides StridesNow() {
+  using Clock = std::chrono::steady_clock;
+  static Strides chosen;
+  static Clock::time_point looked{};
+  static Clock::time_point asked{};
+  const Clock::time_point now = Clock::now();
+  if (looked != Clock::time_point{} && now - looked < std::chrono::seconds(2)) return chosen;
+  looked = now;
+  chosen = ChooseStrides(GameStrideCycles(), [](const std::string& path) {
+    anim_library::Clip clip;
+    return anim_library::Lookup(path, &clip) && clip.loaded && clip.animation;
+  });
+  if ((chosen.walk.empty() || chosen.run.empty()) && !anim_library::Get().scanning &&
+      (asked == Clock::time_point{} || now - asked > std::chrono::seconds(15))) {
+    asked = now;
+    anim_library::Scan(nullptr);
+  }
+  return chosen;
+}
+
 void FollowWalks(double time, FilmPace pace) {
   const Document& doc = *g_doc;
-  const bool game_walks = g_supported && fly::Get().flying && pace == FilmPace::Running;
+  const bool game_walks = GameWalks(pace);
   CarryWalks(g_walk_follower.Tick(doc.shot(), time, std::max(1, doc.film().fps), game_walks,
                                   [](int item) { return static_cast<uint64_t>(SoldierOf(item)); }, MeasuredGaits()));
 }
@@ -1664,8 +1686,19 @@ void FollowClips(double time, FilmPace pace) {
   int substeps = 1;
   if (pace == FilmPace::Slow && world.found) substeps = PoseSubsteps(world.value);
   if (pace == FilmPace::ThroughFrozen) substeps = FrozenPoseSubsteps(doc.speed());
+  // A walk he is glided along rather than walked by the game has his legs take the gait's cycle
+  // (core/walk_plan.h WithStrides): every walk while the game walks nobody, else the one it gave up.
+  const int fps = std::max(1, doc.film().fps);
+  const bool walks = std::any_of(doc.shot().items.begin(), doc.shot().items.end(),
+                                 [](const Item& item) { return item.kind == ItemKind::Actor && !item.walks.empty(); });
+  Shot strided;
+  if (walks) {
+    const bool game_walks = GameWalks(pace);
+    strided = WithStrides(doc.shot(), fps, MeasuredGaits(), StridesNow(),
+                          [game_walks](int item, int walk) { return !game_walks || g_walk_follower.GaveUp(item) == walk; });
+  }
   const std::vector<ClipOrder> orders = g_follower.Tick(
-      doc.shot(), time, std::max(1, doc.film().fps), pace, [](int item) { return static_cast<uint64_t>(SoldierOf(item)); },
+      walks ? strided : doc.shot(), time, fps, pace, [](int item) { return static_cast<uint64_t>(SoldierOf(item)); },
       substeps);
   // The film comes before a cue by hand: what it asks of an actor takes that cue's place, and the
   // cue's own end is never carried out (regression, 2026-12-08: a Perform left waiting in a frozen
@@ -3273,8 +3306,8 @@ bool KeyHere(std::string* error) {
   const int id = camera->id;
   Document& doc = *g_doc;
   doc.Stop();
-  const int fps = std::max(1, doc.film().fps);
-  const int frame = FlightKeyFrame(*camera, doc.playhead(), fps, kKeyStepSeconds);
+  // On the playhead; a key already there takes the new view.
+  const int frame = doc.playhead();
   // A key past the end makes the film longer, in the same undo step as the key.
   constexpr char kGesture[] = "flight-key";
   if (frame >= doc.shot().length) doc.EditShot("Add key", kGesture)->length = frame + 1;

@@ -240,6 +240,8 @@ bool ClipLoops(const std::string& name) {
     if (letter) continue;
     const std::string word = clip.substr(begin, i - begin);
     if (word == "idle" || word == "loop") return true;
+    // The game names its cycles C_ (a walk, a run, a crawl), its actions A_ and its turns T_.
+    if (begin == 0 && word == "c" && i < clip.size()) return true;
     begin = i + 1;
   }
   return false;

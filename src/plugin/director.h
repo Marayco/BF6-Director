@@ -107,8 +107,7 @@ struct ViewsUsed {
 ViewsUsed TakeViewsUsed();
 
 // The director's keys while flying.
-// Middle mouse: keys the camera on the playhead, or, when that frame has a key, one second
-// after the last key (core/camera_track.h FlightKeyFrame); the playhead goes with the key.
+// Middle mouse: keys the camera on the playhead; a key already on that frame takes the new view.
 bool KeyHere(std::string* error);
 bool UnkeyLast(std::string* error);   // L: take the camera's last key away
 // F3, and the editor's Play cinematic: the camera's path once, first key to last.
