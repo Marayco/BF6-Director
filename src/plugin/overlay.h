@@ -139,6 +139,10 @@ bool SetPortrait(int cell, const std::vector<uint8_t>& rgba);
 bool PortraitReady(int cell);
 // How many cells have a portrait, and how many of them are in the sheet on the graphics card.
 void Portraits(size_t* kept, size_t* uploaded);
+// The pictures of the kinds of soldier that came inside the plugin's own file (its resource
+// kPortraitPackResource; core/portrait_pack.h reads them): where their bytes are and how many,
+// for as long as the plugin is loaded. False for a plugin built without them.
+bool PackedPortraits(const uint8_t** data, size_t* size);
 
 // Takes the detour out and lets go of everything. False when it could not be taken out
 // cleanly: the plugin must then stay mapped.

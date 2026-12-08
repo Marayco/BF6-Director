@@ -87,6 +87,17 @@ $cmds = @(
   "cl $common $inc $(Quote $coreSrc) /Fo`"$($dirs.core)\\`" || exit /b 1"
 )
 
+# The catalog's pictures (assets\portraits, one PNG a kind of soldier) are packed into one file
+# and go into the plugin and the lab as a resource (src\core\portrait_pack.h).
+$assetsRes = $null
+if ($wantPlugin -or $wantUi) {
+  $gen = Join-Path $build 'gen'
+  New-Item -ItemType Directory -Force -Path $gen | Out-Null
+  & (Join-Path $PSScriptRoot 'pack-portraits.ps1') -Source (Join-Path $root 'assets\portraits') -Out (Join-Path $gen 'portraits.bin')
+  $assetsRes = Join-Path $gen 'assets.res'
+  $cmds += "rc /nologo /i `"$gen`" /fo `"$assetsRes`" `"$root\src\ui\assets.rc`" || exit /b 1"
+}
+
 # Dear ImGui is third-party code: built with its own warning level, and only when its
 # objects are missing or older than its sources. The plugin draws with the Direct3D 12
 # backend (the game's), the stand-alone lab with Direct3D 11 and the Win32 one.
@@ -125,7 +136,7 @@ if ($wantPlugin) {
   $xinc = "/I`"$XHookRoot\include`" /I`"$XHookRoot\third_party\zydis\amalgamated-dist`" /DZYDIS_STATIC_BUILD /DZYCORE_STATIC_BUILD"
   $cmds += "cl $common $inc $iinc $xinc $(Quote $src) /Fo`"$($dirs.plugin)\\`" || exit /b 1"
   # /MAP: a crash dump's plugin offsets can be named from bf6director.map.
-  $cmds += "link /nologo /DLL /MAP $(Quote $obj) $(Quote $uiObj) $(Quote $imguiObj) $(Quote $coreObj) `"$xhookLib`" kernel32.lib user32.lib psapi.lib advapi32.lib d3d12.lib dxgi.lib dxguid.lib d3dcompiler.lib imm32.lib shell32.lib ole32.lib uuid.lib /OUT:`"$($dirs.outPlugin)\bf6director.dll`" /IMPLIB:`"$($dirs.plugin)\bf6director.lib`" || exit /b 1"
+  $cmds += "link /nologo /DLL /MAP $(Quote $obj) $(Quote $uiObj) $(Quote $imguiObj) $(Quote $coreObj) `"$assetsRes`" `"$xhookLib`" kernel32.lib user32.lib psapi.lib advapi32.lib d3d12.lib dxgi.lib dxguid.lib d3dcompiler.lib imm32.lib shell32.lib ole32.lib uuid.lib /OUT:`"$($dirs.outPlugin)\bf6director.dll`" /IMPLIB:`"$($dirs.plugin)\bf6director.lib`" || exit /b 1"
 }
 
 if ($wantTool) {
@@ -140,7 +151,7 @@ if ($wantUi) {
   $labSrc = Sources 'tools\ui-lab'
   $labObj = Objects $dirs.lab $labSrc
   $cmds += "cl $common $inc $iinc $(Quote $labSrc) /Fo`"$($dirs.lab)\\`" || exit /b 1"
-  $cmds += "link /nologo $(Quote $labObj) $(Quote $uiObj) $(Quote $imguiObj) $(Quote $coreObj) kernel32.lib user32.lib gdi32.lib ole32.lib windowscodecs.lib d3d11.lib dxgi.lib d3dcompiler.lib dwmapi.lib imm32.lib shell32.lib uuid.lib /OUT:`"$($dirs.outUi)\bf6-ui-lab.exe`" || exit /b 1"
+  $cmds += "link /nologo $(Quote $labObj) $(Quote $uiObj) $(Quote $imguiObj) $(Quote $coreObj) `"$assetsRes`" kernel32.lib user32.lib gdi32.lib ole32.lib windowscodecs.lib d3d11.lib dxgi.lib d3dcompiler.lib dwmapi.lib imm32.lib shell32.lib uuid.lib /OUT:`"$($dirs.outUi)\bf6-ui-lab.exe`" || exit /b 1"
 }
 
 $testExes = @()

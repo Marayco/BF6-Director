@@ -21,6 +21,7 @@
 #include "backends/imgui_impl_dx12.h"
 #include "core/director_keys.h"
 #include "core/portrait.h"
+#include "core/portrait_pack.h"
 #include "core/screen_pointer.h"
 #include "core/ui_layout.h"
 #include "imgui.h"
@@ -1783,6 +1784,21 @@ bool PortraitReady(int cell) {
   if (cell < 0 || cell >= kPortraitCells) return false;
   std::lock_guard<std::mutex> lock(g_portrait_mutex);
   return !g_portrait_pixels[cell].empty() && !g_portrait_waiting[cell];
+}
+
+bool PackedPortraits(const uint8_t** data, size_t* size) {
+  HMODULE own = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(&PackedPortraits), &own)) {
+    return false;
+  }
+  const HRSRC found = FindResourceW(own, kPortraitPackResource, MAKEINTRESOURCEW(10));   // RT_RCDATA
+  const HGLOBAL loaded = found ? LoadResource(own, found) : nullptr;
+  const void* bytes = loaded ? LockResource(loaded) : nullptr;
+  if (!bytes) return false;
+  *data = static_cast<const uint8_t*>(bytes);
+  *size = SizeofResource(own, found);
+  return true;
 }
 
 void Portraits(size_t* kept, size_t* uploaded) {
