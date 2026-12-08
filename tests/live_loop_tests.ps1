@@ -1023,17 +1023,29 @@ try {
     $r = Tool cmd --pid $g.id frame save ..\escape
     Check 'frame save: a name that would leave its folder is refused' ($r.code -ne 0 -and $r.json.ok -eq $false)
 
-    # The soldiers' portraits: a cell of the sheet is filled from the host's frame and goes to the
-    # graphics card with a later frame of the editor's (Direct3D's debug layer watches it).
+    # The soldiers' portraits. The pictures that came with the plugin (assets\portraits, packed by
+    # the build) take the sheet's first cells from the start. A further cell is filled from the
+    # host's frame and goes to the graphics card with a later frame of the editor's (Direct3D's
+    # debug layer watches it).
+    $cells = 30   # core/portrait.h kPortraitCells
+    $pictures = Join-Path $root 'assets\portraits'
+    $packed = 0
+    if (Test-Path -LiteralPath $pictures) { $packed = [Math]::Min($cells, @(Get-ChildItem -LiteralPath $pictures -Filter *.png -File).Count) }
+    $free = $cells - $packed
     $r = Tool cmd --pid $g.id booth state
-    Check 'booth: closed, with no portraits to begin with' ($r.code -eq 0 -and $r.json.open -eq $false -and $r.json.portraits_kept -eq 0)
-    $r = Tool cmd --pid $g.id booth sheet 0
-    Check 'booth sheet: takes a portrait from the frame' ($r.code -eq 0 -and $r.json.portraits_kept -eq 1)
-    $null = Tool cmd --pid $g.id booth sheet 7
+    Check 'booth: closed, with the pictures that came with the plugin in the sheet' ($r.code -eq 0 -and $r.json.open -eq $false -and
+      $r.json.portraits -eq $packed -and $r.json.portraits_kept -eq $packed -and $r.json.portraits_drawn -eq $packed)
+    # Into cells the pack left free, while it left any; a sheet full of the pack's has a cell replaced.
+    $first = if ($free -ge 1) { $packed } else { 0 }
+    $second = if ($free -ge 2) { $packed + 1 } else { 7 }
+    $r = Tool cmd --pid $g.id booth sheet $first
+    Check 'booth sheet: takes a portrait from the frame' ($r.code -eq 0 -and $r.json.portraits_kept -eq ($packed + [Math]::Min(1, $free)))
+    $null = Tool cmd --pid $g.id booth sheet $second
     Start-Sleep -Milliseconds 400
     $r = Tool cmd --pid $g.id booth state
-    Check 'booth sheet: the portraits are in the sheet the editor draws from' ($r.code -eq 0 -and $r.json.portraits_kept -eq 2 -and
-      $r.json.portraits_drawn -eq 2)
+    $kept = $packed + [Math]::Min(2, $free)
+    Check 'booth sheet: the portraits are in the sheet the editor draws from' ($r.code -eq 0 -and $r.json.portraits_kept -eq $kept -and
+      $r.json.portraits_drawn -eq $kept)
     $r = Tool cmd --pid $g.id booth sheet 99
     Check 'booth sheet: a cell the sheet does not have is an error' ($r.code -ne 0 -and $r.json.ok -eq $false)
 

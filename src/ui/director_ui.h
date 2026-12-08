@@ -156,6 +156,7 @@ struct SoldierChoice {
 struct SoldierKind {
   uint64_t id = 0;
   std::string name;           // "Enemy Assault"
+  std::string kit;            // the path of his kit: what a film keeps of him (core/film.h Item::kit)
   bool ready = false;         // one can be made now
   int in_film = 0;            // actors of the film played by a soldier of this kind
   int portrait = -1;         // his portrait's cell in FrameInput::portraits (core/portrait.h); -1 before he was seen
@@ -200,6 +201,17 @@ struct NewSoldierNow {
   std::string note;           // why it failed, as a sentence
   uint64_t soldier = 0;       // the soldier, for GiveSoldier
   std::string name;           // its name
+};
+
+// The level's own soldiers taken away (Host::ClearState): enemies, friends and bystanders, for
+// good; a level loaded again brings them back. The film's actors stay.
+struct ClearNow {
+  bool can = false;           // the host can take them away
+  bool busy = false;          // it is doing so
+  uint64_t serial = 0;        // counts finished requests, so the editor sees a new outcome
+  int taken = 0;              // soldiers the last request took away
+  int left = 0;               // soldiers of the level that stayed
+  std::string note;           // why those stayed, as a sentence
 };
 
 // How the last still went (Host::StillState).
@@ -274,6 +286,14 @@ class Host {
   virtual std::vector<SoldierKind> SoldierKinds() const { return {}; }
   virtual bool MakeSoldier(uint64_t kind, const float place[3], float heading, bool grounded, std::string* error) {
     *error = "No soldiers can be made here";
+    return false;
+  }
+  // The level's own soldiers are taken away, all of them, the film's actors' soldiers left where
+  // they are. Only a request, as MakeSoldier is: ClearState says how it went. False, with the
+  // reason as a sentence, when it could not be asked for.
+  virtual ClearNow ClearState() const { return {}; }
+  virtual bool ClearLevel(std::string* error) {
+    *error = "The level's soldiers cannot be taken away here";
     return false;
   }
   // The film changed whom it draws (an actor shown, hidden or taken away): the host draws them
@@ -394,8 +414,24 @@ class DirectorUi {
   const Rect& monitor() const { return monitor_; }
   // True while a text field has the keyboard.
   bool typing() const { return typing_; }
-  // The catalog ("Select your actor"), which + opens.
+  // The catalog ("Select your actor"), which + opens, and the card chosen in it.
   bool catalog_open() const { return catalog_open_; }
+  int catalog_index() const { return catalog_index_; }
+  // Where the catalog stood in the last frame: the whole of it, the room its cards show in, and
+  // the card of the one chosen as it is laid out (in that room when it is in view). Empty while
+  // the catalog is closed.
+  const Rect& catalog_rect() const { return catalog_rect_; }
+  const Rect& catalog_cards() const { return catalog_cards_; }
+  const Rect& catalog_chosen() const { return catalog_chosen_; }
+  // The World page's button that takes the level's soldiers away, where it was drawn in the last
+  // frame; empty when it was not.
+  const Rect& clear_button() const { return clear_rect_; }
+  // What the editor said last in its notices; empty when it has said nothing that still shows.
+  std::string last_notice() const { return toasts_.empty() ? std::string() : toasts_.back().text; }
+  // The editor's regions as they were last laid out.
+  const Layout& layout() const { return layout_; }
+  // True from a kind's selection until the new actor is put down or given up.
+  bool placing() const { return placing_; }
   // The Settings window, a window of its own: the keys, each one changeable, and the editor.
   enum class SettingsPage { Keys, Editor };
   void OpenSettingsWindow(SettingsPage page);
@@ -441,31 +477,50 @@ class DirectorUi {
   void KeyCamera();
   void RemoveKeyAtPlayhead();
   void RemoveCamera(int item_id);
-  // The film's actors. + opens the catalog of the kinds of soldier the host can make; the one
-  // chosen follows the pointer over the picture as a figure with its shadow on the ground ("so i
-  // can place them after selecting add new actor"), and a click puts the new soldier there. The
-  // actor is added when the soldier is there (FollowNewSoldier), with its mark where it was put.
-  // With a host that makes none, and from "take-actor", the level's soldier in the middle of the
-  // picture is taken. An actor can take another soldier the same way, and goes with an undo step.
+  // The film's actors. + opens the catalog of the kinds of soldier the host can make. The one
+  // selected is made at once and is carried by the pointer over the picture, the actor himself and
+  // no stand-in for him: from the moment his soldier is there he is an actor of the film whose mark
+  // is where the pointer is on the ground, in one undo step that a click ends and Esc gives up (the
+  // film is then as it was before him; his soldier waits out of the picture and is given again).
+  // Until he is there his outline shows where the pointer is, and a click then is where he comes
+  // to. With a host that makes none, and from "take-actor", the level's soldier in the middle of
+  // the picture is taken. An actor can take another soldier the same way, and goes with an undo
+  // step.
   void AddActor();
   void AddActorHere(size_t kind_index);   // without the pointer: in the middle of the picture
-  void BeginPlacing(uint64_t kind, const std::string& kind_name);
-  void PlaceNewActor(const float place[3], bool grounded, const CameraView& view);
+  void BeginPlacing(uint64_t kind, const std::string& kind_name, const std::string& kit);
+  // Asks the host for a soldier of the kind being placed, standing at `place` and facing the
+  // camera. False, with a note, when it could not be asked for.
+  bool RequestSoldier(const float place[3], bool grounded, const CameraView& view);
+  // Where a new actor goes without the pointer's word: the ground a little under the middle of the
+  // picture, else four metres ahead of the camera.
+  void DefaultPlace(const CameraView& view, float place[3], bool* grounded) const;
+  // Ends the placing. With `keep` the actor carried stays where he stands; without, the film is as
+  // it was before him. One who is not there yet is not added when he comes.
+  void EndPlacing(bool keep);
   void TakeActorFromLevel();
-  // place and degrees: where the actor was asked to stand and face, when it was made for it.
-  void AddActorWith(uint64_t soldier, const std::string& soldier_name, const float* place = nullptr,
-                    const float* degrees = nullptr);
+  // place and degrees: where the actor was asked to stand and face, when it was made for it; kit:
+  // the kind it was made of. A carried one is left in the step that adds it, for the pointer to
+  // place (EndPlacing ends the step). Returns the actor's item.
+  int AddActorWith(uint64_t soldier, const std::string& soldier_name, const float* place = nullptr,
+                   const float* degrees = nullptr, const std::string& kit = {}, bool carried = false);
   void FollowNewSoldier();
   bool makes_soldiers_ = false;        // the host can make soldiers (NewSoldierNow::can), as of this frame
-  bool making_soldier_ = false;        // a place was clicked and the soldier is on its way
+  bool making_soldier_ = false;        // a soldier was asked for and is on its way
   uint64_t made_serial_ = 0;           // the host's serial when it was asked
   std::vector<SoldierKind> kinds_;     // as last read for the catalog
   double kinds_read_at_ = -1;
-  bool placing_ = false;               // a kind was chosen: its figure follows the pointer until a click
+  bool placing_ = false;               // a kind was selected: its actor is carried by the pointer until a click
   uint64_t placing_kind_ = 0;
   std::string placing_name_;
+  std::string placing_kit_;            // the kind's kit, which the actor keeps (Item::kit)
+  int carrying_ = 0;                   // the actor carried, once its soldier is there; 0 before
+  bool given_up_ = false;              // the placing was given up before the soldier came: no actor is made of him
   float new_place_[3] = {};            // where the soldier on its way was asked to stand
   float new_degrees_ = 0;              // and face
+  bool new_grounded_ = false;          // that place is on ground the host told of
+  bool ask_when_free_ = false;         // the kind was selected while the host was busy: asked for once it is free
+  bool place_chosen_ = false;          // a click chose his place before he was there
   // The floor under point: the first thing met going down from core/cast kFloorReach over it
   // (so the floor he stands on, not the one above). False when the host cannot tell.
   bool FloorUnder(const float point[3], float* height) const;
@@ -483,8 +538,8 @@ class DirectorUi {
   const ActorInfo* ActorInfoOf(int item_id) const;
   // The actors in the picture, as in a studio. A click on one picks it, Ctrl+click adds it to the
   // picked ones or takes it away, and dragging moves every picked actor along the ground; each one
-  // moved gets a mark (Item::marked) that the host keeps its soldier on. While Place waits for an
-  // actor, a click on the ground puts it there.
+  // moved gets a mark (Item::marked) that the host keeps its soldier on. A new actor being placed
+  // goes where the pointer is on the ground, and a click puts it down.
   void DrawActorsInPicture();
   void PickActor(int item_id, bool toggle);
   // Where the actor stands for the editor: its mark when it has one, else where its soldier is.
@@ -527,6 +582,17 @@ class DirectorUi {
   double catalog_asked_at_ = -1;       // ImGui time the booth was last asked for a soldier
   uint64_t catalog_told_ = 0;          // the kind whose failure to be shown was told
   double catalog_wanted_until_ = -1;   // ImGui time until which it opens by itself once the soldiers are read
+  // The World page's last row: the level's soldiers taken away, asked twice.
+  void DrawClearLevel();
+  Rect clear_rect_;                    // the button in the last frame; empty when it was not drawn
+  bool clear_armed_ = false;           // clicked once: the next click on it takes them away
+  bool clear_asked_ = false;           // the host was asked, and its answer is awaited
+  uint64_t clear_serial_ = 0;          // the host's count of finished requests when it was
+
+  Rect catalog_rect_;                  // where it stood in the last frame; empty while closed
+  Rect catalog_cards_;                 // the room its cards show in
+  Rect catalog_chosen_;                // the chosen one's card, as laid out
+  int catalog_in_view_ = -1;           // the card last brought into view: of kinds_, -1 for none yet
 
   // menus.cpp: the menus at the left of the top bar. DrawMenuBar returns where they end.
   float DrawMenuBar(ImVec2 pos, float height);
@@ -641,6 +707,8 @@ class DirectorUi {
   // what it holds into `content` when Begin returns true; call End either way. With `anchor`,
   // it opens with its top right corner there; without, over the middle of the picture. Its
   // title strip is px(46) high; its close button takes the px(46) at the strip's right end.
+  // A window whose smallest size is its first size has just that size, frame by frame: it has no
+  // grip, and it goes back to its anchor when the anchor moves (the editor's size changed).
   // As it opens it pops out (core/motion.h OpeningAt): it grows out of the point of it nearest
   // `from`, the button that opened it, or out of its own middle without one, fading in. With the
   // motions off (Settings > Editor) it is there at once.
@@ -842,6 +910,7 @@ class DirectorUi {
     float seconds = kOpenSeconds;      // since it began to open (core/motion.h OpeningTime)
     bool from_button = false;          // it grows out of `from`, the button that opened it
     ImVec2 from;
+    ImVec2 anchor;                     // where it was last told to open
   };
   std::unordered_map<ImGuiID, PopOutOpening> openings_;
 };

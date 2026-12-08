@@ -15,10 +15,16 @@
 //
 // States for --shot: camera (default), onkey, update, look, look-dof (depth of field's own
 // window open), look-settings (two effects' windows), look-grain (film grain's window, set by
-// hand), world, actor, browser (the animation
+// hand), world, world-level (the stand-in can take the level's twelve soldiers away),
+// world-level-stay (three of them stay), world-level-refused (it takes no request now), actor,
+// browser (the animation
 // browser in a folder with a clip chosen), browser-all, frozen, playing, palette, shortcuts,
 // clean, collapsed, empty, toast, settings, settings-editor (Settings on its Editor page),
-// save-as (the Save as dialog), recording (record mode: the picture and the take's timer). look-dof-opening, browser-opening and settings-opening catch
+// save-as (the Save as dialog), recording (record mode: the picture and the take's timer), makes
+// (the stand-in makes soldiers, as the game does), makes-busy (and is busy with soldiers of its
+// own for its first frames), catalog (Select your actor, open), catalog-cast
+// (with actors in the film and a kind that cannot be made), catalog-preview (the one chosen shown
+// in the picture). look-dof-opening, browser-opening and settings-opening catch
 // that window as it pops out, 30 ms after it opened.
 //
 // The picture is a stand-in (a drawn dawn street, or --backdrop). Nothing here talks to the
@@ -43,6 +49,9 @@
 #include "core/chord_reader.h"
 #include "core/film.h"
 #include "core/keymap.h"
+#include "core/portrait.h"
+#include "core/portrait_pack.h"
+#include "core/protocol.h"
 #include "core/settings_io.h"
 #include "core/ui_layout.h"
 #include "imgui.h"
@@ -75,8 +84,11 @@ struct Options {
   float click_x = 0;
   float click_y = 0;
   // --script "move 100,190; down; move 100,238; up; ctrl on; run unkey": what a person does with
-  // the pointer and the keys before the shot, a step a frame. Steps: move x,y; down; up; ctrl
-  // on|off; shift on|off; type <text>; enter; enter up; run <editor action>; wait.
+  // the pointer and the keys before the shot, a step a frame. Steps: move x,y; down; up; wheel n;
+  // ctrl on|off; shift on|off; type <text>; run <editor action>; wait; scale n (the editor's size
+  // from the next frame on, as when the window or the size in Settings changes); and the keys
+  // enter, esc, left, right, arrow-up and arrow-down, each pressed by its name and let go of by
+  // "<name> up".
   std::vector<std::string> script;
   bool accent_given = false;
   uint32_t accent = 0;     // --accent: #RRGGBB, RRGGBB or a choice's name (core/accent.h)
@@ -90,11 +102,15 @@ struct Gpu {
   ID3D11Texture2D* offscreen = nullptr;
   ID3D11ShaderResourceView* picture = nullptr;
   float picture_aspect = 16.0f / 9.0f;
+  ID3D11ShaderResourceView* portraits = nullptr;   // the sheet of the catalog's pictures; null with none
 };
 
 Gpu g_gpu;
 int g_resize_width = 0;
 int g_resize_height = 0;
+// The pictures of the kinds of soldier that came with the lab (core/portrait_pack.h), as the
+// plugin has them: they point into the lab's own resource.
+std::vector<PackedPortrait> g_pack;
 
 // --- the stand-in picture ------------------------------------------------------------------
 
@@ -264,6 +280,44 @@ bool CreatePicture(const Options& options) {
   texture->Release();
   g_gpu.picture_aspect = static_cast<float>(width) / static_cast<float>(height);
   return SUCCEEDED(hr);
+}
+
+// The catalog's pictures, from the pack the build put into the lab: each in its cell of one sheet,
+// as the plugin's overlay keeps them. Without a pack the cards show a figure instead.
+void CreatePortraits() {
+  const HRSRC found = FindResourceW(nullptr, kPortraitPackResource, MAKEINTRESOURCEW(10));   // RT_RCDATA
+  const HGLOBAL loaded = found ? LoadResource(nullptr, found) : nullptr;
+  const void* data = loaded ? LockResource(loaded) : nullptr;
+  if (!data || !ReadPortraitPack(static_cast<const uint8_t*>(data), SizeofResource(nullptr, found), &g_pack)) return;
+  if (g_pack.empty()) return;
+  std::vector<uint8_t> sheet(static_cast<size_t>(kPortraitSheetWidth) * kPortraitSheetHeight * 4);
+  for (size_t i = 0; i < g_pack.size() && i < static_cast<size_t>(kPortraitCells); ++i) {
+    int x = 0;
+    int y = 0;
+    const std::vector<uint8_t> cell = PortraitPixels(g_pack[i]);
+    if (cell.empty() || !PortraitCellOrigin(static_cast<int>(i), &x, &y)) continue;
+    for (int row = 0; row < kPortraitHeight; ++row) {
+      std::copy(cell.begin() + static_cast<ptrdiff_t>(row) * kPortraitWidth * 4,
+                cell.begin() + static_cast<ptrdiff_t>(row + 1) * kPortraitWidth * 4,
+                sheet.begin() + (static_cast<ptrdiff_t>(y + row) * kPortraitSheetWidth + x) * 4);
+    }
+  }
+  D3D11_TEXTURE2D_DESC desc{};
+  desc.Width = static_cast<UINT>(kPortraitSheetWidth);
+  desc.Height = static_cast<UINT>(kPortraitSheetHeight);
+  desc.MipLevels = 1;
+  desc.ArraySize = 1;
+  desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  desc.SampleDesc.Count = 1;
+  desc.Usage = D3D11_USAGE_IMMUTABLE;
+  desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  D3D11_SUBRESOURCE_DATA pixels{};
+  pixels.pSysMem = sheet.data();
+  pixels.SysMemPitch = static_cast<UINT>(kPortraitSheetWidth) * 4;
+  ID3D11Texture2D* texture = nullptr;
+  if (FAILED(g_gpu.device->CreateTexture2D(&desc, &pixels, &texture))) return;
+  g_gpu.device->CreateShaderResourceView(texture, nullptr, &g_gpu.portraits);
+  texture->Release();
 }
 
 // --- device ----------------------------------------------------------------------------------
@@ -454,9 +508,11 @@ class LabHost : public ui::Host {
     }
     return out;
   }
-  // The nearest soldier no other actor has: the lab's picture has them all in the middle.
+  // The nearest soldier of the level no other actor has: the lab's picture has them all in the
+  // middle. Not one made for the film: he waits out of the picture until he is given again.
   uint64_t SoldierInView(int item, std::string* name, std::string* error) const override {
     for (const ui::ActorInfo& soldier : soldiers_) {
+      if (soldier.made) continue;
       bool taken = false;
       for (const auto& [other, id] : leases_) taken = taken || (other != item && id == soldier.id && Exists(other));
       if (taken) continue;
@@ -520,51 +576,205 @@ class LabHost : public ui::Host {
   // The actor the lab pretends is performing (the Stop button shows for him).
   bool Performing(uint64_t id) const override { return id == performing_; }
   uint64_t performing_ = 0;
-  // The catalog: the kinds a level makes, and a booth that is the lab's own picture.
+  // The catalog: the kinds of soldier a level makes, and a booth that is the lab's own picture.
+  // The kinds are the Prologue's, by the names and the kits the game lists them with.
   bool makes_ = false;
-  ui::NewSoldierNow NewSoldierState() const override {
-    ui::NewSoldierNow now;
-    now.can = makes_;
-    return now;
-  }
+  int busy_kind_ = -1;   // the kind whose place of the level is busy, for a picture of one; -1 none
+  int busy_other_ = 0;   // frames the host is busy with soldiers of its own (it takes one away)
   std::vector<ui::SoldierKind> SoldierKinds() const override {
-    if (!makes_) return {};
     std::vector<ui::SoldierKind> kinds;
-    const struct {
+    if (!makes_) return kinds;
+    static const struct {
       const char* name;
-      int in_film;
-    } rows[] = {{"Enemy Assault", 2}, {"Squad Assault", 0}, {"Squad Recon", 1}, {"Squad Support", 0}};
+      const char* kit;
+    } rows[] = {
+        {"Enemy Assault", "Game/GlacierSP/Kits/Enemies/Assault/PDAISC_Enemy_Assault_SP_Build_Random"},
+        {"Enemy Assault Flashlight", "Game/GlacierSP/Kits/Enemies/Assault/PDAISC_Enemy_Assault_SP_Build_Random_Flashlight"},
+        {"Enemy Assault LowVis", "Game/GlacierSP/Kits/Enemies/Assault/PDAISC_Enemy_Assault_SP_Build_Random_LowVis"},
+        {"Enemy Engineer", "Game/GlacierSP/Kits/Enemies/Engineer/PDAISC_Enemy_Engineer_SP"},
+        {"Enemy Recon", "Game/GlacierSP/Kits/Enemies/Recon/PDAISC_Enemy_Recon_SP"},
+        {"Friendlies Assault US", "Game/GlacierSP/Kits/Friendlies/US/PDAISC_Friendlies_Assault_US"},
+        {"Friendlies Engineer US", "Game/GlacierSP/Kits/Friendlies/US/PDAISC_Friendlies_Engineer_US"},
+        {"Friendlies Recon US", "Game/GlacierSP/Kits/Friendlies/US/PDAISC_Friendlies_Recon_US"},
+        {"Squad Assault", "Test/TestData/SP/Kits/PDAISC_Squad_Assault_Testrange"},
+        {"Squad Assault M01", "Game/GlacierSP/Kits/Mission01/Gameplay/PDAISC_Squad_Assault_M01"},
+        {"Squad Assault M01 HeliCrash", "Game/GlacierSP/Kits/Mission01/Gameplay/PDAISC_Squad_Assault_M01_HeliCrash"},
+        {"Squad Assault M09", "Game/GlacierSP/Kits/Mission09/PDAISC_Squad_Assault_M09"},
+        {"Squad Engineer", "Test/TestData/SP/Kits/PDAISC_Squad_Engineer_Testrange"},
+        {"Squad Recon", "Test/TestData/SP/Kits/PDAISC_Squad_Recon_Testrange"},
+        {"Squad Recon M01", "Game/GlacierSP/Kits/Mission01/Gameplay/PDAISC_Squad_Recon_M01"},
+        {"Squad Recon M01 HeliCrash", "Game/GlacierSP/Kits/Mission01/Gameplay/PDAISC_Squad_Recon_M01_HeliCrash"},
+        {"Squad Support", "Test/TestData/SP/Kits/PDAISC_Squad_Support_Testrange"},
+        {"Squad Support M01", "Game/GlacierSP/Kits/Mission01/Gameplay/PDAISC_Squad_Support_M01"},
+        {"Squad Support M01 HeliCrash", "Game/GlacierSP/Kits/Mission01/Gameplay/PDAISC_Squad_Support_M01_HeliCrash"},
+        {"Tertiary Berkeley", "Game/GlacierSP/Kits/Tertiary/PDAISC_Tertiary_Berkeley"},
+        {"Tertiary Jackson SniperLeader", "Game/GlacierSP/Kits/Tertiary/PDAISC_Tertiary_Jackson_SniperLeader"},
+        {"Tertiary NATO Pilot", "Game/GlacierSP/Kits/Tertiary/PDAISC_Tertiary_NATO_Pilot"},
+    };
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
       ui::SoldierKind kind;
       kind.id = 0x3001 + i;
       kind.name = rows[i].name;
-      kind.in_film = rows[i].in_film;
-      kind.ready = i != 3;
+      kind.kit = rows[i].kit;
+      kind.ready = static_cast<int>(i) != busy_kind_;
+      kind.portrait = PackedCell(g_pack, kind.kit);
+      // Of his kind in the film: its actors that keep this kit.
+      if (film_) {
+        for (const Item& item : film_->shot().items) kind.in_film += item.kind == ItemKind::Actor && item.kit == kind.kit ? 1 : 0;
+      }
       kinds.push_back(kind);
     }
     return kinds;
   }
+  // A new soldier takes a few frames to be there, as the game takes a second or two. One of his
+  // kind made before that no actor has is given again, as the game's stage gives its spares.
+  static constexpr int kArrival = 4;
+  ui::NewSoldierNow NewSoldierState() const override {
+    ui::NewSoldierNow now;
+    now.can = makes_;
+    now.busy = arriving_ > 0 || busy_other_ > 0;
+    now.serial = made_serial_;
+    now.soldier = last_made_;
+    for (const ui::ActorInfo& soldier : soldiers_) {
+      if (soldier.id == last_made_) now.name = soldier.name;
+    }
+    return now;
+  }
+  bool MakeSoldier(uint64_t kind, const float place[3], float heading, bool, std::string* error) override {
+    if (!makes_) {
+      *error = "No soldiers can be made here";
+      return false;
+    }
+    if (arriving_ > 0 || busy_other_ > 0) {
+      *error = "A soldier is being made or taken away: try again in a moment";
+      return false;
+    }
+    coming_ = ui::ActorInfo();
+    coming_.made = true;
+    for (int i = 0; i < 3; ++i) coming_.position[i] = place[i];
+    coming_.heading = heading;
+    coming_kind_ = kind;
+    coming_to_booth_ = false;
+    arriving_ = kArrival;
+    return true;
+  }
+  // The level's own soldiers, taken away on request as the game does it: a few frames later all
+  // but `level_stays_` of them are gone.
+  int level_soldiers_ = -1;   // how many the level has; -1: the stand-in cannot take them away
+  int level_stays_ = 0;       // of them, those no request takes away
+  int clears_ = 0;            // requests made
+  ui::ClearNow ClearState() const override {
+    ui::ClearNow now = cleared_;
+    now.can = level_soldiers_ >= 0;
+    now.busy = clearing_ > 0;
+    return now;
+  }
+  bool clear_refused_ = false;   // the stand-in is at work on something else: it takes no request
+  bool ClearLevel(std::string* error) override {
+    if (level_soldiers_ < 0 || clearing_ > 0 || clear_refused_) {
+      *error = "The game is at work on its soldiers: try again in a moment";
+      return false;
+    }
+    ++clears_;
+    clearing_ = kArrival;
+    return true;
+  }
+  // Once a frame: the soldier asked for is a frame nearer, and there on the last.
+  void Tick() {
+    if (busy_other_ > 0) --busy_other_;
+    if (clearing_ > 0 && --clearing_ == 0) {
+      const int stay = std::min(level_stays_, level_soldiers_);
+      cleared_.taken = level_soldiers_ - stay;
+      cleared_.left = stay;
+      cleared_.note = stay > 0 ? "the level holds on to them" : "";
+      ++cleared_.serial;
+      level_soldiers_ = stay;
+    }
+    if (arriving_ == 0 || --arriving_ > 0) return;
+    ++made_serial_;
+    if (coming_to_booth_) booth_standing_ = booth_open_ && booth_kind_ == coming_kind_;
+    for (ui::ActorInfo& soldier : soldiers_) {
+      const auto kind = made_kinds_.find(soldier.id);
+      if (kind == made_kinds_.end() || kind->second != coming_kind_ || Leased(soldier.id)) continue;
+      for (int i = 0; i < 3; ++i) soldier.position[i] = coming_.position[i];
+      soldier.heading = coming_.heading;
+      last_made_ = soldier.id;
+      return;
+    }
+    coming_.id = 0x4001 + made_kinds_.size();
+    coming_.name = "Soldier " + std::to_string(soldiers_.size() + 1);
+    made_kinds_[coming_.id] = coming_kind_;
+    soldiers_.push_back(coming_);
+    last_made_ = coming_.id;
+  }
+  size_t made() const { return made_kinds_.size(); }
+  // The film's actors as JSON, each with its soldier's name: for the line the lab prints.
+  std::string ActorsJson() const {
+    std::string out;
+    if (!film_) return out;
+    for (const Item& item : film_->shot().items) {
+      if (item.kind != ItemKind::Actor) continue;
+      std::string soldier;
+      const auto lease = leases_.find(item.id);
+      for (const ui::ActorInfo& one : soldiers_) {
+        if (lease != leases_.end() && one.id == lease->second) soldier = one.name;
+      }
+      char row[512];
+      std::snprintf(row, sizeof(row),
+                    "%s{\"name\":\"%s\",\"kit\":\"%s\",\"soldier\":\"%s\",\"marked\":%s,\"x\":%.3f,\"y\":%.3f,\"z\":%.3f,"
+                    "\"faced\":%s,\"heading\":%.1f}",
+                    out.empty() ? "" : ",", item.name.c_str(), item.kit.c_str(), soldier.c_str(), item.marked ? "true" : "false",
+                    static_cast<double>(item.position[0]), static_cast<double>(item.position[1]),
+                    static_cast<double>(item.position[2]), item.faced ? "true" : "false", static_cast<double>(item.heading));
+      out += row;
+    }
+    return out;
+  }
+  // The booth, as the game's: the one asked for takes as long to stand in it as any new soldier
+  // (the host is busy meanwhile), and closing it puts the camera back.
   ui::BoothNow BoothState() const override {
     ui::BoothNow booth;
     booth.can = makes_;
     booth.open = booth_open_;
+    booth.busy = booth_open_ && arriving_ > 0 && coming_to_booth_;
     booth.kind = booth_kind_;
-    booth.standing = booth_kind_ != 0;
+    booth.standing = booth_open_ && booth_standing_;
     booth.feet[0] = view_.position[0] - std::sin(view_.yaw) * 3.6f;
     booth.feet[1] = view_.position[1] - 1.15f;
     booth.feet[2] = view_.position[2] - std::cos(view_.yaw) * 3.6f;
     return booth;
   }
   bool OpenBooth(std::string*) override {
+    if (booth_open_) return true;
     booth_open_ = true;
+    booth_back_ = view_;
     view_.pitch = -0.047f;
     view_.roll = 0;
     return true;
   }
-  void ShowInBooth(uint64_t kind) override { booth_kind_ = kind; }
-  void CloseBooth() override { booth_open_ = false; }
+  void ShowInBooth(uint64_t kind) override {
+    if (!booth_open_ || arriving_ > 0) return;
+    const ui::BoothNow booth = BoothState();
+    booth_kind_ = kind;
+    booth_standing_ = false;
+    coming_ = ui::ActorInfo();
+    coming_.made = true;
+    for (int i = 0; i < 3; ++i) coming_.position[i] = booth.feet[i];
+    coming_kind_ = kind;
+    coming_to_booth_ = true;
+    arriving_ = kArrival;
+  }
+  void CloseBooth() override {
+    if (!booth_open_) return;
+    booth_open_ = false;
+    booth_kind_ = 0;
+    booth_standing_ = false;
+    view_ = booth_back_;
+  }
   bool booth_open_ = false;
   uint64_t booth_kind_ = 0;
+  bool booth_standing_ = false;
+  CameraView booth_back_;                // the camera as it was when the booth opened
   // A video being written, as the "video" state pretends.
   ui::VideoNow video_;
   ui::VideoNow VideoState() const override { return video_; }
@@ -641,6 +851,22 @@ class LabHost : public ui::Host {
     }
     return false;
   }
+  // An actor of the film has this soldier.
+  bool Leased(uint64_t soldier) const {
+    for (const auto& [item, id] : leases_) {
+      if (id == soldier && Exists(item)) return true;
+    }
+    return false;
+  }
+  int clearing_ = 0;                        // frames until the level's soldiers are gone; 0 with no request
+  ui::ClearNow cleared_;                    // how the last request went
+  int arriving_ = 0;                        // frames until the soldier asked for is there; 0 with none
+  ui::ActorInfo coming_;                    // him, as he was asked for
+  uint64_t coming_kind_ = 0;
+  bool coming_to_booth_ = false;            // he was asked for by the booth, not for an actor
+  uint64_t made_serial_ = 0;                // counts the soldiers that came
+  uint64_t last_made_ = 0;                  // the one that came last
+  std::map<uint64_t, uint64_t> made_kinds_; // each soldier made for the film -> his kind
   float values_[kCount] = {};
   float defaults_[kCount] = {};
   bool fly_ = false;
@@ -697,7 +923,13 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     doc->SetPlayhead(150);
   }
   if (state == "look") editor->ShowPage(ui::DirectorUi::Page::Look);
-  if (state == "world") editor->ShowPage(ui::DirectorUi::Page::World);
+  if (state.rfind("world", 0) == 0) editor->ShowPage(ui::DirectorUi::Page::World);
+  // "world-level": the stand-in can take the level's soldiers away, and the level has twelve.
+  // "world-level-stay": three of them stay whatever is asked. "world-level-refused": it is at work
+  // on something else and takes no request.
+  if (state.rfind("world-level", 0) == 0) host->level_soldiers_ = 12;
+  if (state == "world-level-stay") host->level_stays_ = 3;
+  if (state == "world-level-refused") host->clear_refused_ = true;
   if (state == "actor" || state == "actors") {
     // Two actors taken into the film, the second hidden on its page; the selection stays on the
     // camera, as adding one leaves it.
@@ -745,8 +977,35 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     editor->RunAction("page-actor");
     if (state == "performing") host->performing_ = 0x1001;
   }
-  if (state == "catalog" || state == "catalog-second") {
+  // "makes": the host makes soldiers, as the game does, and nothing is open yet. "makes-busy": it
+  // is busy with soldiers of its own for the first frames, as the game is while it takes one away.
+  if (state == "makes" || state == "makes-busy") host->makes_ = true;
+  if (state == "makes-busy") host->busy_other_ = 8;
+  if (state == "catalog" || state == "catalog-second" || state == "catalog-cast" || state == "catalog-preview") {
     host->makes_ = true;
+    if (state == "catalog-cast") {
+      // A film with three actors of two kinds already, and one kind the level cannot make just now:
+      // the numbers in the cards' corners and the dimmed card.
+      const int selected = doc->selected_id();
+      const char* kits[] = {"Game/GlacierSP/Kits/Enemies/Assault/PDAISC_Enemy_Assault_SP_Build_Random",
+                            "Game/GlacierSP/Kits/Enemies/Assault/PDAISC_Enemy_Assault_SP_Build_Random",
+                            "Test/TestData/SP/Kits/PDAISC_Squad_Recon_Testrange"};
+      for (int i = 0; i < 3; ++i) {
+        const int actor = doc->AddItem(ItemKind::Actor, "Actor " + std::to_string(i + 1));
+        doc->EditItem(actor, "Add actor")->kit = kits[i];
+        host->GiveSoldier(actor, 0x1001 + static_cast<uint64_t>(i));
+      }
+      doc->Select(selected);
+      doc->EndGesture();
+      host->busy_kind_ = 11;
+    }
+    if (state == "catalog-preview") {
+      // The one chosen is shown in the picture, as the eye of the catalog switches it.
+      Settings settings = host->GetSettings();
+      settings.catalog_preview = true;
+      std::string ignored;
+      host->SetSettings(settings, &ignored);
+    }
     editor->RunAction("add-actor");
     if (state == "catalog-second") editor->RunAction("catalog-next");
   }
@@ -924,12 +1183,15 @@ int wmain(int argc, wchar_t** argv) {
     std::fprintf(stderr,
                  "usage: bf6-ui-lab [--shot out.png] [--size WxH] [--scale S] [--state name]\n"
                  "                  [--backdrop picture.png] [--hover x,y] [--click x,y]\n"
-                 "                  [--script \"move x,y; down; up; ctrl on|off; shift on|off; type <text>; enter;\n"
-                 "                             enter up; run <action>; wait\"]\n"
+                 "                  [--script \"move x,y; down; up; wheel n; ctrl on|off; shift on|off; type <text>;\n"
+                 "                             run <action>; wait; scale n; and the keys enter esc left right\n"
+                 "                             arrow-up arrow-down, each let go of with ' up' after its name\"]\n"
                  "                  [--accent RRGGBB or a name: amber lime cyan blue violet pink]\n"
-                 "states: camera onkey eased update look look-dof look-settings look-grain world actor browser browser-all\n"
+                 "states: camera onkey eased update look look-dof look-settings look-grain world world-level\n"
+                 "        world-level-stay world-level-refused actor browser browser-all\n"
                  "        frozen window window-full window-resizing playing palette shortcuts clean collapsed empty toast\n"
                  "        settings settings-editor save-as label-off\n"
+                 "        makes makes-busy catalog catalog-second catalog-cast catalog-preview\n"
                  "        look-dof-opening browser-opening settings-opening\n");
     return 2;
   }
@@ -956,6 +1218,7 @@ int wmain(int argc, wchar_t** argv) {
     std::fprintf(stderr, "cannot create the Direct3D 11 device\n");
     return 1;
   }
+  CreatePortraits();
 
   IMGUI_CHECKVERSION();
   ImGui::CreateContext();
@@ -1008,8 +1271,10 @@ int wmain(int argc, wchar_t** argv) {
       input.picture_uv0.y = (1.0f - keep) * 0.5f;
       input.picture_uv1.y = 1.0f - input.picture_uv0.y;
     }
+    input.portraits = static_cast<ImTextureID>(g_gpu.portraits);
     input.connected = false;
     input.link = "Stand-in picture, not the game";
+    host.Tick();
     if (options.state == "recording") {
       // Record mode as the game shows it: the picture, and only the take's timer over it.
       ImGui::GetBackgroundDrawList()->AddImage(input.picture, ImVec2(0, 0), ImVec2(width, height), input.picture_uv0,
@@ -1039,7 +1304,10 @@ int wmain(int argc, wchar_t** argv) {
     const int frames = scripted ? kWarmUp + static_cast<int>(options.script.size()) + 3 : 6;
     bool opened_late = false;
     bool script_failed = false;
+    float next_scale = 0;   // a script's "scale": the editor's size from the frame after it on
     for (int i = 0; i < frames; ++i) {
+      if (next_scale > 0) set_scale(next_scale);
+      next_scale = 0;
       ImGui_ImplDX11_NewFrame();
       ImGui_ImplWin32_NewFrame();
       io.DisplaySize = ImVec2(width, height);
@@ -1071,6 +1339,20 @@ int wmain(int argc, wchar_t** argv) {
           io.AddInputCharactersUTF8(step.c_str() + 5);
         } else if (step == "enter" || step == "enter up") {
           io.AddKeyEvent(ImGuiKey_Enter, step == "enter");
+        } else if (step == "esc" || step == "esc up") {
+          io.AddKeyEvent(ImGuiKey_Escape, step == "esc");
+        } else if (step == "left" || step == "left up") {
+          io.AddKeyEvent(ImGuiKey_LeftArrow, step == "left");
+        } else if (step == "right" || step == "right up") {
+          io.AddKeyEvent(ImGuiKey_RightArrow, step == "right");
+        } else if (step == "arrow-up" || step == "arrow-up up") {
+          io.AddKeyEvent(ImGuiKey_UpArrow, step == "arrow-up");
+        } else if (step == "arrow-down" || step == "arrow-down up") {
+          io.AddKeyEvent(ImGuiKey_DownArrow, step == "arrow-down");
+        } else if (sscanf_s(step.c_str(), "wheel %f", &x) == 1) {
+          io.AddMouseWheelEvent(0, x);
+        } else if (sscanf_s(step.c_str(), "scale %f", &x) == 1 && x >= 0.5f && x <= 2.5f) {
+          next_scale = x;
         } else if (step != "wait") {
           std::fprintf(stderr, "not a step of a script: %s\n", step.c_str());
           script_failed = true;
@@ -1133,14 +1415,35 @@ int wmain(int argc, wchar_t** argv) {
           for (size_t k = 0; k < editor.key_picks().frames.size(); ++k) {
             picked += (k ? "," : "") + std::to_string(editor.key_picks().frames[k]);
           }
+          // And its actors, with what the editor and the stand-in for the game are doing about a
+          // new one: the catalog, the booth, the soldiers made, what an undo and a redo would do.
+          const auto flag = [](bool on) { return on ? "true" : "false"; };
+          // Where things stood in the last frame, as x, y, width and height in pixels.
+          const auto place = [](const Rect& r) {
+            char text[96];
+            std::snprintf(text, sizeof text, "[%.1f,%.1f,%.1f,%.1f]", static_cast<double>(r.x), static_cast<double>(r.y),
+                          static_cast<double>(r.w), static_cast<double>(r.h));
+            return std::string(text);
+          };
           std::printf("{\"ok\":true,\"width\":%d,\"height\":%d,\"scale\":%.2f,\"state\":\"%s\",\"accent\":\"%s\","
                       "\"camera_label\":%s,\"interface_size\":%.2f,\"playhead\":%d,\"playing\":%s,\"frozen\":%s,"
-                      "\"keys\":[%s],\"eases\":[%s],\"picked\":[%s],\"can_undo\":%s}\n",
+                      "\"keys\":[%s],\"eases\":[%s],\"picked\":[%s],\"can_undo\":%s,\"can_redo\":%s,"
+                      "\"undo\":\"%s\",\"redo\":\"%s\",\"actors\":[%s],\"placing\":%s,\"catalog\":%s,\"chosen\":%d,"
+                      "\"catalog_at\":%s,\"cards_at\":%s,\"chosen_at\":%s,\"status_at\":%s,"
+                      "\"booth\":%s,\"made\":%d,\"catalog_preview\":%s,"
+                      "\"clear_at\":%s,\"clears\":%d,\"level_soldiers\":%d,\"said\":\"%s\"}\n",
                       options.width, options.height, static_cast<double>(scale), options.state.c_str(),
                       AccentText(kept.accent).c_str(), kept.camera_label ? "true" : "false",
                       static_cast<double>(kept.interface_size), document.playhead(),
                       document.playing() ? "true" : "false", host.Get(ui::Knob::WorldFrozen) > 0.5f ? "true" : "false",
-                      keys.c_str(), eases.c_str(), picked.c_str(), document.CanUndo() ? "true" : "false");
+                      keys.c_str(), eases.c_str(), picked.c_str(), flag(document.CanUndo()), flag(document.CanRedo()),
+                      document.UndoLabel().c_str(), document.RedoLabel().c_str(), host.ActorsJson().c_str(),
+                      flag(editor.placing()), flag(editor.catalog_open()), editor.catalog_index(),
+                      place(editor.catalog_rect()).c_str(), place(editor.catalog_cards()).c_str(),
+                      place(editor.catalog_chosen()).c_str(), place(editor.layout().status).c_str(), flag(host.booth_open_),
+                      static_cast<int>(host.made()), flag(kept.catalog_preview),
+                      place(editor.clear_button()).c_str(), host.clears_, host.level_soldiers_,
+                      protocol::Escape(editor.last_notice()).c_str());
           result = 0;
         } else {
           std::printf("{\"ok\":false,\"error\":\"cannot write the PNG\"}\n");

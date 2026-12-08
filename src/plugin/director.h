@@ -53,8 +53,30 @@ bool TakeFlyRequest();
 // or ends the take: plugin/free_camera.h).
 bool TakeRecordRequest();
 // Record mode began: the film stops, and every soldier the plugin hid is drawn while the person
-// plays.
+// plays, but for those a take leaves out (core/cast.h DrawnInTake): a soldier the director made
+// that no actor has, and an actor whose row hides him.
 void RecordingStarted();
+
+// The film's cast is kept by itself while the free camera flies (core/cast.h PlanCast): an actor
+// of a kind whose soldier is not in the level gets one, made on his mark, and a soldier the
+// director made that no actor has is taken away again after a moment. For commands; switched off
+// for research, where a soldier made by command should stay.
+struct CastKept {
+  bool on = true;
+  bool stands = false;      // the level has stood long enough to be asked (core/cast.h LevelStands)
+  bool asked = false;       // a soldier is being made for an actor
+  int item = 0;             // that actor
+  size_t wanting = 0;       // actors of a kind that have no soldier in the level
+  size_t spare = 0;         // soldiers the director made that no actor has
+  size_t fresh = 0;         // of them, those that stay for now
+  uint64_t given = 0;       // soldiers given to actors, since the plugin came
+  uint64_t asked_for = 0;   // soldiers asked for
+  uint64_t taken = 0;       // times spawners were asked to take their soldiers away
+  uint64_t failed = 0;      // requests for a soldier that failed
+  std::string note;         // why the last of them did
+};
+CastKept CastKeeping();
+void KeepCast(bool on);
 // A take ended: its samples become the film's newest camera (core/take.h), selected, the playhead
 // at its start, where the flown camera is put. Returns the camera's id; 0 with the reason when
 // there was nothing to make one from.

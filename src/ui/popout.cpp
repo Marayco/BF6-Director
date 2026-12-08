@@ -37,12 +37,19 @@ void DrawOpening(ImGuiWindow* window, ImVec2 origin, float scale, float alpha) {
 bool DirectorUi::BeginPopOut(const char* id, const char* title, ImVec2 first_size, ImVec2 smallest, bool* open,
                              bool focus, Rect* content, const ImVec2* anchor, const ImVec2* from) {
   const ImVec2 first(std::min(first_size.x, in_->width), std::min(first_size.y, in_->height));
-  ImGui::SetNextWindowSize(first, ImGuiCond_FirstUseEver);
+  // One that may be no smaller than it first is has just that size, whatever that becomes while
+  // it is open (the catalog: as big as its cards make it), and is not sized by hand.
+  const bool fixed = first_size.x == smallest.x && first_size.y == smallest.y;
+  ImGui::SetNextWindowSize(first, fixed ? ImGuiCond_Always : ImGuiCond_FirstUseEver);
   if (anchor) {
-    // Each time it opens, beside what opened it, and wholly on the screen.
+    // Each time it opens, beside what opened it, and wholly on the screen. One of a fixed size
+    // goes there again when that place moves: the editor's size changed under it.
+    PopOutOpening& known = openings_[ImHashStr(id)];   // a window's id is the hash of its name
+    const bool moved = fixed && (known.anchor.x != anchor->x || known.anchor.y != anchor->y);
+    known.anchor = *anchor;
     const float x = std::max(0.0f, std::min(anchor->x, in_->width) - first.x);
     const float y = std::max(0.0f, std::min(anchor->y, in_->height - first.y));
-    ImGui::SetNextWindowPos(ImVec2(x, y), ImGuiCond_Appearing);
+    ImGui::SetNextWindowPos(ImVec2(x, y), moved ? ImGuiCond_Always : ImGuiCond_Appearing);
   } else {
     // The first time it opens it stands over the middle of the picture; after that, where the
     // person left it, at the size they gave it.
@@ -50,7 +57,9 @@ bool DirectorUi::BeginPopOut(const char* id, const char* title, ImVec2 first_siz
     ImGui::SetNextWindowPos(ImVec2(picture.x + picture.w * 0.5f, picture.y + picture.h * 0.5f), ImGuiCond_FirstUseEver,
                             ImVec2(0.5f, 0.5f));
   }
-  ImGui::SetNextWindowSizeConstraints(smallest, ImVec2(std::max(smallest.x, in_->width), std::max(smallest.y, in_->height)));
+  if (!fixed) {
+    ImGui::SetNextWindowSizeConstraints(smallest, ImVec2(std::max(smallest.x, in_->width), std::max(smallest.y, in_->height)));
+  }
   if (focus) ImGui::SetNextWindowFocus();
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
   ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
@@ -61,7 +70,8 @@ bool DirectorUi::BeginPopOut(const char* id, const char* title, ImVec2 first_siz
   }
   ImGui::Begin(id, nullptr,
                ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar |
-                   ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground);
+                   ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground |
+                   (fixed ? ImGuiWindowFlags_NoResize : 0));
   ImGui::PopStyleColor(3);
   ImGui::PopStyleVar(3);
   ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
@@ -98,11 +108,13 @@ bool DirectorUi::BeginPopOut(const char* id, const char* title, ImVec2 first_siz
   EtchH(list, min.x + px(12), max.x - px(12), min.y + strip);
 
   // The grip it is sized by, in its lower right corner.
-  const ImVec2 corner(max.x - px(5), max.y - px(5));
-  const ImU32 grip = WithAlpha(color::kTextFaint, 150);
-  for (int i = 1; i <= 3; ++i) {
-    const float reach = px(4.0f * static_cast<float>(i));
-    list->AddLine(ImVec2(corner.x - reach, corner.y), ImVec2(corner.x, corner.y - reach), grip, std::max(1.0f, Pixel()));
+  if (!fixed) {
+    const ImVec2 corner(max.x - px(5), max.y - px(5));
+    const ImU32 grip = WithAlpha(color::kTextFaint, 150);
+    for (int i = 1; i <= 3; ++i) {
+      const float reach = px(4.0f * static_cast<float>(i));
+      list->AddLine(ImVec2(corner.x - reach, corner.y), ImVec2(corner.x, corner.y - reach), grip, std::max(1.0f, Pixel()));
+    }
   }
 
   content->x = min.x + px(14);

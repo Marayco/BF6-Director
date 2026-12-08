@@ -43,6 +43,21 @@ EASE_X = {"smooth": 1312, "ease": 1362, "ease-in": 1399, "ease-out": 1432, "line
 # Settings > Editor: the number at the end of the row of sizes, and the choice "130%".
 SIZE_FIELD = (1028, 124)
 SIZE_CHOICE_130 = (934, 124)
+# Select your actor: the eye at the right end of the chosen one's name, under six rows of cards.
+CATALOG_EYE = "440,472"
+# Two places on the road of the stand-in picture, a few metres in front of the camera.
+GROUND_A = "700,470"
+GROUND_B = "900,520"
+# The stand-in's soldier is there four frames after he was asked for: these leave one to spare.
+ARRIVE = "wait; wait; wait; wait"
+# Enter in Select your actor: the kind chosen goes on to be placed.
+SELECT = "enter; enter up"
+# The kits of the first kinds the stand-in lists, as the game names them.
+KITS = [
+    "Game/GlacierSP/Kits/Enemies/Assault/PDAISC_Enemy_Assault_SP_Build_Random",
+    "Game/GlacierSP/Kits/Enemies/Assault/PDAISC_Enemy_Assault_SP_Build_Random_Flashlight",
+    "Game/GlacierSP/Kits/Enemies/Assault/PDAISC_Enemy_Assault_SP_Build_Random_LowVis",
+]
 
 checks = 0
 failures = 0
@@ -68,12 +83,12 @@ def frame_at(x: float) -> int:
     return round((x - LANE_X) / LANE_FRAME)
 
 
-def lab(script: str, state: str = "camera") -> dict:
+def lab(script: str, state: str = "camera", size: str = SIZE, scale: str = SCALE) -> dict:
     """Runs the lab through a script and returns what it printed."""
     with tempfile.TemporaryDirectory() as folder:
         shot = os.path.join(folder, "shot.png")
         done = subprocess.run(
-            [LAB, "--size", SIZE, "--scale", SCALE, "--state", state, "--shot", shot, "--script", script],
+            [LAB, "--size", size, "--scale", scale, "--state", state, "--shot", shot, "--script", script],
             capture_output=True, text=True, timeout=120)
     if done.returncode != 0:
         print(f"FAIL the lab ended with {done.returncode} for: {script}\n{done.stderr.strip()}")
@@ -246,6 +261,260 @@ def test_pause() -> None:
     check("N freezes the world under a film that plays", playing.get("frozen") is True)
 
 
+def actors(result: dict) -> list:
+    return result.get("actors") or []
+
+
+def feet(actor: dict) -> tuple:
+    return (actor.get("x", 0.0), actor.get("y", 0.0), actor.get("z", 0.0))
+
+
+def apart(a: tuple, b: tuple) -> float:
+    return sum((p - q) ** 2 for p, q in zip(a, b)) ** 0.5
+
+
+def test_placing_a_new_actor() -> None:
+    # Select your actor is open on its first kind; the stand-in makes the soldiers asked for.
+    start = lab("wait", state="catalog")
+    check("Select your actor opens on the first kind", start.get("catalog") is True and start.get("chosen") == 0)
+    check("with no actor in the film yet", actors(start) == [])
+
+    asked = lab(f"{SELECT}; {ARRIVE}", state="catalog")
+    check("selecting a kind asks for its soldier at once", asked.get("made") == 1)
+    check("and closes Select your actor", asked.get("catalog") is False)
+    there = actors(asked)
+    check("he is an actor of the film as soon as he is there", len(there) == 1)
+    check("of the kind selected", len(there) == 1 and there[0].get("kit") == KITS[0])
+    check("with the soldier made for him", len(there) == 1 and there[0].get("soldier") != "")
+    check("and is still being placed", asked.get("placing") is True)
+
+    at_a = lab(f"{SELECT}; {ARRIVE}; move {GROUND_A}; wait", state="catalog")
+    at_b = lab(f"{SELECT}; {ARRIVE}; move {GROUND_A}; wait; move {GROUND_B}; wait", state="catalog")
+    a, b = actors(at_a), actors(at_b)
+    check("he stands where the pointer is on the ground", len(a) == 1 and a[0].get("marked") is True)
+    check("and goes where it goes", len(a) == 1 and len(b) == 1 and apart(feet(a[0]), feet(b[0])) > 0.5)
+    check("facing the camera", len(b) == 1 and b[0].get("faced") is True)
+    check("being placed all the while", at_b.get("placing") is True)
+
+    put = lab(f"{SELECT}; {ARRIVE}; move {GROUND_A}; wait; move {GROUND_B}; wait; down; up", state="catalog")
+    down = actors(put)
+    check("a click puts him down where he stands",
+          len(down) == 1 and len(b) == 1 and apart(feet(down[0]), feet(b[0])) < 0.001)
+    check("and ends the placing", put.get("placing") is False)
+    check("as one step", put.get("undo") == "Add actor" and put.get("can_redo") is False)
+
+    undone = lab(f"{SELECT}; {ARRIVE}; move {GROUND_A}; wait; move {GROUND_B}; wait; down; up; run undo", state="catalog")
+    check("that one undo takes away whole", actors(undone) == [] and undone.get("undo") == start.get("undo"))
+
+    third = lab(f"right; right up; right; right up; {SELECT}; {ARRIVE}; move {GROUND_A}; wait; down; up", state="catalog")
+    kind = actors(third)
+    check("the kind chosen with the arrows is the one made", len(kind) == 1 and kind[0].get("kit") == KITS[2])
+
+    quick = lab(f"{SELECT}; move {GROUND_A}; down; up; {ARRIVE}", state="catalog")
+    early = actors(quick)
+    check("a click before he is there puts him where the click was",
+          len(early) == 1 and len(a) == 1 and apart(feet(early[0]), feet(a[0])) < 0.001)
+    check("of the kind selected too", len(early) == 1 and early[0].get("kit") == KITS[0])
+    check("and ends the placing", quick.get("placing") is False)
+
+    here = lab(f"run add-actor-here:2; {ARRIVE}; wait", state="makes")
+    put_here = actors(here)
+    check("an actor added in the middle of the picture is of the kind asked for",
+          len(put_here) == 1 and put_here[0].get("kit") == KITS[2] and put_here[0].get("marked") is True)
+    check("and is not carried by the pointer", here.get("placing") is False)
+
+
+def test_giving_a_new_actor_up() -> None:
+    start = lab("wait", state="catalog")
+
+    gone = lab(f"{SELECT}; {ARRIVE}; move {GROUND_A}; wait; esc; esc up", state="catalog")
+    check("Esc while he is carried takes him out of the film", actors(gone) == [])
+    check("ends the placing", gone.get("placing") is False)
+    check("leaves nothing to redo", gone.get("can_redo") is False)
+    check("and nothing more to undo than before", gone.get("undo") == start.get("undo"))
+    check("his soldier stays the game's", gone.get("made") == 1)
+
+    before = lab(f"{SELECT}; esc; esc up; {ARRIVE}; wait", state="catalog")
+    check("Esc before he is there leaves no actor", actors(before) == [] and before.get("placing") is False)
+    check("though his soldier was asked for", before.get("made") == 1)
+    check("and nothing of it to undo or redo",
+          before.get("undo") == start.get("undo") and before.get("can_redo") is False)
+
+    again = lab(f"{SELECT}; {ARRIVE}; move {GROUND_A}; wait; esc; esc up; run add-actor; wait; {SELECT}; {ARRIVE}; "
+                f"move {GROUND_B}; wait; down; up", state="catalog")
+    check("the soldier given up is given again to the next actor of his kind",
+          again.get("made") == 1 and len(actors(again)) == 1)
+
+    plus = lab(f"{SELECT}; {ARRIVE}; move {GROUND_A}; wait; run add-actor; wait", state="catalog")
+    check("+ while he is carried gives him up as Esc does", actors(plus) == [] and plus.get("placing") is False)
+
+    taken = lab(f"{SELECT}; {ARRIVE}; move {GROUND_A}; wait; run undo; wait", state="catalog")
+    check("an undo while he is carried ends the placing", actors(taken) == [] and taken.get("placing") is False)
+
+
+def test_the_catalogs_eye() -> None:
+    start = lab("wait", state="catalog")
+    check("the one chosen is not shown in the picture unless asked for",
+          start.get("booth") is False and start.get("catalog_preview") is False)
+
+    shown = lab(f"move {CATALOG_EYE}; down; up", state="catalog")
+    check("the eye shows him in the picture", shown.get("booth") is True)
+    check("and is kept for the next time", shown.get("catalog_preview") is True)
+    check("with Select your actor still open", shown.get("catalog") is True)
+
+    hidden = lab(f"move {CATALOG_EYE}; down; up; {ARRIVE}; {ARRIVE}; down; up", state="catalog")
+    check("the eye again leaves the picture as it is",
+          hidden.get("booth") is False and hidden.get("catalog_preview") is False and hidden.get("catalog") is True)
+
+    kept = lab("wait", state="catalog-preview")
+    check("with the eye on, Select your actor opens with him shown",
+          kept.get("booth") is True and kept.get("catalog") is True)
+
+    back = lab("esc; esc up", state="catalog-preview")
+    check("and the picture is the film's again when it closes",
+          back.get("booth") is False and back.get("catalog") is False)
+
+
+def test_selecting_while_the_game_is_busy() -> None:
+    # With the eye on, the stand-in is busy for its first frames, bringing the one chosen into the
+    # picture: a kind selected then cannot be asked for at once.
+    at_a = lab(f"{SELECT}; {ARRIVE}; move {GROUND_A}; wait", state="catalog")
+
+    waited = lab(f"{SELECT}; {ARRIVE}; {ARRIVE}; wait", state="catalog-preview")
+    check("a kind selected while the game is busy is asked for when it is free",
+          len(actors(waited)) == 1 and waited.get("placing") is True)
+    check("and the one that was shown is the one given", waited.get("made") == 1)
+
+    early = lab(f"{SELECT}; move {GROUND_A}; down; up; {ARRIVE}; {ARRIVE}; wait", state="catalog-preview")
+    put, a = actors(early), actors(at_a)
+    check("a click before he could be asked for is where he comes to",
+          len(put) == 1 and len(a) == 1 and apart(feet(put[0]), feet(a[0])) < 0.001)
+    check("and ends the placing", early.get("placing") is False)
+
+    never = lab(f"{SELECT}; esc; esc up; {ARRIVE}; {ARRIVE}; wait", state="catalog-preview")
+    check("Esc before he could be asked for leaves no actor", actors(never) == [] and never.get("placing") is False)
+
+    # The game is busy with soldiers of its own for a while (it takes one away that no actor has):
+    # + still opens Select your actor, and the kind selected is asked for once the game is free.
+    opened = lab("run add-actor; wait", state="makes-busy")
+    check("+ opens Select your actor while the game is busy with something of its own", opened.get("catalog") is True)
+    later = lab(f"run add-actor; wait; {SELECT}; {ARRIVE}; {ARRIVE}; {ARRIVE}; wait", state="makes-busy")
+    check("and the kind selected then is asked for when the game is free",
+          len(actors(later)) == 1 and later.get("placing") is True)
+
+
+def box(result: dict, name: str) -> tuple:
+    """A rectangle the lab reported, as (left, top, right, bottom): all zero when it reported none."""
+    x, y, w, h = result.get(name) or [0, 0, 0, 0]
+    return (x, y, x + w, y + h)
+
+
+def within(inner: tuple, outer: tuple, slack: float = 0.75) -> bool:
+    """Whether a rectangle that has a size lies inside another."""
+    return (inner[2] > inner[0] and inner[3] > inner[1] and inner[0] >= outer[0] - slack and inner[1] >= outer[1] - slack
+            and inner[2] <= outer[2] + slack and inner[3] <= outer[3] + slack)
+
+
+def card_in_view(result: dict, column: int, row_from_top: int) -> str:
+    """The middle of a card of Select your actor, by its column and its row among those in view."""
+    cards, one = box(result, "cards_at"), box(result, "chosen_at")
+    wide, high = one[2] - one[0], one[3] - one[1]
+    gap = ((cards[2] - cards[0]) - 4 * wide) / 3
+    return f"{cards[0] + column * (wide + gap) + wide / 2:.0f},{cards[1] + row_from_top * (high + gap) + high / 2:.0f}"
+
+
+def rows_in_view(result: dict) -> float:
+    cards, one = box(result, "cards_at"), box(result, "chosen_at")
+    wide, high = one[2] - one[0], one[3] - one[1]
+    if wide <= 0 or high <= 0:
+        return 0.0
+    gap = ((cards[2] - cards[0]) - 4 * wide) / 3
+    return ((cards[3] - cards[1]) + gap) / (high + gap)
+
+
+def test_the_catalogs_cards() -> None:
+    # 22 kinds, four across: six rows. A window with the room shows them all.
+    roomy = lab("wait", state="catalog")
+    check("with the room for it every row of cards is in view", abs(rows_in_view(roomy) - 6) < 0.05)
+    check("above the status line", within(box(roomy, "catalog_at"), (0, 0, 1551, box(roomy, "status_at")[1])))
+    last = lab(f"move {card_in_view(roomy, 1, 5)}; down; up", state="catalog")
+    check("and a click on the last card chooses the last kind", last.get("chosen") == 21)
+
+    # A small window at a large size of the editor has no room for six rows: the cards scroll.
+    small = {"size": "960x540", "scale": "1.0"}
+    tight = lab("wait", state="catalog", **small)
+    whole, cards = box(tight, "catalog_at"), box(tight, "cards_at")
+    status = box(tight, "status_at")
+    check("in a small window Select your actor stays above the status line",
+          within(whole, (0, 0, 960, status[1])))
+    check("its cards inside it", within(cards, whole))
+    rows = rows_in_view(tight)
+    check("in whole rows, fewer than there are", abs(rows - round(rows)) < 0.05 and 2 <= round(rows) < 6)
+    check("the one chosen among them", within(box(tight, "chosen_at"), cards))
+
+    down, up = "arrow-down; arrow-down up", "arrow-up; arrow-up up"
+    low = lab("; ".join([down] * 5), state="catalog", **small)
+    check("the arrows reach the last row", low.get("chosen") == 20)
+    check("which comes into view", within(box(low, "chosen_at"), box(low, "cards_at")))
+    high = lab("; ".join([down] * 5 + [up] * 5), state="catalog", **small)
+    check("and the first row again", high.get("chosen") == 0 and within(box(high, "chosen_at"), box(high, "cards_at")))
+
+    middle = f"{(cards[0] + cards[2]) / 2:.0f},{(cards[1] + cards[3]) / 2:.0f}"
+    lowest = card_in_view(tight, 0, max(0, round(rows) - 1))
+    wheeled = lab(f"move {middle}; wheel -20; wait; move {lowest}; down; up", state="catalog", **small)
+    check("the wheel brings the last row into view, where a click chooses in it", wheeled.get("chosen") == 20)
+
+    select = f"{whole[2] - 60:.0f},{whole[3] - 28:.0f}"
+    picked = lab(f"move {select}; down; up; wait", state="catalog", **small)
+    check("Select is under the cards and clear of them", picked.get("catalog") is False and picked.get("made") == 1)
+    eye = f"{cards[2] - 11:.0f},{cards[3] + 17:.0f}"
+    shown = lab(f"move {eye}; down; up", state="catalog", **small)
+    check("and so is the eye", shown.get("booth") is True and shown.get("catalog") is True)
+
+    # Open with room for every row, then the editor is made larger (the window's size or the size
+    # in Settings changed): it takes the size it would have opened at.
+    grown = lab("scale 1.0; wait; wait", state="catalog", size="960x540", scale="0.7")
+    check("it keeps to the room when the editor's size changes while it is open",
+          within(box(grown, "catalog_at"), (0, 0, 960, box(grown, "status_at")[1])))
+    check("where it would have opened, and as big",
+          all(abs(a - b) < 1.5 for a, b in zip(whole, box(grown, "catalog_at")))
+          and abs(rows_in_view(grown) - rows) < 0.05)
+
+
+def test_removing_the_levels_soldiers() -> None:
+    # A game that cannot take the level's soldiers away has no button for it.
+    without = lab("wait; wait", state="world")
+    check("no button where the game cannot take them away", box(without, "clear_at")[2] == 0)
+
+    # "world-level": the stand-in can, and its level has twelve soldiers.
+    shown = lab("wait; wait", state="world-level")
+    button = box(shown, "clear_at")
+    check("the World page ends with the button",
+          within(button, (1272, 60, 1551, box(shown, "status_at")[1])) and button[2] - button[0] > 150)
+    check("the level has its soldiers and nothing was asked", shown.get("level_soldiers") == 12 and shown.get("clears") == 0)
+    on = f"{(button[0] + button[2]) / 2:.0f},{(button[1] + button[3]) / 2:.0f}"
+
+    once = lab(f"move {on}; down; up; wait; wait", state="world-level")
+    check("one click takes nobody away: it asks first", once.get("clears") == 0 and once.get("level_soldiers") == 12)
+
+    away = lab(f"move {on}; down; up; wait; move {GROUND_A}; wait; move {on}; wait; down; up; wait; wait",
+               state="world-level")
+    check("the pointer leaving lets go, and the next click asks again", away.get("clears") == 0)
+
+    twice = lab(f"move {on}; down; up; wait; down; up; {ARRIVE}; wait; wait", state="world-level")
+    check("a second click takes them away", twice.get("clears") == 1 and twice.get("level_soldiers") == 0)
+    check("and the editor says how many went", "12 soldiers" in twice.get("said", ""))
+
+    # Some stay (the stand-in's "world-level-stay": three have no spawner): the editor says so.
+    some = lab(f"move {on}; down; up; wait; down; up; {ARRIVE}; wait; wait", state="world-level-stay")
+    check("soldiers that stay are told of", some.get("level_soldiers") == 3 and "3 soldiers stay" in some.get("said", ""))
+
+    # The game is at work on something else ("world-level-refused"): nothing is asked, and it is said.
+    refused = lab(f"move {on}; down; up; wait; down; up; {ARRIVE}; wait; wait", state="world-level-refused")
+    check("a request the game cannot take is told of, and nobody goes",
+          refused.get("level_soldiers") == 12 and "try again" in refused.get("said", ""))
+
+
 def main() -> int:
     if not os.path.exists(LAB):
         print("SKIP editor_pointer_tests: the UI lab is not built (bf6 build, or scripts/build.ps1 -Target ui)")
@@ -258,6 +527,12 @@ def main() -> int:
     test_the_ease()
     test_the_editor_size()
     test_pause()
+    test_placing_a_new_actor()
+    test_giving_a_new_actor_up()
+    test_the_catalogs_eye()
+    test_selecting_while_the_game_is_busy()
+    test_the_catalogs_cards()
+    test_removing_the_levels_soldiers()
     print(f"{'PASS' if failures == 0 else 'FAIL'} editor_pointer_tests ({checks} checks, {failures} failed)")
     return 1 if failures else 0
 

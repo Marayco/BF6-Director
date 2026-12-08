@@ -1445,6 +1445,31 @@ std::string BoothCommand(const Tokens& t) {
       .Done();
 }
 
+// cast state | cast on | cast off: the keeping of the film's cast (director.h CastKeeping). Off, a
+// soldier made by command stays though no actor has him.
+std::string CastCommand(const Tokens& t) {
+  if (t.size() != 2 || (t[1] != "state" && t[1] != "on" && t[1] != "off")) {
+    return protocol::Error("usage: cast state | cast on | cast off");
+  }
+  if (t[1] != "state") director::KeepCast(t[1] == "on");
+  const director::CastKept kept = director::CastKeeping();
+  return Reply()
+      .Bool("ok", true)
+      .Bool("on", kept.on)
+      .Bool("stands", kept.stands)
+      .Bool("asked", kept.asked)
+      .U64("item", static_cast<uint64_t>(kept.item))
+      .U64("wanting", kept.wanting)
+      .U64("spare", kept.spare)
+      .U64("fresh", kept.fresh)
+      .U64("given", kept.given)
+      .U64("asked_for", kept.asked_for)
+      .U64("taken", kept.taken)
+      .U64("failed", kept.failed)
+      .Str("note", kept.note)
+      .Done();
+}
+
 std::string FilmCommand(const Tokens& t) {
   const std::string usage = "usage: film state | film key | film unkey [frame] | film playhead <frame> | "
                             "film play [cinematic] | film stop | film pause | film clear | film length <frames> | "
@@ -2767,6 +2792,7 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "film") return FilmCommand(t);
   if (name == "video") return VideoCommand(t);
   if (name == "booth") return BoothCommand(t);
+  if (name == "cast") return CastCommand(t);
   if (name == "look") return Look(t);
   if (name == "keys") return KeysCommand(t);
   if (name == "actor") return Actor(t);

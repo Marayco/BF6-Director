@@ -868,6 +868,65 @@ void DirectorUi::DrawPage(Page page) {
          page == Page::Look ? "None of the game's picture settings can be reached yet."
                             : "None of the world's settings can be reached yet.");
   }
+  // The world page ends with what no switch puts back: the level's soldiers taken away.
+  if (page == Page::World) DrawClearLevel();
+}
+
+// The level's own soldiers taken away for good. No switch puts them back, so it is asked twice: the
+// first click arms the button, a second on it takes them away, and the pointer leaving lets go.
+void DirectorUi::DrawClearLevel() {
+  clear_rect_ = Rect{};
+  const ClearNow now = host_->ClearState();
+  // The host's answer to the last request, on whatever page it comes.
+  if (clear_asked_ && !now.busy && now.serial != clear_serial_) {
+    clear_asked_ = false;
+    const auto soldiers = [](int count) { return count == 1 ? std::string("1 soldier") : std::to_string(count) + " soldiers"; };
+    std::string said = now.taken > 0 ? soldiers(now.taken) + " of the level " + (now.taken == 1 ? "was" : "were") + " taken away."
+                                     : std::string("No soldier of the level was taken away.");
+    if (now.left > 0) {
+      said += " " + soldiers(now.left) + (now.left == 1 ? " stays" : " stay") + (now.note.empty() ? "." : ": " + now.note + ".");
+    }
+    Notify(said, now.left > 0 ? 0 : 1);
+  }
+  if (!now.can) {
+    clear_armed_ = false;
+    return;
+  }
+  Section("Level", false);
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  const ImVec2 min(at.x, at.y + px(4));
+  const ImVec2 max(at.x + row_width_, at.y + px(34));
+  clear_rect_ = Rect{min.x, min.y, max.x - min.x, max.y - min.y};
+  const char* label = now.busy      ? "Taking them away\xE2\x80\xA6"
+                      : clear_armed_ ? "Click again: they go for good"
+                                     : "Remove the level's soldiers";
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  const int first = list->VtxBuffer.Size;
+  ImGui::BeginDisabled(now.busy);
+  const bool clicked = TextButton("##clear-level", label, min, max,
+                                  "Takes every soldier of the level away: enemies, friends and bystanders. The film's "
+                                  "actors stay. They come back when the level is loaded again");
+  ImGui::EndDisabled();
+  const bool over = ImGui::IsMouseHoveringRect(min, max);
+  if (now.busy) Fade(list, first, 0.4f);
+  if (clicked && !now.busy) {
+    if (clear_armed_) {
+      clear_armed_ = false;
+      std::string error;
+      if (host_->ClearLevel(&error)) {
+        clear_asked_ = true;
+        clear_serial_ = now.serial;
+      } else {
+        Notify(error + ".", 2);
+      }
+    } else {
+      clear_armed_ = true;
+    }
+  } else if (!over) {
+    clear_armed_ = false;
+  }
+  ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(42)));
+  ImGui::Dummy(ImVec2(row_width_, 0));
 }
 
 void DirectorUi::DrawKnobRow(size_t index, bool settings_button) {

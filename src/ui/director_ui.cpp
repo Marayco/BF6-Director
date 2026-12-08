@@ -44,6 +44,16 @@ bool ChordPressed(const Chord& chord, bool repeat) {
   return key != ImGuiKey_None && ImGui::IsKeyPressed(key, repeat);
 }
 
+// The undo step a new actor is added and placed in while the pointer carries it.
+constexpr char kPlaceGesture[] = "place-actor";
+
+// A heading in degrees, 0 up to 360, as an actor keeps its facing.
+float DegreesOf(float radians) {
+  float degrees = std::fmod(radians * 180.0f / 3.14159265f, 360.0f);
+  if (degrees < 0) degrees += 360.0f;
+  return degrees;
+}
+
 }  // namespace
 
 DirectorUi::DirectorUi(Document* document, Host* host) : doc_(document), host_(host) { BuildActions(); }
@@ -485,12 +495,15 @@ void DirectorUi::AddActor() {
     TakeActorFromLevel();
     return;
   }
-  if (making_soldier_ || now.busy) {
-    Notify("A new soldier is on its way.");
+  if (placing_) {   // + again: the one being placed is given up, as with Esc
+    EndPlacing(false);
     return;
   }
-  if (placing_) {   // + again: the figure is put away
-    placing_ = false;
+  // Only the editor's own soldier on his way keeps the catalog shut. A host busy with soldiers of
+  // its own (it takes away one no actor has) does not: the kind selected is asked for when the
+  // host is free (BeginPlacing).
+  if (making_soldier_ || ask_when_free_) {
+    Notify("A new soldier is on its way.");
     return;
   }
   OpenCatalog();
@@ -542,18 +555,115 @@ void DirectorUi::RemovePickedClip() {
   }
 }
 
-void DirectorUi::BeginPlacing(uint64_t kind, const std::string& kind_name) {
-  placing_ = true;
+// The kind selected is made at once, in the middle of the picture, and the pointer carries him
+// from there (DrawActorsInPicture) until a click puts him down.
+void DirectorUi::BeginPlacing(uint64_t kind, const std::string& kind_name, const std::string& kit) {
+  if (following_) EndFollowing(true);
   placing_kind_ = kind;
   placing_name_ = kind_name;
-  if (following_) EndFollowing(true);
-  Notify("Click the ground in the picture to put the new actor there. Esc gives up.");
+  placing_kit_ = kit;
+  carrying_ = 0;
+  given_up_ = false;
+  CameraView view;
+  if (monitor_.w <= 0 || monitor_.h <= 0 || !host_->View(&view)) {
+    Notify("The free camera is off: there is no picture to put a new actor in.", 2);
+    return;
+  }
+  place_chosen_ = false;
+  ask_when_free_ = false;
+  if (host_->NewSoldierState().busy) {
+    // The host is still bringing the one it showed in the picture: it is asked as soon as it is
+    // free (FollowNewSoldier).
+    ask_when_free_ = true;
+  } else {
+    float place[3];
+    bool grounded = false;
+    DefaultPlace(view, place, &grounded);
+    if (!RequestSoldier(place, grounded, view)) return;
+  }
+  placing_ = true;
+  Notify((kind_name.empty() ? std::string("The new actor") : kind_name) +
+         " goes where you point in the picture. Click to put it down, Esc gives up.");
+}
+
+void DirectorUi::DefaultPlace(const CameraView& view, float place[3], bool* grounded) const {
+  // The middle of the picture, a little under it; else four metres ahead on the guessed ground.
+  if (PlaceAt(view, monitor_.w / monitor_.h, 0.5f, 0.6f, GuessedGround(view), place, grounded)) return;
+  place[0] = view.position[0] - std::sin(view.yaw) * 4.0f;
+  place[1] = GuessedGround(view);
+  place[2] = view.position[2] - std::cos(view.yaw) * 4.0f;
+  float height = 0;
+  *grounded = FloorUnder(place, &height);
+  if (*grounded) place[1] = height;
+}
+
+bool DirectorUi::RequestSoldier(const float place[3], bool grounded, const CameraView& view) {
+  const NewSoldierNow now = host_->NewSoldierState();
+  // He faces the camera that placed him.
+  const float heading = FacingToward(place, view.position);
+  std::string error;
+  if (!host_->MakeSoldier(placing_kind_, place, heading, grounded, &error)) {
+    Notify(error + ".", 2);
+    return false;
+  }
+  making_soldier_ = true;
+  given_up_ = false;
+  made_serial_ = now.serial;
+  for (int i = 0; i < 3; ++i) new_place_[i] = place[i];
+  new_degrees_ = DegreesOf(heading);
+  new_grounded_ = grounded;
+  return true;
+}
+
+void DirectorUi::EndPlacing(bool keep) {
+  if (!placing_) return;
+  placing_ = false;
+  const int item_id = carrying_;
+  carrying_ = 0;
+  if (item_id == 0) {
+    // He is not there yet: no actor is made of him when he comes (FollowNewSoldier), and he waits
+    // out of the picture until one of his kind is asked for again. One not asked for yet is not.
+    given_up_ = making_soldier_;
+    ask_when_free_ = false;
+    Notify("No new actor.");
+    return;
+  }
+  const auto in_film = [&] {
+    return std::any_of(doc_->shot().items.begin(), doc_->shot().items.end(),
+                       [&](const Item& item) { return item.id == item_id && item.kind == ItemKind::Actor; });
+  };
+  if (keep) {
+    doc_->EndGesture();
+    if (!in_film()) return;
+    std::string name;
+    for (const Item& item : doc_->shot().items) {
+      if (item.id == item_id) name = item.name;
+    }
+    PickActor(item_id, false);
+    Notify(name + " is placed. Drag it in the picture to move it, R turns it.", 1);
+    return;
+  }
+  // Given up: the film is as it was before him, with nothing of him to undo or redo. When a step
+  // of another kind came in between (a key set while he was carried), giving the step up leaves
+  // him in the film as it then was, and he is taken out of it as any actor is.
+  doc_->AbandonGesture(kPlaceGesture);
+  if (in_film()) {
+    Shot* shot = doc_->EditShot("Remove actor");
+    shot->items.erase(std::remove_if(shot->items.begin(), shot->items.end(),
+                                     [&](const Item& item) { return item.id == item_id && item.kind == ItemKind::Actor; }),
+                      shot->items.end());
+  }
+  host_->Recast();
+  host_->MarksChanged();
+  actors_ = host_->Actors();
+  Notify("No new actor.");
 }
 
 float DirectorUi::GuessedGround(const CameraView& view) const {
   float best = view.position[1] - 1.7f;
   float nearest = 1e30f;
   for (const ActorInfo& info : actors_) {
+    if (info.item == carrying_) continue;   // the one carried stands where this says: it does not say where
     const float dx = info.position[0] - view.position[0], dz = info.position[2] - view.position[2];
     const float distance = dx * dx + dz * dz;
     if (distance < nearest) {
@@ -607,28 +717,8 @@ bool DirectorUi::PlaceAt(const CameraView& view, float aspect, float u, float v,
   return GroundAt(view, aspect, u, v, guess, kFarthest, out);
 }
 
-void DirectorUi::PlaceNewActor(const float place[3], bool grounded, const CameraView& view) {
-  const NewSoldierNow now = host_->NewSoldierState();
-  placing_ = false;
-  if (making_soldier_ || now.busy) {
-    Notify("A new soldier is on its way.");
-    return;
-  }
-  // He faces the camera that placed him.
-  const float heading = FacingToward(place, view.position);
-  std::string error;
-  if (!host_->MakeSoldier(placing_kind_, place, heading, grounded, &error)) {
-    Notify(error + ".", 2);
-    return;
-  }
-  making_soldier_ = true;
-  made_serial_ = now.serial;
-  for (int i = 0; i < 3; ++i) new_place_[i] = place[i];
-  new_degrees_ = std::fmod(heading * 180.0f / 3.14159265f, 360.0f);
-  if (new_degrees_ < 0) new_degrees_ += 360.0f;
-  Notify(placing_name_.empty() ? std::string("Making a new soldier there...") : "Making " + placing_name_ + " there...");
-}
-
+// By command: a new actor of that kind in the middle of the picture, put down there without the
+// pointer.
 void DirectorUi::AddActorHere(size_t kind_index) {
   const NewSoldierNow now = host_->NewSoldierState();
   if (!now.can) {
@@ -640,34 +730,55 @@ void DirectorUi::AddActorHere(size_t kind_index) {
     Notify("The free camera is off: there is no picture to put a new actor in.", 2);
     return;
   }
+  EndPlacing(false);   // one being carried gives way
+  if (making_soldier_ || ask_when_free_ || now.busy) {
+    Notify("A new soldier is on its way.");
+    return;
+  }
   const std::vector<SoldierKind> kinds = host_->SoldierKinds();
   placing_kind_ = kind_index < kinds.size() ? kinds[kind_index].id : 0;
   placing_name_ = kind_index < kinds.size() ? kinds[kind_index].name : std::string();
+  placing_kit_ = kind_index < kinds.size() ? kinds[kind_index].kit : std::string();
   float place[3];
   bool grounded = false;
-  // The middle of the picture, a little under it; else four metres ahead on the guessed ground.
-  if (!PlaceAt(view, monitor_.w / monitor_.h, 0.5f, 0.6f, GuessedGround(view), place, &grounded)) {
-    place[0] = view.position[0] - std::sin(view.yaw) * 4.0f;
-    place[1] = GuessedGround(view);
-    place[2] = view.position[2] - std::cos(view.yaw) * 4.0f;
-    float height = 0;
-    grounded = FloorUnder(place, &height);
-    if (grounded) place[1] = height;
-  }
-  PlaceNewActor(place, grounded, view);
+  DefaultPlace(view, place, &grounded);
+  if (!RequestSoldier(place, grounded, view)) return;
+  Notify(placing_name_.empty() ? std::string("Making a new soldier there...") : "Making " + placing_name_ + " there...");
 }
 
-// The soldier asked for is there (or is not to be had): the actor is added with it.
+// The soldier asked for is there (or is not to be had): the actor is added with it, and carried
+// from then on while the placing lasts.
 void DirectorUi::FollowNewSoldier() {
   const NewSoldierNow now = host_->NewSoldierState();
   makes_soldiers_ = now.can;
+  // A kind selected while the host was busy: asked for now that it is free, at the place a click
+  // chose meanwhile, if one did.
+  if (ask_when_free_ && !making_soldier_ && !now.busy) {
+    ask_when_free_ = false;
+    CameraView view;
+    float place[3] = {new_place_[0], new_place_[1], new_place_[2]};
+    bool grounded = new_grounded_;
+    const bool seen = monitor_.w > 0 && monitor_.h > 0 && host_->View(&view);
+    if (seen && !place_chosen_) DefaultPlace(view, place, &grounded);
+    if (!seen || !RequestSoldier(place, grounded, view)) placing_ = false;
+    return;
+  }
   if (!making_soldier_ || now.busy || now.serial == made_serial_) return;
   making_soldier_ = false;
   if (now.failed || now.soldier == 0) {
+    placing_ = false;
+    given_up_ = false;
     Notify(now.note.empty() ? std::string("No new soldier could be made.") : now.note, 2);
     return;
   }
-  AddActorWith(now.soldier, now.name, new_place_, &new_degrees_);
+  if (given_up_) {
+    // The placing was given up before he came: he is the host's, out of the picture.
+    given_up_ = false;
+    host_->Recast();
+    return;
+  }
+  const int item = AddActorWith(now.soldier, now.name, new_place_, &new_degrees_, placing_kit_, placing_);
+  if (placing_) carrying_ = item;
 }
 
 void DirectorUi::TakeActorFromLevel() {
@@ -681,8 +792,8 @@ void DirectorUi::TakeActorFromLevel() {
   AddActorWith(soldier, soldier_name);
 }
 
-void DirectorUi::AddActorWith(uint64_t soldier, const std::string& soldier_name, const float* place,
-                              const float* degrees) {
+int DirectorUi::AddActorWith(uint64_t soldier, const std::string& soldier_name, const float* place,
+                             const float* degrees, const std::string& kit, bool carried) {
   const auto used = [this](const std::string& name) {
     for (const Item& item : doc_->shot().items) {
       if (item.kind == ItemKind::Actor && item.name == name) return true;
@@ -692,33 +803,36 @@ void DirectorUi::AddActorWith(uint64_t soldier, const std::string& soldier_name,
   int number = 1;
   while (used("Actor " + std::to_string(number))) ++number;
   const std::string name = "Actor " + std::to_string(number);
-  const int before = doc_->selected_id();
-  // The add and the mark it gets where its soldier stands are one undo step (one gesture).
-  const char* gesture = "add-actor";
-  const int id = doc_->AddItem(ItemKind::Actor, name, gesture);
+  // The add and the mark it gets where its soldier stands are one undo step (one gesture); a
+  // carried one's goes on until it is put down. The selection stays on the camera it was on
+  // (selecting would end the step).
+  const char* gesture = carried ? kPlaceGesture : "add-actor";
+  const int id = doc_->AddItem(ItemKind::Actor, name, gesture, false);
   host_->GiveSoldier(id, soldier);
   actors_ = host_->Actors();   // this frame's rows have it already
   const ActorInfo* info = ActorInfoOf(id);
-  if (info || place) {
+  if (info || place || !kit.empty()) {
     if (Item* item = doc_->EditItem(id, "Add actor", gesture)) {
-      // Its mark is where it was asked to stand (a soldier just made may still be on his way
-      // down to it), else where its soldier stands, on the floor under him.
-      for (int i = 0; i < 3; ++i) item->position[i] = place ? place[i] : info->position[i];
-      float height = 0;
-      if (!place && FloorUnder(item->position, &height)) item->position[1] = height;
-      item->marked = true;
-      // And it keeps the way it was asked to face, or its soldier faces, until turned.
-      float facing = degrees ? *degrees : info ? std::fmod(info->heading * 180.0f / 3.14159265f, 360.0f) : 0.0f;
-      if (facing < 0) facing += 360.0f;
-      item->heading = facing;
-      item->faced = true;
+      item->kit = kit;   // one made for the film is made again of this kind where the film is opened
+      if (info || place) {
+        // Its mark is where it was asked to stand (a soldier just made may still be on his way
+        // down to it), else where its soldier stands, on the floor under him.
+        for (int i = 0; i < 3; ++i) item->position[i] = place ? place[i] : info->position[i];
+        float height = 0;
+        if (!place && FloorUnder(item->position, &height)) item->position[1] = height;
+        item->marked = true;
+        // And it keeps the way it was asked to face, or its soldier faces, until turned.
+        item->heading = degrees ? *degrees : info ? DegreesOf(info->heading) : 0.0f;
+        item->faced = true;
+      }
     }
-    host_->MarksChanged();
+    if (info || place) host_->MarksChanged();
   }
+  if (carried) return id;
   doc_->EndGesture();
-  doc_->Select(before);
   PickActor(id, false);
   Notify(name + " is " + soldier_name + ".");
+  return id;
 }
 
 void DirectorUi::TakeSoldier(int item_id) {
@@ -906,6 +1020,7 @@ void DirectorUi::DrawActorsInPicture() {
   CameraView view;
   if (monitor_.w <= 0 || monitor_.h <= 0 || !host_->View(&view)) {
     EndFollowing(true);
+    EndPlacing(true);   // with no picture to point in, one carried stays where he stands
     if (dragging_) doc_->EndGesture();
     dragging_ = false;
     return;
@@ -940,7 +1055,7 @@ void DirectorUi::DrawActorsInPicture() {
     if (item.kind != ItemKind::Actor || item.hidden) continue;
     float feet[3];
     if (!ActorFeet(item, feet)) continue;
-    const bool picked = picks_.count(item.id) > 0;
+    const bool picked = picks_.count(item.id) > 0 || item.id == carrying_;   // the one carried is lit as a picked one is
     // On the floor he stands on, whatever height his mark was given.
     float floor = 0;
     if (FloorUnder(feet, &floor)) feet[1] = floor;
@@ -995,22 +1110,59 @@ void DirectorUi::DrawActorsInPicture() {
   // R with turn_follows_mouse: the picked actors turn as the pointer goes sideways, no button
   // held, until R again; a click in the picture keeps the turn too, Esc puts them back.
   bool click_taken = false;   // the click that ended a turn picks nobody
-  // A new actor being placed: its figure stands where the pointer is on the ground, and a click
-  // makes the soldier there. The one on its way is shown where it was put until it is there.
-  if (making_soldier_) DrawGhost(list, view, aspect, new_place_, true);
+  // A new actor being placed. Once his soldier is there the actor himself goes where the pointer is
+  // on the ground, facing the camera, and a click puts him down; before that his outline shows the
+  // place, and a click is where he comes to. One put down before he came is shown where until he
+  // is there.
+  if ((making_soldier_ || ask_when_free_) && !placing_ && !given_up_) DrawGhost(list, view, aspect, new_place_, true);
+  if (placing_ && carrying_ != 0 &&
+      std::none_of(doc_->shot().items.begin(), doc_->shot().items.end(),
+                   [&](const Item& item) { return item.id == carrying_ && item.kind == ItemKind::Actor; })) {
+    // An undo took him out of the film: the placing is over, and his soldier leaves the picture.
+    placing_ = false;
+    carrying_ = 0;
+    host_->Recast();
+  }
   if (placing_) {
     click_taken = true;   // no actor is picked or dragged meanwhile
     float place[3];
     bool grounded = false;
     const bool on = hovered && !flying && PlaceAt(view, aspect, u, v, GuessedGround(view), place, &grounded);
+    const bool carried = carrying_ != 0;
     if (on) {
-      DrawGhost(list, view, aspect, place, false);
       ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-      if (ImGui::IsItemActivated()) PlaceNewActor(place, grounded, view);
+      const float degrees = DegreesOf(FacingToward(place, view.position));
+      if (carried) {
+        // Only when he would move or turn: a pointer at rest makes no edits.
+        bool moves = true;
+        bool turns = true;
+        for (const Item& item : doc_->shot().items) {
+          if (item.id != carrying_) continue;
+          const float dx = item.position[0] - place[0], dy = item.position[1] - place[1], dz = item.position[2] - place[2];
+          moves = !item.marked || dx * dx + dy * dy + dz * dz > 0.001f * 0.001f;
+          const float turn = std::fabs(std::remainder(item.heading - degrees, 360.0f));
+          turns = !item.faced || turn > 0.5f;
+        }
+        if (moves) MarkActor(carrying_, place, "Add actor", kPlaceGesture);
+        if (turns) FaceActor(carrying_, degrees, "Add actor", kPlaceGesture);
+        if (ImGui::IsItemActivated()) EndPlacing(true);
+      } else {
+        DrawGhost(list, view, aspect, place, true);
+        if (ImGui::IsItemActivated()) {
+          // Put down before he is there: this is where he comes to (FollowNewSoldier).
+          for (int i = 0; i < 3; ++i) new_place_[i] = place[i];
+          new_degrees_ = degrees;
+          new_grounded_ = grounded;
+          place_chosen_ = true;
+          placing_ = false;
+          Notify((placing_name_.empty() ? std::string("The new actor") : placing_name_) + " comes to that place.");
+        }
+      }
     }
     const std::string text = (placing_name_.empty() ? std::string("New actor") : placing_name_) +
-                             (on || !hovered ? ": click the ground to put it there (Esc gives up)"
-                                             : ": point at the ground (Esc gives up)");
+                             (!carried ? " is on its way: click the ground where it is to stand (Esc gives up)"
+                              : on || !hovered ? ": click to put it down (Esc gives up)"
+                                               : ": point at the ground (Esc gives up)");
     const float width = TextWidth(fonts_.caption, text) + px(14);
     const ImVec2 chip_min(monitor_.x + px(10), monitor_.y + monitor_.h - fonts_.caption->FontSize - px(18));
     const ImVec2 chip_max(chip_min.x + width, chip_min.y + fonts_.caption->FontSize + px(8));
@@ -1205,7 +1357,7 @@ void DirectorUi::ExportVideo() {
   const std::string name = SafeFileName(FilmName());
   StopPlayback();
   if (catalog_open_) CloseCatalog();
-  placing_ = false;
+  EndPlacing(true);   // one carried stays where he stands; one not there yet is not added
   host_->ExportVideo(folder + "\\" + (name.empty() ? std::string("Video") : name) + " " + stamp + ".mp4");
 }
 
@@ -1263,8 +1415,7 @@ void DirectorUi::HandleShortcuts() {
   if (catalog_open_) return;
   if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
     if (placing_) {
-      placing_ = false;
-      Notify("No new actor.");
+      EndPlacing(false);
     } else if (following_) {
       EndFollowing(false);
     } else if (close_question_) {

@@ -26,6 +26,7 @@
 #include "core/performance.h"
 #include "core/png_writer.h"
 #include "core/portrait.h"
+#include "core/portrait_pack.h"
 #include "core/take.h"
 #include "core/time_control.h"
 #include "core/video_writer.h"
@@ -321,6 +322,11 @@ std::mutex g_portrait_mutex;
 std::map<uint64_t, int> g_portrait_cells;
 std::thread g_portrait_thread;
 std::atomic<bool> g_portrait_busy{false};
+// The pictures that came with the plugin (core/portrait_pack.h), found by a kind's kit. They take
+// the sheet's first cells; a kind without one gets his picture the first time he is shown, in a
+// cell after them. Under g_portrait_mutex. The pack is a resource of this module: its pixels stay
+// as long as the plugin.
+std::vector<PackedPortrait> g_packed;
 
 // Not under g_mutex but a lock of its own, taken last: the seconds the flight's ticks could not
 // move the film on because g_mutex was taken, for the next tick that gets it (Tick).
@@ -710,6 +716,17 @@ const Item* ActorOf(uintptr_t soldier, int except = 0) {
   return nullptr;
 }
 
+// The soldiers the film's actors have, by what they were given, whether a look finds them now or
+// not (a look can be cut short: core/cast.h GoneWatch). The stage is told of them when it makes a
+// soldier, so that it gives none of them again.
+std::vector<uintptr_t> ActorsSoldiers() {
+  std::vector<uintptr_t> out;
+  for (const auto& [id, lease] : g_leases) {
+    if (lease.soldier != 0 && ActorItem(id)) out.push_back(lease.soldier);
+  }
+  return out;
+}
+
 std::string SoldierName(int number) { return "Soldier " + std::to_string(number); }
 
 // What a soldier is to the director and, for an actor, whether its page hides it.
@@ -770,6 +787,25 @@ std::map<int, Floor> g_floors;
 constexpr float kGroundLift = 0.05f;   // metres over a floor the game told of that a soldier is put
 constexpr float kFrozenLift = 0.01f;   // the same while the world stands still
 
+// The height of the floor under the actor's mark (core/cast kFloorReach); false when the game has
+// not told of one. The game's ground answers only on the game's own thread, in the editor's frame:
+// what it said last holds for the same spot from any other.
+bool FloorUnder(const Item& item, float* height) {
+  Floor& floor = g_floors[item.id];
+  float found = 0;
+  if (ground::Below(item.position, kFloorReach, kFloorDepth, &found)) {
+    for (int i = 0; i < 3; ++i) floor.at[i] = item.position[i];
+    floor.height = found;
+    floor.known = true;
+  } else if (floor.known && (std::fabs(floor.at[0] - item.position[0]) > 0.01f ||
+                             std::fabs(floor.at[1] - item.position[1]) > 0.01f ||
+                             std::fabs(floor.at[2] - item.position[2]) > 0.01f)) {
+    floor.known = false;
+  }
+  if (floor.known) *height = floor.height;
+  return floor.known;
+}
+
 // The film's actors that have a mark (Item::marked) are kept on it by the stage, while the free
 // camera flies; outside it the level is the person's, and every soldier is let go.
 void KeepMarks() {
@@ -783,22 +819,10 @@ void KeepMarks() {
       stage::Keep keep;
       keep.client_soldier = lease.soldier;
       for (int i = 0; i < 3; ++i) keep.position[i] = item->position[i];
-      // He stands on the floor under his mark (core/cast kFloorReach), put a few centimetres
-      // above it. The game's ground answers only on the game's own thread, in
-      // the editor's frame: what it said last holds for the same spot from any other.
-      Floor& floor = g_floors[id];
+      // He stands on the floor under his mark, put a few centimetres above it.
       float height = 0;
-      if (ground::Below(item->position, kFloorReach, kFloorDepth, &height)) {
-        for (int i = 0; i < 3; ++i) floor.at[i] = item->position[i];
-        floor.height = height;
-        floor.known = true;
-      } else if (floor.known && (std::fabs(floor.at[0] - item->position[0]) > 0.01f ||
-                                 std::fabs(floor.at[1] - item->position[1]) > 0.01f ||
-                                 std::fabs(floor.at[2] - item->position[2]) > 0.01f)) {
-        floor.known = false;
-      }
-      if (floor.known) {
-        keep.position[1] = floor.height;
+      if (FloorUnder(*item, &height)) {
+        keep.position[1] = height;
         // In a frozen world he does not fall the last centimetres (he would hang over the floor).
         keep.lift = frozen ? kFrozenLift : kGroundLift;
       }
@@ -808,6 +832,232 @@ void KeepMarks() {
     }
   }
   stage::KeepMarks(marks);
+}
+
+// The actor has this soldier from now on, and no other actor has him: one that is gone from the
+// film lets go of him too, so an undo that brings it back brings it without one.
+void Give(int item, const actors::Actor& soldier) {
+  for (auto lease = g_leases.begin(); lease != g_leases.end();) {
+    lease = lease->second.soldier == soldier.entity && lease->first != item ? g_leases.erase(lease) : std::next(lease);
+  }
+  g_leases[item] = Lease{soldier.entity, soldier.number};
+}
+
+// The film brings its actors (core/cast.h PlanCast). An actor of a kind whose soldier is not in the
+// level (a film opened, an undo that brings an actor back after his soldier went, a level loaded
+// again) is given a spare one of his kind, or has one made on his mark; and a soldier the director
+// made that no actor has goes: his spawner takes him away once he has been spare a while, when it
+// holds nobody else (it takes all its soldiers or none). One who cannot be taken away waits out of
+// the picture (ApplyCast).
+//
+// One step a look (Actors, four times a second), and only while the free camera flies, the level
+// has stood a while and has been read since it came (core/cast.h LevelStands), and the stage is
+// free: the catalog's booth and the editor's + ask it too. Nothing is asked without end (CastAsks).
+struct CastKeeper {
+  LevelWatch level;
+  SpareWatch spares;
+  GoneWatch gone;                          // the actors whose soldier the last looks did not find
+  uint64_t doc = 0;                        // the document the requests below are of
+  bool asked = false;                      // a soldier was asked for an actor: the stage's answer is awaited
+  uint64_t asked_serial = 0;               // stage::LastSpawn().serial when he was
+  int asked_item = 0;
+  std::map<int, CastAsks> actors;          // the requests for each actor's soldier
+  std::map<uint64_t, CastAsks> spawners;   // and to each spawner to take its soldiers away
+  CastKept told;                           // for commands
+};
+CastKeeper g_keeper;
+
+// The clock the keeper counts by, in seconds.
+double CastSeconds() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void EnsureCast(const std::vector<actors::Actor>& all) {
+  CastKeeper& k = g_keeper;
+  CastKept& told = k.told;
+  told.stands = false;
+  if (!told.on || !g_supported || !g_doc || !fly::Get().flying || g_exporting.load()) {
+    k.gone = GoneWatch();   // nobody looks: the looks that miss a soldier are counted anew
+    return;
+  }
+  const double now = CastSeconds();
+  if (g_doc->serial() != k.doc) {   // another film: its actors are other actors
+    k.doc = g_doc->serial();
+    k.actors.clear();
+    k.gone = GoneWatch();
+    k.asked = false;
+  }
+  const auto here = [&](uintptr_t soldier) {
+    return std::any_of(all.begin(), all.end(), [&](const actors::Actor& one) { return one.entity == soldier; });
+  };
+  // The soldier the actor has, 0 when he has none that is in the level.
+  const auto soldier_of = [&](int item) -> uintptr_t {
+    const auto lease = g_leases.find(item);
+    return lease != g_leases.end() && here(lease->second.soldier) ? lease->second.soldier : 0;
+  };
+
+  // The stage's answer to a request for an actor's soldier: that soldier is the actor's.
+  const stage::Spawned last = stage::LastSpawn();
+  if (k.asked && !last.busy && last.serial != k.asked_serial) {
+    k.asked = false;
+    actors::Actor soldier;
+    if (last.failed || last.client_soldier == 0) {
+      AskFailed(&k.actors[k.asked_item], now);
+      ++told.failed;
+      told.note = last.note;
+      log::Line("cast: no soldier for actor %d: %s", k.asked_item, last.note.c_str());
+      // What was read of the level may be older than the level: it is read again before the next.
+      std::string ignored;
+      stage::Refresh(&ignored);
+    } else if (ActorItem(k.asked_item) && soldier_of(k.asked_item) == 0 && !ActorOf(last.client_soldier) &&
+               actors::Find(last.client_soldier, &soldier)) {
+      Give(k.asked_item, soldier);
+      ++told.given;
+      log::Line("cast: actor %d has soldier %d, made for him", k.asked_item, soldier.number);
+    }
+  }
+
+  uint64_t own = 0;
+  for (const actors::Actor& soldier : all) {
+    if (soldier.player) own = soldier.entity;
+  }
+  bool again = false;
+  told.stands = LevelStands(&k.level, own, now, &again);
+
+  // The film's actors and the soldiers they have. One is made only where he can be: of a kind, on
+  // a mark, and not asked for too often; and only when two looks running did not find his soldier
+  // (core/cast.h GoneWatch: a look can be cut short, the game changing its list under it).
+  std::vector<int> missing;
+  for (const Item& item : g_doc->shot().items) {
+    if (item.kind == ItemKind::Actor && item.marked && !item.kit.empty() && soldier_of(item.id) == 0) missing.push_back(item.id);
+  }
+  LookForGone(&k.gone, missing);
+  std::vector<CastActor> cast;
+  told.wanting = 0;
+  bool may_make = false;
+  for (const Item& item : g_doc->shot().items) {
+    if (item.kind != ItemKind::Actor) continue;
+    CastActor one;
+    one.item = item.id;
+    one.soldier = soldier_of(item.id);
+    if (one.soldier == 0 && Gone(k.gone, item.id)) {
+      ++told.wanting;
+      const auto asks = k.actors.find(item.id);
+      if (asks == k.actors.end() || MayAsk(asks->second, now)) one.kit = item.kit;
+    }
+    may_make = may_make || !one.kit.empty();
+    cast.push_back(std::move(one));
+  }
+  const std::vector<stage::Made> made = stage::MadeSoldiers();
+  if (!may_make && made.empty()) {   // nobody to make and nobody to take away
+    k.spares = SpareWatch();
+    told.spare = told.fresh = 0;
+    return;
+  }
+  // Nothing is asked of a level that has only just come, nor of one the stage has not read since
+  // it came (its soldiers and spawners are other objects), nor while the stage is at work.
+  if (!told.stands) return;
+  const stage::Status status = stage::Get();
+  if (status.scanning) return;
+  if (!status.ready || status.age > now - k.level.since) {
+    std::string ignored;
+    stage::Refresh(&ignored);
+    return;
+  }
+  if (last.busy || k.asked || g_booth.waiting) return;
+
+  // The soldiers the director made that are in the level. One who came out of another kit than
+  // was asked goes in without a kit: he is never given to an actor, and goes when he can. One this
+  // look did not find is in the level all the same as far as the stage knows (MadeSoldiers forgets
+  // those that are gone): he is given to nobody and his spawner takes nobody away (it would take
+  // him along, an actor's soldier perhaps).
+  std::vector<CastSoldier> soldiers;
+  std::vector<uint64_t> spare;
+  for (const stage::Made& one : made) {
+    if (one.client_soldier == 0) continue;
+    CastSoldier soldier;
+    soldier.soldier = one.client_soldier;
+    if (one.right) soldier.kit = one.kit;
+    soldier.spawner = one.spawner;
+    soldier.unseen = !here(one.client_soldier);
+    const bool held = std::any_of(cast.begin(), cast.end(),
+                                  [&](const CastActor& actor) { return actor.soldier == one.client_soldier; });
+    if (!held && !soldier.unseen) spare.push_back(one.client_soldier);
+    soldiers.push_back(std::move(soldier));
+  }
+  LookAtSpares(&k.spares, spare, now);
+  told.spare = spare.size();
+  told.fresh = 0;
+  for (CastSoldier& soldier : soldiers) soldier.fresh = Fresh(k.spares, soldier.soldier, now);
+  for (const uint64_t one : spare) told.fresh += Fresh(k.spares, one, now) ? 1 : 0;
+  // Nobody is taken away while the catalog is open: the soldier it showed before is shown again
+  // without being made again. A spawner's soldiers are counted only when one may go.
+  if (!g_booth.open && told.fresh < told.spare) {
+    const std::vector<SpawnerSlot> slots = stage::Spawners();
+    for (CastSoldier& soldier : soldiers) {
+      const auto asks = k.spawners.find(soldier.spawner);
+      if (asks != k.spawners.end() && !MayAsk(asks->second, now)) continue;
+      for (const SpawnerSlot& slot : slots) {
+        if (slot.id == soldier.spawner) soldier.removable = MayUnspawn(slot);
+      }
+    }
+  }
+
+  const uintptr_t shown = g_booth.open ? g_booth.soldier : 0;
+  const CastPlan plan = PlanCast(cast, soldiers, shown);
+  if (plan.give_item != 0) {
+    actors::Actor soldier;
+    if (!actors::Find(static_cast<uintptr_t>(plan.give_soldier), &soldier)) return;
+    Give(plan.give_item, soldier);
+    ++told.given;
+    log::Line("cast: actor %d has soldier %d, a spare one of his kind", plan.give_item, soldier.number);
+    return;
+  }
+  if (plan.make_item != 0) {
+    const Item* item = ActorItem(plan.make_item);
+    if (!item) return;
+    // His kind as the level knows it now: a film made in another level may name one it has not.
+    uint64_t kind = 0;
+    bool ready = false;
+    for (const stage::Kind& one : stage::Kinds()) {
+      if (one.kit != item->kit) continue;
+      kind = one.id;
+      ready = one.ready > 0;
+    }
+    CastAsks& asks = k.actors[item->id];
+    if (kind == 0) {
+      AskFailed(&asks, now);   // he waits as after a request that failed, with none made
+      return;
+    }
+    if (!ready) return;   // no spawner can take a request now: asked at a later look
+    std::vector<uintptr_t> taken = ActorsSoldiers();
+    if (shown) taken.push_back(shown);
+    float place[3] = {item->position[0], item->position[1], item->position[2]};
+    float lift = 0.3f;
+    float height = 0;
+    if (FloorUnder(*item, &height)) {
+      place[1] = height;
+      lift = world_time::Get().frozen ? kFrozenLift : kGroundLift;
+    }
+    if (!stage::SpawnLater(place, item->heading * kPi / 180.0f, taken, kind, lift)) return;
+    Asked(&asks, now);
+    k.asked = true;
+    k.asked_serial = last.serial;
+    k.asked_item = item->id;
+    ++told.asked_for;
+    log::Line("cast: a soldier is made for actor %d (%s)", item->id, KitLabel(item->kit).c_str());
+    return;
+  }
+  if (!plan.unspawn.empty() && !g_booth.open && stage::UnspawnLater(plan.unspawn)) {
+    // Whether they went shows at the looks to come: the same spawner is not asked again for a
+    // while, in case they stay.
+    for (const uint64_t spawner : plan.unspawn) {
+      Asked(&k.spawners[spawner], now);
+      AskFailed(&k.spawners[spawner], now);
+    }
+    ++told.taken;
+    log::Line("cast: %zu spawners take away soldiers no actor has", plan.unspawn.size());
+  }
 }
 
 // The game's interface goes from the picture, unless the person showed it.
@@ -1135,10 +1385,7 @@ void ShowInBoothLocked(uint64_t kind) {
   if (kind == g_booth.kind && (g_booth.soldier != 0 || g_booth.failed)) return;
   CheckLeases();
   const std::vector<actors::Actor> all = actors::List();
-  std::vector<uintptr_t> taken;
-  for (const actors::Actor& soldier : all) {
-    if (ActorOf(soldier.entity)) taken.push_back(soldier.entity);
-  }
+  const std::vector<uintptr_t> taken = ActorsSoldiers();
   // Aside: to the booth camera's right, as far as it takes to stand clear of everyone (soldiers
   // push each other, and an actor may stand there).
   const float right[3] = {std::cos(g_booth.view.yaw), 0, -std::sin(g_booth.view.yaw)};
@@ -1195,10 +1442,11 @@ void TakePortrait(uint64_t kind, uintptr_t soldier, const float feet[3]) {
       std::lock_guard<std::mutex> lock(g_portrait_mutex);
       int cell = -1;
       const auto known = g_portrait_cells.find(kind);
+      const size_t packed = std::min(g_packed.size(), static_cast<size_t>(kPortraitCells));
       if (known != g_portrait_cells.end()) {
         cell = known->second;
-      } else if (static_cast<int>(g_portrait_cells.size()) < kPortraitCells) {
-        cell = static_cast<int>(g_portrait_cells.size());
+      } else if (packed + g_portrait_cells.size() < static_cast<size_t>(kPortraitCells)) {
+        cell = static_cast<int>(packed + g_portrait_cells.size());
       }
       if (cell >= 0 && overlay::SetPortrait(cell, portrait)) g_portrait_cells[kind] = cell;
     }
@@ -1206,20 +1454,45 @@ void TakePortrait(uint64_t kind, uintptr_t soldier, const float feet[3]) {
   });
 }
 
-// The kind's portrait in the sheet, -1 while it has none the editor can draw yet.
-int PortraitOf(uint64_t kind) {
+// The pictures that came with the plugin go into the sheet, once, when the plugin comes.
+void LoadPackedPortraits() {
+  const uint8_t* data = nullptr;
+  size_t size = 0;
+  std::vector<PackedPortrait> pack;
+  if (!overlay::PackedPortraits(&data, &size) || !ReadPortraitPack(data, size, &pack)) {
+    log::Line("catalog: the plugin came without its pictures of the kinds of soldier");
+    return;
+  }
+  size_t given = 0;
+  for (size_t i = 0; i < pack.size() && i < static_cast<size_t>(kPortraitCells); ++i) {
+    given += overlay::SetPortrait(static_cast<int>(i), PortraitPixels(pack[i])) ? 1 : 0;
+  }
+  log::Line("catalog: %zu pictures of kinds of soldier came with the plugin, %zu in the sheet", pack.size(), given);
+  std::lock_guard<std::mutex> lock(g_portrait_mutex);
+  g_packed = std::move(pack);
+}
+
+// The picture of the kind with this id and kit in the sheet: the one that came with the plugin,
+// else the one taken when he was first shown. -1 while it has none the editor can draw yet.
+int PortraitOf(uint64_t kind, const std::string& kit) {
   int cell = -1;
   {
     std::lock_guard<std::mutex> lock(g_portrait_mutex);
+    cell = PackedCell(g_packed, kit);
     const auto known = g_portrait_cells.find(kind);
-    if (known != g_portrait_cells.end()) cell = known->second;
+    if (cell < 0 && known != g_portrait_cells.end()) cell = known->second;
   }
   return cell >= 0 && overlay::PortraitReady(cell) ? cell : -1;
 }
 
+// Whether the kind has a picture, or one on its way into the sheet: no other need be taken.
 bool HasPortrait(uint64_t kind) {
+  std::string kit;
+  for (const stage::Kind& one : stage::Kinds()) {
+    if (one.id == kind) kit = one.kit;
+  }
   std::lock_guard<std::mutex> lock(g_portrait_mutex);
-  return g_portrait_cells.count(kind) != 0;
+  return g_portrait_cells.count(kind) != 0 || PackedCell(g_packed, kit) >= 0;
 }
 
 // How the booth stands, for the catalog; follows the soldier asked for on his way.
@@ -1720,6 +1993,7 @@ class GameHost : public ui::Host {
     listed_.clear();
     CheckLeases();
     std::vector<actors::Actor> all = actors::List();
+    EnsureCast(all);   // an actor without his soldier gets one; a soldier of no actor's goes
     if (ApplyCast(all)) all = actors::List();
     soldiers_ = all.size();
     const fly::State camera = fly::Get();
@@ -1784,12 +2058,7 @@ class GameHost : public ui::Host {
     CheckLeases();
     actors::Actor soldier;
     if (!ActorItem(item) || !actors::Find(static_cast<uintptr_t>(id), &soldier)) return;
-    // An actor that is gone from the film lets go of this soldier: an undo that brings it back
-    // brings it without one.
-    for (auto lease = g_leases.begin(); lease != g_leases.end();) {
-      lease = lease->second.soldier == soldier.entity && lease->first != item ? g_leases.erase(lease) : std::next(lease);
-    }
-    g_leases[item] = Lease{soldier.entity, soldier.number};
+    Give(item, soldier);
     Recast();
   }
 
@@ -1844,7 +2113,8 @@ class GameHost : public ui::Host {
       one.in_film = static_cast<int>(std::count_if(made.begin(), made.end(), [&](const stage::Made& soldier) {
         return soldier.kind == kind.id && ActorOf(soldier.client_soldier) != nullptr;
       }));
-      one.portrait = PortraitOf(kind.id);
+      one.kit = kind.kit;
+      one.portrait = PortraitOf(kind.id, kind.kit);
       kinds_.push_back(std::move(one));
     }
     return kinds_;
@@ -1862,16 +2132,48 @@ class GameHost : public ui::Host {
       return false;
     }
     CheckLeases();
-    std::vector<uintptr_t> taken;
-    for (const actors::Actor& soldier : actors::List()) {
-      if (ActorOf(soldier.entity)) taken.push_back(soldier.entity);
-    }
+    const std::vector<uintptr_t> taken = ActorsSoldiers();
     const float lift = !grounded ? 0.3f : world_time::Get().frozen ? kFrozenLift : kGroundLift;
     if (!stage::SpawnLater(place, heading, taken, kind, lift)) {
       *error = "A soldier is being made or taken away: try again in a moment";
       return false;
     }
     kinds_once_ = false;
+    return true;
+  }
+
+  // The level's own soldiers taken away by the stage (stage.h ClearLevelLater), the film's actors'
+  // and the one the catalog shows left where they are.
+  ui::ClearNow ClearState() const override {
+    ui::ClearNow out;
+    const stage::Cleared last = stage::LastClear();
+    if (clearing_ && last.serial != clear_asked_) clearing_ = false;
+    out.can = g_supported;
+    out.busy = clearing_;
+    out.serial = last.serial;
+    out.taken = static_cast<int>(last.soldiers);
+    out.left = static_cast<int>(last.left);
+    out.note = last.why;
+    return out;
+  }
+  bool ClearLevel(std::string* error) override {
+    if (!g_supported) {
+      *error = "Not the supported build of the game";
+      return false;
+    }
+    CheckLeases();
+    std::vector<uintptr_t> keep;
+    for (const actors::Actor& soldier : actors::List()) {
+      if (ActorOf(soldier.entity) || (g_booth.open && soldier.entity == g_booth.soldier)) keep.push_back(soldier.entity);
+    }
+    const uint64_t before = stage::LastClear().serial;
+    if (!stage::ClearLevelLater(keep)) {
+      *error = "A soldier is being made or taken away: try again in a moment";
+      return false;
+    }
+    clear_asked_ = before;
+    clearing_ = true;
+    listed_once_ = false;
     return true;
   }
 
@@ -2095,6 +2397,8 @@ class GameHost : public ui::Host {
   mutable std::vector<ui::SoldierKind> kinds_;
   mutable std::chrono::steady_clock::time_point kinds_at_{};
   mutable bool kinds_once_ = false;
+  mutable bool clearing_ = false;      // the stage was asked to take the level's soldiers away
+  uint64_t clear_asked_ = 0;           // stage::LastClear().serial when it was
 };
 
 GameHost g_host;
@@ -2159,6 +2463,7 @@ const Item* CameraInUse() { return g_doc ? ViewCamera(g_doc->shot(), g_doc->sele
 }  // namespace
 
 void Init(bool supported_build) {
+  LoadPackedPortraits();
   std::lock_guard<std::mutex> lock(g_mutex);
   g_supported = supported_build;
   Ensure();
@@ -2285,8 +2590,42 @@ void RecordingStarted() {
   CloseBoothLocked(false);
   // In first person the person plays, and the level is theirs: everyone the plugin hid is drawn,
   // the person's own soldier too. The World page's switches keep their settings, and the next
-  // flight hides again whom they say (FlightStarted).
-  actors::ShowAll();
+  // flight hides again whom they say (FlightStarted). Not drawn (core/cast.h DrawnInTake): a
+  // soldier the director made that no actor has, who is no part of the level nor of the film, and
+  // an actor whose row hides him.
+  CheckLeases();
+  const std::vector<stage::Made> made = stage::MadeSoldiers();
+  std::vector<uintptr_t> stay;
+  for (const actors::Actor& soldier : actors::List()) {
+    bool hidden = false;
+    const Role role = RoleOf(soldier, &hidden);
+    const bool spare = role == Role::Level && std::any_of(made.begin(), made.end(), [&](const stage::Made& one) {
+                         return one.client_soldier == soldier.entity;
+                       });
+    if (DrawnInTake(role, hidden, spare)) continue;
+    // Hidden by the plugin, so that he is drawn again when the plugin goes; one the game itself
+    // keeps out of the picture is left to the game.
+    if (soldier.visible) actors::SetVisible(soldier.entity, false);
+    if (soldier.visible || soldier.hid) stay.push_back(soldier.entity);
+  }
+  actors::ShowAllBut(stay);
+}
+
+CastKept CastKeeping() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  CastKept out = g_keeper.told;
+  out.asked = g_keeper.asked;
+  out.item = g_keeper.asked ? g_keeper.asked_item : 0;
+  return out;
+}
+
+void KeepCast(bool on) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_keeper.told.on = on;
+  if (on) {   // said anew: what was asked too often may be asked again
+    g_keeper.actors.clear();
+    g_keeper.spawners.clear();
+  }
 }
 
 int AddTake(const std::vector<TakeSample>& samples, std::string* error) {
@@ -2790,7 +3129,7 @@ BoothInfo Booth() {
   }
   out.soldier = g_booth.soldier;
   std::lock_guard<std::mutex> portraits(g_portrait_mutex);
-  out.portraits = g_portrait_cells.size();
+  out.portraits = g_portrait_cells.size() + std::min(g_packed.size(), static_cast<size_t>(kPortraitCells));
   return out;
 }
 

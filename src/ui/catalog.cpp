@@ -1,7 +1,9 @@
 // The catalog, "Select your actor": what + opens. A small window beside the outliner holds the
 // kinds of soldier the level can make as cards, each with his portrait once he has been seen and,
 // in its corner, how many of his kind the film has; under them the name of the one chosen, Select
-// and Back. The one chosen stands in front of the camera, in the game's own picture.
+// and Back. The cards' pictures come with the editor (core/portrait_pack.h). The eye beside the
+// name stands the one chosen in front of the camera, in the game's own picture, for as long as the
+// catalog is open: off unless the person switches it on.
 
 #include <algorithm>
 #include <cmath>
@@ -53,10 +55,11 @@ void DirectorUi::OpenCatalog() {
       }
       return;
     }
-    BeginPlacing(0, "Soldier");   // a level whose soldiers name no kit: the ordinary soldier
+    BeginPlacing(0, "Soldier", {});   // a level whose soldiers name no kit: the ordinary soldier
     return;
   }
-  if (host_->BoothState().can) {
+  // The one chosen stands in the picture only when the person asked for that (the catalog's eye).
+  if (settings_.catalog_preview && host_->BoothState().can) {
     std::string error;
     if (!host_->OpenBooth(&error)) {
       Notify(error + ".", 2);
@@ -73,12 +76,14 @@ void DirectorUi::OpenCatalog() {
   catalog_age_ = 0;
   catalog_asked_at_ = -1;
   catalog_told_ = 0;
+  catalog_in_view_ = -1;
   catalog_index_ = std::max(0, std::min(catalog_index_, static_cast<int>(kinds_.size()) - 1));
 }
 
 void DirectorUi::CloseCatalog() {
   if (!catalog_open_) return;
   catalog_open_ = false;
+  catalog_rect_ = catalog_cards_ = catalog_chosen_ = Rect{};
   host_->CloseBooth();
 }
 
@@ -88,7 +93,7 @@ void DirectorUi::ChooseInCatalog(int index) {
   catalog_index_ = ((index % count) + count) % count;
 }
 
-// The one chosen goes on to be placed: his figure follows the pointer over the picture.
+// The one chosen goes on to be placed: he is made, and the pointer carries him over the picture.
 void DirectorUi::SelectFromCatalog() {
   if (kinds_.empty()) return;
   const SoldierKind kind = kinds_[static_cast<size_t>(std::max(0, std::min(catalog_index_, static_cast<int>(kinds_.size()) - 1)))];
@@ -97,7 +102,7 @@ void DirectorUi::SelectFromCatalog() {
     return;
   }
   CloseCatalog();
-  BeginPlacing(kind.id, kind.name);
+  BeginPlacing(kind.id, kind.name, kind.kit);
 }
 
 // The one chosen stands in the game's own picture, in front of the camera: a lit ring on the
@@ -205,20 +210,44 @@ void DirectorUi::DrawCatalog() {
   const float card_w = std::floor((inner - gap * static_cast<float>(kAcross - 1)) / static_cast<float>(kAcross));
   const float card_h = std::round(card_w * 1.25f);
   const int rows = (count + kAcross - 1) / kAcross;
+  const float cards_w = static_cast<float>(kAcross) * (card_w + gap) - gap;
   const float grid_h = static_cast<float>(rows) * (card_h + gap) - gap;
-  const float height = strip + px(10) + grid_h + small(12) + fonts_.body->FontSize + small(12) + px(32) + px(14);
-  const ImVec2 anchor((layout_.left.w > 0 ? layout_.left.right() : 0.0f) + px(10) + width, layout_.picture.y + px(10));
+  // It shows no more rows of cards than the window has room for between the top of the picture
+  // and the status line, and never fewer than two: the others are scrolled to (the wheel, the
+  // bar beside the cards, the arrow keys).
+  const float around = strip + px(10) + small(12) + fonts_.body->FontSize + small(12) + px(32) + px(14);
+  const float top = layout_.picture.y + px(10);
+  const float foot = (layout_.status.h > 0 ? layout_.status.y : in_->height) - px(8);
+  const int room = static_cast<int>(std::floor((foot - top - around + gap) / (card_h + gap)));
+  const int in_view = std::min(rows, std::max(2, room));
+  const bool scrolls = in_view < rows;
+  const float cards_h = static_cast<float>(in_view) * (card_h + gap) - gap;
+  const float height = around + cards_h;
+  const ImVec2 anchor((layout_.left.w > 0 ? layout_.left.right() : 0.0f) + px(10) + width, top);
 
   bool open = true;
+  bool select = false;
   Rect content;
   if (BeginPopOut("##catalog", "Select your actor", ImVec2(width, height), ImVec2(width, height), &open, first, &content,
                   &anchor, nullptr)) {
     ImDrawList* list = ImGui::GetWindowDrawList();
-    // --- the cards ---
+    catalog_rect_ = Rect{ImGui::GetWindowPos().x, ImGui::GetWindowPos().y, ImGui::GetWindowSize().x, ImGui::GetWindowSize().y};
+    catalog_cards_ = Rect{content.x, content.y, cards_w, cards_h};
+    // --- the cards, in a room of their own that scrolls when there are more rows than it shows ---
+    // The room reaches `gap` past the cards on every side, for the glow around the one chosen,
+    // and when it scrolls as far right as its bar goes, in the window's margin.
+    ImGui::SetCursorScreenPos(ImVec2(content.x - gap, content.y - gap));
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, px(6));
+    ImGui::BeginChild("##cards", ImVec2(scrolls ? gap + inner + px(11) : cards_w + gap * 2, cards_h + gap * 2), false,
+                      ImGuiWindowFlags_NoBackground |
+                          (scrolls ? 0 : ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse));
+    ImGui::PopStyleVar();
+    ImDrawList* cards = ImGui::GetWindowDrawList();
+    const ImVec2 first_card(ImGui::GetCursorScreenPos().x + gap, ImGui::GetCursorScreenPos().y + gap);   // moves as it scrolls
     for (int i = 0; i < count; ++i) {
       const SoldierKind& kind = kinds_[static_cast<size_t>(i)];
-      const ImVec2 min(content.x + static_cast<float>(i % kAcross) * (card_w + gap),
-                       content.y + static_cast<float>(i / kAcross) * (card_h + gap));
+      const ImVec2 min(first_card.x + static_cast<float>(i % kAcross) * (card_w + gap),
+                       first_card.y + static_cast<float>(i / kAcross) * (card_h + gap));
       const ImVec2 max(min.x + card_w, min.y + card_h);
       ImGui::PushID(i);
       ImGui::SetCursorScreenPos(min);
@@ -233,23 +262,24 @@ void DirectorUi::DrawCatalog() {
       }
       ImGui::PopID();
       const bool is_chosen = i == catalog_index_;
+      if (is_chosen) catalog_chosen_ = Rect{min.x, min.y, card_w, card_h};
       const float lit = Eased(card, is_chosen ? 1.0f : hovered ? 0.5f : 0.0f, 0.1f);
-      if (is_chosen) Glow(list, min, max, px(6), px(9), color::Accent(), 70);
-      Recessed(list, min, max, px(6), Hex(0x141414));
+      if (is_chosen) Glow(cards, min, max, px(6), px(9), color::Accent(), 70);
+      Recessed(cards, min, max, px(6), Hex(0x141414));
       const ImVec2 face_min(min.x + Pixel(), min.y + Pixel());
       const ImVec2 face_max(max.x - Pixel(), max.y - Pixel());
       float uv0[2], uv1[2];
       if (in_->portraits && PortraitCell(kind.portrait, uv0, uv1)) {
-        list->AddImageRounded(in_->portraits, face_min, face_max, ImVec2(uv0[0], uv0[1]), ImVec2(uv1[0], uv1[1]),
-                              Blend(Hex(0xB4B4B4), IM_COL32_WHITE, lit), px(5));
+        cards->AddImageRounded(in_->portraits, face_min, face_max, ImVec2(uv0[0], uv0[1]), ImVec2(uv1[0], uv1[1]),
+                               Blend(Hex(0xB4B4B4), IM_COL32_WHITE, lit), px(5));
       } else {
-        Silhouette(list, face_min, face_max, Blend(Hex(0x262626), Hex(0x343434), lit));
+        Silhouette(cards, face_min, face_max, Blend(Hex(0x262626), Hex(0x343434), lit));
       }
-      if (!kind.ready) list->AddRectFilled(face_min, face_max, Hex(0x0C0C0C, 150), px(5));
+      if (!kind.ready) cards->AddRectFilled(face_min, face_max, Hex(0x0C0C0C, 150), px(5));
       if (is_chosen) {
-        list->AddRect(min, max, color::Accent(), px(6), 0, std::max(1.0f, px(2)));
+        cards->AddRect(min, max, color::Accent(), px(6), 0, std::max(1.0f, px(2)));
       } else if (lit > 0.01f) {
-        list->AddRect(min, max, WithAlpha(IM_COL32_WHITE, static_cast<unsigned>(70.0f * lit)), px(6), 0, Pixel());
+        cards->AddRect(min, max, WithAlpha(IM_COL32_WHITE, static_cast<unsigned>(70.0f * lit)), px(6), 0, Pixel());
       }
       // How many of his kind the film has: a number in the corner of his icon.
       if (kind.in_film > 0) {
@@ -257,30 +287,73 @@ void DirectorUi::DrawCatalog() {
         const float radius = small(9);
         const ImVec2 centre(max.x - radius - px(3), min.y + radius + px(3));
         const float half = std::max(0.0f, (TextWidth(fonts_.caption, number) - radius) * 0.5f);
-        list->AddRectFilled(ImVec2(centre.x - radius - half * 2.0f, centre.y - radius), ImVec2(centre.x + radius, centre.y + radius),
-                            color::Accent(), radius);
-        list->AddText(fonts_.caption, fonts_.caption->FontSize,
-                      ImVec2(std::round(centre.x - half - TextWidth(fonts_.caption, number) * 0.5f),
-                             std::round(centre.y - fonts_.caption->FontSize * 0.5f)),
-                      Hex(0x141414), number.c_str());
+        cards->AddRectFilled(ImVec2(centre.x - radius - half * 2.0f, centre.y - radius), ImVec2(centre.x + radius, centre.y + radius),
+                             color::Accent(), radius);
+        cards->AddText(fonts_.caption, fonts_.caption->FontSize,
+                       ImVec2(std::round(centre.x - half - TextWidth(fonts_.caption, number) * 0.5f),
+                              std::round(centre.y - fonts_.caption->FontSize * 0.5f)),
+                       Hex(0x141414), number.c_str());
       }
-      if (twice) {
-        SelectFromCatalog();
-        if (!catalog_open_) {
-          EndPopOut();
-          return;
-        }
+      if (twice) select = true;
+    }
+    // As far down as the last row goes, and `gap` under it as there is above the first.
+    ImGui::SetCursorScreenPos(ImVec2(first_card.x, first_card.y + grid_h));
+    ImGui::Dummy(ImVec2(cards_w, gap));
+    // The one chosen comes into view when another was chosen (a key, a click on a card half in
+    // view) and when the catalog opens; the wheel and the bar are free to leave him.
+    if (scrolls && catalog_index_ != catalog_in_view_) {
+      const float row_top = static_cast<float>(catalog_index_ / kAcross) * (card_h + gap);
+      if (row_top < ImGui::GetScrollY()) {
+        ImGui::SetScrollY(row_top);
+      } else if (row_top + card_h > ImGui::GetScrollY() + cards_h) {
+        ImGui::SetScrollY(row_top + card_h - cards_h);
+      }
+    }
+    catalog_in_view_ = catalog_index_;
+    ImGui::EndChild();
+    if (select) {
+      SelectFromCatalog();
+      if (!catalog_open_) {
+        EndPopOut();
+        return;
       }
     }
 
     // --- the one chosen: his name (and, when he could not be shown, why) ---
-    const float name_y = content.y + grid_h + small(12);
+    const float name_y = content.y + cards_h + small(12);
     const bool failed = booth.failed && booth.kind == chosen.id;
-    DrawTextFit(list, fonts_.body, ImVec2(content.x, name_y), inner, failed || !chosen.ready ? color::kTextDim : color::kText,
-                chosen.name);
+    // At the end of the line, the eye: whether the one chosen stands in the picture, in front of
+    // the camera, while he is chosen. Off unless the person switches it on; kept with the settings.
+    const float eye = booth.can ? px(22) : 0.0f;
+    DrawTextFit(list, fonts_.body, ImVec2(content.x, name_y), inner - (eye > 0 ? eye + px(6) : 0.0f),
+                failed || !chosen.ready ? color::kTextDim : color::kText, chosen.name);
     if (failed && catalog_told_ != chosen.id) {
       catalog_told_ = chosen.id;
       Notify(booth.note.empty() ? chosen.name + " could not be brought in front of the camera." : booth.note, 2);
+    }
+    if (eye > 0) {
+      const bool shown = settings_.catalog_preview;
+      const ImVec2 eye_pos(content.x + inner - eye, std::round(name_y + (fonts_.body->FontSize - eye) * 0.5f));
+      if (IconButton("##catalog-eye", shown ? Icon::Eye : Icon::EyeOff, eye_pos, eye,
+                     shown ? "The one chosen stands in the picture. Click to leave the picture as it is."
+                           : "Show the one chosen in the picture, in front of the camera",
+                     {}, shown, shown ? color::Accent() : 0)) {
+        std::string error;
+        bool done = true;
+        if (shown) {
+          host_->CloseBooth();
+        } else {
+          done = host_->OpenBooth(&error);
+          if (!done) Notify(error + ".", 2);
+        }
+        if (done) {
+          Settings settings = settings_;
+          settings.catalog_preview = !shown;
+          ChangeSettings(settings);
+          catalog_asked_at_ = -1;
+          catalog_told_ = 0;
+        }
+      }
     }
     // --- Back and Select, at the foot ---
     const float button_y = content.bottom() - px(32) + px(4);
