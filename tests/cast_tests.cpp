@@ -1,4 +1,5 @@
 #include <cmath>
+#include <map>
 #include <vector>
 
 #include "check.h"
@@ -1207,9 +1208,59 @@ void TestOneLookThatMissesASoldierProvesNothing() {
   plan = PlanCast(actors, made, 0);
   CHECK(plan.give_item == 0 && plan.make_item == 1);
 }
+
+// The server soldier a client soldier is (PairServer). Two soldiers made one after the other from
+// one spawner had their halves crossed: the actor's client was paired with the spare's server, so
+// the keeper and the cues went to the spare on the mark while the actor's own soldier was taken by
+// the level 150 m away.
+constexpr uint64_t kActorClient = 0xA1, kActorServer = 0x5A1;
+constexpr uint64_t kSpareClient = 0xA2, kSpareServer = 0x5A2;
+constexpr uint64_t kLevelClient = 0xB1, kLevelServer = 0x5B1;
+
+std::vector<ServerAt> TwoMadeAndOneOfTheLevel() {
+  return {{kActorServer, {150, 0, 0}}, {kSpareServer, {0, 0, 0.2f}}, {kLevelServer, {40, 0, 0}}};
+}
+const std::vector<MadePair> kMade = {{kSpareClient, kSpareServer}, {kActorClient, kActorServer}};
+
+void TestASoldierTheStageMadeIsHisOwnServersWhateverIsNearer() {
+  const float at_the_mark[3] = {0, 0, 0};
+  const std::map<uint64_t, uint64_t> crossed = {{kActorClient, kSpareServer}, {kSpareClient, kActorServer}};
+  CHECK(PairServer(kActorClient, at_the_mark, kMade, crossed, TwoMadeAndOneOfTheLevel(), 0.5f) == kActorServer);
+  CHECK(PairServer(kActorClient, at_the_mark, kMade, {}, TwoMadeAndOneOfTheLevel(), 0.5f) == kActorServer);
+  const float far_away[3] = {150, 0, 0};
+  CHECK(PairServer(kSpareClient, far_away, kMade, crossed, TwoMadeAndOneOfTheLevel(), 0.5f) == kSpareServer);
+}
+
+void TestASoldierTheStageMadeWhoseServerIsGoneHasNone() {
+  const float at_the_mark[3] = {0, 0, 0};
+  const std::vector<ServerAt> without_his = {{kSpareServer, {0, 0, 0.2f}}, {kLevelServer, {40, 0, 0}}};
+  CHECK(PairServer(kActorClient, at_the_mark, kMade, {}, without_his, 0.5f) == 0);
+}
+
+void TestALevelSoldierIsNeverPairedWithOneTheStageMade() {
+  const float beside_the_spare[3] = {0, 0, 0.1f};
+  CHECK(PairServer(kLevelClient, beside_the_spare, kMade, {}, TwoMadeAndOneOfTheLevel(), 0.5f) == 0);
+  const std::map<uint64_t, uint64_t> wrong = {{kLevelClient, kSpareServer}};
+  CHECK(PairServer(kLevelClient, beside_the_spare, kMade, wrong, TwoMadeAndOneOfTheLevel(), 0.5f) == 0);
+}
+
+void TestALevelSoldierKeepsHisPairOrTakesTheNearestFreeServer() {
+  const float at[3] = {40, 0, 0.3f};
+  CHECK(PairServer(kLevelClient, at, kMade, {}, TwoMadeAndOneOfTheLevel(), 0.5f) == kLevelServer);
+  const float wandered[3] = {45, 0, 0};
+  const std::map<uint64_t, uint64_t> paired = {{kLevelClient, kLevelServer}};
+  CHECK(PairServer(kLevelClient, wandered, kMade, paired, TwoMadeAndOneOfTheLevel(), 0.5f) == kLevelServer);
+  CHECK(PairServer(kLevelClient, wandered, kMade, {}, TwoMadeAndOneOfTheLevel(), 0.5f) == 0);
+  const std::map<uint64_t, uint64_t> taken = {{0xC1, kLevelServer}};
+  CHECK(PairServer(kLevelClient, at, kMade, taken, TwoMadeAndOneOfTheLevel(), 0.5f) == 0);
+}
 }  // namespace
 
 int main() {
+  TestASoldierTheStageMadeIsHisOwnServersWhateverIsNearer();
+  TestASoldierTheStageMadeWhoseServerIsGoneHasNone();
+  TestALevelSoldierIsNeverPairedWithOneTheStageMade();
+  TestALevelSoldierKeepsHisPairOrTakesTheNearestFreeServer();
   TestALineOfSightGoesThroughThePointClicked();
   TestTheRingLiesOnTheGroundWhateverTheRoll();
   TestAFigureStandsOnItsSpot();

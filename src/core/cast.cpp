@@ -1,5 +1,6 @@
 #include "core/cast.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <string>
@@ -640,4 +641,35 @@ bool LevelStands(LevelWatch* watch, uint64_t own, double now, bool* again) {
   return now - watch->since >= kLevelSettle;
 }
 
+uint64_t PairServer(uint64_t client, const float client_position[3], const std::vector<MadePair>& made,
+                    const std::map<uint64_t, uint64_t>& pairs, const std::vector<ServerAt>& servers, float reach) {
+  const auto there = [&](uint64_t server) {
+    return std::any_of(servers.begin(), servers.end(), [&](const ServerAt& at) { return at.id == server; });
+  };
+  const auto made_server = [&](uint64_t server) {
+    return std::any_of(made.begin(), made.end(), [&](const MadePair& pair) { return pair.server == server; });
+  };
+  for (const MadePair& pair : made) {
+    if (pair.client == client) return there(pair.server) ? pair.server : 0;
+  }
+  const auto paired = pairs.find(client);
+  if (paired != pairs.end() && there(paired->second) && !made_server(paired->second)) return paired->second;
+  uint64_t best = 0;
+  float best_distance = reach;
+  for (const ServerAt& at : servers) {
+    if (made_server(at.id)) continue;
+    const bool taken = std::any_of(pairs.begin(), pairs.end(), [&](const auto& pair) {
+      return pair.second == at.id && pair.first != client;
+    });
+    if (taken) continue;
+    const float dx = at.position[0] - client_position[0], dy = at.position[1] - client_position[1],
+                dz = at.position[2] - client_position[2];
+    const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (distance < best_distance) {
+      best_distance = distance;
+      best = at.id;
+    }
+  }
+  return best;
+}
 }  // namespace bf6d

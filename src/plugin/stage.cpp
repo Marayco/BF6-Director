@@ -840,34 +840,49 @@ std::vector<Cue> Cues() {
 uintptr_t ServerOf(uintptr_t client_soldier) {
   actors::Actor actor;
   if (!actors::Find(client_soldier, &actor)) return 0;
+  // A soldier the stage made is his own server's and no other's (core/cast PairServer): pairing
+  // by position once crossed two made from one spawner (2026-12-08), and the keeper and the cues
+  // went to the spare while the actor's own soldier was taken 150 m away by the level.
   std::vector<uintptr_t> soldiers;
-  std::map<uintptr_t, uintptr_t> pairs;
+  std::map<uint64_t, uint64_t> pairs;
+  std::vector<MadePair> made;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     soldiers = g_soldiers;
-    pairs = g_pairs;
-  }
-  const auto paired = pairs.find(client_soldier);
-  if (paired != pairs.end() && IsServerSoldier(paired->second)) return paired->second;
-  uintptr_t best = 0;
-  float best_distance = kPairDistance;
-  for (uintptr_t soldier : soldiers) {
-    float p[3];
-    if (!IsServerSoldier(soldier) || !ServerPosition(soldier, p)) continue;
-    const bool taken = std::any_of(pairs.begin(), pairs.end(), [&](const auto& pair) {
-      return pair.second == soldier && pair.first != client_soldier;
-    });
-    if (taken) continue;
-    const float dx = p[0] - actor.position[0], dy = p[1] - actor.position[1], dz = p[2] - actor.position[2];
-    const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
-    if (distance < best_distance) {
-      best_distance = distance;
-      best = soldier;
+    for (const auto& [client, server] : g_pairs) pairs[client] = server;
+    for (const Made& one : g_made) {
+      if (one.client_soldier && one.server_soldier) made.push_back({one.client_soldier, one.server_soldier});
     }
   }
-  if (best) {
+  for (const MadePair& pair : made) {
+    if (pair.server && std::find(soldiers.begin(), soldiers.end(), pair.server) == soldiers.end()) {
+      soldiers.push_back(static_cast<uintptr_t>(pair.server));
+    }
+  }
+  std::vector<ServerAt> servers;
+  for (uintptr_t soldier : soldiers) {
+    ServerAt at;
+    if (!IsServerSoldier(soldier) || !ServerPosition(soldier, at.position)) continue;
+    at.id = soldier;
+    servers.push_back(at);
+  }
+  const uintptr_t best =
+      static_cast<uintptr_t>(PairServer(client_soldier, actor.position, made, pairs, servers, kPairDistance));
+  const auto was = pairs.find(client_soldier);
+  const uintptr_t before = was == pairs.end() ? 0 : static_cast<uintptr_t>(was->second);
+  if (best != before) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    g_pairs[client_soldier] = best;
+    if (best) {
+      g_pairs[client_soldier] = best;
+    } else {
+      g_pairs.erase(client_soldier);
+    }
+    // A first pair is every level soldier's; a pair that changes is worth a line.
+    if (before) {
+      const bool own = std::any_of(made.begin(), made.end(), [&](const MadePair& m) { return m.client == client_soldier; });
+      log::Line("stage: client soldier %p is server %p now (was %p)%s", reinterpret_cast<void*>(client_soldier),
+                reinterpret_cast<void*>(best), reinterpret_cast<void*>(before), own ? ", as the stage made him" : ", by position");
+    }
   }
   return best;
 }

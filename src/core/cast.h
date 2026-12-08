@@ -7,6 +7,7 @@
 // own soldier is never an actor.
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -423,5 +424,22 @@ struct GoneWatch {
 // One look: `missing` are the actors whose soldier it did not find.
 void LookForGone(GoneWatch* watch, const std::vector<int>& missing);
 bool Gone(const GoneWatch& watch, int item);
+
+// Which server soldier a client soldier is. The game keeps each soldier twice, a server half that
+// is moved and cued and a client half that is drawn, with nothing that links them, so the stage
+// pairs them. A soldier the stage made is paired when he is made (MadePair) and that is final: he
+// is his own server's or nobody's, and his server is no other's. Any other client keeps the pair
+// he had (`pairs`, client -> server) while that server is there, or takes the nearest server
+// within `reach` that no other client has. 0 when none.
+struct MadePair {
+  uint64_t client = 0;
+  uint64_t server = 0;
+};
+struct ServerAt {
+  uint64_t id = 0;
+  float position[3] = {0, 0, 0};
+};
+uint64_t PairServer(uint64_t client, const float client_position[3], const std::vector<MadePair>& made,
+                    const std::map<uint64_t, uint64_t>& pairs, const std::vector<ServerAt>& servers, float reach);
 
 }  // namespace bf6d
