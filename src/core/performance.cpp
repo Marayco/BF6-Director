@@ -113,10 +113,20 @@ std::vector<ClipEvent> ClipsUnderway(const Shot& shot, double time) {
   return events;
 }
 
+namespace {
+
+// A clip's rate as it is used: 1 for one that is no rate.
+double RateOf(const Clip& clip) {
+  return std::isfinite(clip.rate) && clip.rate > 0.01f && clip.rate < 16.0f ? static_cast<double>(clip.rate) : 1.0;
+}
+
+}  // namespace
+
 int SixtiethsInto(const Clip& clip, double time, int fps) {
   const double frames = time - static_cast<double>(clip.start);
   if (frames <= 0) return 0;
-  return static_cast<int>(std::floor(frames * 60.0 / static_cast<double>(std::max(1, fps))));
+  // A hair let through, as UnitsOf: a moment computed as 0.9999 of a 60th is that 60th.
+  return static_cast<int>(std::floor(frames * 60.0 / static_cast<double>(std::max(1, fps)) * RateOf(clip) + 1e-9));
 }
 
 int CuePoint(int sixtieths, int length, bool loops) {
@@ -273,7 +283,20 @@ std::vector<ClipOrder> ClipFollower::Tick(const Shot& shot, double time, int fps
     order.what = pace == FilmPace::Running ? ClipOrder::What::Play : ClipOrder::What::Pose;
     // A slowed film, or one through a frozen world, is posed in parts of a 60th (PoseSubsteps,
     // FrozenPoseSubsteps), so that the body moves at every tick.
-    if ((pace == FilmPace::Slow || pace == FilmPace::ThroughFrozen) && substeps > 1) {
+    const double rate = RateOf(clip);
+    if (rate != 1.0) {
+      // A clip at another rate than the game plays it at is posed, even while the film runs, at its
+      // own moment, in as many parts of a 60th as move it at every 60th of the film (and finer as the
+      // pace asks).
+      const int pace_parts = (pace == FilmPace::Slow || pace == FilmPace::ThroughFrozen) ? std::max(1, substeps) : 1;
+      const double parts = std::ceil(static_cast<double>(pace_parts) / std::min(1.0, rate) - 1e-4);
+      const int cut = static_cast<int>(std::clamp(parts, 1.0, static_cast<double>(kMostPoseSubsteps)));
+      const double moment = (time - static_cast<double>(clip.start)) * 60.0 / static_cast<double>(std::max(1, fps)) * rate;
+      order.what = ClipOrder::What::Pose;
+      order.substeps = cut;
+      order.units = UnitsOf(moment, cut);
+      order.sixtieths = order.units / cut;
+    } else if ((pace == FilmPace::Slow || pace == FilmPace::ThroughFrozen) && substeps > 1) {
       const double moment = (time - static_cast<double>(clip.start)) * 60.0 / static_cast<double>(std::max(1, fps));
       order.substeps = substeps;
       order.units = UnitsOf(moment, substeps);

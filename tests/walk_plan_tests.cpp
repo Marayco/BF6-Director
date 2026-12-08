@@ -1,5 +1,6 @@
 #include "core/walk_plan.h"
 
+#include <algorithm>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -562,9 +563,103 @@ void TheWalkTheGameGaveUpIsKnown() {
   CHECK_EQ(follower.GaveUp(8), -1);
 }
 
+// --- how curved a walk is, and how fast he goes ---
+
+double Turn(const WalkPoint& a, const WalkPoint& b, const WalkPoint& c) {
+  const double h1 = std::atan2(static_cast<double>(b[0]) - a[0], static_cast<double>(b[2]) - a[2]);
+  const double h2 = std::atan2(static_cast<double>(c[0]) - b[0], static_cast<double>(c[2]) - b[2]);
+  return std::fabs(std::remainder(h2 - h1, 2 * 3.14159265358979));
+}
+
+void AStraightWalkKeepsItsCorners() {
+  const std::vector<WalkPoint> points = {{10, 0, 0}, {10, 0, 10}, {0, 0.5f, 10}};
+  const std::vector<WalkPoint> same = RoundedPath({0, 0, 0}, points, 0.0f);
+  CHECK_EQ(same.size(), points.size());
+  CHECK(same == points);
+  // One leg has no corner to round, however curved.
+  const std::vector<WalkPoint> one = {{4, 0, 3}};
+  CHECK(RoundedPath({0, 0, 0}, one, 1.0f) == one);
+  CHECK(RoundedPath({0, 0, 0}, {}, 1.0f).empty());
+}
+
+void ACurvedWalkRoundsItsCorners() {
+  const WalkPoint from{0, 0, 0};
+  const std::vector<WalkPoint> points = {{10, 0, 0}, {10, 0, 10}, {0, 1, 10}};
+  for (const float curve : {0.3f, 1.0f}) {
+    const std::vector<WalkPoint> path = RoundedPath(from, points, curve);
+    CHECK(path.size() > points.size());
+    // It still ends where he was told to go, and goes round each corner instead of through it.
+    CHECK(path.back() == points.back());
+    CHECK(PathLength(from, path) < PathLength(from, points) - 0.1);
+    for (const WalkPoint& p : path) CHECK(!(p[0] == 10 && p[2] == 0) && !(p[0] == 10 && p[2] == 10));
+    // No turn sharper than a few tens of degrees between the pieces the corner is cut into.
+    WalkPoint before = from;
+    for (size_t i = 0; i + 1 < path.size(); ++i) {
+      CHECK(Turn(before, path[i], path[i + 1]) < 0.6);
+      before = path[i];
+    }
+  }
+  // The more curved, the wider the corner: further from the point he was sent through.
+  const auto nearest = [&](float curve) {
+    double best = 1e9;
+    for (const WalkPoint& p : RoundedPath(from, points, curve)) best = std::min(best, std::hypot(p[0] - 10.0, p[2] - 0.0));
+    return best;
+  };
+  CHECK(nearest(1.0f) > nearest(0.3f) + 0.5);
+  // The walk's length on the timeline follows the rounded path.
+  Walk curved = MakeWalk(0, Gait::Walk, points);
+  curved.curve = 1.0f;
+  const Walk straight = MakeWalk(0, Gait::Walk, points);
+  const GaitTable table = Table();
+  const double rounded_m = WalkBlocks({curved}, from, 0.0f, 60, table)[0].metres;
+  CHECK(rounded_m < WalkBlocks({straight}, from, 0.0f, 60, table)[0].metres - 0.1);
+  CHECK_NEAR(rounded_m, PathLength(from, RoundedPath(from, points, 1.0f)), 1e-6);
+  // And where he stands halfway is on the rounded path, not on the corner's straight legs.
+  const std::vector<WalkBlock> blocks = WalkBlocks({curved}, from, 0.0f, 60, table);
+  const Stand mid = StandAt({curved}, from, 0.0f, blocks[0].frames * 0.25, 60, table);
+  const OnPath on = AlongPath(from, RoundedPath(from, points, 1.0f), mid.metres);
+  CHECK_NEAR(mid.position[0], on.position[0], 1e-4);
+  CHECK_NEAR(mid.position[2], on.position[2], 1e-4);
+}
+
+void AWalkAtAGentlerPaceTakesLonger() {
+  const GaitTable table = Table();
+  Walk brisk = MakeWalk(0, Gait::Walk, {{10, 0, 0}});
+  Walk slow = brisk;
+  slow.pace = 0.5f;
+  const WalkBlock fast_block = WalkBlocks({brisk}, {0, 0, 0}, 0.0f, 60, table)[0];
+  const WalkBlock slow_block = WalkBlocks({slow}, {0, 0, 0}, 0.0f, 60, table)[0];
+  CHECK_NEAR(slow_block.seconds, WalkSeconds(10, PacedTiming(table.walk, 0.5f)), 1e-9);
+  CHECK(slow_block.seconds > fast_block.seconds * 1.6);
+  CHECK_NEAR(PacedTiming(table.walk, 0.5f).speed, table.walk.speed * 0.5f, 1e-6);
+  // Outside its range a pace is brought into it.
+  CHECK_NEAR(PacedTiming(table.walk, 0.0f).speed, table.walk.speed * kSlowestPace, 1e-6);
+  CHECK_NEAR(PacedTiming(table.walk, 9.0f).speed, table.walk.speed * kFastestPace, 1e-6);
+  // The game is asked for the pace, and the points of the rounded path.
+  Walk curved = slow;
+  curved.points = {{10, 0, 0}, {10, 0, 10}};
+  curved.curve = 0.5f;
+  const Shot shot = ShotWith({curved});
+  WalkFollower follower;
+  const std::vector<WalkOrder> orders = follower.Tick(shot, 1, 60, true, Soldier, table);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK_NEAR(orders[0].pace, 0.5f, 1e-6);
+  CHECK(orders[0].points.size() > 2);
+  CHECK(orders[0].points.back() == curved.points.back());
+  // A glided walk's stride plays at its pace, so his feet keep to the ground.
+  Strides strides;
+  strides.walk = "C_Walk";
+  const Shot strided = WithStrides(shot, 60, table, strides, [](int, int) { return true; });
+  CHECK_EQ(strided.items[0].clips.size(), size_t{1});
+  CHECK_NEAR(strided.items[0].clips[0].rate, 0.5f, 1e-6);
+}
+
 }  // namespace
 
 int main() {
+  AStraightWalkKeepsItsCorners();
+  ACurvedWalkRoundsItsCorners();
+  AWalkAtAGentlerPaceTakesLonger();
   GaitsHaveNamesAndTheGamesSpeeds();
   APathIsMeasuredAlongTheGround();
   AWalkLastsItsStartItsCruiseAndItsStop();

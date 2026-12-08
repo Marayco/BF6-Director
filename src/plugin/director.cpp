@@ -1,11 +1,14 @@
 #include "plugin/director.h"
 
+#include <process.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iterator>
@@ -20,6 +23,8 @@
 #include "core/camera_track.h"
 #include "core/cast.h"
 #include "core/film.h"
+#include "core/film_carry.h"
+#include "core/film_io.h"
 #include "core/fly_camera.h"
 #include "core/forced_value.h"
 #include "core/grain_tint.h"
@@ -1578,8 +1583,77 @@ void Apply(bool place = true) {
   fly::Place(pose.position, angles, fov);
 }
 
+// --- the film across a swap of the plugin (core/film_carry.h) ---
+
+// Documents\BF6 Director\carried-film-<this game's pid>.json; empty when there is no such folder.
+std::string CarryPath() {
+  const std::string home = ui::HomeFolder();
+  return home.empty() ? std::string() : home + "\\" + CarriedFilmName(static_cast<uint32_t>(_getpid()));
+}
+
+int64_t NowSeconds() {
+  return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// The plugin goes: a film with anything in it is written for the next one, the time it was written on
+// its first line. With g_mutex held.
+void CarryFilmOut() {
+  if (!g_doc || !FilmWorthCarrying(g_doc->film())) return;
+  const std::string path = CarryPath();
+  std::string error;
+  if (path.empty() || !ui::WriteText(path, "written " + std::to_string(NowSeconds()) + "\n" + FilmToText(g_doc->film()), &error)) {
+    log::Line("film: not kept for the next plugin: %s", error.c_str());
+    return;
+  }
+  log::Line("film: kept for the next plugin in %s", path.c_str());
+}
+
+// The plugin comes: the film the one before it kept, if it is fresh, is the film. The file goes
+// either way. With g_mutex held, g_doc made.
+void CarryFilmIn() {
+  // Films other games kept and nobody took (the game closed with the plugin in) go once stale.
+  if (const std::string home = ui::HomeFolder(); !home.empty()) {
+    std::error_code error;
+    const auto now = std::filesystem::file_time_type::clock::now();
+    for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::u8path(home), error)) {
+      const std::string name = entry.path().filename().u8string();
+      if (name.rfind("carried-film-", 0) != 0 || entry.path().extension() != ".json") continue;
+      std::error_code ignored;
+      const auto written = std::filesystem::last_write_time(entry.path(), ignored);
+      if (!ignored && now - written > std::chrono::seconds(kCarryFreshSeconds)) std::filesystem::remove(entry.path(), ignored);
+    }
+  }
+  const std::string path = CarryPath();
+  if (path.empty() || !ui::FileExists(path)) return;
+  std::string text;
+  std::string error;
+  const bool read = ui::ReadText(path, &text, &error);
+  std::error_code ignored;
+  std::filesystem::remove(std::filesystem::u8path(path), ignored);
+  if (!read) return;
+  const size_t line = text.find('\n');
+  int64_t written = 0;
+  constexpr char kWritten[] = "written ";
+  if (line != std::string::npos && text.compare(0, sizeof(kWritten) - 1, kWritten) == 0) {
+    written = std::strtoll(text.c_str() + sizeof(kWritten) - 1, nullptr, 10);
+  }
+  if (line == std::string::npos || !CarryIsFresh(written, NowSeconds())) {
+    log::Line("film: the one kept by the plugin before is stale and was not opened");
+    return;
+  }
+  Film film;
+  if (!FilmFromText(std::string_view(text).substr(line + 1), &film, &error)) {
+    log::Line("film: the one kept by the plugin before did not open: %s", error.c_str());
+    return;
+  }
+  *g_doc = Document(std::move(film));
+  log::Line("film: opened the one the plugin before kept (%lld s old)", static_cast<long long>(NowSeconds() - written));
+}
+
 void Ensure() {
-  if (!g_doc) g_doc = std::make_unique<Document>(GameFilm());
+  if (g_doc) return;
+  g_doc = std::make_unique<Document>(GameFilm());
+  CarryFilmIn();
 }
 
 // --- the actors' clips ---
@@ -1635,7 +1709,7 @@ void CarryWalks(const std::vector<WalkOrder>& orders) {
     if (order.what == WalkOrder::What::Halt) {
       walker::HaltLater(soldier);
     } else {
-      walker::GoLater(soldier, order.points, order.gait, order.from, order.heading);
+      walker::GoLater(soldier, order.points, order.gait, order.from, order.heading, order.pace);
     }
   }
   if (!orders.empty()) KeepMarks();   // the keeper leaves a walking soldier to the game, and takes him back
@@ -3061,6 +3135,7 @@ void Shutdown() {
   }
   RestoreLook();
   std::lock_guard<std::mutex> lock(g_mutex);
+  CarryFilmOut();
   g_ui.reset();
 }
 

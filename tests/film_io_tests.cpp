@@ -32,6 +32,7 @@ bool Same(const Clip& a, const Clip& b) { return a.start == b.start && a.length 
 
 bool Same(const Walk& a, const Walk& b) {
   if (a.start != b.start || a.gait != b.gait || a.points.size() != b.points.size()) return false;
+  if (!Exact(a.curve, b.curve) || !Exact(a.pace, b.pace)) return false;
   for (size_t i = 0; i < a.points.size(); ++i) {
     for (size_t k = 0; k < 3; ++k) {
       if (!Exact(a.points[i][k], b.points[i][k])) return false;
@@ -534,6 +535,14 @@ void TestAnActorsWalksAreWrittenAndRead() {
   const Film back = Opened(text);
   const Item& read = ItemOf(back, 0, 1);
   CHECK(read.walks.size() == 1 && Same(read.walks[0], walk));
+  // A straight walk at the gait's own pace says neither; a curved one at a gentler pace says both.
+  CHECK(!Has(text, "\"curve\"") && !Has(text, "\"pace\""));
+  actor.walks[0].curve = 0.75f;
+  actor.walks[0].pace = 0.5f;
+  film.shots[0].items.back() = actor;
+  const std::string shaped = FilmToText(film);
+  CHECK(Has(shaped, "\"curve\": 0.75") && Has(shaped, "\"pace\": 0.5"));
+  CHECK(Same(ItemOf(Opened(shaped), 0, 1).walks[0], actor.walks[0]));
   // An item with no walks writes none: a film without them reads as it was written before walks.
   CHECK(!Has(FilmToText(GameFilm()), "walks"));
 }

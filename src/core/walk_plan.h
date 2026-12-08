@@ -42,6 +42,22 @@ struct GaitTable {
 // The game's own, as measured on its soldiers.
 GaitTable MeasuredGaits();
 
+// A walk's pace (core/walk.h Walk::pace) is a share of the gait's own speed, from a slow walk to
+// the gait as the game goes it. The game takes it as the speed scale of his move order (speed =
+// scale x the gait's share x his top speed).
+inline constexpr float kSlowestPace = 0.4f;
+inline constexpr float kFastestPace = 1.0f;
+float ClampedPace(float pace);
+// The gait's timing at a pace: its speed scaled; he still sets off, gathers and loses speed in the
+// same time.
+GaitTiming PacedTiming(const GaitTiming& timing, float pace);
+
+// The path he walks for a walk's points from `from`, each corner (every point but the last) rounded by
+// `curve` (0 to 1, Walk::curve): the corner is cut that share of the way along the shorter of its two
+// legs' halves and the cut is filled with a curve through it in short pieces, none turning more than a
+// few tens of degrees. 0 (or a path of one leg) gives the points as they are. It ends on the last point.
+std::vector<WalkPoint> RoundedPath(const WalkPoint& from, const std::vector<WalkPoint>& points, float curve);
+
 // Metres along the ground (heights left out: the speeds are measured so) from `from` through the
 // points.
 double PathLength(const WalkPoint& from, const std::vector<WalkPoint>& points);
@@ -161,7 +177,8 @@ struct WalkOrder {
   What what = What::Go;
   int walk = -1;
   Gait gait = Gait::Walk;
-  std::vector<WalkPoint> points;   // Go: the points still ahead
+  float pace = 1.0f;               // Go: the walk's pace (the order's speed scale)
+  std::vector<WalkPoint> points;   // Go: the points still ahead, of the rounded path
   WalkPoint from{};                // Go: where the plan has him at that moment
   float heading = 0;               //     and the way he faces
 };

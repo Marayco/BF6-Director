@@ -612,9 +612,44 @@ void AHandCueInASlowWorldIsPosedBetweenSixtieths() {
   CHECK(Step(step, HandStep::What::Play, 30) && step.substeps == 1 && step.units == 30);
 }
 
+// A clip at a slower rate (the stride of a walk at a gentler pace, core/walk_plan.h WithStrides) shows
+// that much of the clip for each 60th of the film. The game plays a cue at its own rate, so such a
+// clip is posed, even while the film runs, in as many parts of a 60th as move it at every 60th.
+void AClipAtASlowerRateIsPosedAtItsOwnMoment() {
+  Clip slow = Make(0, 600, "C_Walk");
+  slow.rate = 0.5f;
+  CHECK_EQ(SixtiethsInto(slow, 120, 60), 60);   // two seconds in: one second of the clip
+  CHECK_EQ(SixtiethsInto(Make(0, 600), 120, 60), 120);
+  const Shot shot = ShotWith({slow});
+  ClipFollower follower;
+  std::vector<ClipOrder> orders = follower.Tick(shot, 10, 60, FilmPace::Running, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(orders[0].what == ClipOrder::What::Pose);
+  CHECK_EQ(orders[0].substeps, 2);
+  CHECK_EQ(orders[0].units, 10);   // 5 60ths of the clip, in halves
+  CHECK_EQ(orders[0].sixtieths, 5);
+  // A new pose at each 60th of the film.
+  orders = follower.Tick(shot, 11, 60, FilmPace::Running, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK_EQ(orders[0].units, 11);
+  CHECK(follower.Tick(shot, 11.2, 60, FilmPace::Running, OneEach).empty());
+  // Slowed or through a frozen world, the parts the pace asks for are cut finer by the rate.
+  ClipFollower frozen;
+  orders = frozen.Tick(shot, 10, 60, FilmPace::ThroughFrozen, OneEach, 4);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK_EQ(orders[0].substeps, 8);
+  CHECK_EQ(orders[0].units, 40);
+  // Standing, the pose is the clip's moment too.
+  ClipFollower standing;
+  orders = standing.Tick(shot, 120, 60, FilmPace::Standing, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK_EQ(orders[0].sixtieths, 60);
+}
+
 }  // namespace
 
 int main() {
+  AClipAtASlowerRateIsPosedAtItsOwnMoment();
   PlacingKeepsOrderAndNeverOverlaps();
   PlacingIsRefusedWithoutRoomOrLabel();
   MovingAndResizing();

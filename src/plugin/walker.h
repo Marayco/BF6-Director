@@ -62,7 +62,8 @@ State Read(uintptr_t client_soldier);
 // follower was at. Waits for his brain's update (at most 3 s). The request's id; 0 with why.
 // Where his AI goes by an order that names a gait (a made soldier's names Patrol), the order's gait
 // is set to this one meanwhile, and put back by Halt: it outranks the request's (walker.cpp).
-uint32_t Go(uintptr_t client_soldier, const std::vector<WalkPoint>& points, Gait gait, std::string* error);
+// pace: the walk's (core/walk_plan.h ClampedPace), as the request's speed scale and his order's.
+uint32_t Go(uintptr_t client_soldier, const std::vector<WalkPoint>& points, Gait gait, std::string* error, float pace = 1.0f);
 // The walk the walker sent him ends where he is, if it still goes. True when nothing goes on.
 bool Halt(uintptr_t client_soldier, std::string* error);
 // The game gave up the walk last sent him: it was refused, or the follower found no path for him
@@ -75,7 +76,8 @@ bool GaveUp(uintptr_t client_soldier);
 // more than kPutFirst from `from` (where the plan has him: the film came into the walk part-way) is
 // first put there, turned to `heading`.
 inline constexpr float kPutFirst = 0.5f;
-void GoLater(uintptr_t client_soldier, std::vector<WalkPoint> points, Gait gait, const WalkPoint& from, float heading);
+void GoLater(uintptr_t client_soldier, std::vector<WalkPoint> points, Gait gait, const WalkPoint& from, float heading,
+             float pace = 1.0f);
 void HaltLater(uintptr_t client_soldier);
 
 struct Counts {

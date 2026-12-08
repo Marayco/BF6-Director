@@ -115,6 +115,64 @@ GaitTable MeasuredGaits() {
   return table;
 }
 
+float ClampedPace(float pace) {
+  if (!std::isfinite(pace)) return 1.0f;
+  return std::clamp(pace, kSlowestPace, kFastestPace);
+}
+
+GaitTiming PacedTiming(const GaitTiming& timing, float pace) {
+  GaitTiming paced = timing;
+  paced.speed = timing.speed * ClampedPace(pace);
+  return paced;
+}
+
+std::vector<WalkPoint> RoundedPath(const WalkPoint& from, const std::vector<WalkPoint>& points, float curve) {
+  const float c = std::isfinite(curve) ? std::clamp(curve, 0.0f, 1.0f) : 0.0f;
+  if (!(c > 0.0f) || points.size() < 2) return points;
+  // Each corner takes at most half of each of its legs, so two corners never reach into each other.
+  constexpr double kPiece = 15.0 * kRadiansPerDegree;   // the most a piece of a rounded corner turns
+  std::vector<WalkPoint> out;
+  const auto push = [&](const WalkPoint& p) {
+    if (!out.empty()) {
+      const WalkPoint& last = out.back();
+      if (Ground(last, p) < kSamePlace && std::fabs(static_cast<double>(last[1]) - p[1]) < kSamePlace) return;
+    }
+    out.push_back(p);
+  };
+  for (size_t i = 0; i + 1 < points.size(); ++i) {
+    const WalkPoint& a = i == 0 ? from : points[i - 1];
+    const WalkPoint& p = points[i];
+    const WalkPoint& b = points[i + 1];
+    const double la = Ground(a, p), lb = Ground(p, b);
+    const double turn = la > kSamePlace && lb > kSamePlace
+                            ? std::fabs(Wrapped(static_cast<double>(HeadingAlong(p, b)) - HeadingAlong(a, p)))
+                            : 0.0;
+    if (turn < 1.0 * kRadiansPerDegree) {
+      push(p);
+      continue;
+    }
+    const double cut = c * 0.5 * std::min(la, lb);
+    WalkPoint enter{}, leave{};
+    for (int k = 0; k < 3; ++k) {
+      enter[k] = static_cast<float>(p[k] + (static_cast<double>(a[k]) - p[k]) * cut / la);
+      leave[k] = static_cast<float>(p[k] + (static_cast<double>(b[k]) - p[k]) * cut / lb);
+    }
+    // A quadratic curve from where the corner is cut, drawn towards the point, to where it rejoins.
+    const int pieces = std::clamp(static_cast<int>(std::ceil(turn / kPiece)), 2, 12);
+    for (int s = 0; s <= pieces; ++s) {
+      const double t = static_cast<double>(s) / pieces;
+      WalkPoint q{};
+      for (int k = 0; k < 3; ++k) {
+        q[k] = static_cast<float>((1 - t) * (1 - t) * enter[k] + 2 * (1 - t) * t * p[k] + t * t * leave[k]);
+      }
+      push(q);
+    }
+  }
+  push(points.back());
+  if (out.back() != points.back()) out.push_back(points.back());
+  return out;
+}
+
 double PathLength(const WalkPoint& from, const std::vector<WalkPoint>& points) {
   double metres = 0;
   WalkPoint at = from;
@@ -206,11 +264,12 @@ std::vector<WalkBlock> WalkBlocks(const std::vector<Walk>& walks, const WalkPoin
     block.start = walk.start;
     block.from = at;
     block.from_heading = facing;
-    block.metres = PathLength(at, walk.points);
-    block.seconds = WalkSeconds(block.metres, gaits[walk.gait]);
+    const std::vector<WalkPoint> path = RoundedPath(at, walk.points, walk.curve);
+    block.metres = PathLength(at, path);
+    block.seconds = WalkSeconds(block.metres, PacedTiming(gaits[walk.gait], walk.pace));
     block.frames = std::max(1, static_cast<int>(std::ceil(block.seconds * rate - 1e-9)));
     blocks.push_back(block);
-    if (block.metres > kSamePlace) facing = AlongPath(at, walk.points, block.metres).heading;
+    if (block.metres > kSamePlace) facing = AlongPath(at, path, block.metres).heading;
     at = EndOf(at, walk.points);
   }
   return blocks;
@@ -239,8 +298,8 @@ Stand StandAt(const std::vector<Walk>& walks, const WalkPoint& mark, float headi
     if (time < static_cast<double>(block.start) + block.frames) {
       stand.walk = static_cast<int>(i);
       stand.seconds = (time - block.start) / rate;
-      stand.metres = DistanceAt(stand.seconds, block.metres, gaits[walk.gait]);
-      const OnPath on = AlongPath(block.from, walk.points, stand.metres);
+      stand.metres = DistanceAt(stand.seconds, block.metres, PacedTiming(gaits[walk.gait], walk.pace));
+      const OnPath on = AlongPath(block.from, RoundedPath(block.from, walk.points, walk.curve), stand.metres);
       stand.position = on.position;
       stand.heading = on.heading;
       if (block.metres > kSamePlace) {
@@ -259,8 +318,9 @@ Stand StandAt(const std::vector<Walk>& walks, const WalkPoint& mark, float headi
       stand.heading = blocks[i + 1].from_heading;
     } else {
       stand.position = EndOf(block.from, walk.points);
-      stand.heading = block.metres > kSamePlace ? AlongPath(block.from, walk.points, block.metres).heading
-                                                : block.from_heading;
+      stand.heading = block.metres > kSamePlace
+                          ? AlongPath(block.from, RoundedPath(block.from, walk.points, walk.curve), block.metres).heading
+                          : block.from_heading;
     }
   }
   return stand;
@@ -373,7 +433,8 @@ std::vector<WalkOrder> WalkFollower::Tick(const Shot& shot, double time, int fps
     if (w < 0) continue;
     const Walk& walk = item.walks[static_cast<size_t>(w)];
     const Stand stand = StandAt(item.walks, mark, heading, time, rate, gaits);
-    std::vector<WalkPoint> ahead = PointsAhead(blocks[static_cast<size_t>(w)].from, walk.points, stand.metres);
+    const WalkPoint& from = blocks[static_cast<size_t>(w)].from;
+    std::vector<WalkPoint> ahead = PointsAhead(from, RoundedPath(from, walk.points, walk.curve), stand.metres);
     if (ahead.empty()) continue;   // nothing left to walk: the keeper stands him at its end
     WalkOrder order;
     order.item = item.id;
@@ -381,6 +442,7 @@ std::vector<WalkOrder> WalkFollower::Tick(const Shot& shot, double time, int fps
     order.what = WalkOrder::What::Go;
     order.walk = w;
     order.gait = walk.gait;
+    order.pace = ClampedPace(walk.pace);
     order.points = std::move(ahead);
     order.from = stand.position;
     order.heading = stand.heading;
@@ -472,6 +534,7 @@ Shot WithStrides(const Shot& shot, int fps, const GaitTable& gaits, const Stride
       stride.start = blocks[w].start;
       stride.length = std::max(1, blocks[w].frames);
       stride.label = cycle;
+      stride.rate = ClampedPace(item.walks[w].pace);   // his legs keep to a gentler pace
       item.clips.push_back(std::move(stride));
     }
   }

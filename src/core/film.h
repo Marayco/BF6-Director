@@ -37,6 +37,9 @@ struct Clip {
   int start = 0;
   int length = 0;
   std::string label;
+  // How much of the clip a 60th of the film shows: 1 as the game plays it. Below 1 only for the
+  // stride of a walk at a gentler pace (core/walk_plan.h WithStrides); never saved.
+  float rate = 1.0f;
 };
 
 struct Item {

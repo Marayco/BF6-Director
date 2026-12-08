@@ -136,17 +136,30 @@ void DirectorUi::DrawWalksInPicture(ImDrawList* list, const CameraView& view, fl
       // A run is drawn bolder than a walk.
       const float width = px(walk.gait == Gait::Run ? 3.0f : 2.0f);
       const ImU32 line = lit ? (picked ? color::Accent() : WithAlpha(color::Accent(), 200)) : IM_COL32(255, 255, 255, 110);
-      ImVec2 last;
-      bool have_last = at(blocks[w].from, &last);
-      for (size_t p = 0; p < walk.points.size(); ++p) {
+      // The path he walks (its corners rounded as the walk's curve says), in runs of what is in view.
+      std::vector<std::vector<ImVec2>> runs(1);
+      const auto add = [&](const WalkPoint& world) {
         ImVec2 here;
-        const bool seen = at(walk.points[p], &here);
-        if (seen && have_last) {
-          list->AddLine(last, here, IM_COL32(0, 0, 0, 120), width + px(2));
-          list->AddLine(last, here, line, width);
+        if (at(world, &here)) {
+          runs.back().push_back(here);
+        } else if (!runs.back().empty()) {
+          runs.emplace_back();
         }
-        last = here;
-        have_last = seen;
+      };
+      add(blocks[w].from);
+      for (const WalkPoint& point : RoundedPath(blocks[w].from, walk.points, walk.curve)) add(point);
+      // Under it a soft glow, widest and faintest first, brighter on an actor who is picked.
+      const ImU32 wash = lit ? color::Accent() : IM_COL32(255, 255, 255, 255);
+      constexpr float kGlow[][2] = {{24.0f, 9.0f}, {16.0f, 14.0f}, {10.0f, 22.0f}, {6.0f, 32.0f}};
+      for (const std::vector<ImVec2>& run : runs) {
+        if (run.size() < 2) continue;
+        const int n = static_cast<int>(run.size());
+        for (const auto& glow : kGlow) {
+          const uint32_t alpha = static_cast<uint32_t>(glow[1] * (lit ? 1.0f : 0.6f));
+          list->AddPolyline(run.data(), n, WithAlpha(wash, alpha), ImDrawFlags_None, px(glow[0]) + width);
+        }
+        list->AddPolyline(run.data(), n, IM_COL32(0, 0, 0, 120), ImDrawFlags_None, width + px(2));
+        list->AddPolyline(run.data(), n, line, ImDrawFlags_None, width);
       }
       // The dots: where he goes through, the last one larger (where the walk ends).
       for (size_t p = 0; p < walk.points.size(); ++p) {
@@ -357,6 +370,9 @@ void DirectorUi::DrawWalkSection(int item_id, const std::string& name) {
   at.y += px(42);
   const std::vector<WalkBlock> blocks = WalkBlocksOf(*actor, fps, MeasuredGaits());
   const float row = px(28);
+  int shaped = -1;   // a walk whose Curve or Pace was moved this frame
+  Walk shaped_walk;
+  const char* shaped_label = "";
   for (size_t i = 0; i < actor->walks.size() && i < blocks.size(); ++i) {
     const Walk& walk = actor->walks[i];
     ImGui::PushID(static_cast<int>(i));
@@ -385,8 +401,48 @@ void DirectorUi::DrawWalkSection(int item_id, const std::string& name) {
       ImGui::PopID();
       break;
     }
-    ImGui::PopID();
     at.y += row;
+    // How round its corners are and how fast he goes: for the walk picked, or the only one.
+    if (picked || actor->walks.size() == 1) {
+      ImGui::SetCursorScreenPos(at);
+      float curve = walk.curve;
+      char shown[48];
+      if (curve < 0.005f) {
+        std::snprintf(shown, sizeof(shown), "Straight");
+      } else {
+        std::snprintf(shown, sizeof(shown), "%d%%", static_cast<int>(std::lround(curve * 100.0f)));
+      }
+      const bool curved = SliderField("Curve", &curve, 0.0f, 1.0f, shown);
+      float pace = walk.pace;
+      if (pace > kFastestPace - 0.005f) {
+        std::snprintf(shown, sizeof(shown), "%s's own", walk.gait == Gait::Run ? "Run" : "Walk");
+      } else {
+        std::snprintf(shown, sizeof(shown), "%d%%%s", static_cast<int>(std::lround(pace * 100.0f)),
+                      pace < 0.6f ? ", slow" : "");
+      }
+      const bool paced = SliderField("Pace", &pace, kSlowestPace, kFastestPace, shown);
+      if (curved || paced) {
+        shaped = static_cast<int>(i);
+        shaped_walk = walk;
+        shaped_walk.curve = std::round(std::clamp(curve, 0.0f, 1.0f) * 100.0f) / 100.0f;
+        shaped_walk.pace = std::round(ClampedPace(pace) * 100.0f) / 100.0f;
+        shaped_label = curved ? "Curve walk" : "Change walk pace";
+      }
+      at = ImGui::GetCursorScreenPos();
+    }
+    ImGui::PopID();
+  }
+  // Stored after the rows are drawn, so that none of them is left out for a frame.
+  if (shaped >= 0 && shaped < static_cast<int>(actor->walks.size())) {
+    std::vector<Walk> walks = actor->walks;
+    walks[static_cast<size_t>(shaped)] = shaped_walk;
+    walk_shaping_ = true;
+    StoreWalks(item_id, std::move(walks), shaped_label, "shape-walk");
+  }
+  // A Curve or Pace drag is one undo step: it ends when the button is let go.
+  if (walk_shaping_ && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+    walk_shaping_ = false;
+    doc_->EndGesture();
   }
   ImGui::SetCursorScreenPos(at);
   ImGui::Dummy(ImVec2(row_width_, px(6)));

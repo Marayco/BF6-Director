@@ -132,6 +132,8 @@ std::string WalkList() {
                 .U64("start", static_cast<uint64_t>(walk.walk.start))
                 .U64("frames", static_cast<uint64_t>(walk.frames))
                 .Str("gait", GaitName(walk.walk.gait))
+                .Raw("curve", Number(walk.walk.curve))
+                .Raw("pace", Number(walk.walk.pace))
                 .Raw("metres", Number(walk.metres))
                 .Raw("seconds", Number(walk.seconds))
                 .Bool("walking", walk.walking)
@@ -186,7 +188,8 @@ std::string Film(const Tokens& t) {
   const std::string usage =
       "usage: film walk list | film walk add <actor> <frame> walk|run <x> <y> <z> [...] | "
       "film walk points <actor> <index> <x> <y> <z> [...] | film walk gait <actor> <index> walk|run | "
-      "film walk start <actor> <index> <frame> | film walk remove <actor> <index> | film walk at <actor> <frame>";
+      "film walk start <actor> <index> <frame> | film walk curve <actor> <index> <0 to 1> | "
+      "film walk pace <actor> <index> <0.4 to 1> | film walk remove <actor> <index> | film walk at <actor> <frame>";
   std::string error;
   if (t.size() == 3 && t[2] == "list") return WalkList();
   int item = 0;
@@ -230,6 +233,12 @@ std::string Film(const Tokens& t) {
     if (!GaitFromName(t[5], &walk.gait)) return protocol::Error(usage);
   } else if (t[2] == "start" && t.size() == 6) {
     if (!ParseInt(t[5], &walk.start)) return protocol::Error(usage);
+  } else if (t[2] == "curve" && t.size() == 6) {
+    if (!ParseFloat(t[5], &walk.curve) || walk.curve < 0 || walk.curve > 1) return protocol::Error("a curve is 0 (straight) to 1");
+  } else if (t[2] == "pace" && t.size() == 6) {
+    if (!ParseFloat(t[5], &walk.pace) || walk.pace < kSlowestPace || walk.pace > kFastestPace) {
+      return protocol::Error("a pace is 0.4 (a slow walk) to 1 (the gait's own)");
+    }
   } else {
     return protocol::Error(usage);
   }

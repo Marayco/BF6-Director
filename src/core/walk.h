@@ -25,6 +25,11 @@ struct Walk {
   int start = 0;
   Gait gait = Gait::Walk;
   std::vector<WalkPoint> points;
+  // How round its corners are: 0 straight through each point, 1 as round as the legs allow.
+  // core/walk_plan.h RoundedPath.
+  float curve = 0.0f;
+  // How fast he goes, as a share of the gait's own speed. core/walk_plan.h PacedTiming.
+  float pace = 1.0f;
 };
 
 }  // namespace bf6d

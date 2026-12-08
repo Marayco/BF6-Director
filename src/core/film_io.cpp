@@ -59,13 +59,17 @@ Value ViewValue(const CameraView& view) {
   return out;
 }
 
-// An actor's walks: [{"start": frame, "gait": "walk" | "run", "points": [[x, y, z], ...]}, ...].
+// An actor's walks: [{"start": frame, "gait": "walk" | "run", "points": [[x, y, z], ...]}, ...], with
+// "curve" (0 to 1) and "pace" (a share of the gait's speed) where they are not a straight walk at the
+// gait's own pace.
 Value WalksValue(const std::vector<Walk>& walks) {
   Value list = Value::Array();
   for (const Walk& walk : walks) {
     Value entry = Value::Object();
     entry.Set("start", Value::Number(walk.start));
     entry.Set("gait", Value::String(GaitName(walk.gait)));
+    if (walk.curve != 0.0f) entry.Set("curve", Value::Number(walk.curve));
+    if (walk.pace != 1.0f) entry.Set("pace", Value::Number(walk.pace));
     Value points = Value::Array();
     for (const WalkPoint& point : walk.points) points.Push(Numbers(point.data(), point.size()));
     entry.Set("points", std::move(points));
@@ -210,6 +214,8 @@ void ReadWalks(const Value& object, Item* item) {
     Walk walk;
     walk.start = std::max(0, IntField(entry, "start", 0));
     if (const Value* gait = entry.Find("gait"); gait && gait->is_string()) GaitFromName(gait->as_string(), &walk.gait);
+    walk.curve = std::clamp(ToFloat(entry.Find("curve"), 0.0f), 0.0f, 1.0f);
+    walk.pace = std::clamp(ToFloat(entry.Find("pace"), 1.0f), 0.4f, 1.0f);   // walk_plan.h kSlowestPace, kFastestPace
     for (const Value& point : ListField(entry, "points")) {
       if (!point.is_array()) continue;
       const std::vector<Value>& parts = point.items();

@@ -637,6 +637,7 @@ class DirectorUi {
   int walk_point_ = -1;
   bool walk_focus_ = false;            // the last click picked a walk or a point of one: Delete removes it
   bool walk_dragging_ = false;         // a point of the picked walk follows the pointer
+  bool walk_shaping_ = false;          // a walk's Curve or Pace slider is held: one undo step for the drag
   int walk_bar_item_ = 0;              // the actor whose walk bar is dragged on the timeline
   int walk_bar_grab_ = 0;              // frames from its start to where it was grabbed
 

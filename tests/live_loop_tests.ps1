@@ -976,10 +976,17 @@ try {
   $r = Tool cmd --pid $b.id fly on $b.camera
   Check 'fly: starts again' ($r.code -eq 0 -and $r.json.ok -eq $true)
 
+  # The film is kept across a swap (core/film_carry.h; regression, 2026-12-08: every swap of a new
+  # build into the game emptied the person's film). A key on it, so there is something to keep.
+  $null = Tool cmd --pid $b.id film key
+  $filmBefore = (Tool cmd --pid $b.id film state).json
+  $carried = Join-Path ([Environment]::GetFolderPath('MyDocuments')) ("BF6 Director\carried-film-{0}.json" -f $b.id)
+
   # 3. Eject leaves the process running and the plugin gone; a new inject works (hot reload).
   # A probe and a table probe are still installed and the fly camera is flying at this point:
   # leaving must take them out and give the input back first.
   $r = Tool eject --pid $b.id
+  Check 'eject: the film is kept for the next plugin' (Test-Path -LiteralPath $carried)
   Check 'eject succeeds' ($r.code -eq 0 -and $r.json.ok -eq $true)
   $s = Tool status --pid $b.id
   Check 'after eject: process alive, plugin gone' ($s.json.running -eq $true -and $s.json.loaded -eq $false -and -not $b.proc.HasExited)
@@ -996,6 +1003,11 @@ try {
   $r0module = $r.json.module
   $r = Tool cmd --pid $b.id ping
   Check 'ping answers after reload' ($r.code -eq 0 -and $r.json.ok -eq $true)
+  $r = Tool cmd --pid $b.id film state
+  if ("$($r.json.keys)" -ne "$($filmBefore.keys)") { Write-Host "  carried film: keys $($r.json.keys), before $($filmBefore.keys)" }
+  Check 'reload: the film the plugin before held is the film' ($r.code -eq 0 -and "$($r.json.keys)" -ne '' -and
+    "$($r.json.keys)" -eq "$($filmBefore.keys)" -and $r.json.length -eq $filmBefore.length)
+  Check 'reload: the kept film is taken, not left lying' (-not (Test-Path -LiteralPath $carried))
   Check 'the code under the removed probe is what it was' ((Tool cmd --pid $b.id r $b.tick 16).json.hex -eq $before)
   Check 'the object the table probe was on has its own table back' ((Tool cmd --pid $b.id r $b.object 8).json.hex -eq $table)
   Check 'the host has its own time scale back' ((Bytes $b.id $b.timeScale 4) -eq '0000803F')
@@ -1390,6 +1402,13 @@ try {
   Stop-Stub $b
   Stop-Stub $g
   foreach ($id in $launched) { Stop-Pid $id }
+  # A film a stand-in's plugin kept for the next one (core/film_carry.h) is not left in Documents.
+  foreach ($one in @($a, $b, $g)) {
+    if ($one -and $one.id) {
+      $kept = Join-Path ([Environment]::GetFolderPath('MyDocuments')) ("BF6 Director\carried-film-{0}.json" -f $one.id)
+      Remove-Item -LiteralPath $kept -ErrorAction SilentlyContinue
+    }
+  }
 }
 
 if ($script:failures -eq 0) {

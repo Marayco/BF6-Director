@@ -167,6 +167,8 @@ struct Sent {
   uintptr_t speed = 0;      // his order's DesiredMoveSpeed, set to the gait (0: none)
   uint32_t speed_was = 0;   // and what it was, put back when he is halted
   uint32_t speed_set = 0;
+  float scale_was = 1.0f;   // and its speed scale, set to the walk's pace (walk_plan.h PacedTiming)
+  float scale_set = 1.0f;
   bool no_path = false;     // the game gave the walk up (latched: the follower forgets in 3 updates)
 };
 std::mutex g_mutex;
@@ -179,6 +181,8 @@ void PutSpeedBack(const Sent& sent, uintptr_t systems, int slot) {
   if (!sent.speed || !systems || slot < 0 || OrderSpeed(systems, slot) != sent.speed) return;
   uint32_t now = 0;
   if (Peek(sent.speed, &now) && now == sent.speed_set) xhook::memory::WriteSafe(sent.speed, &sent.speed_was, sizeof(sent.speed_was));
+  float scale = 0;
+  if (Peek(sent.speed - 4, &scale) && scale == sent.scale_set) xhook::memory::WriteSafe(sent.speed - 4, &sent.scale_was, sizeof(sent.scale_was));
 }
 
 void Failed(const std::string& error) {
@@ -192,6 +196,7 @@ struct Order {
   bool go = false;
   std::vector<WalkPoint> points;
   Gait gait = Gait::Walk;
+  float pace = 1.0f;
   WalkPoint from{};
   float heading = 0;
 };
@@ -239,7 +244,7 @@ void WorkLoop() {
     std::string error;
     if (order.go) {
       PutFirst(soldier, order);
-      if (!Go(soldier, order.points, order.gait, &error)) {
+      if (!Go(soldier, order.points, order.gait, &error, order.pace)) {
         log::Line("walker: %p could not be sent off: %s", reinterpret_cast<void*>(soldier), error.c_str());
       }
     } else if (!Halt(soldier, &error)) {
@@ -323,7 +328,8 @@ State Read(uintptr_t client_soldier) {
   return state;
 }
 
-uint32_t Go(uintptr_t client_soldier, const std::vector<WalkPoint>& points, Gait gait, std::string* error) {
+uint32_t Go(uintptr_t client_soldier, const std::vector<WalkPoint>& points, Gait gait, std::string* error, float pace) {
+  pace = ClampedPace(pace);
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_refused.erase(client_soldier);
@@ -367,7 +373,7 @@ uint32_t Go(uintptr_t client_soldier, const std::vector<WalkPoint>& points, Gait
   size_t granted = 0;
   const uintptr_t block = scratch_memory::Alloc(kMoveRequestSize + points.size() * 16, &granted);
   if (!block) return refuse("no memory");
-  const std::vector<uint8_t> bytes = PackMoveRequest(block, points, GaitMoveSpeed(gait), kArrivalRadius, 1.0f);
+  const std::vector<uint8_t> bytes = PackMoveRequest(block, points, GaitMoveSpeed(gait), kArrivalRadius, pace);
   if (bytes.empty() || !xhook::memory::WriteSafe(block, bytes.data(), bytes.size())) {
     scratch_memory::Free(block);
     return refuse("the request could not be written");
@@ -380,13 +386,22 @@ uint32_t Go(uintptr_t client_soldier, const std::vector<WalkPoint>& points, Gait
     // What it was before the walker set it (a walk in place of another keeps the first value).
     if (earlier.speed == sent.speed) {
       sent.speed_was = earlier.speed_was;
-    } else if (!Peek(sent.speed, &sent.speed_was)) {
+      sent.scale_was = earlier.scale_was;
+    } else if (!Peek(sent.speed, &sent.speed_was) || !Peek(sent.speed - 4, &sent.scale_was)) {
       sent.speed = 0;
     }
   }
   if (sent.speed) {
     sent.speed_set = static_cast<uint32_t>(GaitMoveSpeed(gait));
     if (!xhook::memory::WriteSafe(sent.speed, &sent.speed_set, sizeof(sent.speed_set))) sent.speed = 0;
+  }
+  // Its speed scale (the float before the gait, {scale, DesiredMoveSpeed}) is the walk's pace too: it
+  // outranks the request's as the gait does. Only a scale that reads as one is written.
+  if (sent.speed && sent.scale_was > 0.0f && sent.scale_was <= 4.0f) {
+    sent.scale_set = pace;
+    if (!xhook::memory::WriteSafe(sent.speed - 4, &sent.scale_set, sizeof(sent.scale_set))) sent.scale_set = sent.scale_was;
+  } else {
+    sent.scale_set = sent.scale_was;
   }
   uint64_t value = 0;
   const uint64_t args[4] = {w.follower, block, 0, 0};
@@ -456,9 +471,10 @@ bool Halt(uintptr_t client_soldier, std::string* error) {
   return true;
 }
 
-void GoLater(uintptr_t client_soldier, std::vector<WalkPoint> points, Gait gait, const WalkPoint& from, float heading) {
+void GoLater(uintptr_t client_soldier, std::vector<WalkPoint> points, Gait gait, const WalkPoint& from, float heading, float pace) {
   Order order;
   order.go = true;
+  order.pace = pace;
   order.points = std::move(points);
   order.gait = gait;
   order.from = from;
