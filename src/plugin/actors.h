@@ -46,6 +46,8 @@ uintptr_t Mine();
 bool SetVisible(uintptr_t entity, bool visible);
 // Every soldier the plugin hid and that is still in the level is drawn again.
 void ShowAll();
+// The same, but for these: they stay hidden, and the plugin goes on remembering that it hid them.
+void ShowAllBut(const std::vector<uintptr_t>& stay_hidden);
 // How many soldiers the plugin keeps hidden now.
 size_t HiddenCount();
 

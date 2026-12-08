@@ -97,6 +97,7 @@ std::vector<uintptr_t> g_soldiers;   // server soldiers of the last scan
 std::map<uintptr_t, uintptr_t> g_pairs;
 std::vector<Cue> g_cues;
 Status g_status;
+std::chrono::steady_clock::time_point g_scanned_at{};   // when the last scan finished, under g_mutex
 std::thread g_worker;
 std::atomic<bool> g_stop{false};
 // The soldiers the stage made itself (Spawn), under g_mutex.
@@ -470,6 +471,7 @@ void Scan() {
   g_cues = std::move(cues);
   g_status.scanning = false;
   g_status.ready = true;
+  g_scanned_at = std::chrono::steady_clock::now();
   g_status.soldiers = g_soldiers.size();
   g_status.cues = g_cues.size();
   g_status.warping = warping;
@@ -660,7 +662,9 @@ bool Refresh(std::string* error) {
 
 Status Get() {
   std::lock_guard<std::mutex> lock(g_mutex);
-  return g_status;
+  Status out = g_status;
+  if (out.ready) out.age = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_scanned_at).count();
+  return out;
 }
 
 std::vector<Cue> Cues() {
@@ -1544,6 +1548,9 @@ void Learn() {
   }
 }
 
+// What Unspawn says when a spawner was asked and its soldiers are still there.
+constexpr char kStayed[] = "the spawner took the request and its soldiers stayed";
+
 // Asks spawners to take all their soldiers away: the game's Unspawn event to each one's AI spawner.
 // Measured live 2026-12-07 in the Prologue: 24 soldiers of one spawner were gone 1.15 s later, their
 // AI players and their client halves with them, and the spawner made soldiers again afterwards; all
@@ -1658,7 +1665,7 @@ bool Unspawn(const std::vector<uintptr_t>& characters, size_t* taken, std::strin
   }
   log::Line("stage: %zu of %zu soldiers of %zu spawners taken away in %.1f s", went.size(), all.size(), asked.size(),
             std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
-  if (!gone && sent) *error = "the spawner took the request and its soldiers stayed";
+  if (!gone && sent) *error = kStayed;
   return gone;
 }
 
@@ -2234,8 +2241,8 @@ bool StartWork(std::function<std::function<void()>()> work) {
 }
 
 // Every spawner of the level that has soldiers takes them away. `only_ours`: only those that hold
-// none but the director's own.
-bool TakeAway(bool only_ours, size_t* spawners, size_t* soldiers, std::string* error) {
+// none but the director's own. A spawner in `spared` keeps its soldiers (it takes all or none).
+bool TakeAway(bool only_ours, const std::vector<uintptr_t>& spared, size_t* spawners, size_t* soldiers, std::string* error) {
   *spawners = *soldiers = 0;
   std::vector<uintptr_t> which;
   if (only_ours) {
@@ -2252,6 +2259,9 @@ bool TakeAway(bool only_ours, size_t* spawners, size_t* soldiers, std::string* e
       if (IsSpawner(character) && ListCount(character) > 0) which.push_back(character);
     }
   }
+  which.erase(std::remove_if(which.begin(), which.end(),
+                             [&](uintptr_t one) { return std::find(spared.begin(), spared.end(), one) != spared.end(); }),
+              which.end());
   if (which.empty()) return true;
   const bool ok = Unspawn(which, soldiers, error);
   for (uintptr_t character : which) *spawners += ListCount(character) == 0 ? 1 : 0;
@@ -2305,32 +2315,50 @@ bool UnspawnLater(const std::vector<uint64_t>& spawners) {
   });
 }
 
-bool ClearLevelLater() {
-  return StartWork([]() -> std::function<void()> {
+bool ClearLevelLater(const std::vector<uintptr_t>& keep) {
+  return StartWork([keep]() -> std::function<void()> {
     // Every soldier of the level first, as it stands now: their spawners are found through them.
     std::string ignored;
     Refresh(&ignored);
     WaitFor(20000, [] { return !Get().scanning; });
+    // The spawners of the soldiers that are to stay keep all they have: a spawner takes all its
+    // soldiers away or none. One of the level's that shares his spawner with a kept one stays too.
+    std::vector<uintptr_t> spared;
+    for (uintptr_t client : keep) {
+      const uintptr_t server = ServerOf(client);
+      const uintptr_t spawner = server ? Word(server + 0x130) : 0;
+      if (IsSpawner(spawner)) spared.push_back(spawner);
+    }
     size_t spawners = 0, soldiers = 0;
     std::string error;
-    TakeAway(false, &spawners, &soldiers, &error);
+    TakeAway(false, spared, &spawners, &soldiers, &error);
     // Their client halves go a moment after them.
     size_t left = 0;
     WaitFor(3000, [&] {
       left = 0;
-      for (const actors::Actor& actor : actors::List()) left += actor.player ? 0 : 1;
+      for (const actors::Actor& actor : actors::List()) left += actor.player || IsTaken(keep, actor.entity) ? 0 : 1;
       return left == 0;
     });
-    log::Line("stage: the level was cleared: %zu soldiers of %zu spawners taken away, %zu left%s%s", soldiers, spawners, left,
-              error.empty() ? "" : "; ", error.c_str());
-    return [spawners, soldiers, left, error]() {
+    log::Line("stage: the level was cleared: %zu soldiers of %zu spawners taken away, %zu left, %zu kept%s%s", soldiers,
+              spawners, left, keep.size(), error.empty() ? "" : "; ", error.c_str());
+    return [spawners, soldiers, left, error, kept = !spared.empty()]() {
       g_cleared.spawners = spawners;
       g_cleared.soldiers = soldiers;
       g_cleared.left = left;
       g_cleared.failed = left > 0;
+      const std::string cause = left == 0        ? std::string()
+                                : !error.empty() ? error
+                                : kept           ? std::string("no spawner of the level's has them, or theirs has a soldier that was kept")
+                                                 : std::string("no spawner of the level's has them");
+      // The same in the words the editor shows: a spawner that was asked and kept its soldiers is
+      // the level holding on to them (the Prologue's squad, 2026-12-08).
+      g_cleared.why = left == 0          ? std::string()
+                      : error == kStayed ? std::string("the level holds on to them")
+                      : !error.empty()   ? error
+                      : kept             ? std::string("nothing in the level takes them away, or they came with one of the film's actors")
+                                         : std::string("nothing in the level takes them away");
       g_cleared.note = left == 0 ? std::string()
-                                 : std::to_string(left) + (left == 1 ? " soldier stays" : " soldiers stay") +
-                                       (error.empty() ? std::string(": no spawner of the level's has them.") : ": " + error + ".");
+                                 : std::to_string(left) + (left == 1 ? " soldier stays: " : " soldiers stay: ") + cause + ".";
       ++g_cleared.serial;
     };
   });
@@ -2823,7 +2851,7 @@ void Shutdown() {
   if (g_supported) {
     size_t spawners = 0, soldiers = 0;
     std::string error;
-    const bool ok = TakeAway(true, &spawners, &soldiers, &error);
+    const bool ok = TakeAway(true, {}, &spawners, &soldiers, &error);
     if (soldiers > 0 || !ok) {
       log::Line("stage: leaving: %zu soldiers of the director's taken away%s%s", soldiers, ok ? "" : "; ", ok ? "" : error.c_str());
     }

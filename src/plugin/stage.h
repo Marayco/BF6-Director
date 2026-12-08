@@ -61,6 +61,7 @@ struct Status {
   size_t cues = 0;
   size_t warping = 0;        // cues left out: they warp the soldier away (core/cast CueStaysInPlace)
   double seconds = 0;        // the last scan took
+  double age = -1;           // seconds since the last scan finished; -1 before the first
   std::string error;
 };
 
@@ -263,16 +264,19 @@ bool UnspawnLater(const std::vector<uint64_t>& spawners);
 // Every AI soldier of the level goes: each spawner that has soldiers takes them away. Measured
 // live 2026-12-07 in the Prologue: its 67 AI soldiers were gone, their client halves with them,
 // and none came back; the spawners made soldiers again afterwards. The person's own soldier stays.
+// So do the soldiers in `keep` (the film's actors'): their spawners are passed over, and with them
+// any soldier of the level's that shares one (a spawner takes all its soldiers away or none).
 struct Cleared {
   bool busy = false;
   uint64_t serial = 0;   // counts finished requests
   bool failed = false;   // soldiers are left
-  std::string note;      // why, as a sentence
+  std::string note;      // how many, and the exact cause, as a sentence (commands, the log)
+  std::string why;       // only why, in the words the editor shows
   size_t spawners = 0;   // spawners that took their soldiers away
   size_t soldiers = 0;   // soldiers that went
-  size_t left = 0;       // soldiers on the client afterwards, the person's own not counted
+  size_t left = 0;       // soldiers on the client afterwards; the person's own and the kept not counted
 };
-bool ClearLevelLater();
+bool ClearLevelLater(const std::vector<uintptr_t>& keep = {});
 Cleared LastClear();
 
 struct Kept {

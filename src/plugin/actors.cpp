@@ -181,14 +181,25 @@ bool SetVisible(uintptr_t entity, bool visible) {
   return true;
 }
 
-void ShowAll() {
+void ShowAll() { ShowAllBut({}); }
+
+void ShowAllBut(const std::vector<uintptr_t>& stay_hidden) {
   std::lock_guard<std::mutex> lock(g_mutex);
   if (g_hidden.empty()) return;
   const uint8_t drawn = 1;
+  std::set<uintptr_t> left;
   for (const Actor& actor : ListLocked()) {
-    if (g_hidden.count(actor.entity)) xhook::memory::WriteSafe(actor.entity + kDrawn, &drawn, sizeof(drawn));
+    if (!g_hidden.count(actor.entity)) continue;
+    bool stays = false;
+    for (const uintptr_t one : stay_hidden) stays = stays || one == actor.entity;
+    if (stays) {
+      left.insert(actor.entity);
+    } else {
+      xhook::memory::WriteSafe(actor.entity + kDrawn, &drawn, sizeof(drawn));
+    }
   }
-  g_hidden.clear();
+  // One that left the level is forgotten with the rest.
+  g_hidden = std::move(left);
 }
 
 size_t HiddenCount() {
