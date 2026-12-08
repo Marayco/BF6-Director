@@ -13,6 +13,7 @@
 #include "core/fly_camera.h"
 #include "core/flight_keys.h"
 #include "core/keymap.h"
+#include "plugin/director.h"
 #include "plugin/game_input.h"
 #include "plugin/keys.h"
 #include "plugin/log.h"
@@ -35,6 +36,7 @@ std::atomic<bool> g_flying{false};
 std::mutex g_state_mutex;
 State g_state;
 std::atomic<float> g_speed{6.0f};
+std::atomic<uint32_t> g_speed_keyed{0};   // changes of the speed by its keys
 std::atomic<float> g_fov_request{kNoRequest};   // a field of view asked for by command
 std::atomic<bool> g_has_fov{false};
 std::atomic<bool> g_hold{false};                // the hands on the mouse and keys do not steer
@@ -445,8 +447,14 @@ bool Step(Session* session, float seconds) {
     }
   }
   session->press_count = 0;
+  // Minus and plus change the speed whenever the flight is in front, over the editor too, as in
+  // MGSV Director, but not while a field of the editor takes the keys (regression, 2026-12-08: they
+  // counted only while the right button was held). The editor says the new speed (SpeedKeyed).
+  if (speed_steps != 0 && !(editor && director::Typing())) {
+    g_speed.store(StepFlySpeed(g_speed.load(), speed_steps));
+    g_speed_keyed.fetch_add(1, std::memory_order_release);
+  }
   if (route.lens) {
-    if (speed_steps != 0) g_speed.store(StepFlySpeed(g_speed.load(), speed_steps));
     wheel = session->wheel;
   } else if (front && session->wheel != 0) {
     AddTo(g_held_wheel, session->wheel);   // the editor's
@@ -712,6 +720,10 @@ void SetSpeed(float metres_per_second) {
   if (!std::isfinite(metres_per_second)) return;
   g_speed.store(StepFlySpeed(metres_per_second, 0));
 }
+
+uint32_t SpeedKeyed() { return g_speed_keyed.load(std::memory_order_acquire); }
+
+float Speed() { return g_speed.load(); }
 
 bool SetFov(float degrees) {
   if (!std::isfinite(degrees) || !g_flying.load() || !g_has_fov.load()) return false;

@@ -259,7 +259,10 @@ std::vector<ClipOrder> ClipFollower::Tick(const Shot& shot, double time, int fps
       if (pace == FilmPace::Standing && given.order.what == ClipOrder::What::Pose && kept != item.clips.end()) {
         const double edge = time < static_cast<double>(kept->start) ? static_cast<double>(kept->start)
                                                                      : static_cast<double>(End(*kept)) - 1e-3;
-        const int sixtieths = SixtiethsInto(*kept, edge, fps);
+        // A stride locked to the ground (Clip::moment) is where the walk has him: its moment is it.
+        const int sixtieths = kept->moment >= 0.0 && std::isfinite(kept->moment)
+                                  ? static_cast<int>(std::floor(kept->moment + 1e-9))
+                                  : SixtiethsInto(*kept, edge, fps);
         if (sixtieths != given.order.sixtieths || given.order.substeps != 1) {
           ClipOrder order = given.order;
           order.soldier = soldier;
@@ -284,14 +287,16 @@ std::vector<ClipOrder> ClipFollower::Tick(const Shot& shot, double time, int fps
     // A slowed film, or one through a frozen world, is posed in parts of a 60th (PoseSubsteps,
     // FrozenPoseSubsteps), so that the body moves at every tick.
     const double rate = RateOf(clip);
-    if (rate != 1.0) {
+    const bool locked = clip.moment >= 0.0 && std::isfinite(clip.moment);
+    if (rate != 1.0 || locked) {
       // A clip at another rate than the game plays it at is posed, even while the film runs, at its
       // own moment, in as many parts of a 60th as move it at every 60th of the film (and finer as the
-      // pace asks).
+      // pace asks). So is a stride locked to the ground he covers (Clip::moment), at that moment.
       const int pace_parts = (pace == FilmPace::Slow || pace == FilmPace::ThroughFrozen) ? std::max(1, substeps) : 1;
       const double parts = std::ceil(static_cast<double>(pace_parts) / std::min(1.0, rate) - 1e-4);
       const int cut = static_cast<int>(std::clamp(parts, 1.0, static_cast<double>(kMostPoseSubsteps)));
-      const double moment = (time - static_cast<double>(clip.start)) * 60.0 / static_cast<double>(std::max(1, fps)) * rate;
+      const double moment =
+          locked ? clip.moment : (time - static_cast<double>(clip.start)) * 60.0 / static_cast<double>(std::max(1, fps)) * rate;
       order.what = ClipOrder::What::Pose;
       order.substeps = cut;
       order.units = UnitsOf(moment, cut);

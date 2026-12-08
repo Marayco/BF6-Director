@@ -421,6 +421,8 @@ class DirectorUi {
   void OpenPalette(const std::string& query = {});
   void ShowShortcuts(bool show) { shortcuts_open_ = show; }
   void Notify(const std::string& text, int level = 0);   // 0 note, 1 done, 2 problem
+  // A note that replaces the last one while that is on the same topic (the fly speed, pressed again).
+  void NotifyOf(const std::string& topic, const std::string& text, int level = 0);
   bool RunAction(const std::string& id);
   // "add-actor-here:<n>" is one too: a new actor of the n-th kind in the middle of the picture.
   bool HasAction(const std::string& id) const {
@@ -491,6 +493,7 @@ class DirectorUi {
     std::string text;
     int level = 0;
     float age = 0;
+    std::string topic;   // a newer note on the same topic replaces it (NotifyOf)
   };
   struct GroupButton {
     const char* action;
@@ -621,6 +624,7 @@ class DirectorUi {
   bool clip_focus_ = false;            // the last click picked a clip: Delete removes it
   int clip_drag_ = 0;                  // 0 none, 1 the clip is moved, 2 its end is
   int clip_grab_ = 0;                  // frames from the clip's start to where it was grabbed
+  int snap_line_ = -1;                 // the frame a dragged clip or walk snapped to (-1: none)
 
   // walk_tool.cpp: an actor's walks (core/walk.h). As in a strategy game: with the tool on, each
   // click on the ground adds a point to his walk, drawn on the floor as a line with dots; Esc,

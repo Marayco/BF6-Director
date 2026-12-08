@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "core/cast.h"
+#include "core/timeline_snap.h"
 #include "core/walk_plan.h"
 #include "ui/director_ui.h"
 
@@ -480,7 +481,15 @@ bool DirectorUi::WalkBarInput(const Item& item, bool clip_under, float lane_x, f
     // timeline under the pointer with it, without end.
     const std::vector<WalkBlock> blocks = WalkBlocksOf(item, fps, MeasuredGaits());
     const int frames = blocks[static_cast<size_t>(walk_index_)].frames;
-    const int start = std::clamp(frame_of(mouse.x) - walk_bar_grab_, 0, std::max(0, doc_->shot().length - frames));
+    // Near a clip's or another walk's edge, a camera key, the playhead or an end of the film, it lands
+    // on it (core/timeline_snap.h); Alt held: where the pointer says.
+    int wanted = frame_of(mouse.x) - walk_bar_grab_;
+    if (!ImGui::GetIO().KeyAlt) {
+      const double reach = static_cast<double>(px(8)) * span / std::max(1.0f, lane_w);
+      wanted = SnapBlock(wanted, frames, SnapEdges(doc_->shot(), doc_->playhead(), fps, item.id, -1, walk_index_), reach,
+                         &snap_line_);
+    }
+    const int start = std::clamp(wanted, 0, std::max(0, doc_->shot().length - frames));
     if (start != walks[static_cast<size_t>(walk_index_)].start) {
       const Walk moved = walks[static_cast<size_t>(walk_index_)];
       walks[static_cast<size_t>(walk_index_)].start = start;

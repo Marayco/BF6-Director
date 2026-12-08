@@ -646,9 +646,67 @@ void AClipAtASlowerRateIsPosedAtItsOwnMoment() {
   CHECK_EQ(orders[0].sixtieths, 60);
 }
 
+// Regression (2026-12-08): a walk's stride was timed by the film's clock at the walk's pace while
+// he gathered and lost speed by the plan, so his feet slid at every start and stop, and the game
+// walked him itself at some paces and not at others. A stride locked to the ground he covers
+// (Clip::moment, set by WithStrides) is posed at that moment of its cycle whatever the pace: the
+// same pose for the same time, played, scrubbed, slowed or through a frozen world.
+void AStrideLockedToTheGroundIsPosedAtItsMoment() {
+  Clip stride = Make(0, 600, "C_Walk");
+  stride.rate = 0.5f;
+  stride.moment = 37.3;
+  const Shot shot = ShotWith({stride});
+  ClipFollower running;
+  std::vector<ClipOrder> orders = running.Tick(shot, 10, 60, FilmPace::Running, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  if (orders.size() != 1) return;
+  CHECK(orders[0].what == ClipOrder::What::Pose);
+  CHECK_EQ(orders[0].substeps, 2);
+  CHECK_EQ(orders[0].units, 74);   // 37.3 60ths in halves, whatever the film's time says
+  CHECK_EQ(orders[0].sixtieths, 37);
+  // The same moment asks nothing more; the next part of a 60th asks again.
+  CHECK(running.Tick(shot, 11, 60, FilmPace::Running, OneEach).empty());
+  Shot on = shot;
+  on.items[1].clips[0].moment = 37.6;   // items[0] is the camera
+  orders = running.Tick(on, 12, 60, FilmPace::Running, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  if (orders.size() != 1) return;
+  CHECK_EQ(orders[0].units, 75);
+  // Standing, slowed or through a frozen world: the same moment, the parts as the pace asks.
+  for (const FilmPace pace : {FilmPace::Standing, FilmPace::Slow, FilmPace::ThroughFrozen}) {
+    ClipFollower other;
+    orders = other.Tick(shot, 10, 60, pace, OneEach, 4);
+    CHECK_EQ(orders.size(), size_t{1});
+    if (orders.size() != 1) return;
+    CHECK(orders[0].what == ClipOrder::What::Pose);
+    CHECK_EQ(orders[0].sixtieths, 37);
+    CHECK_EQ(orders[0].units, static_cast<int>(37.3 * orders[0].substeps));
+  }
+  // At the gait's own pace (rate 1) it is posed too, never handed to the game to play on its clock.
+  Clip brisk = stride;
+  brisk.rate = 1.0f;
+  ClipFollower full;
+  orders = full.Tick(ShotWith({brisk}), 10, 60, FilmPace::Running, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  if (orders.size() != 1) return;
+  CHECK(orders[0].what == ClipOrder::What::Pose);
+  CHECK_EQ(orders[0].sixtieths, 37);
+  // Standing past its end, one posed in it holds the moment it ends at (the walk's whole ground).
+  ClipFollower edge;
+  CHECK_EQ(edge.Tick(shot, 300, 60, FilmPace::Standing, OneEach).size(), size_t{1});
+  Shot after = shot;
+  after.items[1].clips[0].moment = 120.0;
+  orders = edge.Tick(after, 700, 60, FilmPace::Standing, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  if (orders.size() != 1) return;
+  CHECK(orders[0].what == ClipOrder::What::Pose);
+  CHECK_EQ(orders[0].sixtieths, 120);
+}
+
 }  // namespace
 
 int main() {
+  AStrideLockedToTheGroundIsPosedAtItsMoment();
   AClipAtASlowerRateIsPosedAtItsOwnMoment();
   PlacingKeepsOrderAndNeverOverlaps();
   PlacingIsRefusedWithoutRoomOrLabel();

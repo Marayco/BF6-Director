@@ -12,6 +12,7 @@
 #include "core/performance.h"
 #include "core/time_control.h"
 #include "core/timecode.h"
+#include "core/timeline_snap.h"
 #include "imgui_internal.h"
 #include "ui/director_ui.h"
 #include "ui/ui_parts.h"
@@ -1983,6 +1984,7 @@ void DirectorUi::DrawTimeline() {
   // The actors' tracks: what each performs, and when (core/performance.h). A clip is a cue of the
   // level, or a clip of the animation browser; it plays when the film's time reaches it while the
   // film plays.
+  snap_line_ = -1;         // the edge a dragged clip or walk lands on, drawn as a guide below
   int dropped_clip = -1;   // a clip of the browser let go on a row: its index in anims_.shown
   int dropped_on = 0;      // that row's actor
   int dropped_at = 0;      // the frame under the pointer
@@ -2055,10 +2057,20 @@ void DirectorUi::DrawTimeline() {
         std::vector<Clip> clips = item.clips;
         const int target = x_frame(mouse.x);
         int index = clip_index_;
+        // Near another clip's or walk's edge, a camera key, the playhead or an end of the film, it
+        // lands on it (core/timeline_snap.h). Alt held: where the pointer says.
+        const bool snap = !ImGui::GetIO().KeyAlt;
+        const double reach = static_cast<double>(px(8)) * length / std::max(1.0f, lane_w);
+        const Clip& dragged = clips[static_cast<size_t>(clip_index_)];
+        const std::vector<int> edges =
+            snap ? SnapEdges(shot, doc_->playhead(), fps, item.id, clip_index_, -1) : std::vector<int>();
         if (clip_drag_ == 1) {
-          index = MoveClip(&clips, clip_index_, target - clip_grab_, shot.length);
+          const int start = SnapBlock(target - clip_grab_, dragged.length, edges, reach, &snap_line_);
+          index = MoveClip(&clips, clip_index_, start, shot.length);
         } else {
-          ResizeClip(&clips, clip_index_, target - clips[static_cast<size_t>(clip_index_)].start + 1, shot.length);
+          const int start = dragged.start;
+          const int end = SnapFrame(target + 1, edges, reach, &snap_line_);   // the frame after its last
+          ResizeClip(&clips, clip_index_, end - start, shot.length);
         }
         if (index >= 0 && !SameClips(clips, item.clips)) {
           if (Item* edit = doc_->EditItem(item.id, clip_drag_ == 1 ? "Move performance" : "Change performance's length",
@@ -2153,6 +2165,12 @@ void DirectorUi::DrawTimeline() {
   const ImVec2 clip_min = ImGui::GetWindowPos();
   const float head_w = std::max(1.0f, std::round(s_));
   rows->PushClipRect(ImVec2(area.x + header, clip_min.y), ImVec2(area.right(), clip_min.y + rows_height), true);
+  // The edge a dragged clip or walk has snapped to, as a thin guide through every row.
+  if (snap_line_ >= 0 && (clip_drag_ != 0 || walk_bar_item_ != 0)) {
+    const float guide_x = frame_x(snap_line_);
+    rows->AddLine(ImVec2(guide_x, clip_min.y), ImVec2(guide_x, clip_min.y + rows_height), WithAlpha(color::Accent(), 170),
+                  std::max(1.0f, Pixel()));
+  }
   rows->AddRectFilled(ImVec2(head_x - head_w * 2.5f, clip_min.y), ImVec2(head_x + head_w * 2.5f, clip_min.y + rows_height),
                       WithAlpha(color::Accent(), 26));
   rows->AddLine(ImVec2(head_x, clip_min.y), ImVec2(head_x, clip_min.y + rows_height), color::Accent(), head_w);

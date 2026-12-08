@@ -40,6 +40,10 @@ struct Clip {
   // How much of the clip a 60th of the film shows: 1 as the game plays it. Below 1 only for the
   // stride of a walk at a gentler pace (core/walk_plan.h WithStrides); never saved.
   float rate = 1.0f;
+  // The moment of the clip (60ths at its own speed) to pose now, whatever the film's time says: the
+  // stride of a walk, locked to the ground he has covered (WithStrides). Negative: by the time. Never
+  // saved.
+  double moment = -1.0;
 };
 
 struct Item {

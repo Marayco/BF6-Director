@@ -406,6 +406,17 @@ void DirectorUi::Notify(const std::string& text, int level) {
   if (toasts_.size() > 4) toasts_.erase(toasts_.begin());
 }
 
+void DirectorUi::NotifyOf(const std::string& topic, const std::string& text, int level) {
+  if (!topic.empty() && !toasts_.empty() && toasts_.back().topic == topic) {
+    toasts_.back().text = text;
+    toasts_.back().level = level;
+    toasts_.back().age = 0;
+    return;
+  }
+  Notify(text, level);
+  if (!toasts_.empty() && toasts_.back().text == text) toasts_.back().topic = topic;
+}
+
 void DirectorUi::StopPlayback() { doc_->Stop(); }
 
 const Item* DirectorUi::Camera() const {

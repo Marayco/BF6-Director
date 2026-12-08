@@ -1,5 +1,8 @@
 #include "core/clip_swap.h"
 
+#include <algorithm>
+#include <cmath>
+
 namespace bf6d {
 namespace {
 
@@ -122,5 +125,26 @@ int ChooseHost(const std::vector<HostChoice>& hosts) {
   }
   return level;
 }
+
+double LingerSeconds(float world_scale, bool frozen) {
+  constexpr double kBlendWorld = 0.6;   // seconds of the world's own time a blend out is given
+  constexpr double kLeast = 1.0, kMost = 6.0, kFrozen = 2.0;
+  if (frozen) return kFrozen;
+  if (!(world_scale > 0.0f) || !std::isfinite(world_scale)) return kMost;
+  return std::clamp(kBlendWorld / static_cast<double>(world_scale), kLeast, kMost);
+}
+
+bool Lingering::Keeps(uint64_t part, double now, double seconds) {
+  const auto found = until_.find(part);
+  if (found == until_.end()) {
+    until_[part] = now + std::max(0.0, seconds);
+    return true;
+  }
+  return now < found->second;
+}
+
+void Lingering::Used(uint64_t part) { until_.erase(part); }
+
+void Lingering::Forget(uint64_t part) { until_.erase(part); }
 
 }  // namespace bf6d

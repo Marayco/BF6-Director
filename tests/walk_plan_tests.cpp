@@ -654,12 +654,80 @@ void AWalkAtAGentlerPaceTakesLonger() {
   CHECK_NEAR(strided.items[0].clips[0].rate, 0.5f, 1e-6);
 }
 
+// Regression (2026-12-08): his legs went by the film's clock at the walk's pace while the plan had
+// him gather and lose speed, so his feet slid at each start and stop. The stride is locked to the
+// ground he has covered: its moment is the metres he has gone over the gait's own speed (the game's
+// walk plays its cycle at its own rate at that speed), so a step covers the same ground at any pace
+// and any film speed, and the stride stands still where he does.
+void AStrideIsLockedToTheGroundHeCovers() {
+  const GaitTable table = Table();
+  Walk walk = MakeWalk(30, Gait::Walk, {{10, 0, 0}});
+  walk.pace = 0.5f;
+  const Shot shot = ShotWith({walk});
+  const WalkBlock block = WalkBlocks({walk}, {0, 0, 0}, 0.0f, 60, table)[0];
+  Strides strides;
+  strides.walk = "C_Walk";
+  const auto moment_at = [&](double time) {
+    const Shot strided = WithStrides(shot, 60, table, strides, [](int, int) { return true; }, time);
+    CHECK_EQ(strided.items[0].clips.size(), size_t{1});
+    return strided.items[0].clips[0].moment;
+  };
+  const GaitTiming paced = PacedTiming(table.walk, 0.5f);
+  const auto expected = [&](double time) {
+    const double seconds = std::clamp((time - block.start) / 60.0, 0.0, block.seconds);
+    return DistanceAt(seconds, block.metres, paced) / table.walk.speed * 60.0;
+  };
+  // Before the walk, nothing covered: the stride's first moment.
+  CHECK_NEAR(moment_at(0), 0.0, 1e-9);
+  CHECK_NEAR(moment_at(block.start), 0.0, 1e-9);
+  // While he gathers speed the stride goes slower than at his cruise; at his cruise it goes at the
+  // share of the gait's speed he walks at (a 60th of the film, half a 60th of the cycle).
+  const double early = block.start + 24;   // 0.4 s in: past his delay, still gathering speed
+  CHECK_NEAR(moment_at(early), expected(early), 1e-9);
+  const double mid = block.start + block.frames / 2.0;
+  CHECK_NEAR(moment_at(mid), expected(mid), 1e-9);
+  CHECK_NEAR(moment_at(mid + 1) - moment_at(mid), 0.5, 1e-6);
+  CHECK(moment_at(early) - moment_at(early - 1) < 0.5);
+  // Past its end, the whole of its ground: where he stands still.
+  const double whole = block.metres / table.walk.speed * 60.0;
+  CHECK_NEAR(moment_at(block.start + block.frames + 100.0), whole, 1e-6);
+  // The same ground at a brisker pace is the same stride: only the time it takes differs.
+  Walk brisk = walk;
+  brisk.pace = 1.0f;
+  const Shot brisk_shot = ShotWith({brisk});
+  const WalkBlock brisk_block = WalkBlocks({brisk}, {0, 0, 0}, 0.0f, 60, table)[0];
+  const Shot brisk_end = WithStrides(brisk_shot, 60, table, strides, [](int, int) { return true; },
+                                     brisk_block.start + brisk_block.frames + 1.0);
+  CHECK_NEAR(brisk_end.items[0].clips[0].moment, whole, 1e-6);
+}
+
+// The cycle chosen for a gait is kept while it is in memory, though one ahead of it in the list comes
+// in later (2026-12-08: the game streams them; a new cycle mid-walk ended his stride and began another,
+// a blend in the middle of a step).
+void ACycleIsKeptWhileItIsInMemory() {
+  const StrideCycles cycles = GameStrideCycles();
+  const Strides sniper = ChooseStrides(cycles, [&](const std::string& path) { return path != cycles.walk[0]; });
+  CHECK_EQ(sniper.walk, cycles.walk[1]);
+  const Strides kept = ChooseStrides(cycles, [](const std::string&) { return true; }, sniper);
+  CHECK_EQ(kept.walk, cycles.walk[1]);
+  CHECK_EQ(kept.run, cycles.run[0]);   // the run had the first already
+  // Gone from memory: the first that is there.
+  const Strides gone = ChooseStrides(cycles, [&](const std::string& path) { return path != cycles.walk[1]; }, sniper);
+  CHECK_EQ(gone.walk, cycles.walk[0]);
+  // One not of the list is never kept.
+  Strides odd;
+  odd.walk = "C_Odd";
+  CHECK_EQ(ChooseStrides(cycles, [](const std::string&) { return true; }, odd).walk, cycles.walk[0]);
+}
+
 }  // namespace
 
 int main() {
   AStraightWalkKeepsItsCorners();
   ACurvedWalkRoundsItsCorners();
   AWalkAtAGentlerPaceTakesLonger();
+  AStrideIsLockedToTheGroundHeCovers();
+  ACycleIsKeptWhileItIsInMemory();
   GaitsHaveNamesAndTheGamesSpeeds();
   APathIsMeasuredAlongTheGround();
   AWalkLastsItsStartItsCruiseAndItsStop();

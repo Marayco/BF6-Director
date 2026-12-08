@@ -50,7 +50,13 @@ void ReadHeldKeys(const FlightHeldKeys& keys, const bool down[256], FlyInput* in
 
 FlightPress FlightPressOf(const Keymap& keys, const Chord& pressed, bool flying, bool editor) {
   const KeyBinding* binding = BindingForPress(keys, pressed, flying, editor);
-  if (!binding) return FlightPress::None;
+  if (!binding) {
+    // The flight's speed answers over the editor too, as MGSV Director's minus and plus do whenever
+    // its free camera is on (regression, 2026-12-08: they counted only while the right button flew
+    // the camera). A key of the editor's own comes first (BindingForPress above).
+    binding = BindingForPress(keys, pressed, true, editor);
+    if (!binding || (binding->id != "speed-up" && binding->id != "speed-down")) return FlightPress::None;
+  }
   if (binding->id == "level") return FlightPress::Level;
   if (binding->id == "speed-up") return FlightPress::Faster;
   if (binding->id == "speed-down") return FlightPress::Slower;

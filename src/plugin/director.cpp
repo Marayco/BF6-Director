@@ -1798,9 +1798,15 @@ void CarryWalks(const std::vector<WalkOrder>& orders) {
   if (!orders.empty()) KeepMarks();   // the keeper leaves a walking soldier to the game, and takes him back
 }
 
-// The film's walks, tick by tick (core/walk_plan.h WalkFollower): the game walks an actor while the
-// film plays at a pace its walk keeps; otherwise he stands where the plan has him (PlacementOf).
-bool GameWalks(FilmPace pace) { return g_supported && fly::Get().flying && pace == FilmPace::Running; }
+// The film's walks, tick by tick (core/walk_plan.h WalkFollower). An actor is glided along the plan
+// (PlacementOf), his legs on the gait's cycle locked to the ground he covers (WithStrides), at
+// every pace: the game no longer walks him while the film plays. Regression (2026-12-08): the game
+// walked him only at a running pace and only when his mailbox was empty, and it was not, since the
+// film had just ended his stride in the same tick (23 refusals in one session), so a play was the
+// game's walk one time and a glide the next, scrubbing, a slowed film and every video export were
+// glides, and the switch between the two ended and began cues mid-walk. One way of walking: the
+// same in the editor, at any speed, and in a video.
+bool GameWalks(FilmPace) { return false; }
 
 // The cycles a glided walk's legs take (core/walk_plan.h ChooseStrides), looked for again every two
 // seconds: the game streams them in and out. With a gait left without one, the level's clips are read
@@ -1813,10 +1819,13 @@ Strides StridesNow() {
   const Clock::time_point now = Clock::now();
   if (looked != Clock::time_point{} && now - looked < std::chrono::seconds(2)) return chosen;
   looked = now;
-  chosen = ChooseStrides(GameStrideCycles(), [](const std::string& path) {
-    anim_library::Clip clip;
-    return anim_library::Lookup(path, &clip) && clip.loaded && clip.animation;
-  });
+  chosen = ChooseStrides(
+      GameStrideCycles(),
+      [](const std::string& path) {
+        anim_library::Clip clip;
+        return anim_library::Lookup(path, &clip) && clip.loaded && clip.animation;
+      },
+      chosen);   // kept while it is in memory (a new one mid-walk is a blend mid-step)
   if ((chosen.walk.empty() || chosen.run.empty()) && !anim_library::Get().scanning &&
       (asked == Clock::time_point{} || now - asked > std::chrono::seconds(15))) {
     asked = now;
@@ -1851,8 +1860,9 @@ void FollowClips(double time, FilmPace pace) {
   Shot strided;
   if (walks) {
     const bool game_walks = GameWalks(pace);
-    strided = WithStrides(doc.shot(), fps, MeasuredGaits(), StridesNow(),
-                          [game_walks](int item, int walk) { return !game_walks || g_walk_follower.GaveUp(item) == walk; });
+    strided = WithStrides(
+        doc.shot(), fps, MeasuredGaits(), StridesNow(),
+        [game_walks](int item, int walk) { return !game_walks || g_walk_follower.GaveUp(item) == walk; }, time);
   }
   const std::vector<ClipOrder> orders = g_follower.Tick(
       walks ? strided : doc.shot(), time, fps, pace, [](int item) { return static_cast<uint64_t>(SoldierOf(item)); },
@@ -3415,6 +3425,14 @@ void Frame(const ui::Fonts& fonts, const FrameArgs& args) {
   input.connected = true;
   input.link = g_snap.flight.flying ? "In the game: hold the right mouse button to fly" : "In the game";
   input.own_clock = !g_snap.flight.flying;   // while flying, the flight moves the film on
+  // Minus or plus changed the flight's speed (plugin/fly.cpp): the editor says the new one.
+  static uint32_t speed_keyed_seen = fly::SpeedKeyed();
+  if (const uint32_t keyed = fly::SpeedKeyed(); keyed != speed_keyed_seen) {
+    speed_keyed_seen = keyed;
+    char said[64];
+    std::snprintf(said, sizeof(said), "Fly speed %.1f m/s", fly::Speed());
+    g_ui->NotifyOf("fly-speed", said);
+  }
   g_ui->Frame(input);
   // The editor, and with it the top bar that stands in for the window's caption, is on the
   // screen: the window may go without its own frame now.

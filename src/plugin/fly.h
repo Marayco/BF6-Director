@@ -53,6 +53,9 @@ bool Start(uintptr_t matrix, uintptr_t fov, std::string* error);
 void Stop();
 State Get();
 void SetSpeed(float metres_per_second);
+// How many times minus and plus have changed the speed, and the speed now: the editor says it.
+uint32_t SpeedKeyed();
+float Speed();
 // The editor is up, or down again: while it is up and the right mouse button is not held,
 // the mouse moves its pointer and the wheel is its own. A move by command and a path still
 // take the camera. Ends with the flight.

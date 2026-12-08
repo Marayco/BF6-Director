@@ -79,4 +79,30 @@ struct HostChoice {
 // would play his clip too. -1 when there is none.
 int ChooseHost(const std::vector<HostChoice>& hosts);
 
+// A part a clip was swapped into keeps it, held where it was, a while after the last soldier of the
+// film's left it, and is the level's again only then: his state blends out over the next moments of
+// the world's time, and the host's own clip showed through the blend (regression, 2026-12-08: the
+// run to a crate of AISE_M01_0310_Squad_Run_to_GearUp_Crate_Idle_Song, or an explosion flinch, at
+// the end of every glided walk and each time play began). How long, in seconds of the wall clock:
+// 0.6 s of the world's own time, at least 1 s and at most 6 s; a frozen world blends only while the
+// stage passes time for it (world_time::Pass), 2 s.
+double LingerSeconds(float world_scale, bool frozen);
+
+// The parts that keep a clip so, until when (seconds of a steady clock). Not thread-safe: the stage
+// holds its clock lock around it.
+class Lingering {
+ public:
+  // Whether `part`, nobody's now, still keeps its clip at `now`. The first time it is asked after it
+  // was left it lingers for `seconds` from `now`.
+  bool Keeps(uint64_t part, double now, double seconds);
+  // A soldier of the film's is at it again: the next time it is left it lingers anew.
+  void Used(uint64_t part);
+  // Put back, or gone: nothing more of it.
+  void Forget(uint64_t part);
+  bool Any() const { return !until_.empty(); }
+
+ private:
+  std::map<uint64_t, double> until_;
+};
+
 }  // namespace bf6d

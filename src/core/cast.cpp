@@ -679,4 +679,14 @@ Carry CarryTravel(const TravelStep& step) {
   if (step.off > kTravelOff || step.turned_off > kTravelTurnedOff) return Carry::Glide;
   return Carry::Nothing;
 }
+
+bool SlotNearEnough(const float slot[3], const float he[3], bool writing) {
+  const double dx = static_cast<double>(slot[0]) - he[0];
+  const double dy = static_cast<double>(slot[1]) - he[1];
+  const double dz = static_cast<double>(slot[2]) - he[2];
+  const double apart = std::sqrt(dx * dx + dy * dy + dz * dz);
+  if (!std::isfinite(apart)) return false;
+  return apart <= (writing ? kSlotReachWriting : kSlotNear);
+}
+
 }  // namespace bf6d

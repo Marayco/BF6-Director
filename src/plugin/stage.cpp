@@ -431,6 +431,9 @@ bool CutClipLocked(uintptr_t part, int substeps) {
 // part is swapped, what g_own_clocks keeps as its own is the clip's clock (its length, its loop), so
 // that holding, scrubbing and running go as for a cue; the level's is here, and goes back with the clip.
 SwapLedger g_swaps;
+// Swapped parts nobody is at that keep their clip while the last soldier at it blends out (TidyClocks);
+// under g_clock_mutex.
+Lingering g_lingering;
 
 // Puts `to` at the part's +0x28 where `expect` stands, in one interlocked step: the engine reads it
 // from its own threads. Nothing in here that needs unwinding (__try).
@@ -495,6 +498,7 @@ void PutBackLocked(uintptr_t part) {
     log::Line("stage: a cue's part %p plays its own clip again", reinterpret_cast<void*>(part));
   }
   g_swaps.Forget(part);
+  g_lingering.Forget(part);
 }
 
 // The clip a cue's part plays as the level made it, and the level's clock of it: what the ledger
@@ -528,17 +532,30 @@ bool SetClock(uintptr_t part, const CueClock& clock) {
 // Puts back what the level gave every part that no soldier of the film's is at any more. Only
 // where the part still reads as the stage left it: one made anew since is its level's.
 void TidyClocks() {
+  // A part with a clip of the browser's in it that the last soldier left keeps the clip, held where it
+  // was, while his state blends out (core/clip_swap Lingering): how long, by the world as it is now.
+  const world_time::State world = world_time::Get();
+  const double linger = LingerSeconds(world.found ? world.value : 1.0f, world.frozen);
+  const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
   std::lock_guard<std::mutex> clocks(g_clock_mutex);
   std::vector<std::pair<uintptr_t, KeptClock>> free;
   std::vector<uintptr_t> swapped;   // parts with a clip of the browser's in them that nobody is at
+  std::vector<uintptr_t> keeping;   // parts someone is at, or that keep their clip a while yet
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     const auto used = [&](uintptr_t part) {
-      return std::any_of(g_roles.begin(), g_roles.end(), [&](const auto& role) { return role.second.part == part; });
+      const bool at_it = std::any_of(g_roles.begin(), g_roles.end(), [&](const auto& role) { return role.second.part == part; });
+      if (at_it) g_lingering.Used(part);
+      return at_it;
+    };
+    // Not on unload: everything is the level's again at once.
+    const auto lingers = [&](uintptr_t part) {
+      return !g_leaving && g_swaps.Find(part) && g_lingering.Keeps(part, seconds, linger);
     };
     for (auto it = g_own_clocks.begin(); it != g_own_clocks.end();) {
       const uintptr_t part = it->first;
-      if (used(part)) {
+      if (used(part) || lingers(part)) {
+        keeping.push_back(part);
         ++it;
         continue;
       }
@@ -546,7 +563,12 @@ void TidyClocks() {
       it = g_own_clocks.erase(it);
     }
     for (const uint64_t part : g_swaps.Parts()) {
-      if (!used(static_cast<uintptr_t>(part))) swapped.push_back(static_cast<uintptr_t>(part));
+      const uintptr_t at = static_cast<uintptr_t>(part);
+      if (used(at) || lingers(at)) {
+        keeping.push_back(at);
+      } else {
+        swapped.push_back(at);
+      }
     }
   }
   // A swapped part gets the level's clip back, and its clock with it.
@@ -558,8 +580,9 @@ void TidyClocks() {
       log::Line("stage: the clock of a cue's part %p could not be put back", reinterpret_cast<void*>(part));
     }
   }
-  // And the scale of every clip no part of the film's plays any more.
-  std::vector<uintptr_t> playing;
+  // And the scale of every clip no part of the film's plays any more (one that keeps its clip a while
+  // yet keeps the scale it was posed at with it).
+  std::vector<uintptr_t> playing = keeping;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     for (const auto& [soldier, role] : g_roles) playing.push_back(role.part);
@@ -1127,8 +1150,9 @@ namespace {
 // object [[ctx0 + bank + 0x200] + 8 * id] its bank number (+0x20) and slot (+0x28) in ctx[2 + bank
 // number], whose +0x50 holds 32-byte slots (position, then the rotation x y z w) and +0xA0 the bits
 // of those that are set. Returns the rotation's address, after checking that the slot holds a turn
-// about the vertical axis and stands where he does.
-uintptr_t RotationSlot(uintptr_t soldier, std::string* error) {
+// about the vertical axis and stands where he does: near him, or, with `writing` (its place is to
+// be written where he goes), no further than a jump may have left it (core/cast SlotNearEnough).
+uintptr_t RotationSlot(uintptr_t soldier, std::string* error, bool writing = false) {
   const auto refuse = [error](const char* why) {
     *error = std::string("his facing was not found (") + why + ")";
     return uintptr_t{0};
@@ -1160,9 +1184,8 @@ uintptr_t RotationSlot(uintptr_t soldier, std::string* error) {
   if (!xhook::memory::ReadSafe(slots + 32 * static_cast<uintptr_t>(slot_id), value, sizeof(value))) return refuse("unreadable");
   float at[3];
   if (!ServerPosition(soldier, at)) return refuse("no position");
-  const float dx = value[0] - at[0], dy = value[1] - at[1], dz = value[2] - at[2];
   const float length = value[4] * value[4] + value[5] * value[5] + value[6] * value[6] + value[7] * value[7];
-  if (dx * dx + dy * dy + dz * dz > 4.0f) {
+  if (!SlotNearEnough(value, at, writing)) {
     // Where, said with it: the frame buffer read (-1 the fixed one), the slot's place and his.
     char why[192];
     std::snprintf(why, sizeof(why), "it stands elsewhere: frame %d slot at %.2f %.2f %.2f, he at %.2f %.2f %.2f",
@@ -1288,7 +1311,7 @@ bool FaceNow(uintptr_t client_soldier, float heading, std::string* error) {
 bool MachinePlace(uintptr_t client_soldier, float out[8], uintptr_t* where, const float* write, std::string* error) {
   Cast cast;
   if (!Resolve(client_soldier, &cast, error)) return false;
-  const uintptr_t rotation = RotationSlot(cast.soldier, error);
+  const uintptr_t rotation = RotationSlot(cast.soldier, error, write != nullptr);
   if (!rotation) return false;
   *where = rotation - 16;
   if (write) {
@@ -1922,6 +1945,13 @@ std::atomic<bool> g_clip_watch_stop{false};
 void ClipWatchLoop() {
   while (!g_clip_watch_stop) {
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    // A part that kept its clip while a soldier blended out is the level's again once that is over.
+    bool lingering = false;
+    {
+      std::lock_guard<std::mutex> clocks(g_clock_mutex);
+      lingering = g_lingering.Any();
+    }
+    if (lingering) TidyClocks();
     struct Look {
       uintptr_t part = 0;
       uint64_t key = 0;
@@ -3926,7 +3956,8 @@ bool Glide(const Keep& mark, Held* h, std::string* error) {
   // A frozen world's motion machines stand still: it takes a breath, or he is not taken on (measured
   // live 2026-12-08: a scrub over his clip in a frozen world, 72 steps written, he never moved).
   world_time::Breathe(400);
-  const uintptr_t rotation = RotationSlot(cast.soldier, error);
+  // Its place is written where he goes: one a jump left behind is brought back with him.
+  const uintptr_t rotation = RotationSlot(cast.soldier, error, true);
   if (!rotation) return false;
   float place[4];
   if (!xhook::memory::ReadSafe(rotation - 16, place, sizeof(place))) {

@@ -154,6 +154,45 @@ void TestTheHostHeSharesWithAnotherActorIsLeft() {
   CHECK(ChooseHost(hosts) == -1);
 }
 
+// Regression (2026-12-08): when the film let a soldier go from a host (a walk's stride ended, play
+// began, the playhead left a clip), the host's own clip went back into its part at once, and his
+// state, blending out over the next moments, showed it: the run to a crate of the host
+// AISE_M01_0310_Squad_Run_to_GearUp_Crate_Idle_Song, or an explosion flinch. A part nobody is at
+// keeps the clip swapped into it for as long as a blend takes, and only then is the level's again.
+void TestAPartLeftKeepsItsClipWhileHeBlendsOut() {
+  Lingering lingering;
+  CHECK(!lingering.Any());
+  // Nobody at it: it keeps the clip from now on, for as long as asked.
+  CHECK(lingering.Keeps(kPart, 10.0, 1.5));
+  CHECK(lingering.Any());
+  CHECK(lingering.Keeps(kPart, 11.0, 1.5));
+  CHECK(lingering.Keeps(kPart, 11.49, 9.0));   // the time it was given first holds
+  CHECK(!lingering.Keeps(kPart, 11.5, 1.5));
+  CHECK(!lingering.Keeps(kPart, 20.0, 1.5));
+  // Someone at it again: the next time it is left, it lingers anew.
+  lingering.Used(kPart);
+  CHECK(lingering.Keeps(kPart, 30.0, 1.0));
+  CHECK(!lingering.Keeps(kPart, 31.0, 1.0));
+  // Each part on its own; one put back is forgotten.
+  CHECK(lingering.Keeps(kOtherPart, 31.0, 2.0));
+  lingering.Forget(kOtherPart);
+  lingering.Forget(kPart);
+  CHECK(!lingering.Any());
+}
+
+// How long a blend out takes on the wall clock: about 0.6 s of the world's own time, so longer in a
+// slowed world, never under a second nor over six; a frozen world blends only while the stage passes
+// time for it (stage.cpp, world_time::Pass), two seconds.
+void TestABlendOutTakesTheWorldsTime() {
+  CHECK(LingerSeconds(1.0f, false) == 1.0);
+  CHECK(LingerSeconds(2.0f, false) == 1.0);
+  CHECK(LingerSeconds(0.25f, false) > 2.3 && LingerSeconds(0.25f, false) < 2.5);
+  CHECK(LingerSeconds(0.01f, false) == 6.0);
+  CHECK(LingerSeconds(0.0f, false) == 6.0);
+  CHECK(LingerSeconds(1.0f, true) == 2.0);
+  CHECK(LingerSeconds(0.005f, true) == 2.0);
+}
+
 }  // namespace
 
 int main() {
@@ -168,5 +207,7 @@ int main() {
   TestAFreeHostComesBeforeOneTheLevelPlays();
   TestAHostOthersAreAtIsNeverChosen();
   TestTheHostHeSharesWithAnotherActorIsLeft();
+  TestAPartLeftKeepsItsClipWhileHeBlendsOut();
+  TestABlendOutTakesTheWorldsTime();
   return test::Finish("clip_swap_tests");
 }

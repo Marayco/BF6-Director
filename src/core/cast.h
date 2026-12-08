@@ -462,4 +462,14 @@ struct TravelStep {
 };
 Carry CarryTravel(const TravelStep& step);
 
+// Whether the place in his motion machine's own transform (stage.cpp RotationSlot) is taken for his.
+// Read only, it must stand within kSlotNear of him, a check that the parameter found is his. To be
+// written where he is to go (a glide, the place set with a teleport), it may stand as far as
+// kSlotReachWriting (regression, 2026-12-08: a jump of more than 2 m, a walk scrubbed along or a
+// play begun inside one, left the place behind; it was then refused for good, every glide after was
+// a teleport, and the game took him back to the old place on each tick: "broken animation").
+inline constexpr float kSlotNear = 2.0f;
+inline constexpr float kSlotReachWriting = 50.0f;
+bool SlotNearEnough(const float slot[3], const float he[3], bool writing);
+
 }  // namespace bf6d

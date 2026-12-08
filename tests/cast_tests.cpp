@@ -1287,9 +1287,28 @@ void TestOneLeftShortOfAStillMarkIsCarriedAgain() {
   CHECK(CarryTravel(Stepped(0, 0, 0, 0.03f)) == Carry::Glide);
   CHECK(CarryTravel(Stepped(0, 0, 0, 0.01f)) == Carry::Nothing);
 }
+
+// Regression (2026-12-08): after a jump of more than 2 m his motion machine's place was refused for
+// good, so every glide was a teleport and the game pulled him back to the old place each tick. Read,
+// the place must stand near him; written back where he is to go, it may have been left far behind.
+void TestAPlaceLeftBehindIsWrittenBack() {
+  const float he[3] = {-964.44f, 199.11f, 171.12f};
+  const float near[3] = {-963.0f, 199.11f, 171.5f};
+  const float behind[3] = {-962.53f, 199.11f, 168.76f};   // 3 m off, as the log had it
+  const float lost[3] = {0.0f, 200.0f, 0.0f};
+  CHECK(SlotNearEnough(near, he, false));
+  CHECK(SlotNearEnough(near, he, true));
+  CHECK(!SlotNearEnough(behind, he, false));
+  CHECK(SlotNearEnough(behind, he, true));
+  CHECK(!SlotNearEnough(lost, he, true));   // not his: nowhere near
+  const float nan[3] = {std::nanf(""), 0.0f, 0.0f};
+  CHECK(!SlotNearEnough(nan, he, true));
+}
+
 }  // namespace
 
 int main() {
+  TestAPlaceLeftBehindIsWrittenBack();
   TestASoldierTheStageMadeIsHisOwnServersWhateverIsNearer();
   TestASoldierTheStageMadeWhoseServerIsGoneHasNone();
   TestALevelSoldierIsNeverPairedWithOneTheStageMade();

@@ -509,32 +509,48 @@ StrideCycles GameStrideCycles() {
   return cycles;
 }
 
-Strides ChooseStrides(const StrideCycles& cycles, const std::function<bool(const std::string& path)>& loaded) {
-  const auto first = [&](const std::vector<std::string>& paths) {
+Strides ChooseStrides(const StrideCycles& cycles, const std::function<bool(const std::string& path)>& loaded,
+                      const Strides& before) {
+  const auto choose = [&](const std::vector<std::string>& paths, const std::string& had) {
+    if (!loaded) return std::string();
+    // The one chosen before, while it is still in memory: a new one mid-walk is a blend mid-step.
+    if (!had.empty() && std::find(paths.begin(), paths.end(), had) != paths.end() && loaded(had)) return had;
     for (const std::string& path : paths) {
-      if (loaded && loaded(path)) return path;
+      if (loaded(path)) return path;
     }
     return std::string();
   };
   Strides strides;
-  strides.walk = first(cycles.walk);
-  strides.run = first(cycles.run);
+  strides.walk = choose(cycles.walk, before.walk);
+  strides.run = choose(cycles.run, before.run);
   return strides;
 }
 
-Shot WithStrides(const Shot& shot, int fps, const GaitTable& gaits, const Strides& strides, const GlidedWalk& glided) {
+Shot WithStrides(const Shot& shot, int fps, const GaitTable& gaits, const Strides& strides, const GlidedWalk& glided,
+                 double time) {
   Shot seen = shot;
+  const double rate = static_cast<double>(std::max(1, fps));
   for (Item& item : seen.items) {
     if (item.kind != ItemKind::Actor || item.walks.empty()) continue;
     const std::vector<WalkBlock> blocks = WalkBlocksOf(item, fps, gaits);
     for (size_t w = 0; w < blocks.size() && w < item.walks.size(); ++w) {
-      const std::string& cycle = strides[item.walks[w].gait];
+      const Walk& walk = item.walks[w];
+      const std::string& cycle = strides[walk.gait];
       if (cycle.empty() || (glided && !glided(item.id, static_cast<int>(w)))) continue;
+      const WalkBlock& block = blocks[w];
       Clip stride;
-      stride.start = blocks[w].start;
-      stride.length = std::max(1, blocks[w].frames);
+      stride.start = block.start;
+      stride.length = std::max(1, block.frames);
       stride.label = cycle;
-      stride.rate = ClampedPace(item.walks[w].pace);   // his legs keep to a gentler pace
+      stride.rate = ClampedPace(walk.pace);   // his legs keep to a gentler pace
+      // Locked to the ground he has covered by `time`: the game's walk plays its cycle at its own
+      // rate at the gait's own speed, so a metre is the same share of the cycle at any pace, and the
+      // stride stands still where he does (before the walk, the cycle's first moment; after it, the
+      // moment it ends on).
+      const double seconds = std::clamp((time - static_cast<double>(block.start)) / rate, 0.0, std::max(0.0, block.seconds));
+      const double metres = DistanceAt(seconds, block.metres, PacedTiming(gaits[walk.gait], walk.pace));
+      const double speed = static_cast<double>(gaits[walk.gait].speed);
+      stride.moment = speed > 0.0 ? std::max(0.0, metres) / speed * 60.0 : -1.0;
       item.clips.push_back(std::move(stride));
     }
   }

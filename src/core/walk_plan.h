@@ -155,14 +155,21 @@ struct StrideCycles {
   std::vector<std::string> run;
 };
 StrideCycles GameStrideCycles();
-// For each gait the first of its cycles `loaded` says can be played; empty where none can.
-Strides ChooseStrides(const StrideCycles& cycles, const std::function<bool(const std::string& path)>& loaded);
+// For each gait the first of its cycles `loaded` says can be played; empty where none can. The one
+// chosen `before` is kept while it can still be played, though one ahead of it in the list comes in
+// later (2026-12-08: the game streams them, and a new cycle mid-walk was a blend mid-step).
+Strides ChooseStrides(const StrideCycles& cycles, const std::function<bool(const std::string& path)>& loaded,
+                      const Strides& before = Strides());
 // Whether an actor's (item) walk (its index) is glided rather than walked by the game.
 using GlidedWalk = std::function<bool(int item, int walk)>;
-// The shot as the clip follower (core/performance.h) is to see it: each actor's walk that `glided`
-// names gets a clip of its gait's cycle, from the walk's start for its length on the timeline, after
-// his own clips, so that one of his own over the walk comes first (ClipAt takes the first it finds).
-Shot WithStrides(const Shot& shot, int fps, const GaitTable& gaits, const Strides& strides, const GlidedWalk& glided);
+// The shot as the clip follower (core/performance.h) is to see it at the film's `time` (frames): each
+// actor's walk that `glided` names gets a clip of its gait's cycle, from the walk's start for its
+// length on the timeline, after his own clips, so that one of his own over the walk comes first
+// (ClipAt takes the first it finds). Its moment (Clip::moment) is locked to the ground he has covered
+// by `time`: the metres he has gone, over the gait's own speed, in 60ths of the cycle (regression,
+// 2026-12-08: timed by the film's clock, his feet slid as he gathered and lost speed).
+Shot WithStrides(const Shot& shot, int fps, const GaitTable& gaits, const Strides& strides, const GlidedWalk& glided,
+                 double time = 0.0);
 
 // --- the game walking him while the film plays ---
 

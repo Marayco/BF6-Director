@@ -86,8 +86,23 @@ void TestTheFlightsPresses() {
 void TestTheFlightsPressesWaitForTheFlight() {
   const Keymap keys;
   CHECK(FlightPressOf(keys, Of('R'), false, true) == FlightPress::None);
-  CHECK(FlightPressOf(keys, Of(kPlus), false, true) == FlightPress::None);
   CHECK(FlightPressOf(keys, Of('R'), false, false) == FlightPress::Level);
+}
+
+// Regression (2026-12-08): they counted only while the right button flew the camera. As in MGSV
+// Director they change it whenever the free camera is on, over the editor too; a key the editor has
+// of its own comes first.
+void TestTheFlightsSpeedAnswersOverTheEditor() {
+  Keymap keys;
+  CHECK(FlightPressOf(keys, Of(kPlus), false, true) == FlightPress::Faster);
+  CHECK(FlightPressOf(keys, Of(kNumPlus), false, true) == FlightPress::Faster);
+  CHECK(FlightPressOf(keys, Of(kMinus), false, true) == FlightPress::Slower);
+  CHECK(FlightPressOf(keys, Of(kNumMinus), false, true) == FlightPress::Slower);
+  CHECK(FlightPressOf(keys, Of(kPlus, false, true), false, true) == FlightPress::Faster);   // + is Shift and =
+  // Given to one of the editor's keys, minus is the editor's over it.
+  CHECK(keys.Set("guides", 1, Of(kMinus)));
+  CHECK(FlightPressOf(keys, Of(kMinus), false, true) == FlightPress::None);
+  CHECK(FlightPressOf(keys, Of(kMinus), true, true) == FlightPress::Slower);
 }
 
 void TestAPressGivenToTheDirectorIsNotTheFlights() {
@@ -105,6 +120,7 @@ int main() {
   TestAMovedKeyFliesFromItsNewPlace();
   TestTheFlightsPresses();
   TestTheFlightsPressesWaitForTheFlight();
+  TestTheFlightsSpeedAnswersOverTheEditor();
   TestAPressGivenToTheDirectorIsNotTheFlights();
   return test::Finish("flight_keys_tests");
 }
