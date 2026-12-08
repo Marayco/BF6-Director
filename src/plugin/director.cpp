@@ -1232,6 +1232,11 @@ double CastSeconds() {
   return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// The actor `item`, or the soldier `soldier`, of a lease the plugin before handed on that is still
+// looked for (CarryFilmLater): no new soldier is made for him, and his soldier is given to nobody else
+// and not taken away as a spare (regression, 2026-12-08: a swap made new soldiers for both actors).
+bool LeaseStillCarried(int item, uintptr_t soldier);
+
 void EnsureCast(const std::vector<actors::Actor>& all) {
   CastKeeper& k = g_keeper;
   CastKept& told = k.told;
@@ -1289,7 +1294,10 @@ void EnsureCast(const std::vector<actors::Actor>& all) {
   // (core/cast.h GoneWatch: a look can be cut short, the game changing its list under it).
   std::vector<int> missing;
   for (const Item& item : g_doc->shot().items) {
-    if (item.kind == ItemKind::Actor && item.marked && !item.kit.empty() && soldier_of(item.id) == 0) missing.push_back(item.id);
+    if (item.kind == ItemKind::Actor && item.marked && !item.kit.empty() && soldier_of(item.id) == 0 &&
+        !LeaseStillCarried(item.id, 0)) {
+      missing.push_back(item.id);
+    }
   }
   LookForGone(&k.gone, missing);
   std::vector<CastActor> cast;
@@ -1334,7 +1342,7 @@ void EnsureCast(const std::vector<actors::Actor>& all) {
   std::vector<CastSoldier> soldiers;
   std::vector<uint64_t> spare;
   for (const stage::Made& one : made) {
-    if (one.client_soldier == 0) continue;
+    if (one.client_soldier == 0 || LeaseStillCarried(0, one.client_soldier)) continue;
     CastSoldier soldier;
     soldier.soldier = one.client_soldier;
     if (one.right) soldier.kit = one.kit;
@@ -1606,12 +1614,31 @@ void CarryFilmOut() {
   std::string error;
   CheckLeases();
   std::vector<CarriedLease> leases;
-  for (const auto& [item, lease] : g_leases) leases.push_back({item, static_cast<uint64_t>(lease.soldier)});
+  std::vector<uintptr_t> kept;
+  const std::vector<stage::Made> made = stage::MadeSoldiers();
+  for (const auto& [item, lease] : g_leases) {
+    CarriedLease one;
+    one.item = item;
+    one.soldier = static_cast<uint64_t>(lease.soldier);
+    // A soldier the director made goes along as its own, and stays in the level for the next plugin
+    // (regression, 2026-12-08: the stage took him away as it left, after he was written here).
+    for (const stage::Made& m : made) {
+      if (m.client_soldier != lease.soldier || m.server_soldier == 0 || m.spawner == 0) continue;
+      one.server = m.server_soldier;
+      one.spawner = m.spawner;
+      one.kind = m.kind;
+      one.kit = m.kit;
+      kept.push_back(lease.soldier);
+    }
+    leases.push_back(std::move(one));
+  }
   if (path.empty() || !ui::WriteText(path, CarryText(NowSeconds(), leases, FilmToText(g_doc->film())), &error)) {
     log::Line("film: not kept for the next plugin: %s", error.c_str());
     return;
   }
-  log::Line("film: kept for the next plugin in %s", path.c_str());
+  stage::LeaveStanding(kept);
+  log::Line("film: kept for the next plugin in %s (%zu actors, %zu of them made by the director)", path.c_str(),
+            leases.size(), kept.size());
 }
 
 // The kept film this plugin opened: when it was written, and its text then (0 and empty: none).
@@ -1680,6 +1707,16 @@ void CarryFilmIn() {
   // Each actor gets the soldier he had, where the game still has him (the level's own soldiers are
   // in no film; one the stage made is found again by his kind as well).
   CheckLeases();
+  // The soldiers the plugin before made are this one's now: their halves are paired by the record, and
+  // they go with the director's own when it leaves for good.
+  size_t adopted = 0;
+  for (const CarriedLease& lease : leases) {
+    if (lease.Made() && stage::Adopt(static_cast<uintptr_t>(lease.soldier), static_cast<uintptr_t>(lease.server),
+                                     static_cast<uintptr_t>(lease.spawner), lease.kind, lease.kit)) {
+      ++adopted;
+    }
+  }
+  if (adopted) log::Line("film: %zu soldiers the plugin before made are the director's", adopted);
   g_carry_leases = GiveCarriedLeases(leases);
   g_carry_taken = written;
   g_carry_taken_text = FilmToText(g_doc->film());
@@ -1696,8 +1733,21 @@ constexpr auto kCarryWatch = std::chrono::seconds(120);
 constexpr auto kCarryLook = std::chrono::milliseconds(500);
 std::chrono::steady_clock::time_point g_carry_since{}, g_carry_looked{};
 
+// How long an actor waits for the soldier he had before he is given a new one.
+constexpr auto kLeaseWatch = std::chrono::seconds(15);
+
+bool LeaseStillCarried(int item, uintptr_t soldier) {
+  return std::any_of(g_carry_leases.begin(), g_carry_leases.end(), [&](const CarriedLease& lease) {
+    return lease.item == item || (soldier != 0 && static_cast<uintptr_t>(lease.soldier) == soldier);
+  });
+}
+
 void CarryFilmLater() {
   const auto now = std::chrono::steady_clock::now();
+  if (!g_carry_leases.empty() && now - g_carry_since > kLeaseWatch) {
+    log::Line("film: %zu actors' soldiers were not found again; they are given new ones", g_carry_leases.size());
+    g_carry_leases.clear();
+  }
   if (now - g_carry_since > kCarryWatch || now - g_carry_looked < kCarryLook) return;
   g_carry_looked = now;
   if (!g_carry_leases.empty()) {

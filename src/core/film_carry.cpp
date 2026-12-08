@@ -35,6 +35,7 @@ namespace {
 
 constexpr std::string_view kWritten = "written ";
 constexpr std::string_view kLeases = "leases ";
+constexpr std::string_view kMade = "made ";   // ends in a NUL: snprintf takes its data()
 
 // The line at `*at` (without its end), and `*at` moved past it. False at the end of the text.
 bool NextLine(std::string_view text, size_t* at, std::string_view* line) {
@@ -68,6 +69,16 @@ std::string CarryText(int64_t written, const std::vector<CarriedLease>& leases, 
     }
     text += "\n";
   }
+  for (const CarriedLease& lease : leases) {
+    if (!lease.Made()) continue;
+    char one[96];
+    std::snprintf(one, sizeof(one), "%s%d 0x%llX 0x%llX 0x%llX ", kMade.data(), lease.item,
+                  static_cast<unsigned long long>(lease.server), static_cast<unsigned long long>(lease.spawner),
+                  static_cast<unsigned long long>(lease.kind));
+    text += one;
+    for (const char c : lease.kit) text.push_back(c == '\n' || c == '\r' ? ' ' : c);
+    text += "\n";
+  }
   text += film_text;
   return text;
 }
@@ -94,6 +105,33 @@ bool ReadCarryText(std::string_view text, int64_t* written, std::vector<CarriedL
       if (soldier.substr(0, 2) == "0x" || soldier.substr(0, 2) == "0X") soldier.remove_prefix(2);
       if (Number(word.substr(0, equals), 10, &lease.item) && Number(soldier, 16, &lease.soldier)) leases->push_back(lease);
     }
+    // The soldiers the director made, a line each; the film starts at the first line that is not one.
+    size_t line_start = at;
+    while (NextLine(text, &at, &line) && line.substr(0, kMade.size()) == kMade) {
+      line_start = at;
+      std::string_view tail = line.substr(kMade.size());
+      std::string_view words[4];
+      bool read = true;
+      for (std::string_view& word : words) {
+        const size_t space = tail.find(' ');
+        word = tail.substr(0, space);
+        tail = space == std::string_view::npos ? std::string_view() : tail.substr(space + 1);
+        if (word.substr(0, 2) == "0x" || word.substr(0, 2) == "0X") word.remove_prefix(2);
+        read = read && !word.empty();
+      }
+      int item = 0;
+      uint64_t server = 0, spawner = 0, kind = 0;
+      read = read && Number(words[0], 10, &item) && Number(words[1], 16, &server) && Number(words[2], 16, &spawner) &&
+             Number(words[3], 16, &kind);
+      for (CarriedLease& lease : *leases) {
+        if (!read || lease.item != item) continue;
+        lease.server = server;
+        lease.spawner = spawner;
+        lease.kind = kind;
+        lease.kit = std::string(tail);
+      }
+    }
+    at = line_start;
   } else {
     at = after_written;
   }

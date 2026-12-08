@@ -32,10 +32,19 @@ bool CarryIsFresh(int64_t written, int64_t now);
 struct CarriedLease {
   int item = 0;
   uint64_t soldier = 0;
+  // For a soldier the director made (0 and empty for one of the level's): his server half, the spawner
+  // that built him, and the kind and kit he was made of, so that the next plugin knows him as its own
+  // and the one that goes leaves him standing (regression, 2026-12-08: it took them away as it left).
+  uint64_t server = 0;
+  uint64_t spawner = 0;
+  uint64_t kind = 0;
+  std::string kit;
+  bool Made() const { return server != 0 && spawner != 0; }
 };
 
-// The file: "written <seconds>", then "leases <item>=0x<soldier> ..." when there are any, a line each,
-// then the film's own text.
+// The file: "written <seconds>", then "leases <item>=0x<soldier> ..." when there are any, then a line
+// "made <item> 0x<server> 0x<spawner> 0x<kind> <kit>" for each soldier the director made, then the
+// film's own text.
 std::string CarryText(int64_t written, const std::vector<CarriedLease>& leases, std::string_view film_text);
 // False when `text` is no such file. A lease that cannot be read is passed over.
 bool ReadCarryText(std::string_view text, int64_t* written, std::vector<CarriedLease>* leases, std::string_view* film_text);

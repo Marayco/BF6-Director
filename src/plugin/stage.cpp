@@ -106,6 +106,8 @@ std::thread g_worker;
 std::atomic<bool> g_stop{false};
 // The soldiers the stage made itself (Spawn), under g_mutex.
 std::vector<Made> g_made;
+// Client soldiers the director handed on to the next plugin: they stay when this one leaves.
+std::vector<uintptr_t> g_leave_standing;
 // The level's character spawners, under g_mutex: those of the soldiers a scan found and those the
 // scan found itself. One found once stays known (a scan reads only memory the game has in use, so
 // a spawner with no soldier is missed by some); each is checked by its table whenever it is used.
@@ -3774,6 +3776,43 @@ std::vector<Made> MadeSoldiers() {
   return g_made;
 }
 
+bool Adopt(uintptr_t client_soldier, uintptr_t server_soldier, uintptr_t spawner, uint64_t kind, const std::string& kit) {
+  if (!client_soldier || !server_soldier || !spawner || !IsServerSoldier(server_soldier)) return false;
+  if (IsSpawner(spawner)) {
+    const std::vector<uintptr_t> listed = SoldiersOf(spawner);
+    if (std::find(listed.begin(), listed.end(), server_soldier) == listed.end()) return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const bool known = std::any_of(g_made.begin(), g_made.end(), [&](const Made& m) {
+      return m.server_soldier == server_soldier || m.client_soldier == client_soldier;
+    });
+    if (known) return false;
+    Made made;
+    made.client_soldier = client_soldier;
+    made.server_soldier = server_soldier;
+    made.spawner = spawner;
+    made.kind = kind;
+    made.kit = kit;
+    made.right = true;   // he played an actor: he was of the kit asked for
+    made.armed = true;
+    g_made.push_back(made);
+    if (std::find(g_soldiers.begin(), g_soldiers.end(), server_soldier) == g_soldiers.end()) {
+      g_soldiers.push_back(server_soldier);
+      g_status.soldiers = g_soldiers.size();
+    }
+  }
+  log::Line("stage: soldier %p (server %p) made before is the director's", reinterpret_cast<void*>(client_soldier),
+            reinterpret_cast<void*>(server_soldier));
+  StartKeeper();
+  return true;
+}
+
+void LeaveStanding(const std::vector<uintptr_t>& client_soldiers) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_leave_standing = client_soldiers;
+}
+
 bool IsMade(uintptr_t client_soldier) {
   std::lock_guard<std::mutex> lock(g_mutex);
   return client_soldier != 0 &&
@@ -4363,7 +4402,19 @@ void Shutdown() {
   if (g_supported) {
     size_t spawners = 0, soldiers = 0;
     std::string error;
-    const bool ok = TakeAway(true, {}, &spawners, &soldiers, &error);
+    // Those handed on to the next plugin with the film stay (LeaveStanding), and so does whoever shares
+    // a spawner with them (a spawner goes whole).
+    std::vector<uintptr_t> spared;
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      for (const Made& one : g_made) {
+        if (std::find(g_leave_standing.begin(), g_leave_standing.end(), one.client_soldier) != g_leave_standing.end()) {
+          spared.push_back(one.spawner);
+        }
+      }
+    }
+    if (!spared.empty()) log::Line("stage: leaving: %zu soldiers stay for the next plugin", spared.size());
+    const bool ok = TakeAway(true, spared, &spawners, &soldiers, &error);
     if (soldiers > 0 || !ok) {
       log::Line("stage: leaving: %zu soldiers of the director's taken away%s%s", soldiers, ok ? "" : "; ", ok ? "" : error.c_str());
     }

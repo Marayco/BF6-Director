@@ -94,6 +94,42 @@ void ALeaseNotGivenIsKept() {
   CHECK(left.empty());
 }
 
+// Regression (2026-12-08, a swap of rm28 for rm29): the plugin that went took the soldiers it had made
+// away as it left, after it had written who played whom, so the next one found none and made new ones
+// (and the allocator gave one of them the address an old one had had). A soldier the director made goes
+// along now with his server half, his spawner, his kind and his kit, so the next plugin knows him as its
+// own: it pairs his halves by the record, and takes him away when it leaves for good.
+void ASoldierTheDirectorMadeGoesAlongAsHis() {
+  CarriedLease made;
+  made.item = 5;
+  made.soldier = 0xDC7E85540ull;
+  made.server = 0xDC7F61470ull;
+  made.spawner = 0xD8C3E1240ull;
+  made.kind = 0xD0B61D570ull;
+  made.kit = "Squad Recon M01";
+  CarriedLease level;
+  level.item = 6;
+  level.soldier = 0xD03869160ull;
+  const std::string text = CarryText(2000, {made, level}, "{\"film\": 2}");
+  int64_t written = 0;
+  std::vector<CarriedLease> leases;
+  std::string_view film;
+  CHECK(ReadCarryText(text, &written, &leases, &film));
+  CHECK(written == 2000 && film == "{\"film\": 2}");
+  CHECK(leases.size() == 2);
+  if (leases.size() != 2) return;
+  CHECK(leases[0].item == 5 && leases[0].soldier == 0xDC7E85540ull && leases[0].server == 0xDC7F61470ull &&
+        leases[0].spawner == 0xD8C3E1240ull && leases[0].kind == 0xD0B61D570ull && leases[0].kit == "Squad Recon M01");
+  CHECK(leases[1].item == 6 && leases[1].soldier == 0xD03869160ull && leases[1].server == 0 && leases[1].kit.empty());
+  CHECK(leases[0].Made() && !leases[1].Made());
+  // A line of a made soldier that cannot be read leaves the lease as one of the level's, not the film.
+  CHECK(ReadCarryText("written 5\nleases 3=0x30\nmade 3 0xzz 0x1 0x2 Kit\n{}", &written, &leases, &film) &&
+        leases.size() == 1 && leases[0].soldier == 0x30 && !leases[0].Made() && film == "{}");
+  // One for an actor the leases do not name is passed over.
+  CHECK(ReadCarryText("written 5\nleases 3=0x30\nmade 9 0x1 0x2 0x3 Kit\n{}", &written, &leases, &film) &&
+        leases.size() == 1 && !leases[0].Made() && film == "{}");
+}
+
 }  // namespace
 
 int main() {
@@ -102,5 +138,6 @@ int main() {
   WhoPlayedWhomGoesAlong();
   TheLatestKeptFilmWins();
   ALeaseNotGivenIsKept();
+  ASoldierTheDirectorMadeGoesAlongAsHis();
   return test::Finish("film_carry_tests");
 }

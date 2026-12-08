@@ -315,6 +315,13 @@ struct Made {
 };
 std::vector<Made> MadeSoldiers();
 bool IsMade(uintptr_t client_soldier);
+// A soldier the plugin before made, handed on with the film (core/film_carry.h CarriedLease): his
+// record is this stage's from now on. False when his server half or his spawner does not hold, or he
+// is known already.
+bool Adopt(uintptr_t client_soldier, uintptr_t server_soldier, uintptr_t spawner, uint64_t kind, const std::string& kit);
+// The soldiers the director hands on to the next plugin: when the stage leaves, they and their spawners
+// stay, where every other soldier it made goes (regression, 2026-12-08: a swap took the actors' away).
+void LeaveStanding(const std::vector<uintptr_t>& client_soldiers);
 // A soldier of the director's own does nothing by himself: his AI is held from the moment he is
 // made, and nothing is left lying in his motion machine's mailbox (core/cast ShouldClearMailbox).
 // The level plays a state of its own on what some of its spawners make, each time one is made there
