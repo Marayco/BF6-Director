@@ -1165,6 +1165,19 @@ try {
     $r = Tool cmd --pid $g.id ui state
     Check 'ui run: the same action closes it' ($r.code -eq 0 -and $r.json.browser -eq $false)
     Check 'ui state: no window of its own is left open' (@($r.json.popouts).Count -eq 0)
+    # The export window keeps every row inside its own edges (regression, 2026-12-08: the rows
+    # under the first started at the window's edge, their labels cut off on the left).
+    $r = Tool cmd --pid $g.id ui run export-video
+    Start-Sleep -Milliseconds 300
+    $r = Tool cmd --pid $g.id ui state
+    $spill = $r.json.popout_spill.export
+    Write-Host "  export window: past its content left $($spill.left), right $($spill.right), bottom $($spill.bottom) px"
+    # Edges are smoothed (under a pixel) and the Export button glows a few pixels past the right
+    # and bottom; a row that starts at the window's edge reaches 8 px or more past the left.
+    Check 'export window: its rows stay inside it' ($r.code -eq 0 -and $null -ne $spill -and [double]$spill.left -le 1.5 -and
+      [double]$spill.right -le 5.0 -and [double]$spill.bottom -le 5.0)
+    $null = Tool cmd --pid $g.id ui run export-video
+    Start-Sleep -Milliseconds 200
     $r = Tool cmd --pid $g.id ui run sideways
     Check 'ui run: an unknown action is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'no such action')
     $r = Tool cmd --pid $g.id frame save ..\escape

@@ -89,6 +89,17 @@ struct ExportPlan {
 };
 ExportPlan PlanExport(const ExportSettings& settings, const ExportSource& source);
 
+// The band along the timeline's ruler that shows the stretch an export makes: shown while the
+// export window is open and whenever the range is one's own; its frames inside the film; `ok` when
+// the plan can be made.
+struct ExportBand {
+  bool shown = false;
+  bool ok = false;
+  int first = 0;
+  int last = 0;
+};
+ExportBand BandOf(const ExportSettings& settings, const ExportPlan& plan, int film_length, bool window_open);
+
 // "1920 x 1080, 30 fps, 4.1 s, 124 frames: about 15 s to make", or the problem.
 std::string ExportSummary(const ExportPlan& plan);
 

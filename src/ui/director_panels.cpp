@@ -1748,6 +1748,30 @@ void DirectorUi::DrawTimeline() {
   VLine(list, area.x + header, body_top, area.bottom(), color::kSeam);
   VLine(list, area.x + header - Pixel(), body_top, area.bottom(), Hex(0xFFFFFF, 9));
 
+  // The stretch an export makes, as a band along the foot of the ruler with the rest of the ruler
+  // dimmed. Shown while the export window is open, and whenever the range is one's own.
+  {
+    const bool custom = settings_.video.range == ExportRange::Custom;
+    if (export_open_ || custom) {
+      const ExportBand band =
+          BandOf(settings_.video, PlanExport(settings_.video, ExportSourceNow()), shot.length, export_open_);
+      if (band.shown) {
+        const float x0 = frame_x(band.first);
+        const float x1 = std::max(x0 + Pixel() * 2.0f, frame_x(band.last));
+        const float top = body_top + Pixel();
+        const float bottom = body_top + ruler;
+        const ImU32 shade = Hex(0x000000, 90);
+        if (x0 > lane_x) list->AddRectFilled(ImVec2(lane_x, top), ImVec2(x0, bottom), shade);
+        if (x1 < lane_x + lane_w) list->AddRectFilled(ImVec2(x1, top), ImVec2(lane_x + lane_w, bottom), shade);
+        const ImU32 accent = color::Accent();
+        list->AddRectFilled(ImVec2(x0, bottom - px(5)), ImVec2(x1, bottom - Pixel()), WithAlpha(accent, band.ok ? 150u : 70u));
+        const float cap = std::max(1.0f, px(2));
+        list->AddRectFilled(ImVec2(x0, top), ImVec2(x0 + cap, bottom), accent);
+        list->AddRectFilled(ImVec2(x1 - cap, top), ImVec2(x1, bottom), accent);
+      }
+    }
+  }
+
   // Ruler: labels at a step that keeps them apart.
   {
     const float per_frame = lane_w / length;

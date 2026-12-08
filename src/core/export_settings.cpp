@@ -190,6 +190,18 @@ ExportPlan PlanExport(const ExportSettings& settings, const ExportSource& source
   return plan;
 }
 
+ExportBand BandOf(const ExportSettings& settings, const ExportPlan& plan, int film_length, bool window_open) {
+  ExportBand band;
+  const bool custom = settings.range == ExportRange::Custom;
+  if (!(window_open || custom) || !(plan.ok || custom) || film_length < 1) return band;
+  band.shown = true;
+  band.ok = plan.ok;
+  const int end = film_length - 1;
+  band.first = std::max(0, std::min(end, custom ? settings.in : plan.first));
+  band.last = std::max(band.first, std::min(end, custom ? settings.out : plan.last));
+  return band;
+}
+
 std::string ExportSummary(const ExportPlan& plan) {
   if (!plan.ok) return plan.problem;
   char text[160];

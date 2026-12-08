@@ -214,9 +214,39 @@ void AFrameMadeSmaller() {
   for (const uint8_t v : out) CHECK(v == 255);
 }
 
+// The band on the timeline's ruler: where the export goes from and to.
+void TheBandOnTheTimeline() {
+  ExportSettings settings;
+  const ExportSource source = Source();
+  // The camera's path: only while the window is open.
+  CHECK(!BandOf(settings, PlanExport(settings, source), 600, false).shown);
+  ExportBand band = BandOf(settings, PlanExport(settings, source), 600, true);
+  CHECK(band.shown && band.ok && band.first == 30 && band.last == 270);
+  // One's own stretch: always, and it follows the frames chosen.
+  settings.range = ExportRange::Custom;
+  settings.in = 100;
+  settings.out = 400;
+  band = BandOf(settings, PlanExport(settings, source), 600, false);
+  CHECK(band.shown && band.ok && band.first == 100 && band.last == 400);
+  settings.out = 450;
+  CHECK(BandOf(settings, PlanExport(settings, source), 600, false).last == 450);
+  // Past the film's end it stops at the last frame; backwards it is shown, not made.
+  settings.out = 900;
+  CHECK(BandOf(settings, PlanExport(settings, source), 600, false).last == 599);
+  settings.in = 300;
+  settings.out = 200;
+  band = BandOf(settings, PlanExport(settings, source), 600, false);
+  CHECK(band.shown && !band.ok && band.first == 300 && band.last == 300);
+  // A camera path of one key makes nothing: no band.
+  ExportSource one = source;
+  one.camera_keys = {30};
+  CHECK(!BandOf(ExportSettings{}, PlanExport(ExportSettings{}, one), 600, true).shown);
+}
+
 }  // namespace
 
 int main() {
+  TheBandOnTheTimeline();
   TheDefaultIsTheCamerasPath();
   TheStretchIsChosen();
   TheRateAndTheSpeed();

@@ -438,6 +438,13 @@ class DirectorUi {
   // The windows of their own that are open, the one in front last; Knob::Count is the
   // animation browser.
   const std::vector<Knob>& popouts() const { return popouts_; }
+  // How far, in pixels, what each window of its own drew the last time it was drawn reached past
+  // its content's left, right or bottom edge (0: nothing did), by the window's id without "##"
+  // (regression, 2026-12-08: the export window's rows under the first fell off its left edge).
+  struct Spill {
+    float left = 0, right = 0, bottom = 0;
+  };
+  const std::map<std::string, Spill>& popout_spills() const { return spills_; }
   // Where the picture was drawn in the last frame.
   const Rect& monitor() const { return monitor_; }
   // True while a text field has the keyboard.
@@ -1015,8 +1022,12 @@ class DirectorUi {
     bool from_button = false;          // it grows out of `from`, the button that opened it
     ImVec2 from;
     ImVec2 anchor;                     // where it was last told to open
+    std::string name;                  // its id without "##"
+    Rect content;                      // where its own rows go, this frame
+    int first_vertex = 0;              // the first point it drew after its frame and title
   };
   std::unordered_map<ImGuiID, PopOutOpening> openings_;
+  std::map<std::string, Spill> spills_;   // popout_spills()
 };
 
 }  // namespace bf6d::ui

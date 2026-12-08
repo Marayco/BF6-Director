@@ -1617,6 +1617,22 @@ void CarryFilmOut() {
 // The kept film this plugin opened: when it was written, and its text then (0 and empty: none).
 int64_t g_carry_taken = 0;
 std::string g_carry_taken_text;
+// Actors of the kept film whose soldiers this copy could not see yet: tried again while it looks for
+// kept films (CarryFilmLater).
+std::vector<CarriedLease> g_carry_leases;
+
+// Gives each actor of the film the soldier he had, where the game has him and nobody else has
+// him already; returns those still to give. With g_mutex held.
+std::vector<CarriedLease> GiveCarriedLeases(const std::vector<CarriedLease>& leases) {
+  return GiveLeases(leases, [](const CarriedLease& lease) {
+    if (!ActorItem(lease.item)) return true;          // gone from the film: nothing to give
+    if (g_leases.count(lease.item)) return true;      // given one since
+    actors::Actor soldier;
+    if (!actors::Find(static_cast<uintptr_t>(lease.soldier), &soldier)) return false;
+    Give(lease.item, soldier);
+    return true;
+  });
+}
 
 // The plugin comes: the film the one before it kept, if it is fresh, is the film (core/film_carry
 // TakeCarry says when it replaces the one in hand). The file goes either way. With g_mutex held,
@@ -1664,17 +1680,11 @@ void CarryFilmIn() {
   // Each actor gets the soldier he had, where the game still has him (the level's own soldiers are
   // in no film; one the stage made is found again by his kind as well).
   CheckLeases();
-  size_t given = 0;
-  for (const CarriedLease& lease : leases) {
-    actors::Actor soldier;
-    if (!ActorItem(lease.item) || !actors::Find(static_cast<uintptr_t>(lease.soldier), &soldier)) continue;
-    Give(lease.item, soldier);
-    ++given;
-  }
+  g_carry_leases = GiveCarriedLeases(leases);
   g_carry_taken = written;
   g_carry_taken_text = FilmToText(g_doc->film());
   log::Line("film: opened the one the plugin before kept (%lld s old), %zu of %zu actors with their soldiers",
-            static_cast<long long>(NowSeconds() - written), given, leases.size());
+            static_cast<long long>(NowSeconds() - written), leases.size() - g_carry_leases.size(), leases.size());
 }
 
 // A swap loads the new plugin before the old one leaves, and the new one makes its film on its first
@@ -1690,14 +1700,38 @@ void CarryFilmLater() {
   const auto now = std::chrono::steady_clock::now();
   if (now - g_carry_since > kCarryWatch || now - g_carry_looked < kCarryLook) return;
   g_carry_looked = now;
+  if (!g_carry_leases.empty()) {
+    const size_t before = g_carry_leases.size();
+    CheckLeases();
+    g_carry_leases = GiveCarriedLeases(g_carry_leases);
+    if (g_carry_leases.size() < before) {
+      log::Line("film: %zu more actors with their soldiers, %zu still to find", before - g_carry_leases.size(),
+                g_carry_leases.size());
+    }
+  }
   if (FilmWorthCarrying(g_doc->film()) && g_carry_taken == 0) return;
   const std::string path = CarryPath();
   if (!path.empty() && ui::FileExists(path)) CarryFilmIn();
 }
 
+// The film's count of actors as last seen: a drop is written to the log with the step that made it
+// (2026-12-08: a film lost both its actors with no word of how).
+size_t g_actors_seen = 0;
+
+void NoteActorCount() {
+  size_t now = 0;
+  for (const Item& item : g_doc->shot().items) now += item.kind == ItemKind::Actor ? 1 : 0;
+  if (now < g_actors_seen) {
+    log::Line("film: %zu actors now, %zu before (last step: %s)", now, g_actors_seen,
+              g_doc->CanUndo() ? g_doc->UndoLabel().c_str() : "none to undo");
+  }
+  g_actors_seen = now;
+}
+
 void Ensure() {
   if (g_doc) {
     CarryFilmLater();
+    NoteActorCount();
     return;
   }
   g_doc = std::make_unique<Document>(GameFilm());
@@ -3534,6 +3568,11 @@ std::vector<std::string> PopOuts() {
   if (!g_ui) return out;
   for (const Knob knob : g_ui->popouts()) out.push_back(knob == Knob::Count ? "animations" : KnobName(knob));
   return out;
+}
+
+std::map<std::string, ui::DirectorUi::Spill> PopOutSpills() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  return g_ui ? g_ui->popout_spills() : std::map<std::string, ui::DirectorUi::Spill>{};
 }
 
 ViewsUsed TakeViewsUsed() {

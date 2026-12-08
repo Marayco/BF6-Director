@@ -121,6 +121,10 @@ bool DirectorUi::BeginPopOut(const char* id, const char* title, ImVec2 first_siz
   content->y = min.y + strip + px(10);
   content->w = size.x - px(28);
   content->h = size.y - strip - px(24);
+  // What it draws from here on are its own rows: EndPopOut measures how far they reach.
+  opening.name = id[0] == '#' && id[1] == '#' ? id + 2 : id;
+  opening.content = *content;
+  opening.first_vertex = list->VtxBuffer.Size;
   return content->w > 0 && content->h > 0;
 }
 
@@ -131,6 +135,20 @@ void DirectorUi::EndPopOut() {
   // where they will be once it is open.
   ImGuiWindow* window = ImGui::GetCurrentWindowRead();
   const auto opening = openings_.find(window->ID);
+  if (opening != openings_.end() && !opening->second.name.empty()) {
+    // How far its rows reached past the content's left, right and bottom edges, before an
+    // opening makes all it drew smaller.
+    const Rect& c = opening->second.content;
+    const ImVector<ImDrawVert>& points = window->DrawList->VtxBuffer;
+    Spill spill;
+    for (int i = std::max(0, opening->second.first_vertex); i < points.Size; ++i) {
+      const ImVec2 p = points[i].pos;
+      spill.left = std::max(spill.left, c.x - p.x);
+      spill.right = std::max(spill.right, p.x - c.right());
+      spill.bottom = std::max(spill.bottom, p.y - c.bottom());
+    }
+    spills_[opening->second.name] = spill;
+  }
   if (settings_.motion && opening != openings_.end()) {
     const Opening look = OpeningAt(opening->second.seconds);
     if (!look.done()) {

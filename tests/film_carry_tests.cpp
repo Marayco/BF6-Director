@@ -79,6 +79,21 @@ void TheLatestKeptFilmWins() {
   CHECK(!TakeCarry(false, 100, false, 120));   // changed since it was opened: it is the person's now
 }
 
+// Regression (2026-12-08): a second after a swap the new copy could not yet see the soldier an
+// actor had, and the lease was dropped for good. What cannot be given is kept to try again.
+void ALeaseNotGivenIsKept() {
+  const std::vector<CarriedLease> leases{{3, 0x30}, {4, 0x40}};
+  int asked = 0;
+  std::vector<CarriedLease> left = GiveLeases(leases, [&](const CarriedLease& lease) {
+    ++asked;
+    return lease.item == 3;
+  });
+  CHECK(asked == 2);
+  CHECK(left.size() == 1 && left[0].item == 4 && left[0].soldier == 0x40);
+  left = GiveLeases(left, [](const CarriedLease&) { return true; });
+  CHECK(left.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -86,5 +101,6 @@ int main() {
   ItIsTheGamesOwnAndOnlyWhileFresh();
   WhoPlayedWhomGoesAlong();
   TheLatestKeptFilmWins();
+  ALeaseNotGivenIsKept();
   return test::Finish("film_carry_tests");
 }

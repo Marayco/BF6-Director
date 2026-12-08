@@ -1221,6 +1221,15 @@ std::string Ui(const Tokens& t) {
         }
         return json + "]";
       }())
+      .Raw("popout_spill", [] {
+        std::string json = "{";
+        for (const auto& [name, spill] : director::PopOutSpills()) {
+          if (json.size() > 1) json += ",";
+          json += "\"" + protocol::Escape(name) + "\":{\"left\":" + Number(spill.left) + ",\"right\":" + Number(spill.right) +
+                  ",\"bottom\":" + Number(spill.bottom) + "}";
+        }
+        return json + "}";
+      }())
       .Raw("views", [] {
         const director::ViewsUsed used = director::TakeViewsUsed();
         return "{\"drawn\":" + std::to_string(used.drawn) + ",\"flight\":" + std::to_string(used.flight) +

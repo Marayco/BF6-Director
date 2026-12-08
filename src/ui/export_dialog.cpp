@@ -62,6 +62,10 @@ void DirectorUi::OpenExportDialog() {
     return;
   }
   if (video.busy) return;
+  if (export_open_) {   // the menu or the action again closes it, as the browser's does
+    export_open_ = false;
+    return;
+  }
   export_open_ = true;
   export_focus_ = true;
 }
@@ -105,12 +109,16 @@ void DirectorUi::DrawExportDialog() {
     row_width_ = content.w;
     label_share_ = 0.26f;
     ImGui::SetCursorScreenPos(ImVec2(content.x, content.y));
+    // Each row from the content's left edge: the window has no padding of its own, so a new line
+    // would start at its very edge (regression, 2026-12-08: every row under the first fell off it).
+    const auto row = [&] { ImGui::SetCursorScreenPos(ImVec2(content.x, ImGui::GetCursorScreenPos().y)); };
 
     ExportPreset preset = ExportPreset::Quick;
     const float lit = PresetOf(chosen, &preset) ? static_cast<float>(preset) : NAN;
     const int picked = ChoiceField("Preset", kPresets, 3, lit);
     if (picked >= 0) bf6d::ApplyPreset(static_cast<ExportPreset>(picked), &chosen);
 
+    row();
     const int range = ChoiceField("Range", kRanges, 3, ValueOf(chosen.range));
     if (range >= 0) {
       chosen.range = RangeOf(kRanges[range].value);
@@ -130,7 +138,9 @@ void DirectorUi::DrawExportDialog() {
         std::snprintf(text, sizeof(text), "%.2f s (frame %d)", frame / source.film_fps, static_cast<int>(std::lround(frame)));
         return std::string(text);
       };
+      row();
       if (SliderField("From", &in, 0, last, at(in))) chosen.in = static_cast<int>(std::lround(in));
+      row();
       if (SliderField("To", &out, 0, last, at(out))) chosen.out = static_cast<int>(std::lround(out));
     }
 
@@ -142,18 +152,23 @@ void DirectorUi::DrawExportDialog() {
       }
     }
     if (chosen.height > 0 && static_cast<float>(chosen.height) >= in_->height - 0.5f) chosen.height = 0;
+    row();
     const int size = ChoiceField("Size", sizes.data(), static_cast<int>(sizes.size()), static_cast<float>(chosen.height));
     if (size >= 0) chosen.height = static_cast<int>(sizes[static_cast<size_t>(size)].value);
 
+    row();
     const int rate = ChoiceField("Rate", kRates, 4, static_cast<float>(chosen.fps));
     if (rate >= 0) chosen.fps = static_cast<int>(kRates[rate].value);
 
+    row();
     const int file = ChoiceField("File", kFiles, 2, chosen.format == ExportFormat::PngSequence ? 1.0f : 0.0f);
     if (file >= 0) chosen.format = file == 1 ? ExportFormat::PngSequence : ExportFormat::Mp4;
     if (mp4) {
+      row();
       const int quality = ChoiceField("Quality", kQualities, 3, static_cast<float>(static_cast<int>(chosen.quality)));
       if (quality >= 0) chosen.quality = static_cast<ExportQuality>(quality);
     }
+    row();
     ToggleField("Hide the HUD", &chosen.hide_interface);
     row_width_ = page_width;
     label_share_ = page_share;

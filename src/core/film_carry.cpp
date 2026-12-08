@@ -23,6 +23,14 @@ bool TakeCarry(bool film_empty, int64_t taken, bool untouched, int64_t written) 
   return taken > 0 && untouched && written >= taken;
 }
 
+std::vector<CarriedLease> GiveLeases(const std::vector<CarriedLease>& leases, const std::function<bool(const CarriedLease&)>& give) {
+  std::vector<CarriedLease> left;
+  for (const CarriedLease& lease : leases) {
+    if (!give(lease)) left.push_back(lease);
+  }
+  return left;
+}
+
 namespace {
 
 constexpr std::string_view kWritten = "written ";

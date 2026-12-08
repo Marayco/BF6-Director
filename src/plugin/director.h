@@ -16,6 +16,7 @@
 // Every function here may be called from any thread.
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -96,6 +97,9 @@ bool BrowserOpen();
 // The editor's windows of their own that are open, the one in front last: "animations" for
 // the browser, else the name of the effect whose settings it holds ("dof", "bloom"...).
 std::vector<std::string> PopOuts();
+// How far each window of its own drew past its content's edges, in pixels, the last time it was
+// drawn (ui/director_ui.h popout_spills).
+std::map<std::string, ui::DirectorUi::Spill> PopOutSpills();
 // How the editor saw the picture since the last call: views from the camera the game drew with
 // and from the flight, and the most the drawn one trailed the flight (metres, degrees).
 struct ViewsUsed {

@@ -6,6 +6,7 @@
 // opens it if it is fresh. Nothing here touches a file; plugin/director.cpp does.
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -45,5 +46,11 @@ bool ReadCarryText(std::string_view text, int64_t* written, std::vector<CarriedL
 // new copy opened the file the swap before had left, then passed over the one written as the old copy
 // left).
 bool TakeCarry(bool film_empty, int64_t taken, bool untouched, int64_t written);
+
+// Gives each lease by `give` (true: the actor has his soldier now) and returns those it could not
+// give, to be tried again: right after a swap the new copy may not see the level's soldiers yet
+// (regression, 2026-12-08: "0 of 1 actors with their soldiers" a second after a swap, the soldier
+// there all along).
+std::vector<CarriedLease> GiveLeases(const std::vector<CarriedLease>& leases, const std::function<bool(const CarriedLease&)>& give);
 
 }  // namespace bf6d
