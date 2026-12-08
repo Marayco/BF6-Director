@@ -364,6 +364,15 @@ Film* Document::EditFilm(std::string_view label, std::string_view gesture) {
 
 void Document::EndGesture() { gesture_.clear(); }
 
+bool Document::AbandonGesture(std::string_view gesture) {
+  if (gesture.empty() || gesture != gesture_ || undo_.empty()) return false;
+  state_ = std::move(undo_.back().state);
+  undo_.pop_back();
+  gesture_.clear();
+  ClampView();
+  return true;
+}
+
 int Document::AddShot(std::string name) {
   BeginEdit("Add shot", {});
   Shot shot;

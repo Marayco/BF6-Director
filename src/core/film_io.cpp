@@ -87,6 +87,7 @@ Value ItemValue(const Item& item) {
   out.Set("marked", Value::Bool(item.marked));
   out.Set("heading", Value::Number(item.heading));
   out.Set("faced", Value::Bool(item.faced));
+  out.Set("kit", Value::String(item.kit));
   out.Set("animation", Value::String(item.animation));
   out.Set("speed", Value::Number(item.speed));
   out.Set("focal_mm", Value::Number(item.focal_mm));
@@ -234,6 +235,7 @@ void ReadItem(const Value& object, Item* item) {
   item->marked = BoolField(object, "marked", defaults.marked);
   item->heading = FloatField(object, "heading", defaults.heading);
   item->faced = BoolField(object, "faced", defaults.faced);
+  item->kit = TextField(object, "kit");
   item->animation = TextField(object, "animation");
   item->speed = FloatField(object, "speed", defaults.speed);
   item->focal_mm = FloatField(object, "focal_mm", defaults.focal_mm);

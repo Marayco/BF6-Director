@@ -33,7 +33,7 @@ bool Same(const Clip& a, const Clip& b) { return a.start == b.start && a.length 
 bool Same(const Item& a, const Item& b) {
   if (a.id != b.id || a.kind != b.kind || a.name != b.name || a.detail != b.detail || a.tape != b.tape ||
       a.hidden != b.hidden || a.locked != b.locked || a.keys != b.keys || a.clips.size() != b.clips.size() ||
-      a.views.size() != b.views.size() || a.animation != b.animation || a.hud != b.hud) {
+      a.views.size() != b.views.size() || a.animation != b.animation || a.hud != b.hud || a.kit != b.kit) {
     return false;
   }
   for (size_t i = 0; i < a.clips.size(); ++i) {
@@ -132,6 +132,7 @@ Film Sample() {
   lead.marked = true;
   lead.heading = 85.0f;
   lead.faced = true;
+  lead.kit = "Game/GlacierSP/Kits/Mission01/Gameplay/PDAISC_Squad_Assault_M01";   // the kind of soldier he is
   lead.animation = "Animations/Glacier/Assets/3P/A_3P_Stand_Walk_01";
   lead.speed = 1.25f;
 
@@ -254,6 +255,7 @@ void TestTheFileAsWritten() {
       "          \"marked\": false,\n"
       "          \"heading\": 0,\n"
       "          \"faced\": false,\n"
+      "          \"kit\": \"\",\n"
       "          \"animation\": \"\",\n"
       "          \"speed\": 1,\n"
       "          \"focal_mm\": 35,\n"
@@ -458,6 +460,7 @@ void TestMissingFieldsAreDefaults() {
   CHECK(camera.keys == std::vector<int>({0}) && camera.views.size() == 1 && Same(camera.views[0], CameraView{}));
   CHECK(Exact(camera.position[0], 0.0f) && Exact(camera.position[1], 0.0f) && Exact(camera.position[2], 0.0f));
   CHECK(!camera.marked && Exact(camera.heading, defaults.heading) && !camera.faced && camera.animation.empty() && Exact(camera.speed, defaults.speed));
+  CHECK(camera.kit.empty());   // a film from before actors had a kind: none, so none is made
   CHECK(Exact(camera.focal_mm, defaults.focal_mm) && Exact(camera.aperture, defaults.aperture) &&
         Exact(camera.focus_m, defaults.focus_m) && Exact(camera.shake, defaults.shake));
   CHECK(Exact(camera.time_of_day, defaults.time_of_day) && Exact(camera.fog, defaults.fog) &&

@@ -55,8 +55,13 @@ struct Item {
   // An actor's position is its mark: the host keeps its soldier standing there. Until it is placed,
   // an actor has none.
   bool marked = false;
-  float heading = 0;         // degrees; an actor's facing, kept by the host once aced, as its mark is
+  float heading = 0;         // degrees; an actor's facing, kept by the host once `faced`, as its mark is
   bool faced = false;
+  // The kind of soldier an actor is: the path of the kit the game dresses and arms him by
+  // ("Game/GlacierSP/Kits/Mission01/Gameplay/PDAISC_Squad_Assault_M01"). The host makes a soldier
+  // of that kind for an actor that has none (core/cast.h PlanCast), so a film brings its actors.
+  // Empty for one of the level's own soldiers taken into the film: he is never made.
+  std::string kit;
   std::string animation;
   float speed = 1.0f;
 
@@ -135,6 +140,9 @@ class Document {
   Shot* EditShot(std::string_view label, std::string_view gesture = {});
   Film* EditFilm(std::string_view label, std::string_view gesture = {});
   void EndGesture();
+  // Gives up the step the gesture `gesture` is making: the film is as it was before the step,
+  // and there is nothing to redo. False, and nothing changes, when that gesture is not under way.
+  bool AbandonGesture(std::string_view gesture);
 
   int AddShot(std::string name);                   // returns its index and goes there
   bool DuplicateShot();

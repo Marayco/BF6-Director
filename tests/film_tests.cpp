@@ -609,6 +609,30 @@ void TestRemovingSeveralKeys() {
   CHECK(doc.RemoveKeys(999, {0}) == 0);
 }
 
+// A step given up while it is being made (Esc while a new actor is still being placed) leaves no
+// trace: the film as it was before it, the selection too, and nothing to redo.
+void TestAStepGivenUpLeavesNoTrace() {
+  Document doc(TwoShots());
+  doc.Select(3);
+  doc.EditSelected("Change focal length")->focal_mm = 50.0f;
+  const size_t items = doc.shot().items.size();
+  const int id = doc.AddItem(ItemKind::Actor, "Actor 9", "place-actor");
+  for (int i = 0; i < 4; ++i) doc.EditItem(id, "Place actor", "place-actor")->position[0] = static_cast<float>(i);
+  CHECK(doc.shot().items.size() == items + 1 && doc.selected_id() == id);
+  CHECK(doc.AbandonGesture("place-actor"));
+  CHECK(doc.shot().items.size() == items && doc.selected_id() == 3);
+  CHECK(!doc.CanRedo());
+  CHECK(doc.UndoLabel() == "Change focal length");           // the step before it is the next to undo
+  CHECK(doc.Undo() && doc.selected()->focal_mm != 50.0f);
+  // Only the gesture under way is given up: not one that has ended, nor one of another name.
+  doc.AddItem(ItemKind::Actor, "Actor 9", "place-actor");
+  CHECK(!doc.AbandonGesture("drag-key"));
+  doc.EndGesture();
+  CHECK(!doc.AbandonGesture("place-actor"));
+  CHECK(doc.shot().items.size() == items + 1);
+  CHECK(!doc.AbandonGesture(""));
+}
+
 }  // namespace
 
 int main() {
@@ -637,5 +661,6 @@ int main() {
   TestAKeyKeepsItsEase();
   TestMovingSeveralKeysTogether();
   TestRemovingSeveralKeys();
+  TestAStepGivenUpLeavesNoTrace();
   return test::Finish("film_tests");
 }
