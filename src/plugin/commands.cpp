@@ -1271,7 +1271,8 @@ std::string FilmReply() {
       .U64("playhead", static_cast<uint64_t>(state.playhead))
       .Raw("time", Number(state.time))
       .Bool("playing", state.playing)
-      .Bool("held", state.held)
+      .Bool("paused", state.paused)
+      .Bool("cinematic", state.cinematic)
       .Raw("speed", Number(state.speed))
       .Str("view", state.looking_through ? "camera" : "free")
       .U64("camera", static_cast<uint64_t>(state.camera))
@@ -1515,10 +1516,8 @@ std::string FilmCommand(const Tokens& t) {
   } else if (verb == "view" && t.size() == 3 && (t[2] == "camera" || t[2] == "free")) {
     director::SetLookingThrough(t[2] == "camera");
   } else if (verb == "pause" && t.size() == 2) {
-    // What N does: the world and the film stop together and go together.
-    bool frozen = false;
-    done = director::TogglePause(&frozen, &error);
-    if (done) fly::PathPause(frozen);
+    // What N does: the film plays and pauses; the world is left as it is.
+    director::TogglePlay();
   } else if (verb == "clear" && t.size() == 2) {
     director::Clear();
   } else if (verb == "length" && t.size() == 3) {

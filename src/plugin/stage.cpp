@@ -1055,7 +1055,13 @@ uintptr_t RotationSlot(uintptr_t soldier, std::string* error) {
   if (!ServerPosition(soldier, at)) return refuse("no position");
   const float dx = value[0] - at[0], dy = value[1] - at[1], dz = value[2] - at[2];
   const float length = value[4] * value[4] + value[5] * value[5] + value[6] * value[6] + value[7] * value[7];
-  if (dx * dx + dy * dy + dz * dz > 4.0f) return refuse("it stands elsewhere");
+  if (dx * dx + dy * dy + dz * dz > 4.0f) {
+    // Where, said with it: the frame buffer read (-1 the fixed one), the slot's place and his.
+    char why[192];
+    std::snprintf(why, sizeof(why), "it stands elsewhere: frame %d slot at %.2f %.2f %.2f, he at %.2f %.2f %.2f",
+                  fixed ? -1 : static_cast<int>(frame), value[0], value[1], value[2], at[0], at[1], at[2]);
+    return refuse(why);
+  }
   if (std::fabs(length - 1) > 0.01f || std::fabs(value[4]) > 0.05f || std::fabs(value[6]) > 0.05f) {
     return refuse("not a turn about the vertical");
   }
@@ -3397,9 +3403,21 @@ void FollowTravelling(const Keep& mark, float lift, Held* h, std::chrono::steady
       ++g_kept.glides;
       return;
     }
-    // No transform of his own to write: teleported, as before there was a glide.
-    static std::atomic<uint32_t> said{0};
-    if (said++ < 5) log::Line("stage: %p cannot glide (%s): teleported", reinterpret_cast<void*>(mark.client_soldier), error.c_str());
+    // No transform of his own to write: teleported, as before there was a glide. Said at most once in
+    // 2 s for each soldier, with how many went unsaid meanwhile (until 2026-12-08 five lines in all for
+    // every soldier together, so the refusals that teleported actor 2 mid-film were never logged).
+    static std::mutex said_mutex;
+    static std::map<uintptr_t, std::pair<std::chrono::steady_clock::time_point, uint32_t>> said;
+    std::lock_guard<std::mutex> said_lock(said_mutex);
+    auto& [last, unsaid] = said[mark.client_soldier];
+    if (last == std::chrono::steady_clock::time_point{} || now - last >= std::chrono::seconds(2)) {
+      log::Line("stage: %p cannot glide (%s): teleported %.3f m (%u refusals unsaid since the last)",
+                reinterpret_cast<void*>(mark.client_soldier), error.c_str(), step.moved, unsaid);
+      last = now;
+      unsaid = 0;
+    } else {
+      ++unsaid;
+    }
   }
   TravelOn(mark, lift, h);
 }

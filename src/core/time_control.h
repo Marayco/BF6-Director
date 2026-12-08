@@ -36,21 +36,8 @@ inline constexpr int kFreezeSettleMs = 1000;
 // world that ran, else 0.
 int SettleOnFreezeMs(const TimeControl& before, const TimeControl& after);
 
-// The pause key (N): the world and the film stop together and go together. The timeline's
-// Play/Pause button is the same key while a film plays.
-struct PauseStep {
-  bool world_frozen = false;   // what the world is to be
-  bool film_held = false;      // a playing film waits where it is
-};
-
-// What the key does now. While anything moves (the world runs, or a film plays through a frozen
-// world) everything stops: the world freezes and a playing film is held. While nothing moves
-// everything goes: the world runs and a held film goes on. A film that is not playing stays as it
-// is: N never starts one, since a playing film carries the camera along its path.
-PauseStep PauseOrUnpause(bool world_frozen, bool film_playing, bool film_held);
-
-// What the timeline's Play/Pause button shows: Pause while the film moves, Play while it stands
-// or waits held for the pause key.
-bool PlayButtonShowsPause(bool film_playing, bool film_held);
+// The pause key (N) is the timeline's alone since 2026-12-08: see core/film.h Document::TogglePlay.
+// A film plays through a frozen world (core/performance.h FilmPace::ThroughFrozen), and the world
+// is frozen and let run by the World page and a binding of its own ("freeze", no key by default).
 
 }  // namespace bf6d

@@ -253,18 +253,21 @@ def test_the_editor_size() -> None:
 
 
 def test_pause() -> None:
-    stopped = lab("run freeze")
-    check("N freezes a world that runs", stopped.get("frozen") is True and stopped.get("playing") is False)
-    # Regression (2026-12-08): N started a film that stood.
-    going = lab("run freeze; run freeze")
-    check("N again lets the world run and starts no film", going.get("frozen") is False and going.get("playing") is False)
-    playing = lab("run freeze", state="playing")
-    check("N freezes the world under a film that plays and holds it",
-          playing.get("frozen") is True and playing.get("playing") is True)
-    again = lab("run freeze; run freeze", state="playing")
-    check("N again lets both go on", again.get("frozen") is False and again.get("playing") is True)
+    # Regression (2026-12-08): N froze the world and held the film with it.
+    going = lab("run pause")
+    check("N plays the film and leaves the world running", going.get("playing") is True and going.get("frozen") is False)
+    paused = lab("run pause; run pause")
+    check("N again pauses it, the world still running", paused.get("playing") is False and paused.get("frozen") is False)
+    again = lab("run pause; run pause; run pause")
+    check("and a third time plays it on", again.get("playing") is True and again.get("frozen") is False)
     button = lab("run play", state="playing")
-    check("the play button pauses a playing film as N does", button.get("frozen") is True and button.get("playing") is True)
+    check("the play button pauses a playing film as N does", button.get("playing") is False and button.get("frozen") is False)
+    # Freezing the world is a binding of its own, and a film plays through a frozen world.
+    frozen = lab("run freeze")
+    check("freezing the world starts no film", frozen.get("frozen") is True and frozen.get("playing") is False)
+    through = lab("run freeze; run pause")
+    check("N plays a film through a frozen world, which stays frozen",
+          through.get("frozen") is True and through.get("playing") is True)
 
 
 def actors(result: dict) -> list:

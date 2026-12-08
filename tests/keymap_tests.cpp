@@ -276,16 +276,23 @@ void TestOtherKeysTakeAnyModifiers() {
 
 void TestABindingIsFoundByItsId() {
   const Keymap keymap;
+  const KeyBinding* pause = keymap.Find("pause");
+  CHECK(pause != nullptr);
+  if (pause != nullptr) {
+    CHECK(pause->title == "Play or pause the timeline");
+    CHECK(pause->scope == KeyScope::Director && !pause->held);
+  }
   const KeyBinding* freeze = keymap.Find("freeze");
   CHECK(freeze != nullptr);
   if (freeze != nullptr) {
     CHECK(freeze->title == "Freeze or unfreeze the world");
     CHECK(freeze->scope == KeyScope::Director && !freeze->held);
+    CHECK(freeze->chords[0] == Chord() && freeze->chords[1] == Chord());   // no key until given one
   }
   CHECK(keymap.Find("no-such-binding") == nullptr);
   CHECK(keymap.Get("free-camera") == Key(kF8));
   CHECK(keymap.Get("free-camera", 1) == Key(kF2));
-  CHECK(keymap.Get("freeze", 1) == Chord());           // no second chord
+  CHECK(keymap.Get("pause", 1) == Chord());           // no second chord
   CHECK(keymap.Get("free-camera", 2) == Chord());
   CHECK(keymap.Get("free-camera", -1) == Chord());
   CHECK(keymap.Get("no-such-binding") == Chord());
@@ -298,14 +305,14 @@ void TestAPressMatchesWithTheSameModifiers() {
   CHECK(!keymap.Matches("save-film", Key('S', true, true)));
   CHECK(keymap.Matches("save-film-as", Key('S', true, true)));
   CHECK(!keymap.Matches("save-film-as", Key('S', true, true, true)));
-  CHECK(keymap.Matches("freeze", Key('N')));
-  CHECK(!keymap.Matches("freeze", Key('N', true)));    // Ctrl+N is a new film
+  CHECK(keymap.Matches("pause", Key('N')));
+  CHECK(!keymap.Matches("pause", Key('N', true)));    // Ctrl+N is a new film
   CHECK(keymap.Matches("new-film", Key('N', true)));
   CHECK(keymap.Matches("free-camera", Key(kF8)));
   CHECK(keymap.Matches("free-camera", Key(kF2)));      // the second chord
   CHECK(!keymap.Matches("free-camera", Key(kF3)));
   CHECK(!keymap.Matches("no-such-binding", Key(kF8)));
-  CHECK(!keymap.Matches("freeze", Chord()));
+  CHECK(!keymap.Matches("pause", Chord()));
 }
 
 void TestAHeldBindingMatchesOnTheKeyAlone() {
@@ -359,9 +366,9 @@ void TestSetTakesTheChordFromABindingItMeets() {
   CHECK(keymap.Set("guides", 0, Key('K'), &taken));     // an editor key from an editor key
   CHECK(taken == "key");
   CHECK(keymap.Get("key", 0) == Chord() && keymap.Get("guides", 0) == Key('K'));
-  CHECK(keymap.Set("freeze", 0, Key('W'), &taken));     // the director's keys act while flying
+  CHECK(keymap.Set("pause", 0, Key('W'), &taken));     // the director's keys act while flying
   CHECK(taken == "fly-forward");
-  CHECK(keymap.Get("fly-forward", 0) == Chord() && keymap.Get("freeze", 0) == Key('W'));
+  CHECK(keymap.Get("fly-forward", 0) == Chord() && keymap.Get("pause", 0) == Key('W'));
   CHECK(keymap.Set("eyes", 0, Key(kHome), &taken));     // and in the editor
   CHECK(taken == "to-start");
   CHECK(keymap.Get("to-start", 0) == Chord());
@@ -386,7 +393,7 @@ void TestFlightAndEditorKeepTheirChordsFromEachOther() {
 void TestADirectorChordIsTakenFromEveryScope() {
   Keymap keymap;
   std::string taken;
-  CHECK(keymap.Set("freeze", 0, Key(kSpace), &taken));
+  CHECK(keymap.Set("pause", 0, Key(kSpace), &taken));
   CHECK(taken == "fly-up");                             // the first of the two that had it
   CHECK(keymap.Get("fly-up", 0) == Chord() && keymap.Get("fly-up", 1) == Key('E'));
   CHECK(keymap.Get("play", 0) == Chord());
@@ -427,10 +434,10 @@ void TestARefusedSetChangesNothing() {
   CHECK(!keymap.Set("guides", 0, Key(kEsc)));
   CHECK(!keymap.Set("guides", 0, Chord()));
   CHECK(!keymap.Set("play", 0, Key(kShift)));                 // a modifier key alone, once a press
-  CHECK(!keymap.Set("freeze", 0, Key(kShift)));               // nor taken from the flight for it
+  CHECK(!keymap.Set("pause", 0, Key(kShift)));               // nor taken from the flight for it
   CHECK(!keymap.Set("fly-forward", 0, Key('W', true)));       // a held binding with a modifier
   CHECK(!keymap.Set("place-key", 0, Key(kMiddleMouse, true)));
-  CHECK(!keymap.Set("freeze", 0, Key(kLeftMouse)));
+  CHECK(!keymap.Set("pause", 0, Key(kLeftMouse)));
   CHECK(AllChords(keymap.bindings()) == before);
   CHECK(keymap.revision() == at_start);
 }
@@ -464,25 +471,25 @@ void TestResetPutsABindingBack() {
 void TestResetTakesItsDefaultsBack() {
   Keymap keymap;
   std::string taken;
-  CHECK(keymap.Set("freeze", 0, Key(kF8), &taken));
+  CHECK(keymap.Set("pause", 0, Key(kF8), &taken));
   CHECK(taken == "free-camera");
   keymap.Reset("free-camera");
   CHECK(keymap.Get("free-camera", 0) == Key(kF8) && keymap.Get("free-camera", 1) == Key(kF2));
-  CHECK(keymap.Get("freeze", 0) == Chord());
-  CHECK(keymap.IsDefault("free-camera") && !keymap.IsDefault("freeze"));
+  CHECK(keymap.Get("pause", 0) == Chord());
+  CHECK(keymap.IsDefault("free-camera") && !keymap.IsDefault("pause"));
 }
 
 void TestResetAllPutsEveryBindingBack() {
   Keymap keymap;
-  CHECK(keymap.Set("freeze", 0, Key(kSpace)));
+  CHECK(keymap.Set("pause", 0, Key(kSpace)));
   CHECK(keymap.Set("fly-fast", 1, Key(kCtrl)));
   keymap.Clear("save-film", 0);
-  const KeyBinding* freeze = keymap.Find("freeze");
+  const KeyBinding* freeze = keymap.Find("pause");
   keymap.ResetAll();
   for (const KeyBinding& binding : keymap.bindings()) CHECK(keymap.IsDefault(binding.id));
   CHECK(AllChords(keymap.bindings()) == AllChords(DefaultBindings()));
   // The pointer Find gave is still good, and sees the binding put back.
-  CHECK(freeze != nullptr && freeze == keymap.Find("freeze") && freeze->chords[0] == Key('N'));
+  CHECK(freeze != nullptr && freeze == keymap.Find("pause") && freeze->chords[0] == Key('N'));
   CHECK(!keymap.IsDefault("no-such-binding"));
 }
 
@@ -499,7 +506,7 @@ void TestTheWatcherPollsTheDirectorKeysAndThePressedFlightKeys() {
 
 void TestAKeyIsPolledOnceAndNotForTheEditor() {
   Keymap keymap;
-  CHECK(keymap.Set("freeze", 1, Key('N', true)));       // N and Ctrl+N: one key to poll
+  CHECK(keymap.Set("pause", 1, Key('N', true)));       // N and Ctrl+N: one key to poll
   std::vector<int> keys = keymap.PressedKeys();
   CHECK(std::count(keys.begin(), keys.end(), 'N') == 1);
   CHECK(keymap.Set("guides", 1, Key(kF9)));             // the editor reads its own keys
@@ -514,17 +521,17 @@ void TestAKeyIsPolledOnceAndNotForTheEditor() {
 void TestTheRevisionMovesOnlyWhenSomethingChanges() {
   Keymap keymap;
   const uint64_t at_start = keymap.revision();
-  CHECK(keymap.Set("freeze", 0, Key('N')));             // already so
-  keymap.Reset("freeze");
+  CHECK(keymap.Set("pause", 0, Key('N')));             // already so
+  keymap.Reset("pause");
   keymap.ResetAll();
-  keymap.Clear("freeze", 1);
-  CHECK(!keymap.Set("freeze", 0, Key(kEsc)));
+  keymap.Clear("pause", 1);
+  CHECK(!keymap.Set("pause", 0, Key(kEsc)));
   CHECK(keymap.revision() == at_start);
-  CHECK(keymap.Set("freeze", 0, Key('M')));
+  CHECK(keymap.Set("pause", 0, Key('M')));
   CHECK(keymap.revision() == at_start + 1);
   CHECK(keymap.Set("free-camera", 1, Key(kF8)));        // a move changes two slots: one step
   CHECK(keymap.revision() == at_start + 2);
-  CHECK(keymap.Set("freeze", 1, Key(kF3)));             // taken from another binding: one step
+  CHECK(keymap.Set("pause", 1, Key(kF3)));             // taken from another binding: one step
   CHECK(keymap.revision() == at_start + 3);
   keymap.ResetAll();                                    // three bindings back at once: one step
   CHECK(keymap.revision() == at_start + 4);
@@ -534,13 +541,13 @@ void TestTheRevisionMovesOnlyWhenSomethingChanges() {
 
 void TestTheDefaultsAreMgsvDirectorsBinds() {
   const std::vector<KeyBinding>& defaults = DefaultBindings();
-  CHECK(defaults.size() == 49);
+  CHECK(defaults.size() == 50);
   if (defaults.empty()) return;
   CHECK(defaults.front().id == "free-camera" && defaults.back().id == "full-screen");
   const Keymap keymap;
   CHECK(keymap.bindings().size() == defaults.size());
   CHECK(keymap.Get("camera-view") == Key('V'));   // look through the film's camera, or fly your own
-  CHECK(keymap.Get("freeze") == Key('N') && keymap.Get("cinematic") == Key(kF3) && keymap.Get("stop") == Key(kF4));
+  CHECK(keymap.Get("pause") == Key('N') && keymap.Get("cinematic") == Key(kF3) && keymap.Get("stop") == Key(kF4));
   CHECK(keymap.Get("eyes") == Key(kF7));
   CHECK(keymap.Get("fly-down", 0) == Key(kCtrl) && keymap.Get("fly-down", 1) == Key('Q'));   // the key, no flag
   CHECK(keymap.Get("fly-up", 0) == Key(kSpace) && keymap.Get("fly-up", 1) == Key('E'));
@@ -568,7 +575,9 @@ void TestEveryDefaultCanBeShownAndBound() {
     const KeyBinding& binding = defaults[i];
     CHECK(!binding.id.empty() && !binding.title.empty());
     CHECK(!binding.held || binding.scope == KeyScope::Flight);
-    CHECK(binding.chords[0].key != 0);                  // each has a key to begin with
+    // Each has a key to begin with, but freezing the world (N plays and pauses the timeline; the
+    // World page and a key of the person's own choosing freeze the world).
+    CHECK(binding.id == "freeze" ? binding.chords[0].key == 0 : binding.chords[0].key != 0);
     for (const Chord& chord : binding.chords) {
       if (chord.key == 0) continue;
       CHECK(CanBind(binding, chord));
@@ -589,7 +598,12 @@ void TestTheDefaultsHaveNoClashWhereScopesMeet() {
   int clashes = 0;
   for (size_t i = 0; i < defaults.size(); ++i) {
     const KeyBinding& a = defaults[i];
-    CHECK(a.chords[0] != a.chords[1]);
+    // Every binding has a key, but freezing the world, which waits for the person to give it one.
+    if (a.chords[0].key == 0) {
+      CHECK(a.id == "freeze" && a.chords[1].key == 0);
+    } else {
+      CHECK(a.chords[0] != a.chords[1]);
+    }
     for (size_t j = i + 1; j < defaults.size(); ++j) {
       const KeyBinding& b = defaults[j];
       if (!ScopesMeet(a.scope, b.scope)) continue;

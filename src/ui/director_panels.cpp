@@ -1644,7 +1644,7 @@ void DirectorUi::DrawTimeline() {
   const float button = px(28);
   const float by = area.y + std::round((strip - button) * 0.5f);
   float x = area.x + px(10);
-  const bool moving = PlayButtonShowsPause(doc_->playing(), held_);
+  const bool moving = doc_->playing();
   const GroupButton transport[] = {{"to-start", Icon::ToStart},
                                    {"step-back", Icon::StepBack},
                                    {"play", moving ? Icon::Pause : Icon::Play, moving},

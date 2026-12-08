@@ -39,7 +39,7 @@ void TestTheDefaultsComeBack() {
 
 void TestChangedKeysComeBack() {
   Settings settings;
-  CHECK(settings.keys.Set("freeze", 0, Chord{'P', false, false, false}));
+  CHECK(settings.keys.Set("pause", 0, Chord{'P', false, false, false}));
   CHECK(settings.keys.Set("save-film", 1, Chord{'W', true, true, false}));
   settings.keys.Clear("free-camera", 1);
   settings.interface_size = 1.25f;
@@ -47,7 +47,7 @@ void TestChangedKeysComeBack() {
   const Settings back = Read(SettingsToText(settings), &ok);
   CHECK(ok);
   CHECK(SameKeys(back.keys, settings.keys));
-  CHECK(back.keys.Get("freeze") == (Chord{'P', false, false, false}));
+  CHECK(back.keys.Get("pause") == (Chord{'P', false, false, false}));
   CHECK(back.keys.Get("free-camera", 1).key == 0);
   CHECK(back.interface_size == 1.25f);
 }
@@ -67,7 +67,7 @@ void TestWhatTheFileDoesNotSayStaysAsItWas() {
                                 "keys": {"freeze": ["P", ""], "no-such-action": ["Q", ""]}})",
                              &ok);
   CHECK(ok);
-  CHECK(back.keys.Get("freeze") == (Chord{'P', false, false, false}));
+  CHECK(back.keys.Get("pause") == (Chord{'P', false, false, false}));
   CHECK(back.keys.Get("cinematic") == Keymap().Get("cinematic"));
   CHECK(back.keys.IsDefault("play"));
   CHECK(back.interface_size == 1.0f);
@@ -79,7 +79,7 @@ void TestAKeyItCannotReadLeavesTheBindingAsItWas() {
                                 "keys": {"freeze": ["Hyper+N", "P"], "cinematic": ["Esc", ""], "stop": 4}})",
                              &ok);
   CHECK(ok);
-  CHECK(back.keys.IsDefault("freeze"));
+  CHECK(back.keys.IsDefault("pause"));
   CHECK(back.keys.IsDefault("cinematic"));
   CHECK(back.keys.IsDefault("stop"));
 }
@@ -91,7 +91,38 @@ void TestAKeyGivenTwiceGoesToTheLaterBinding() {
                              &ok);
   CHECK(ok);
   CHECK(back.keys.Get("cinematic") == (Chord{'P', false, false, false}));
-  CHECK(back.keys.Get("freeze").key == 0);
+  CHECK(back.keys.Get("pause").key == 0);
+}
+
+// Regression (2026-12-08): N was "freeze", the world and the film stopped together, until it became
+// the timeline's pause key. A file from before that (version 1, or none) keeps the person's pause
+// key under "freeze": it is read as the timeline's ("pause"), and freezing the world keeps no key,
+// as by default. A file of this version means what it says.
+void TestAnOlderFilesFreezeKeyIsThePauseKey() {
+  bool ok = false;
+  Settings back = Read(R"({"format": "bf6-director-settings", "version": 1,
+                           "keys": {"freeze": ["N", ""], "cinematic": ["F3", ""]}})",
+                       &ok);
+  CHECK(ok);
+  CHECK(back.keys.Get("pause") == (Chord{'N', false, false, false}));
+  CHECK(back.keys.Get("freeze") == Chord());
+  back = Read(R"({"format": "bf6-director-settings", "version": 1, "keys": {"freeze": ["P", "Shift+N"]}})");
+  CHECK(back.keys.Get("pause", 0) == (Chord{'P', false, false, false}));
+  CHECK(back.keys.Get("pause", 1) == (Chord{'N', false, true, false}));
+  CHECK(back.keys.Get("freeze") == Chord());
+  back = Read(R"({"format": "bf6-director-settings", "keys": {"freeze": ["M", ""]}})");   // no version: an old one
+  CHECK(back.keys.Get("pause") == (Chord{'M', false, false, false}));
+  back = Read(R"({"format": "bf6-director-settings", "version": 2,
+                  "keys": {"freeze": ["P", ""], "pause": ["N", ""]}})",
+              &ok);
+  CHECK(ok);
+  CHECK(back.keys.Get("freeze") == (Chord{'P', false, false, false}));
+  CHECK(back.keys.Get("pause") == (Chord{'N', false, false, false}));
+  // And what is written is of this version, with both.
+  const std::string text = SettingsToText(Settings());
+  CHECK(text.find("\"version\": 2") != std::string::npos);
+  CHECK(text.find("\"pause\"") != std::string::npos && text.find("\"freeze\"") != std::string::npos);
+  CHECK(SameKeys(Read(text).keys, Keymap()));
 }
 
 void TestTheInterfaceSizeStaysInItsRange() {
@@ -247,12 +278,12 @@ void TestTheSizeIsTypedAsAPercentage() {
 
 void TestWhatIsNotSettingsIsRefused() {
   Settings settings;
-  CHECK(settings.keys.Set("freeze", 0, Chord{'P', false, false, false}));
+  CHECK(settings.keys.Set("pause", 0, Chord{'P', false, false, false}));
   const Settings before = settings;
   std::string error;
   CHECK(!SettingsFromText("{\"format\": \"bf6-director-film\"}", &settings, &error));
   CHECK(error.find("not BF6 Director settings") != std::string::npos);
-  CHECK(!SettingsFromText("{\"format\": \"bf6-director-settings\", \"version\": 2}", &settings, &error));
+  CHECK(!SettingsFromText("{\"format\": \"bf6-director-settings\", \"version\": 3}", &settings, &error));
   CHECK(error.find("newer") != std::string::npos);
   CHECK(!SettingsFromText("{\n  \"format\": \"bf6-director-settings\",\n}", &settings, &error));
   CHECK(error.find("line 2") != std::string::npos);   // where the comma that has nothing after it is
@@ -270,6 +301,7 @@ int main() {
   TestWhatTheFileDoesNotSayStaysAsItWas();
   TestAKeyItCannotReadLeavesTheBindingAsItWas();
   TestAKeyGivenTwiceGoesToTheLaterBinding();
+  TestAnOlderFilesFreezeKeyIsThePauseKey();
   TestTheInterfaceSizeStaysInItsRange();
   TestWhatIsNotSettingsIsRefused();
   TestTheEditorSizeScalesTheEditor();

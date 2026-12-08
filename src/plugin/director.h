@@ -113,12 +113,11 @@ bool UnkeyLast(std::string* error);   // L: take the camera's last key away
 // F3, and the editor's Play cinematic: the camera's path once, first key to last.
 bool PlayCinematic(std::string* error);
 void Stop();
-// The world stopped or goes on by some other way than N: a playing film waits for it.
-void HoldWithWorld(bool frozen);
-// N: the world and the film stop together and go together (core/time_control.h PauseOrUnpause).
-// `frozen`: what the world is afterwards. False, and nothing changed, when the world's clock is
-// out of reach.
-bool TogglePause(bool* frozen, std::string* error);
+// N and the timeline's Play/Pause: a playing film pauses where it is, a paused one goes on (a
+// paused Play cinematic stays one), a stopped one plays from the playhead (Document::TogglePlay).
+// The world is not touched: a film through a frozen world poses its actors itself. True when the
+// film plays afterwards.
+bool TogglePlay();
 // The film's playback speed (host_timescale): the film, its camera, its actors and the world.
 bool SetSpeed(float speed, std::string* error);
 // Whether the view is the film's camera while the film stands (Document::looking_through).
@@ -131,7 +130,8 @@ struct State {
   int playhead = 0;
   double time = 0;             // frames, with the part of one played
   bool playing = false;
-  bool held = false;
+  bool paused = false;         // a film paused by N (Document::paused)
+  bool cinematic = false;      // the film plays (or pauses in) Play cinematic (Document::cinematic)
   float speed = 1.0f;          // the film's playback speed (Document::speed)
   bool looking_through = false;   // the view is the film's camera (Document::looking_through)
   int camera = 0;              // id of the camera in use

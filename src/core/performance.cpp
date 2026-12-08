@@ -149,6 +149,12 @@ int PoseSubsteps(float world_scale) {
   return static_cast<int>(std::clamp(parts, 1.0, static_cast<double>(kMostPoseSubsteps)));
 }
 
+int FrozenPoseSubsteps(float film_speed) {
+  if (!(film_speed > 0) || !std::isfinite(film_speed) || film_speed >= 1.0f) return 1;
+  const double parts = std::ceil(1.0 / static_cast<double>(film_speed) - 1e-4);
+  return static_cast<int>(std::clamp(parts, 1.0, static_cast<double>(kMostPoseSubsteps)));
+}
+
 namespace {
 
 // `moment` 60ths in parts of `parts`: floor, a hair let through (a moment computed as 0.9999 of a
@@ -231,7 +237,6 @@ std::vector<ClipOrder> ClipFollower::Tick(const Shot& shot, double time, int fps
       had = given_.end();
     }
     if (!soldier) continue;
-    if (pace == FilmPace::ThroughFrozen) continue;
     const int index = ClipAt(item.clips, time);
     if (index < 0) {
       if (had == given_.end()) continue;
@@ -266,8 +271,9 @@ std::vector<ClipOrder> ClipFollower::Tick(const Shot& shot, double time, int fps
     order.cue = clip.label;
     order.sixtieths = order.units = SixtiethsInto(clip, time, fps);
     order.what = pace == FilmPace::Running ? ClipOrder::What::Play : ClipOrder::What::Pose;
-    // A slowed film is posed in parts of a 60th (PoseSubsteps), so that the body moves at every tick.
-    if (pace == FilmPace::Slow && substeps > 1) {
+    // A slowed film, or one through a frozen world, is posed in parts of a 60th (PoseSubsteps,
+    // FrozenPoseSubsteps), so that the body moves at every tick.
+    if ((pace == FilmPace::Slow || pace == FilmPace::ThroughFrozen) && substeps > 1) {
       const double moment = (time - static_cast<double>(clip.start)) * 60.0 / static_cast<double>(std::max(1, fps));
       order.substeps = substeps;
       order.units = UnitsOf(moment, substeps);

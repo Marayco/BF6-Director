@@ -1082,7 +1082,7 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
       Settings settings = host->GetSettings();
       bf6d::Chord pause;
       pause.key = 'P';
-      settings.keys.Set("freeze", 0, pause);
+      settings.keys.Set("pause", 0, pause);
       bf6d::Chord play;
       play.key = 0x74;
       settings.keys.Set("cinematic", 1, play);
@@ -1090,7 +1090,7 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
       host->SetSettings(settings, &ignored);
     }
     editor->OpenSettingsWindow(ui::DirectorUi::SettingsPage::Keys);
-    if (state == "settings-capture") editor->CaptureKey("freeze", 0);
+    if (state == "settings-capture") editor->CaptureKey("pause", 0);
   }
   if (state == "settings-editor") editor->OpenSettingsWindow(ui::DirectorUi::SettingsPage::Editor);
   if (state == "save-as") editor->RunAction("save-film-as");   // its Save button is in the accent
@@ -1257,8 +1257,6 @@ int wmain(int argc, wchar_t** argv) {
     input.height = height;
     input.scale = scale;
     input.dt = dt;
-    // As the plugin does: a film that plays waits while the world is frozen (director.cpp HoldLocked).
-    input.held = document.playing() && host.Get(ui::Knob::WorldFrozen) > 0.5f;
     input.picture = static_cast<ImTextureID>(g_gpu.picture);
     // The game's frame has the shape of the game's window, so the stand-in takes the lab
     // window's: its middle, cut to that shape, never stretched.

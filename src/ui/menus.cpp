@@ -159,7 +159,7 @@ void DirectorUi::DrawMenu(int menu) {
     case 3: {   // Timeline
       const bool cine = CinematicCamera(doc_->shot(), doc_->selected_id()) != nullptr;
       MenuAction("cinematic", doc_->playing() ? "Stop playing" : "Play cinematic", false, cine || doc_->playing());
-      MenuAction("play", PlayButtonShowsPause(doc_->playing(), held_) ? "Pause" : "Play");
+      MenuAction("play", doc_->playing() ? "Pause" : "Play");
       MenuAction("record", "Record a take", false, host_->CanRecord());
       ImGui::Separator();
       MenuAction("to-start");

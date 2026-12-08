@@ -377,7 +377,6 @@ struct FrameInput {
   bool connected = false;             // true when the picture comes from the game
   std::string link;                    // one line for the status bar
   bool own_clock = true;               // the editor moves a playing film on; false: the host does
-  bool held = false;                   // a playing film waits (the world is frozen with it)
 };
 
 class DirectorUi {
@@ -491,9 +490,6 @@ class DirectorUi {
   void HandleShortcuts();
   void Advance(float dt);
   void StopPlayback();
-  // N, and the Play/Pause button while a film plays: the world and the film stop and go together
-  // (core/time_control.h PauseOrUnpause). Needs the host's world clock.
-  void PauseKey();
   const Item* Camera() const;          // the camera in use: the selected one, else the first
   // What the key button does now: 0 nothing to key, 1 add, 2 update, 3 remove.
   int KeyState() const;
@@ -863,7 +859,6 @@ class DirectorUi {
   // A section's header that folds what is under it away: an arrow, the title and, folded, how
   // much there is (`folded_note`). True when its + was clicked.
   bool FoldHeader(const char* title, bool* open, const std::string& folded_note, bool with_add, const char* add_tip);
-  bool held_ = false;                  // a playing film waits for the frozen world, as of this frame
   float row_width_ = 0;                // properties content width for the current frame
   float label_share_ = 0.42f;          // of a row's width, what its label takes
 

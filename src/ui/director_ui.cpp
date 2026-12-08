@@ -84,17 +84,9 @@ void DirectorUi::BuildActions() {
     doc_->SetPlayhead(doc_->playhead() + frames);
   };
 
-  // While a film plays the button is the pause key (N): it holds the film with the world, and lets
-  // both go on. Where the world's clock is out of reach (the UI lab) it stops the film as before.
-  add("play", "Play or pause", "Playback", ImGuiKey_Space, 0, false, [this] {
-    if (!doc_->playing()) {
-      doc_->Play();
-    } else if (host_->Has(Knob::WorldFrozen)) {
-      PauseKey();
-    } else {
-      StopPlayback();
-    }
-  });
+  // The button is the pause key (N): a playing film pauses where it is, a paused one goes on, a
+  // stopped one plays from the playhead.
+  add("play", "Play or pause", "Playback", ImGuiKey_Space, 0, false, [this] { doc_->TogglePlay(); });
   // In the game the director's keys (F3 here, N for freeze) are the free camera watcher's: the
   // overlay never gives them to the editor, so a key shown beside an action does one thing.
   add("cinematic", "Play cinematic", "Playback", ImGuiKey_F3, 0, false, [this] {
@@ -194,15 +186,17 @@ void DirectorUi::BuildActions() {
   add("rotate-actors", "Move or turn the picked actors in the picture", "Actor", ImGuiKey_R, 0, false,
       [this] { ToggleTurning(); });
 
-  // N: the world and the film stop together and go together (core/time_control.h). The World page's
-  // switch freezes the world alone. In the game the key is the watcher's, which follows the same
-  // rule (plugin/director.h TogglePause).
-  add("freeze", "Pause or unpause the world and the film", "World", ImGuiKey_N, 0, false, [this] {
+  // N plays and pauses the timeline, never the world. In the game the key is the watcher's
+  // (plugin/director.h TogglePlay).
+  add("pause", "Play or pause the timeline", "Playback", ImGuiKey_N, 0, false, [this] { doc_->TogglePlay(); });
+  // The world's clock alone, as the World page's switch: no key until the person gives it one. A film
+  // plays on through a frozen world, its actors posed by the director.
+  add("freeze", "Freeze or unfreeze the world", "World", ImGuiKey_None, 0, false, [this] {
     if (!host_->Has(Knob::WorldFrozen)) {
       Notify("The world's clock is out of reach here.", 2);
       return;
     }
-    PauseKey();
+    host_->Set(Knob::WorldFrozen, host_->Get(Knob::WorldFrozen) > 0.5f ? 0.0f : 1.0f);
   });
 
   add("undo", "Undo", "Edit", ImGuiKey_Z, 1, true, [this] {
@@ -400,14 +394,6 @@ void DirectorUi::Notify(const std::string& text, int level) {
 }
 
 void DirectorUi::StopPlayback() { doc_->Stop(); }
-
-void DirectorUi::PauseKey() {
-  const bool frozen = host_->Get(Knob::WorldFrozen) > 0.5f;
-  const PauseStep step = PauseOrUnpause(frozen, doc_->playing(), held_);
-  // Told even when the world stays frozen: the host holds a film that plays through it.
-  host_->Set(Knob::WorldFrozen, step.world_frozen ? 1.0f : 0.0f);
-  held_ = step.film_held;   // the button shows Play at once, not a frame later
-}
 
 const Item* DirectorUi::Camera() const {
   // The selected camera while one is selected, else the first one.
@@ -1424,7 +1410,7 @@ void DirectorUi::DrawVideoProgress() {
 }
 
 void DirectorUi::Advance(float dt) {
-  if (in_->own_clock && !in_->held) doc_->Advance(dt);
+  if (in_->own_clock) doc_->Advance(dt);
   for (Toast& toast : toasts_) toast.age += dt;
   toasts_.erase(std::remove_if(toasts_.begin(), toasts_.end(), [](const Toast& t) { return t.age > 4.0f; }),
                 toasts_.end());
@@ -1690,7 +1676,6 @@ void DirectorUi::Frame(const FrameInput& input) {
   window_ = host_->HasWindow() ? host_->WindowState() : WindowNow{};
   FollowSettings();
   SetAccent(settings_.accent);
-  held_ = input.held;
   Advance(input.dt);
   HandleShortcuts();
   // After the shortcuts, which rest while a key is awaited: the key read here is not also run.
@@ -1854,7 +1839,7 @@ void DirectorUi::DrawPicture() {
 
   // The world's clock, when it is stopped: centred at the top, where it cannot be missed.
   if (host_->Has(Knob::WorldFrozen) && host_->Get(Knob::WorldFrozen) > 0.5f) {
-    const std::string label = in_->held ? "World frozen, the film waits for it" : "World frozen";
+    const std::string label = doc_->playing() ? "World frozen, the actors posed by the film" : "World frozen";
     const float width = TextWidth(fonts_.caption, label) + px(34);
     const ImVec2 chip_min(std::round(monitor_.x + (monitor_.w - width) * 0.5f), monitor_.y + px(10));
     const ImVec2 chip_max(chip_min.x + width, chip_min.y + chip_height);
@@ -2264,10 +2249,10 @@ void DirectorUi::DrawStatus() {
   std::string hint;
   const Item* camera = Camera();
   const int key = KeyState();
-  if (doc_->playing() && in_->held) {
-    hint = "The film waits for the frozen world. N lets both run, Space stops.";
-  } else if (doc_->playing()) {
-    hint = "Playing. Space pauses.";
+  if (doc_->playing()) {
+    hint = "Playing. N or Space pauses.";
+  } else if (doc_->paused()) {
+    hint = "Paused. N or Space plays on from here.";
   } else if (!camera) {
     hint = "Add a camera with the plus in the outliner.";
   } else if (key == 2) {

@@ -100,6 +100,10 @@ bool GamePlaysCuesTrue(float world_scale);
 // 1, 80 the pose at 40, and 41 one between 20 and 21.
 inline constexpr int kMostPoseSubsteps = 16;
 int PoseSubsteps(float world_scale);
+// The same for a film that plays through a frozen world, where the director poses every 60th himself:
+// at the film's own speed (or faster) a pose each 60th, as the game plays a cue; slower, a 60th cut
+// into as many parts as keep about 60 poses a second (0.25x: four). 1 for a speed that is no speed.
+int FrozenPoseSubsteps(float film_speed);
 
 // --- following the clips ---
 
@@ -107,7 +111,9 @@ int PoseSubsteps(float world_scale);
 enum class FilmPace {
   Standing,       // it does not advance: the film is stopped, or a playing one waits for the frozen world
   Running,        // it advances, and the world runs at a pace the game plays its cues at
-  ThroughFrozen,  // it advances through a frozen world: a move through a still scene
+  ThroughFrozen,  // it advances through a frozen world: each actor is posed at the playhead's moment,
+                  // as in a slowed world (FrozenPoseSubsteps), so a performance is seen without the
+                  // world running
   Slow,           // it advances, and the world runs at a pace the game cannot play its cues at
                   // (GamePlaysCuesTrue): each actor is posed at the playhead's moment, as while
                   // standing, anew at every 60th
@@ -135,18 +141,22 @@ struct ClipOrder {
 // once. While the film's time stands, an actor inside a clip is posed where the playhead is, and
 // posed anew when the playhead or the clip moves. While it runs, he plays the clip's cue: from its
 // start when the time reaches the clip, from the moment the time is at when the film starts inside
-// it or the time is moved. Through a frozen world nothing is asked: every actor stays as he is.
-// An actor outside his clips ends what the film had him at; one without clips is never asked
-// anything (what he was told by hand is his).
+// it or the time is moved. Through a frozen world or a slowed one he is posed at the playhead's
+// moment, anew at each part of a 60th it reaches. An actor outside his clips ends what the film had
+// him at; one without clips is never asked anything (what he was told by hand is his).
 class ClipFollower {
  public:
   // The soldier an actor's item has, 0 for none.
   using SoldierOf = std::function<uint64_t(int item)>;
-  // `substeps`: the parts of a 60th a Slow pace poses in (PoseSubsteps); other paces take whole 60ths.
+  // `substeps`: the parts of a 60th a Slow or ThroughFrozen pace poses in (PoseSubsteps,
+  // FrozenPoseSubsteps); the other paces take whole 60ths.
   std::vector<ClipOrder> Tick(const Shot& shot, double time, int fps, FilmPace pace, const SoldierOf& soldier_of,
                               int substeps = 1);
   // The film lets its actors go: everyone it had at something ends it.
   std::vector<ClipOrder> Leave();
+  // Something else (a cue by hand) took the actor: what he was asked is forgotten without an end, and
+  // the next tick asks him again where the playhead is.
+  void Forget(int item) { given_.erase(item); }
   // What an actor was last asked for; false when nothing.
   bool Asked(int item, ClipOrder* out) const;
 

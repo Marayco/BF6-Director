@@ -504,6 +504,58 @@ void TestPlayingTheCinematic() {
   CHECK(!none.playing() && none.playhead() == 7);     // nothing changed
 }
 
+// The pause key (N) and the timeline's Play/Pause button: the film plays and pauses, and goes on
+// from where it was paused. A plain play is not a cinematic: the director's own camera stays where
+// it is (Document::cinematic).
+void TestPausingAndPlayingAgain() {
+  Document doc(TwoShots());                           // 24 frames a second, 100 frames
+  doc.SetPlayhead(20);
+  doc.TogglePlay();                                   // stopped: it plays from the playhead
+  CHECK(doc.playing() && doc.playhead() == 20 && !doc.cinematic());
+  doc.Advance(0.5f);
+  doc.TogglePlay();                                   // playing: it pauses where it is
+  CHECK(!doc.playing() && doc.playhead() == 32);
+  doc.Advance(1.0f);
+  CHECK(doc.playhead() == 32);                        // a paused film does not move
+  doc.TogglePlay();                                   // and goes on from there
+  CHECK(doc.playing() && doc.playhead() == 32);
+  doc.Advance(0.5f);
+  CHECK(doc.playhead() == 44);
+  doc.Advance(60.0f);                                 // on to the end, where it stops
+  CHECK(!doc.playing() && doc.playhead() == 99);
+  doc.TogglePlay();                                   // from the end: it starts over, as Play does
+  CHECK(doc.playing() && doc.playhead() == 0);
+  CHECK(!doc.dirty() && !doc.CanUndo());              // not an edit
+}
+
+// A cinematic paused with N goes on as the cinematic: its camera still flies the path and it still
+// stops on the last key. Stopped (F4, Stop, a step of the playhead) or over, it is no cinematic any more.
+void TestPausingTheCinematic() {
+  Document doc(TwoShots());                           // A cam, id 3, has keys at 0 and 60
+  doc.SetPlayhead(30);
+  CHECK(doc.KeyCamera(3, Seen(2)));                   // a third
+  CHECK(!doc.cinematic());
+  CHECK(doc.PlayCinematic() && doc.cinematic());
+  doc.Advance(0.5f);                                  // twelve frames
+  doc.TogglePlay();
+  CHECK(!doc.playing() && doc.cinematic() && doc.playhead() == 12);   // paused: still the cinematic
+  doc.TogglePlay();
+  CHECK(doc.playing() && doc.cinematic() && doc.playhead() == 12);
+  doc.Advance(10.0f);
+  CHECK(!doc.playing() && doc.playhead() == 60 && !doc.cinematic());   // over on its last key
+  CHECK(doc.PlayCinematic());
+  doc.Stop();
+  CHECK(!doc.playing() && !doc.cinematic());          // stopped: over
+  doc.TogglePlay();                                   // a play after that is a plain one
+  CHECK(doc.playing() && !doc.cinematic());
+  doc.Advance(10.0f);
+  CHECK(doc.playhead() > 60);                         // and runs on past the last key
+  CHECK(doc.PlayCinematic());
+  doc.TogglePlay();
+  doc.Play();                                         // Play, not N: a plain play from the playhead
+  CHECK(doc.playing() && !doc.cinematic());
+}
+
 void TestGameFilm() {
   const Film film = GameFilm();
   CHECK(film.fps == 60 && film.shots.size() == 1);
@@ -708,6 +760,8 @@ int main() {
   TestPlayingAStretch();
   TestTheCinematicCamera();
   TestPlayingTheCinematic();
+  TestPausingAndPlayingAgain();
+  TestPausingTheCinematic();
   TestGameFilm();
   TestADocumentIsToldApartFromTheOneItReplaces();
   TestAKeyKeepsItsEase();

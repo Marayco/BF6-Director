@@ -89,39 +89,6 @@ void TestTheSpeedKeysOnAFrozenWorldChangeWhatItResumesAt() {
   CHECK(Near(ResumeTime(time).scale, 0.5f));
 }
 
-// N never starts a film that is not playing: a playing film carries the camera along its path, and
-// the person pressed N to let the world run. (PauseStep has no way to start a film; the live loop
-// test checks that `film pause` on a frozen world leaves a stopped film stopped.)
-void TestPauseNeverStartsAFilmThatIsNotPlaying() {
-  PauseStep step = PauseOrUnpause(true, false, false);
-  CHECK(!step.world_frozen && !step.film_held);
-}
-
-// N: the world and the film stop together and go together.
-void TestPauseStopsAndStartsTheWorldAndTheFilmTogether() {
-  PauseStep step;
-  // Both going: both stop, the film held where it is.
-  step = PauseOrUnpause(false, true, false);
-  CHECK(step.world_frozen && step.film_held);
-  // And on again from there: the held film goes on.
-  step = PauseOrUnpause(true, true, true);
-  CHECK(!step.world_frozen && !step.film_held);
-  // The world running and the film stopped: the world freezes, and the film stays as it is.
-  step = PauseOrUnpause(false, false, false);
-  CHECK(step.world_frozen && !step.film_held);
-  // A film playing through a frozen world is something moving: it is what stops.
-  step = PauseOrUnpause(true, true, false);
-  CHECK(step.world_frozen && step.film_held);
-}
-
-// The Play/Pause button while a film plays is the pause key: Pause while it moves, Play while N
-// holds it (pressing it then lets the world and the film go on together).
-void TestThePlayButtonShowsPlayWhileTheFilmIsHeld() {
-  CHECK(PlayButtonShowsPause(true, false));
-  CHECK(!PlayButtonShowsPause(true, true));
-  CHECK(!PlayButtonShowsPause(false, false));
-}
-
 // A world that has just frozen lets a breath of its time go by, so the soldiers the person sees
 // catch up with the ones the game moves (measured live 2026-12-08: after a freeze the first drag of
 // the playhead left the drawn half of an actor standing for 0.7 s or more and then jumped him 30 cm;
@@ -162,9 +129,6 @@ int main() {
   TestTheSpeedKeysWalkThePresets();
   TestASpeedBetweenPresetsStepsToTheNextOne();
   TestTheSpeedKeysOnAFrozenWorldChangeWhatItResumesAt();
-  TestPauseNeverStartsAFilmThatIsNotPlaying();
-  TestPauseStopsAndStartsTheWorldAndTheFilmTogether();
-  TestThePlayButtonShowsPlayWhileTheFilmIsHeld();
   TestAWorldThatHasJustFrozenSettlesWithABreath();
   TestTheSettingsNameHashIsTheGames();
   return test::Finish("time_control_tests");

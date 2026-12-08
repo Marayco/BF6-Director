@@ -11,7 +11,9 @@ namespace bf6d {
 namespace {
 
 constexpr char kFormat[] = "bf6-director-settings";
-constexpr int kVersion = 1;
+// 2 since 2026-12-08: N went from "freeze" (the world and the film together) to "pause" (the
+// timeline alone), and "freeze" became the world's own binding, with no key by default.
+constexpr int kVersion = 2;
 
 // One binding as the file gives it, read and found good.
 struct Given {
@@ -90,10 +92,14 @@ bool SettingsFromText(std::string_view text, Settings* settings, std::string* er
     if (ParseAccent(accent->as_string(), &rgb)) read.accent = rgb;
   }
   if (const json::Value* keys = root.Find("keys"); keys && keys->is_object()) {
+    // A file of version 1 (or of none) knew the pause key as "freeze": it is read as "pause".
+    const json::Value* version = root.Find("version");
+    const bool before_pause = !version || version->as_int(1) < 2;
     // Every binding the file gives good keys is emptied first and then given them, so that the
     // file's keys meet only each other: a key it gives twice goes to the later binding.
     std::vector<Given> given;
-    for (const auto& [id, value] : keys->members()) {
+    for (const auto& [named, value] : keys->members()) {
+      const std::string id = before_pause && named == "freeze" ? std::string("pause") : named;
       const KeyBinding* binding = read.keys.Find(id);
       Given one;
       if (binding && ReadBinding(*binding, value, &one)) given.push_back(one);
