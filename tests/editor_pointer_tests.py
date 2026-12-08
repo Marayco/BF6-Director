@@ -40,6 +40,9 @@ LANE_FRAME = 2.1753
 # The Ease choices on the Camera page, left to right.
 EASE_Y = 337
 EASE_X = {"smooth": 1312, "ease": 1362, "ease-in": 1399, "ease-out": 1432, "linear": 1474, "hold": 1520}
+# Settings > Editor: the number at the end of the row of sizes, and the choice "130%".
+SIZE_FIELD = (1028, 124)
+SIZE_CHOICE_130 = (934, 124)
 
 checks = 0
 failures = 0
@@ -215,6 +218,25 @@ def test_the_ease() -> None:
     check("the film of the eased state", shown.get("eases") == ["smooth", "ease", "hold", "smooth"])
 
 
+def test_the_editor_size() -> None:
+    # Settings > Editor: the number at the end of the row of sizes.
+    field = f"move {SIZE_FIELD[0]},{SIZE_FIELD[1]}; down; up"
+    typed = lab(f"{field}; type 87; enter; enter up", state="settings-editor")
+    check("a size of one's own is typed as a percentage", typed.get("interface_size") == 0.87)
+
+    low = lab(f"{field}; type 20; enter; enter up", state="settings-editor")
+    check("a number below the range is brought to its least", low.get("interface_size") == 0.5)
+
+    left = lab(f"{field}; type 87; move 700,450; down; up", state="settings-editor")
+    check("a click elsewhere takes the number as well", left.get("interface_size") == 0.87)
+
+    untouched = lab(f"{field}; enter; enter up", state="settings-editor")
+    check("a field left as it was changes nothing", untouched.get("interface_size") == 1.0)
+
+    choice = lab(f"move {SIZE_CHOICE_130[0]},{SIZE_CHOICE_130[1]}; down; up", state="settings-editor")
+    check("the choices still choose", choice.get("interface_size") == 1.3)
+
+
 def test_pause() -> None:
     stopped = lab("run freeze")
     check("N freezes a world that runs", stopped.get("frozen") is True and stopped.get("playing") is False)
@@ -234,6 +256,7 @@ def main() -> int:
     test_the_key_list()
     test_the_timeline()
     test_the_ease()
+    test_the_editor_size()
     test_pause()
     print(f"{'PASS' if failures == 0 else 'FAIL'} editor_pointer_tests ({checks} checks, {failures} failed)")
     return 1 if failures else 0

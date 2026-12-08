@@ -13,8 +13,11 @@
 
 namespace bf6d {
 
-// The size of the editor as a share of the size it takes by itself at the window's size.
-constexpr float kInterfaceSizeLeast = 0.75f;
+// The size of the editor as a share of the size it takes by itself at the window's size. The
+// choices in Settings go from 0.75 to 1.5; a number of one's own may be anything in this range.
+// Not above 1.5: larger, the page tabs' words do not fit their boxes in a small window
+// (tests/ui_layout_tests.cpp TestPageTabsFitAtAnySize).
+constexpr float kInterfaceSizeLeast = 0.5f;
 constexpr float kInterfaceSizeMost = 1.5f;
 
 struct Settings {
@@ -28,9 +31,16 @@ struct Settings {
 };
 
 // The editor's scale: the one it takes by itself at the window's size (core/ui_layout.h
-// AutoScale) times the person's editor size (brought into its range), in steps of 0.05 so that
-// its fonts are built for few scales, and never below 0.6 (words still read) or above 2.5.
+// AutoScale) times the person's editor size (brought into its range), to the hundredth so that
+// a size of one's own is kept to the percent, and never below 0.6 (words still read) or above
+// 2.5.
 float EditorScale(float automatic, float interface_size);
+
+// The editor's size as a person types it: a percentage, with or without its sign ("87", "87%"),
+// to the percent and brought into the range. False, with *size untouched, for what is no number.
+bool InterfaceSizeFromText(std::string_view text, float* size);
+// And as it is shown: the percentage's digits.
+std::string InterfaceSizeText(float size);
 
 // The text of settings.json.
 std::string SettingsToText(const Settings& settings);

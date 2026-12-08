@@ -76,7 +76,7 @@ struct Options {
   float click_y = 0;
   // --script "move 100,190; down; move 100,238; up; ctrl on; run unkey": what a person does with
   // the pointer and the keys before the shot, a step a frame. Steps: move x,y; down; up; ctrl
-  // on|off; shift on|off; run <editor action>; wait.
+  // on|off; shift on|off; type <text>; enter; enter up; run <editor action>; wait.
   std::vector<std::string> script;
   bool accent_given = false;
   uint32_t accent = 0;     // --accent: #RRGGBB, RRGGBB or a choice's name (core/accent.h)
@@ -924,7 +924,8 @@ int wmain(int argc, wchar_t** argv) {
     std::fprintf(stderr,
                  "usage: bf6-ui-lab [--shot out.png] [--size WxH] [--scale S] [--state name]\n"
                  "                  [--backdrop picture.png] [--hover x,y] [--click x,y]\n"
-                 "                  [--script \"move x,y; down; up; ctrl on|off; shift on|off; run <action>; wait\"]\n"
+                 "                  [--script \"move x,y; down; up; ctrl on|off; shift on|off; type <text>; enter;\n"
+                 "                             enter up; run <action>; wait\"]\n"
                  "                  [--accent RRGGBB or a name: amber lime cyan blue violet pink]\n"
                  "states: camera onkey eased update look look-dof look-settings look-grain world actor browser browser-all\n"
                  "        frozen window window-full window-resizing playing palette shortcuts clean collapsed empty toast\n"
@@ -1066,6 +1067,10 @@ int wmain(int argc, wchar_t** argv) {
           io.AddKeyEvent(ImGuiKey_ModShift, step == "shift on");
         } else if (step.rfind("run ", 0) == 0) {
           run = step.substr(4);
+        } else if (step.rfind("type ", 0) == 0) {
+          io.AddInputCharactersUTF8(step.c_str() + 5);
+        } else if (step == "enter" || step == "enter up") {
+          io.AddKeyEvent(ImGuiKey_Enter, step == "enter");
         } else if (step != "wait") {
           std::fprintf(stderr, "not a step of a script: %s\n", step.c_str());
           script_failed = true;
@@ -1129,10 +1134,11 @@ int wmain(int argc, wchar_t** argv) {
             picked += (k ? "," : "") + std::to_string(editor.key_picks().frames[k]);
           }
           std::printf("{\"ok\":true,\"width\":%d,\"height\":%d,\"scale\":%.2f,\"state\":\"%s\",\"accent\":\"%s\","
-                      "\"camera_label\":%s,\"playhead\":%d,\"playing\":%s,\"frozen\":%s,\"keys\":[%s],\"eases\":[%s],"
-                      "\"picked\":[%s],\"can_undo\":%s}\n",
+                      "\"camera_label\":%s,\"interface_size\":%.2f,\"playhead\":%d,\"playing\":%s,\"frozen\":%s,"
+                      "\"keys\":[%s],\"eases\":[%s],\"picked\":[%s],\"can_undo\":%s}\n",
                       options.width, options.height, static_cast<double>(scale), options.state.c_str(),
-                      AccentText(kept.accent).c_str(), kept.camera_label ? "true" : "false", document.playhead(),
+                      AccentText(kept.accent).c_str(), kept.camera_label ? "true" : "false",
+                      static_cast<double>(kept.interface_size), document.playhead(),
                       document.playing() ? "true" : "false", host.Get(ui::Knob::WorldFrozen) > 0.5f ? "true" : "false",
                       keys.c_str(), eases.c_str(), picked.c_str(), document.CanUndo() ? "true" : "false");
           result = 0;

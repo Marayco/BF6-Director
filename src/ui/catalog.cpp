@@ -194,16 +194,19 @@ void DirectorUi::DrawCatalog() {
     catalog_asked_at_ = now;
   }
 
-  // How big it is: as wide as four cards, as tall as its rows of them and what stands under them.
+  // How big it is: as wide as four cards, as tall as its rows of them and what stands under them. A
+  // size below the editor's own: its cards and the room between them at 0.85 of what the editor's
+  // scale makes of them, the name under them in the body face.
+  const auto small = [this](float units) { return px(units * 0.85f); };
   const float strip = px(46);
-  const float width = px(336);
+  const float width = small(336);
   const float inner = width - px(28);
-  const float gap = px(8);
+  const float gap = small(8);
   const float card_w = std::floor((inner - gap * static_cast<float>(kAcross - 1)) / static_cast<float>(kAcross));
   const float card_h = std::round(card_w * 1.25f);
   const int rows = (count + kAcross - 1) / kAcross;
   const float grid_h = static_cast<float>(rows) * (card_h + gap) - gap;
-  const float height = strip + px(10) + grid_h + px(12) + fonts_.title->FontSize + px(12) + px(32) + px(14);
+  const float height = strip + px(10) + grid_h + small(12) + fonts_.body->FontSize + small(12) + px(32) + px(14);
   const ImVec2 anchor((layout_.left.w > 0 ? layout_.left.right() : 0.0f) + px(10) + width, layout_.picture.y + px(10));
 
   bool open = true;
@@ -251,7 +254,7 @@ void DirectorUi::DrawCatalog() {
       // How many of his kind the film has: a number in the corner of his icon.
       if (kind.in_film > 0) {
         const std::string number = std::to_string(kind.in_film);
-        const float radius = px(9);
+        const float radius = small(9);
         const ImVec2 centre(max.x - radius - px(3), min.y + radius + px(3));
         const float half = std::max(0.0f, (TextWidth(fonts_.caption, number) - radius) * 0.5f);
         list->AddRectFilled(ImVec2(centre.x - radius - half * 2.0f, centre.y - radius), ImVec2(centre.x + radius, centre.y + radius),
@@ -261,7 +264,8 @@ void DirectorUi::DrawCatalog() {
                              std::round(centre.y - fonts_.caption->FontSize * 0.5f)),
                       Hex(0x141414), number.c_str());
       }
-      if (twice) {        SelectFromCatalog();
+      if (twice) {
+        SelectFromCatalog();
         if (!catalog_open_) {
           EndPopOut();
           return;
@@ -270,9 +274,9 @@ void DirectorUi::DrawCatalog() {
     }
 
     // --- the one chosen: his name (and, when he could not be shown, why) ---
-    const float name_y = content.y + grid_h + px(12);
+    const float name_y = content.y + grid_h + small(12);
     const bool failed = booth.failed && booth.kind == chosen.id;
-    DrawTextFit(list, fonts_.title, ImVec2(content.x, name_y), inner, failed || !chosen.ready ? color::kTextDim : color::kText,
+    DrawTextFit(list, fonts_.body, ImVec2(content.x, name_y), inner, failed || !chosen.ready ? color::kTextDim : color::kText,
                 chosen.name);
     if (failed && catalog_told_ != chosen.id) {
       catalog_told_ = chosen.id;

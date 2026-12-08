@@ -730,6 +730,7 @@ class DirectorUi {
   int captured_vk_ = 0;                // the key just given to a binding, until it is let go of
   char keys_filter_[64] = {};          // the Keys page's search
   char accent_hex_[7] = {};            // the Editor page's field for an accent of one's own: RRGGBB
+  char size_text_[8] = {};             // and its field for an editor size of one's own: a percentage
   std::string keys_note_;              // what the last change of a key did, under the list
   int keys_note_level_ = 0;            // 0 note, 1 done, 2 problem
   bool reset_keys_armed_ = false;      // "Reset every key" was pressed once; the next press does it

@@ -517,16 +517,74 @@ void DirectorUi::DrawEditorPage(const Rect& area) {
   row_width_ = ImGui::GetContentRegionAvail().x;
   label_share_ = 0.3f;
 
-  const int chosen = ChoiceField("Editor size", kSizes, kSizeCount, settings_.interface_size);
+  // The size: six choices and, at the end of their row, a number of one's own. The choices give up
+  // the field's room; their label stays as wide as the other rows' labels.
+  const ImVec2 size_at = ImGui::GetCursorScreenPos();
+  const float full_width = row_width_;
+  const float field_w = px(66);
+  const float field_gap = px(10);
+  const float label_width = std::round(full_width * label_share_);
+  // A size that is none of the choices lights none of them.
+  float lit = NAN;
+  for (const Choice& choice : kSizes) {
+    if (std::fabs(choice.value - settings_.interface_size) < 0.005f) lit = choice.value;
+  }
+  row_width_ = full_width - field_w - field_gap;
+  label_share_ = label_width / std::max(1.0f, row_width_);
+  const int chosen = ChoiceField("Editor size", kSizes, kSizeCount, lit);
+  row_width_ = full_width;
+  label_share_ = 0.3f;
   if (chosen >= 0 && kSizes[chosen].value != settings_.interface_size) {
     Settings next = settings_;
     next.interface_size = kSizes[chosen].value;
     ChangeSettings(next);
   }
   const ImVec2 at = ImGui::GetCursorScreenPos();
+  {
+    ImDrawList* list = ImGui::GetWindowDrawList();
+    const float height = px(28);
+    const ImVec2 f_min(size_at.x + full_width - field_w, size_at.y);
+    const ImVec2 f_max(f_min.x + field_w, f_min.y + height);
+    const bool active = ImGui::GetActiveID() == ImGui::GetID("##size");
+    if (!active) strncpy_s(size_text_, InterfaceSizeText(settings_.interface_size).c_str(), _TRUNCATE);
+    const bool hovered = ImGui::IsMouseHoveringRect(f_min, f_max) && ImGui::IsWindowHovered();
+    Recessed(list, f_min, f_max, px(5), active || hovered ? color::kInsetHover : color::kInset);
+    if (active) FocusRim(list, f_min, f_max, px(5));
+    const float sign_w = TextWidth(fonts_.body, "%");
+    list->AddText(fonts_.body, fonts_.body->FontSize,
+                  ImVec2(f_max.x - px(8) - sign_w, f_min.y + std::round((height - fonts_.body->FontSize) * 0.5f)),
+                  color::kTextFaint, "%");
+    ImGui::SetCursorScreenPos(f_min);
+    PushWellStyle(px(8), height);
+    // Lit when it is a number of one's own; dim when it only repeats the choice that is lit.
+    ImGui::PushStyleColor(ImGuiCol_Text, std::isnan(lit) || active ? color::kText : color::kTextDim);
+    ImGui::SetNextItemWidth(field_w - px(12) - sign_w);
+    ImGui::InputText("##size", size_text_, sizeof(size_text_), ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_AutoSelectAll);
+    ImGui::PopStyleColor();
+    PopWellStyle();
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+      float size = 0;
+      if (!InterfaceSizeFromText(size_text_, &size)) {
+        Notify("That is not a size. Type a percentage from " + InterfaceSizeText(kInterfaceSizeLeast) + " to " +
+                   InterfaceSizeText(kInterfaceSizeMost) + ".",
+               2);
+      } else if (size != settings_.interface_size) {
+        Settings next = settings_;
+        next.interface_size = size;
+        ChangeSettings(next);
+      }
+    }
+    if (hovered && !active) {
+      Tooltip("A size of your own: " + InterfaceSizeText(kInterfaceSizeLeast) + " to " + InterfaceSizeText(kInterfaceSizeMost) +
+                  " percent",
+              {});
+    }
+    ImGui::SetCursorScreenPos(at);
+  }
   Note(fonts_.caption, at.x, at.y + px(6), row_width_,
-       "The editor grows and shrinks with the game's window by itself; this makes it larger or smaller than that. "
-       "Smaller leaves more room for the picture at a low resolution.");
+       "The editor grows and shrinks with the game's window by itself; this makes it larger or smaller than that: one "
+       "of the six, or a percentage of your own. Smaller leaves more room for the picture at a low resolution; it "
+       "stops where its words could no longer be read.");
 
   // The accent.
   ImGui::SetCursorScreenPos(ImVec2(at.x, ImGui::GetCursorScreenPos().y + px(18)));

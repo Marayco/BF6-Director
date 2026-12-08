@@ -1,3 +1,4 @@
+#include <cmath>
 #include <string>
 
 #include "check.h"
@@ -174,8 +175,8 @@ void TestTheAccentComesBack() {
 
 bool Near(float a, float b) { return a > b - 1e-4f && a < b + 1e-4f; }
 
-// The editor's size multiplies the scale it takes by itself, in steps of 0.05 so that fonts are
-// built for few scales, and never so small that its words cannot be read.
+// The editor's size multiplies the scale it takes by itself, to the hundredth, and never so
+// small that its words cannot be read.
 void TestTheEditorSizeScalesTheEditor() {
   CHECK(Near(EditorScale(1.0f, 1.0f), 1.0f));
   CHECK(Near(EditorScale(0.7f, 1.0f), 0.7f));
@@ -183,17 +184,47 @@ void TestTheEditorSizeScalesTheEditor() {
   CHECK(Near(EditorScale(1.0f, 0.75f), 0.75f));
   CHECK(Near(EditorScale(2.0f, 1.3f), 2.5f));       // 2.6, the most there is
   CHECK(Near(EditorScale(0.7f, 0.75f), 0.6f));      // 0.525, the least there is
-  CHECK(Near(EditorScale(0.85f, 1.15f), 1.0f));     // 0.9775 to the nearest step
-  CHECK(Near(EditorScale(1.0f, 0.0f), 0.75f));      // a size out of its range is brought into it
+  CHECK(Near(EditorScale(0.85f, 1.15f), 0.98f));    // 0.9775 to the nearest hundredth
+  CHECK(Near(EditorScale(1.0f, 0.0f), 0.6f));       // a size out of its range is brought into it
   CHECK(Near(EditorScale(1.0f, 9.0f), 1.5f));
   for (float automatic = 0.7f; automatic <= 2.5f; automatic += 0.05f) {
-    for (const float size : {0.75f, 0.9f, 1.0f, 1.15f, 1.3f, 1.5f}) {
+    for (const float size : {0.5f, 0.75f, 0.87f, 0.9f, 1.0f, 1.15f, 1.3f, 1.5f}) {
       const float scale = EditorScale(automatic, size);
-      const float steps = scale / 0.05f;
-      CHECK(Near(steps, static_cast<float>(static_cast<int>(steps + 0.5f))));
+      const float steps = scale / 0.01f;
+      CHECK(std::fabs(steps - std::round(steps)) < 1e-2f);
       CHECK(scale >= 0.6f - 1e-4f && scale <= 2.5f + 1e-4f);
     }
   }
+}
+
+// A size of one's own is kept to the percent, so that 87 is not the same as 85 or 90.
+void TestASizeOfOnesOwnIsKeptToThePercent() {
+  CHECK(Near(EditorScale(1.0f, 0.87f), 0.87f));
+  CHECK(Near(EditorScale(1.0f, 1.07f), 1.07f));
+  CHECK(Near(EditorScale(0.8f, 0.87f), 0.7f));      // 0.696
+  CHECK(EditorScale(0.95f, 0.85f) < EditorScale(0.95f, 0.87f));
+  CHECK(EditorScale(0.95f, 0.87f) < EditorScale(0.95f, 0.9f));
+}
+
+// The number as it is typed: a percentage, with or without its sign, brought into the range.
+void TestTheSizeIsTypedAsAPercentage() {
+  float size = 0;
+  CHECK(InterfaceSizeFromText("87", &size) && Near(size, 0.87f));
+  CHECK(InterfaceSizeFromText("87%", &size) && Near(size, 0.87f));
+  CHECK(InterfaceSizeFromText(" 110 % ", &size) && Near(size, 1.1f));
+  CHECK(InterfaceSizeFromText("112.5", &size) && Near(size, 1.13f));   // to the percent
+  CHECK(InterfaceSizeFromText("20", &size) && size == kInterfaceSizeLeast);
+  CHECK(InterfaceSizeFromText("900", &size) && size == kInterfaceSizeMost);
+  size = 0.42f;
+  CHECK(!InterfaceSizeFromText("", &size) && size == 0.42f);
+  CHECK(!InterfaceSizeFromText("big", &size) && size == 0.42f);
+  CHECK(!InterfaceSizeFromText("87 percent", &size) && size == 0.42f);
+  CHECK(!InterfaceSizeFromText("-87", &size) && size == 0.42f);
+  CHECK(!InterfaceSizeFromText("%", &size) && size == 0.42f);
+  CHECK(InterfaceSizeText(0.87f) == "87");
+  CHECK(InterfaceSizeText(1.0f) == "100");
+  CHECK(InterfaceSizeText(1.149999f) == "115");
+  CHECK(kInterfaceSizeLeast == 0.5f && kInterfaceSizeMost == 1.5f);
 }
 
 void TestWhatIsNotSettingsIsRefused() {
@@ -224,6 +255,8 @@ int main() {
   TestTheInterfaceSizeStaysInItsRange();
   TestWhatIsNotSettingsIsRefused();
   TestTheEditorSizeScalesTheEditor();
+  TestASizeOfOnesOwnIsKeptToThePercent();
+  TestTheSizeIsTypedAsAPercentage();
   TestTheLabelAndTheMotionsComeBack();
   TestTheAccentComesBack();
   TestHowRTurnsActorsComesBack();

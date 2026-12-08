@@ -507,12 +507,13 @@ bool TabsFit(float w, float h, float editor_scale) {
   return sum == strip;
 }
 
-// The page tabs at every window size from 960x540 and every editor size the settings offer: no word
-// is cut or touches its box.
+// The page tabs at every window size from 960x540 and every editor size the settings take, the
+// choices and numbers of one's own between them: no word is cut or touches its box.
 void TestPageTabsFitAtAnySize() {
   int tried = 0;
   int failed = 0;
-  for (const float size : {kInterfaceSizeLeast, 1.0f, 1.25f, kInterfaceSizeMost}) {
+  for (const float size : {kInterfaceSizeLeast, 0.63f, 0.75f, 0.81f, 0.87f, 0.9f, 0.93f, 1.0f, 1.07f, 1.15f, 1.25f, 1.3f,
+                           1.41f, kInterfaceSizeMost}) {
     for (const float shape : kShapes) {
       for (int wide = 960; wide <= 4800; wide += 16) {
         const float w = static_cast<float>(wide);
@@ -527,7 +528,7 @@ void TestPageTabsFitAtAnySize() {
       }
     }
   }
-  CHECK(tried > 4000);
+  CHECK(tried > 14000);
   CHECK(failed == 0);
 }
 

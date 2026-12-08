@@ -103,7 +103,7 @@ Everything happens in the game's own window. Cameras and their keys sit on the l
 - **Stills and video.** File > Export still saves the picture, without the editor, as a PNG in Documents\BF6 Director\Stills. File > Export a video of the camera's path writes the path frame by frame as an .mp4 in Documents\BF6 Director\Videos, no frame dropped.
 - **The animation browser.** The level's animation clips, read out of the running game, in folders and with a search that matches every word anywhere in a clip's path.
 - **Search actions.** Ctrl+K finds any action of the editor by name and shows its key.
-- **Keys and settings.** Every key can be changed (two per action, MGSV Director's by default). The editor's size goes from 75 to 150 percent of what it takes at the window's size; its accent is amber or a colour of your own; the camera's label on the picture and the editor's small animations can be switched off.
+- **Keys and settings.** Every key can be changed (two per action, MGSV Director's by default). The editor's size goes from 50 to 150 percent of what it takes at the window's size, by choice or by a number of your own; its accent is amber or a colour of your own; the camera's label on the picture and the editor's small animations can be switched off.
 - **The window.** No Windows frame while the editor is up; full screen from the title bar, F11 or a double click; sides and corners that size the game's picture live.
 
 ## Status

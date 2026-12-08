@@ -1534,7 +1534,7 @@ std::string Look(const Tokens& t) {
 std::string KeysCommand(const Tokens& t) {
   const std::string usage =
       "usage: keys state | keys set <id> <1|2> <key, e.g. Ctrl+Shift+S, or none> | keys reset <id|all> | "
-      "keys size <0.75 to 1.5> | keys label <on|off> | keys animations <on|off> | "
+      "keys size <0.5 to 1.5> | keys label <on|off> | keys animations <on|off> | "
       "keys accent <RRGGBB, or amber, lime, cyan, blue, violet, pink> | keys turn <mouse|drag>";
   Settings settings = keys::Get();
   bool change = true;

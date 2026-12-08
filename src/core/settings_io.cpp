@@ -109,13 +109,47 @@ bool SettingsFromText(std::string_view text, Settings* settings, std::string* er
 }
 
 float EditorScale(float automatic, float interface_size) {
-  constexpr float kStep = 0.05f;
+  constexpr float kStep = 0.01f;
   constexpr float kLeast = 0.6f;
   constexpr float kMost = 2.5f;
   const float size = std::isfinite(interface_size) ? std::clamp(interface_size, kInterfaceSizeLeast, kInterfaceSizeMost) : 1.0f;
   const float scale = std::round(automatic * size / kStep) * kStep;
   if (!std::isfinite(scale)) return 1.0f;
   return std::clamp(scale, kLeast, kMost);
+}
+
+bool InterfaceSizeFromText(std::string_view text, float* size) {
+  const auto blank = [](char c) { return c == ' ' || c == '\t'; };
+  while (!text.empty() && blank(text.front())) text.remove_prefix(1);
+  while (!text.empty() && blank(text.back())) text.remove_suffix(1);
+  if (!text.empty() && text.back() == '%') text.remove_suffix(1);
+  while (!text.empty() && blank(text.back())) text.remove_suffix(1);
+  // Digits with at most one point among them: nothing else is a percentage.
+  double percent = 0;
+  double place = 0;   // 0 before the point, then the worth of the next digit
+  bool any = false;
+  for (const char c : text) {
+    if (c == '.' && place == 0) {
+      place = 0.1;
+    } else if (c >= '0' && c <= '9') {
+      any = true;
+      if (place == 0) {
+        percent = std::min(1e6, percent * 10 + (c - '0'));
+      } else {
+        percent += (c - '0') * place;
+        place *= 0.1;
+      }
+    } else {
+      return false;
+    }
+  }
+  if (!any) return false;
+  *size = std::clamp(static_cast<float>(std::round(percent) / 100.0), kInterfaceSizeLeast, kInterfaceSizeMost);
+  return true;
+}
+
+std::string InterfaceSizeText(float size) {
+  return std::to_string(static_cast<int>(std::lround(static_cast<double>(size) * 100.0)));
 }
 
 }  // namespace bf6d
