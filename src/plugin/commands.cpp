@@ -1649,6 +1649,7 @@ std::string KeysCommand(const Tokens& t) {
 std::string StageCommand(const Tokens& t) {
   const std::string usage =
       "usage: stage refresh | stage state | stage cues [words...] | stage mark <soldier> <x> <y> <z> [heading] | "
+      "stage travel <cue> [seconds] | "
       "stage parts <soldier> | stage play <soldier> <cue> | stage stop <soldier> | stage hold <soldier> on|off | "
       "stage pose <soldier> <cue> <sixtieths> | stage from <soldier> <cue> <sixtieths> | stage end <soldier> | "
       "stage kinds | stage spawn <x> <y> <z> [heading [kind]] | stage made | stage spawners | "
@@ -1708,6 +1709,34 @@ std::string StageCommand(const Tokens& t) {
     }
     list.push_back(']');
     return Reply().Bool("ok", true).Raw("cues", list).Done();
+  }
+  // Where a cue takes a soldier (stage.h TravelOf), by its number in `stage cues`: at its end, and
+  // at `seconds` into it when given.
+  if ((t.size() == 3 || t.size() == 4) && t[1] == "travel") {
+    uint64_t cue = 0;
+    float seconds = -1;
+    if (!protocol::ParseU64(t[2], &cue) || (t.size() == 4 && !ParseNumber(t[3], &seconds))) return protocol::Error(usage);
+    const std::vector<stage::Cue> cues = stage::Cues();
+    if (cue >= cues.size()) return protocol::Error("no such cue");
+    CueTravel travel;
+    if (!stage::TravelOf(cues[static_cast<size_t>(cue)].name, &travel, &error)) return protocol::Error(error);
+    const Travel end = TravelInto(travel, travel.length / 60.0);
+    Reply reply;
+    reply.Bool("ok", true)
+        .Str("cue", cues[static_cast<size_t>(cue)].name)
+        .U64("keys", travel.trajectory.keys.size())
+        .Raw("rate", Number(travel.trajectory.rate))
+        .U64("length", static_cast<uint64_t>(std::max(0, travel.length)))
+        .Bool("loops", travel.loops)
+        .Bool("moves", Moves(travel))
+        .Raw("ahead", Number(end.ahead))
+        .Raw("side", Number(end.side))
+        .Raw("turn", Number(end.turn * 57.29578f));
+    if (seconds >= 0) {
+      const Travel at = TravelInto(travel, seconds);
+      reply.Raw("at_ahead", Number(at.ahead)).Raw("at_side", Number(at.side)).Raw("at_turn", Number(at.turn * 57.29578f));
+    }
+    return reply.Done();
   }
   // A soldier of the director's own (stage.h Spawn): the request, and what each one made was read as.
   if (t.size() == 2 && t[1] == "kinds") {
@@ -1845,6 +1874,27 @@ std::string StageCommand(const Tokens& t) {
     if (!stage::Face(static_cast<uintptr_t>(soldier), heading, &error)) return protocol::Error(error);
     return Reply().Bool("ok", true).Done();
   }
+  if ((t.size() == 3 || t.size() == 6) && t[1] == "slot") {
+    float write[3];
+    for (size_t i = 0; i + 3 < t.size(); ++i) {
+      if (!ParseNumber(t[3 + i], &write[i])) return protocol::Error(usage);
+    }
+    float v[8];
+    uintptr_t where = 0;
+    if (!stage::MachinePlace(static_cast<uintptr_t>(soldier), v, &where, t.size() == 6 ? write : nullptr, &error)) {
+      return protocol::Error(error);
+    }
+    return Reply()
+        .Bool("ok", true)
+        .Addr("at", where)
+        .Raw("x", Number(v[0]))
+        .Raw("y", Number(v[1]))
+        .Raw("z", Number(v[2]))
+        .Raw("w", Number(v[3]))
+        .Raw("qy", Number(v[5]))
+        .Raw("qw", Number(v[7]))
+        .Done();
+  }
   if (t.size() == 3 && t[1] == "parts") {
     const stage::Parts parts = stage::PartsOf(static_cast<uintptr_t>(soldier));
     return Reply().Bool("ok", true).Addr("server", parts.soldier).Addr("brain", parts.brain).Addr("player", parts.player).Done();
@@ -1932,7 +1982,8 @@ std::string GroundCommand(const Tokens& t) {
 std::string Actor(const Tokens& t) {
   const std::string usage =
       "usage: actor list | actor soldiers | actor frame <soldier id> | actor show <actor> | actor hide <actor> | "
-      "actor mark <actor> <x> <y> <z> | actor face <actor> <degrees> | actor free <actor>";
+      "actor mark <actor> <x> <y> <z> | actor face <actor> <degrees> | actor free <actor> | "
+      "actor perform <actor> <cue> | actor where <actor>";
   std::string error;
   if (t.size() == 3 && t[1] == "frame") {
     uint64_t id = 0;
@@ -1973,6 +2024,33 @@ std::string Actor(const Tokens& t) {
     if (!protocol::ParseU64(t[2], &item) || item > 0x7FFFFFFF) return protocol::Error(usage);
     if (!director::MarkActor(static_cast<int>(item), nullptr, &error)) return protocol::Error(error);
     return Reply().Bool("ok", true).Done();
+  }
+  // As the Actor page's Perform: the cue by its number in `stage cues`; one that goes somewhere
+  // takes the actor along (core/root_motion.h).
+  if (t.size() == 4 && t[1] == "perform") {
+    uint64_t item = 0, cue = 0;
+    if (!protocol::ParseU64(t[2], &item) || item > 0x7FFFFFFF || !protocol::ParseU64(t[3], &cue)) {
+      return protocol::Error(usage);
+    }
+    if (!director::PerformActor(static_cast<int>(item), static_cast<size_t>(cue), &error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Done();
+  }
+  // Where the film and his cues have him now.
+  if (t.size() == 3 && t[1] == "where") {
+    uint64_t item = 0;
+    if (!protocol::ParseU64(t[2], &item) || item > 0x7FFFFFFF) return protocol::Error(usage);
+    director::Whereabouts where;
+    if (!director::ActorWhereabouts(static_cast<int>(item), &where)) {
+      return Reply().Bool("ok", true).Bool("travel", false).Done();
+    }
+    return Reply()
+        .Bool("ok", true)
+        .Bool("travel", true)
+        .Bool("travels", where.travels)
+        .Raw("x", Number(where.position[0]))
+        .Raw("z", Number(where.position[2]))
+        .Raw("heading", Number(where.heading))
+        .Done();
   }
   if (t.size() == 2 && t[1] == "soldiers") {
     std::string list = "[";

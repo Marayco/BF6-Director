@@ -1,0 +1,296 @@
+#include "core/root_motion.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "check.h"
+
+using namespace bf6d;
+
+namespace {
+
+constexpr float kPi = 3.14159265358979f;
+
+bool Near(double a, double b, double within = 1e-4) { return std::fabs(a - b) <= within; }
+
+float Deg(float degrees) { return degrees * kPi / 180.0f; }
+
+// A clip's data built by hand, as DctClip describes it.
+struct Blob {
+  std::vector<uint8_t> bytes;
+  void U16(uint16_t v) {
+    bytes.push_back(static_cast<uint8_t>(v & 0xFF));
+    bytes.push_back(static_cast<uint8_t>(v >> 8));
+  }
+  void S16(int16_t v) { U16(static_cast<uint16_t>(v)); }
+};
+
+// Bits, lowest first, as the game's reader takes them.
+struct Bits {
+  std::vector<uint8_t> bytes;
+  size_t at = 0;
+  void Put(int value, int width) {
+    for (int i = 0; i < width; ++i, ++at) {
+      if (bytes.size() <= at / 8) bytes.push_back(0);
+      if ((static_cast<unsigned>(value) >> i) & 1u) bytes[at / 8] |= static_cast<uint8_t>(1u << (at % 8));
+    }
+  }
+};
+
+// The basis the tests use: term 0 is 1 at every key, term 1 is (key in its block) + 1, the rest 0.
+std::vector<float> TestBasis() {
+  std::vector<float> basis(8 * 8 * 4, 0.0f);
+  for (int f = 0; f < 8; ++f) {
+    for (int i = 0; i < 4; ++i) {
+      basis[(f * 8 + 0) * 4 + i] = 1.0f;
+      basis[(f * 8 + 1) * 4 + i] = static_cast<float>(f + 1);
+    }
+  }
+  return basis;
+}
+
+void ConstantChannelsComeFromTheirBases() {
+  Blob blob;
+  blob.U16(2);   // keys
+  blob.U16(1);   // rotation channels
+  blob.U16(1);   // vector channels
+  blob.U16(0);
+  blob.U16(1);   // divisor
+  blob.bytes.push_back(0);   // scale: every term weighs 1 / divisor
+  blob.bytes.push_back(0);
+  blob.bytes.push_back(0x10);   // one term each, which the first block does not store
+  blob.bytes.push_back(0x10);
+  // descriptors from offset 14
+  blob.S16(0); blob.S16(3); blob.S16(0); blob.S16(4); blob.U16(0);
+  blob.S16(2); blob.S16(0); blob.S16(-4); blob.S16(0); blob.U16(0);
+  const uint16_t frames[2] = {0, 10};
+  const std::vector<float> basis = TestBasis();
+  Trajectory t;
+  std::string error;
+  CHECK(DecodeDctTrajectory(DctClip{blob.bytes.data(), blob.bytes.size(), frames, 2, basis.data()}, 30.0f, &t, &error));
+  CHECK(error.empty());
+  CHECK(t.keys.size() == 2);
+  CHECK(Near(t.rate, 30.0));
+  CHECK(Near(t.keys[0].frame, 0) && Near(t.keys[1].frame, 10));
+  // The rotation is made a unit quaternion: (0, 3, 0, 4) / 5.
+  CHECK(Near(t.keys[1].rotation[0], 0) && Near(t.keys[1].rotation[1], 0.6) && Near(t.keys[1].rotation[3], 0.8));
+  CHECK(Near(t.keys[1].position[0], 2) && Near(t.keys[1].position[1], 0) && Near(t.keys[1].position[2], -4));
+}
+
+// Two blocks: the first stores only the second term, the next both, at the widths given, and the
+// first term is added to the base.
+void TermsAreReadBlockByBlock() {
+  Blob blob;
+  blob.U16(9);
+  blob.U16(1);
+  blob.U16(1);
+  blob.U16(0);
+  blob.U16(2);                 // divisor
+  blob.bytes.push_back(10);    // scale 1.0: term k weighs (k + 1) / 2
+  blob.bytes.push_back(0);
+  blob.bytes.push_back(0x10);  // the rotation: one term
+  blob.bytes.push_back(0x20);  // the position: two
+  blob.S16(0); blob.S16(0); blob.S16(0); blob.S16(1); blob.U16(0);
+  blob.S16(10); blob.S16(0); blob.S16(0); blob.S16(0); blob.U16(0x4444); blob.U16(0x3333);
+  Bits bits;
+  // Block 0: the position's second term, 3 bits a part.
+  for (int v : {1, -1, 2, 0}) bits.Put(v, 3);
+  // Block 1: the rotation's first term (no bits), the position's first (4 bits) and second (3).
+  for (int v : {3, -2, 0, 1}) bits.Put(v, 4);
+  for (int v : {0, 1, -3, 0}) bits.Put(v, 3);
+  blob.bytes.insert(blob.bytes.end(), bits.bytes.begin(), bits.bytes.end());
+  std::vector<uint16_t> frames;
+  for (uint16_t f = 0; f < 9; ++f) frames.push_back(static_cast<uint16_t>(f * 2));
+  const std::vector<float> basis = TestBasis();
+  Trajectory t;
+  std::string error;
+  CHECK(DecodeDctTrajectory(DctClip{blob.bytes.data(), blob.bytes.size(), frames.data(), frames.size(), basis.data()}, 60.0f,
+                            &t, &error));
+  CHECK(t.keys.size() == 9);
+  if (t.keys.size() != 9) return;
+  // Key 2: base 10 * 1/2 + (1, -1, 2) * 1 * 3.
+  CHECK(Near(t.keys[2].position[0], 8) && Near(t.keys[2].position[1], -3) && Near(t.keys[2].position[2], 6));
+  CHECK(Near(t.keys[2].frame, 4));
+  // Key 8, the first of block 1: (13, -2, 0) / 2 + (0, 1, -3) * 1 * 1.
+  CHECK(Near(t.keys[8].position[0], 6.5) && Near(t.keys[8].position[1], 0) && Near(t.keys[8].position[2], -3));
+  CHECK(Near(t.keys[8].rotation[3], 1));
+}
+
+void DataThatDoesNotAddUpIsRefused() {
+  const std::vector<float> basis = TestBasis();
+  const uint16_t frames[2] = {0, 1};
+  Trajectory t;
+  std::string error;
+  const uint8_t short_data[6] = {2, 0, 1, 0, 1, 0};
+  CHECK(!DecodeDctTrajectory(DctClip{short_data, sizeof(short_data), frames, 2, basis.data()}, 60.0f, &t, &error));
+  CHECK(!error.empty());
+  // No vector channel: no trajectory.
+  Blob blob;
+  blob.U16(2); blob.U16(1); blob.U16(0); blob.U16(0); blob.U16(1);
+  blob.bytes.push_back(0); blob.bytes.push_back(0); blob.bytes.push_back(0x10);
+  blob.bytes.push_back(0);
+  blob.S16(0); blob.S16(0); blob.S16(0); blob.S16(1); blob.U16(0);
+  error.clear();
+  CHECK(!DecodeDctTrajectory(DctClip{blob.bytes.data(), blob.bytes.size(), frames, 2, basis.data()}, 60.0f, &t, &error));
+  CHECK(!error.empty());
+  // Fewer frames than keys.
+  Blob two;
+  two.U16(2); two.U16(1); two.U16(1); two.U16(0); two.U16(1);
+  two.bytes.push_back(0); two.bytes.push_back(0); two.bytes.push_back(0x10); two.bytes.push_back(0x10);
+  two.S16(0); two.S16(0); two.S16(0); two.S16(1); two.U16(0);
+  two.S16(0); two.S16(0); two.S16(0); two.S16(0); two.U16(0);
+  CHECK(!DecodeDctTrajectory(DctClip{two.bytes.data(), two.bytes.size(), frames, 1, basis.data()}, 60.0f, &t, &error));
+}
+
+TrajectoryKey Key(float frame, float yaw_degrees, float x, float y, float z) {
+  TrajectoryKey key;
+  key.frame = frame;
+  key.rotation[1] = std::sin(Deg(yaw_degrees) / 2);
+  key.rotation[3] = std::cos(Deg(yaw_degrees) / 2);
+  key.position[0] = x;
+  key.position[1] = y;
+  key.position[2] = z;
+  return key;
+}
+
+void TravelIsCountedFromTheFirstKey() {
+  Trajectory t;
+  t.rate = 30;
+  t.keys = {Key(0, 0, 0, 0, 0), Key(30, 90, 0, 0, 2)};
+  Travel half = TravelAt(t, 0.5);
+  CHECK(Near(half.ahead, 1) && Near(half.side, 0));
+  CHECK(Near(half.turn, Deg(45)));   // rotations are blended as the game blends them
+  Travel end = TravelAt(t, 5.0);     // held at the last key
+  CHECK(Near(end.ahead, 2) && Near(end.turn, Deg(90)));
+  Travel before = TravelAt(t, -1.0);
+  CHECK(Near(before.ahead, 0) && Near(before.turn, 0));
+  // A trajectory that starts away from the clip's origin, turned (the idles placed at a station):
+  // only what changes counts, in the terms of where it starts.
+  Trajectory placed;
+  placed.keys = {Key(0, 25, -4, 0, -50), Key(60, 25, -4, 0, -50)};
+  Travel still = TravelAt(placed, 0.7);
+  CHECK(Near(still.ahead, 0) && Near(still.side, 0) && Near(still.turn, 0));
+  // Started turned a quarter to the left: moving along +x of the clip is moving ahead.
+  Trajectory turned;
+  turned.keys = {Key(0, 90, 0, 0, 0), Key(60, 90, 1, 0, 0)};
+  Travel on = TravelAt(turned, 1.0);
+  CHECK(Near(on.ahead, 1) && Near(on.side, 0) && Near(on.turn, 0));
+}
+
+void OnlyTravelAlongTheGroundIsCarried() {
+  Trajectory flat;
+  flat.keys = {Key(0, 0, 0, 0, 0), Key(30, 180, 0.2f, 0.02f, 1.7f)};
+  CHECK(Grounded(flat));
+  Trajectory climbs;
+  climbs.keys = {Key(0, 0, 0, 0, 0), Key(30, 0, 0, 1.5f, 0)};
+  CHECK(!Grounded(climbs));
+  Trajectory tilts = flat;
+  tilts.keys[1].rotation[0] = 0.3f;
+  CHECK(!Grounded(tilts));
+  CHECK(!Grounded(Trajectory{}));
+}
+
+void TravelsFollowOneAnother() {
+  Travel quarter{0, 0, Deg(90)};
+  Travel ahead{0, 1, 0};
+  // Turned a quarter to his left, then a metre ahead: a metre to the left of where he started.
+  Travel both = Then(quarter, ahead);
+  CHECK(Near(both.side, 1) && Near(both.ahead, 0) && Near(both.turn, Deg(90)));
+  Travel other = Then(ahead, quarter);
+  CHECK(Near(other.side, 0) && Near(other.ahead, 1) && Near(other.turn, Deg(90)));
+}
+
+void CuesThatLoopTravelOnEachRound() {
+  CueTravel cue;
+  cue.trajectory.rate = 60;
+  cue.trajectory.keys = {Key(0, 0, 0, 0, 0), Key(60, 0, 0, 0, 1)};
+  cue.length = 60;
+  cue.loops = true;
+  CHECK(Near(TravelInto(cue, 2.5).ahead, 2.5));
+  cue.loops = false;
+  CHECK(Near(TravelInto(cue, 2.5).ahead, 1));
+  CHECK(Moves(cue));
+  CueTravel still;
+  still.trajectory.keys = {Key(0, 10, 3, 0, 3), Key(60, 10.2f, 3.005f, 0, 3)};
+  still.length = 60;
+  CHECK(!Moves(still));
+}
+
+void PlacedInTheWorldByHisHeading() {
+  Placement mark;
+  mark.position[0] = 10;
+  mark.position[1] = 2;
+  mark.position[2] = 20;
+  // Heading 0 looks along -z; his left is -x.
+  Placement on = Moved(mark, Travel{0, 1, 0});
+  CHECK(Near(on.position[0], 10) && Near(on.position[1], 2) && Near(on.position[2], 19));
+  Placement left = Moved(mark, Travel{1, 0, 0});
+  CHECK(Near(left.position[0], 9) && Near(left.position[2], 20));
+  // Heading 90 degrees looks along -x.
+  mark.heading = Deg(90);
+  Placement turned = Moved(mark, Travel{0, 1, Deg(30)});
+  CHECK(Near(turned.position[0], 9) && Near(turned.position[2], 20));
+  CHECK(Near(turned.heading, Deg(120)));
+  // And back: where he stood before a travel that ended there.
+  const Travel some{0.4f, -1.2f, Deg(-75)};
+  const Placement back = Before(Moved(mark, some), some);
+  CHECK(Near(back.position[0], mark.position[0]) && Near(back.position[2], mark.position[2]) &&
+        Near(back.heading, mark.heading) && Near(back.position[1], 2));
+}
+
+Clip MakeClip(int start, int length, const char* label) {
+  Clip clip;
+  clip.start = start;
+  clip.length = length;
+  clip.label = label;
+  return clip;
+}
+
+void TheFilmsClipsTakeHimAlong() {
+  std::map<std::string, CueTravel> cues;
+  CueTravel& stumble = cues["Stumble"];
+  stumble.trajectory.rate = 60;
+  stumble.trajectory.keys = {Key(0, 0, 0, 0, 0), Key(60, 0, 0, 0, 1)};   // a metre ahead in a second
+  stumble.length = 60;
+  CueTravel& about = cues["About"];
+  about.trajectory.rate = 60;
+  about.trajectory.keys = {Key(0, 0, 0, 0, 0), Key(60, 90, 0, 0, 0)};   // a quarter turn to the left
+  about.length = 60;
+  const TravelOf travel_of = [&](const std::string& label) -> const CueTravel* {
+    const auto found = cues.find(label);
+    return found == cues.end() ? nullptr : &found->second;
+  };
+  // At 30 frames a second: Stumble from 30 to 60, About from 60 to 90, Idle (no travel) after.
+  const std::vector<Clip> clips = {MakeClip(30, 30, "Stumble"), MakeClip(60, 30, "About"), MakeClip(90, 30, "Idle")};
+  Placement mark;   // heading 0: ahead is -z, his left -x
+  Placement before = PlacementAt(clips, 10, 30, mark, travel_of);
+  CHECK(Near(before.position[2], 0) && Near(before.heading, 0));
+  Placement halfway = PlacementAt(clips, 45, 30, mark, travel_of);
+  CHECK(Near(halfway.position[2], -0.5));
+  Placement turning = PlacementAt(clips, 75, 30, mark, travel_of);
+  CHECK(Near(turning.position[2], -1) && Near(turning.heading, Deg(45)));
+  Placement after = PlacementAt(clips, 200, 30, mark, travel_of);
+  CHECK(Near(after.position[2], -1) && Near(after.position[0], 0) && Near(after.heading, Deg(90)));
+  // A clip cut short ends its cue where it ends: half the stumble.
+  const std::vector<Clip> cut = {MakeClip(30, 15, "Stumble")};
+  CHECK(Near(PlacementAt(cut, 100, 30, mark, travel_of).position[2], -0.5));
+}
+
+}  // namespace
+
+int main() {
+  ConstantChannelsComeFromTheirBases();
+  TermsAreReadBlockByBlock();
+  DataThatDoesNotAddUpIsRefused();
+  TravelIsCountedFromTheFirstKey();
+  OnlyTravelAlongTheGroundIsCarried();
+  TravelsFollowOneAnother();
+  CuesThatLoopTravelOnEachRound();
+  PlacedInTheWorldByHisHeading();
+  TheFilmsClipsTakeHimAlong();
+  return test::Finish("root_motion_tests");
+}

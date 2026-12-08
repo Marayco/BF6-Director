@@ -27,6 +27,7 @@
 #include "core/png_writer.h"
 #include "core/portrait.h"
 #include "core/portrait_pack.h"
+#include "core/root_motion.h"
 #include "core/take.h"
 #include "core/time_control.h"
 #include "core/video_writer.h"
@@ -788,20 +789,118 @@ constexpr float kFrozenLift = 0.01f;   // the same while the world stands still
 // The height of the floor under the actor's mark (core/cast kFloorReach); false when the game has
 // not told of one. The game's ground answers only on the game's own thread, in the editor's frame:
 // what it said last holds for the same spot from any other.
-bool FloorUnder(const Item& item, float* height) {
-  Floor& floor = g_floors[item.id];
+// The same for any spot the actor stands on (`at`): his mark, or where a cue has taken him from it.
+bool FloorAt(int id, const float at[3], float* height) {
+  Floor& floor = g_floors[id];
   float found = 0;
-  if (ground::Below(item.position, kFloorReach, kFloorDepth, &found)) {
-    for (int i = 0; i < 3; ++i) floor.at[i] = item.position[i];
+  if (ground::Below(at, kFloorReach, kFloorDepth, &found)) {
+    for (int i = 0; i < 3; ++i) floor.at[i] = at[i];
     floor.height = found;
     floor.known = true;
-  } else if (floor.known && (std::fabs(floor.at[0] - item.position[0]) > 0.01f ||
-                             std::fabs(floor.at[1] - item.position[1]) > 0.01f ||
-                             std::fabs(floor.at[2] - item.position[2]) > 0.01f)) {
+  } else if (floor.known && (std::fabs(floor.at[0] - at[0]) > 0.01f || std::fabs(floor.at[1] - at[1]) > 0.01f ||
+                             std::fabs(floor.at[2] - at[2]) > 0.01f)) {
     floor.known = false;
   }
   if (floor.known) *height = floor.height;
   return floor.known;
+}
+
+bool FloorUnder(const Item& item, float* height) { return FloorAt(item.id, item.position, height); }
+
+// --- where the cues take the actors (core/root_motion.h) ---
+//
+// The game plays a cue on a soldier in place; the director moves and turns him along the cue's own
+// path, from his mark, as far as the film has gone into his clips (a scrubbed timeline puts him
+// where the cue would have taken him by then), and on from there for a cue played by hand.
+
+constexpr float kRadians = 3.14159265f / 180.0f;
+
+// What a cue does, by its name, read once (stage::TravelOf); a cue that goes nowhere is kept as none.
+std::map<std::string, std::unique_ptr<CueTravel>> g_cue_travels;
+
+const CueTravel* CueTravelOf(const std::string& cue) {
+  const auto known = g_cue_travels.find(cue);
+  if (known != g_cue_travels.end()) return known->second.get();
+  if (!stage::Get().ready) return nullptr;   // the cues are not known yet: asked again later
+  CueTravel travel;
+  std::string why;
+  std::unique_ptr<CueTravel> kept;
+  if (stage::TravelOf(cue, &travel, &why) && Moves(travel)) kept = std::make_unique<CueTravel>(std::move(travel));
+  return (g_cue_travels[cue] = std::move(kept)).get();
+}
+
+// The heading an actor without a facing of his own (Item::faced) travels from: the one he had when a
+// travelling cue was first his, kept while he has one.
+std::map<int, float> g_travel_from;
+
+// A cue played by hand (the Actor page's Perform): it goes on from where the film has him, counted
+// in the world's own time from when the stage carried it out; when it is over, the actor's mark is
+// where it left him.
+struct HandCue {
+  std::string cue;
+  uint64_t asked_after = 0;   // stage::LastOutcome().serial when it was asked for
+  std::chrono::steady_clock::time_point asked_at{};
+  bool begun = false;
+  double seconds = 0;
+};
+std::map<int, HandCue> g_hand_cues;
+constexpr auto kHandCueWait = std::chrono::seconds(5);   // for the stage to carry one out
+
+// Where each actor was last placed, and when that last changed: he is taken along (Keep::travels)
+// while it changes.
+struct Placed {
+  Placement at;
+  std::chrono::steady_clock::time_point changed{};
+};
+std::map<int, Placed> g_placed;
+// Kept at it a while after the last change, so that the stage can see him there (stage.h Keep).
+constexpr auto kStillTravelling = std::chrono::milliseconds(2000);
+
+bool HasTravel(const Item& item) {
+  for (const Clip& clip : item.clips) {
+    if (CueTravelOf(clip.label)) return true;
+  }
+  return g_hand_cues.count(item.id) != 0;
+}
+
+// The film's time the actors' clips were last followed at (FollowClips): a film that plays on
+// through a frozen world leaves every actor as he is (core/performance.h), and where his cues took
+// him with him.
+double g_travel_time = 0;
+
+// The travel of his clips at that time.
+Travel ClipTravel(const Item& item) {
+  return TravelAlong(item.clips, g_travel_time, std::max(1, g_doc->film().fps),
+                     [](const std::string& cue) { return CueTravelOf(cue); });
+}
+
+// Where the actor stands now: his mark, taken along by his clips and a cue by hand. False when no
+// cue of his goes anywhere (he stands on his mark as it is).
+bool PlacementOf(const Item& item, uintptr_t soldier, Placement* out) {
+  Placement mark;
+  for (int i = 0; i < 3; ++i) mark.position[i] = item.position[i];
+  if (!HasTravel(item)) {
+    g_travel_from.erase(item.id);
+    return false;
+  }
+  if (item.faced) {
+    mark.heading = item.heading * kRadians;
+  } else {
+    auto from = g_travel_from.find(item.id);
+    if (from == g_travel_from.end()) {
+      actors::Actor actor;
+      if (!actors::Find(soldier, &actor)) return false;
+      from = g_travel_from.emplace(item.id, actor.heading).first;
+    }
+    mark.heading = from->second;
+  }
+  Placement placed = Moved(mark, ClipTravel(item));
+  const auto hand = g_hand_cues.find(item.id);
+  if (hand != g_hand_cues.end() && hand->second.begun) {
+    if (const CueTravel* travel = CueTravelOf(hand->second.cue)) placed = Moved(placed, TravelInto(*travel, hand->second.seconds));
+  }
+  *out = placed;
+  return true;
 }
 
 // The film's actors that have a mark (Item::marked) are kept on it by the stage, while the free
@@ -811,25 +910,157 @@ void KeepMarks() {
   if (g_supported && fly::Get().flying) {
     CheckLeases();
     const bool frozen = world_time::Get().frozen;
+    const auto now = std::chrono::steady_clock::now();
     for (const auto& [id, lease] : g_leases) {
       const Item* item = ActorItem(id);
       if (!item || !item->marked) continue;
       stage::Keep keep;
       keep.client_soldier = lease.soldier;
       for (int i = 0; i < 3; ++i) keep.position[i] = item->position[i];
+      keep.faced = item->faced;
+      keep.heading = item->heading * kRadians;
+      Placement placed;
+      const bool travelled = PlacementOf(*item, lease.soldier, &placed);
+      if (travelled) {
+        keep.position[0] = placed.position[0];
+        keep.position[2] = placed.position[2];
+        keep.faced = true;
+        keep.heading = placed.heading;
+        const auto last = g_placed.find(id);
+        keep.travels = last != g_placed.end() && now - last->second.changed < kStillTravelling;
+      }
       // He stands on the floor under his mark, put a few centimetres above it.
       float height = 0;
-      if (FloorUnder(*item, &height)) {
+      if (FloorAt(id, keep.position, &height)) {
         keep.position[1] = height;
-        // In a frozen world he does not fall the last centimetres (he would hang over the floor).
-        keep.lift = frozen ? kFrozenLift : kGroundLift;
+        // In a frozen world he does not fall the last centimetres (he would hang over the floor), nor
+        // while a cue takes him along (moved many times a second, he would hop).
+        keep.lift = frozen || keep.travels ? kFrozenLift : kGroundLift;
       }
-      keep.faced = item->faced;
-      keep.heading = item->heading * 3.14159265f / 180.0f;
       marks.push_back(keep);
     }
   }
   stage::KeepMarks(marks);
+}
+
+// A cue by hand is over (or stopped): the actor's mark is where it left him, so that he stays there.
+void SettleHandCue(int id) {
+  const auto hand = g_hand_cues.find(id);
+  if (hand == g_hand_cues.end()) return;
+  const HandCue done = hand->second;
+  g_hand_cues.erase(hand);
+  const Item* item = ActorItem(id);
+  const CueTravel* travel = CueTravelOf(done.cue);
+  if (!item || !item->marked || !travel || !done.begun) return;
+  const auto from = g_travel_from.find(id);
+  Placement mark;
+  for (int i = 0; i < 3; ++i) mark.position[i] = item->position[i];
+  mark.heading = item->faced ? item->heading * kRadians : (from != g_travel_from.end() ? from->second : 0.0f);
+  if (!item->faced && from == g_travel_from.end()) return;
+  // Where he is: his clips' travel, then the cue's. The mark becomes the spot his clips would take
+  // to there.
+  const Travel clips = ClipTravel(*item);
+  const Placement now = Moved(Moved(mark, clips), TravelInto(*travel, done.seconds));
+  const Placement moved = Before(now, clips);
+  float degrees = std::fmod(moved.heading / kRadians, 360.0f);
+  if (degrees < 0) degrees += 360.0f;
+  Item* edited = g_doc->EditItem(id, "Perform");
+  edited->position[0] = moved.position[0];
+  edited->position[2] = moved.position[2];
+  edited->heading = degrees;
+  edited->faced = true;
+}
+
+// Once a frame, on the game's thread (the floor under a moving actor is asked there): cues by hand go
+// on, and the stage is told where everyone stands as soon as it changes.
+void FollowTravel(double seconds) {
+  if (!g_supported || !g_doc || !fly::Get().flying) {
+    g_hand_cues.clear();
+    g_placed.clear();
+    return;
+  }
+  CheckLeases();
+  const stage::Outcome outcome = stage::LastOutcome();
+  const world_time::State world = world_time::Get();
+  const double pace = world.frozen ? 0.0 : static_cast<double>(world.held ? world.scale : world.value);
+  std::vector<int> over;
+  for (auto& [id, hand] : g_hand_cues) {
+    const CueTravel* travel = CueTravelOf(hand.cue);
+    if (!ActorItem(id) || !travel) {
+      over.push_back(id);
+      continue;
+    }
+    if (!hand.begun) {
+      if (outcome.busy || outcome.serial == hand.asked_after) {   // not carried out yet
+        if (std::chrono::steady_clock::now() - hand.asked_at > kHandCueWait) {
+          hand.cue.clear();
+          over.push_back(id);
+        }
+        continue;
+      }
+      if (outcome.failed) {
+        hand.cue.clear();   // it did not play: nothing to settle
+        over.push_back(id);
+        continue;
+      }
+      hand.begun = true;
+    }
+    hand.seconds += std::max(0.0, seconds) * pace;
+    if (!travel->loops && hand.seconds >= travel->length / 60.0) {
+      hand.seconds = travel->length / 60.0;
+      over.push_back(id);
+    }
+  }
+  for (int id : over) SettleHandCue(id);
+  const auto now = std::chrono::steady_clock::now();
+  bool changed = !over.empty();
+  for (auto placed = g_placed.begin(); placed != g_placed.end();) {
+    if (!g_leases.count(placed->first)) {
+      placed = g_placed.erase(placed);
+      changed = true;
+    } else {
+      ++placed;
+    }
+  }
+  for (const auto& [id, lease] : g_leases) {
+    const Item* item = ActorItem(id);
+    Placement at;
+    if (!item || !item->marked || !PlacementOf(*item, lease.soldier, &at)) {
+      if (g_placed.erase(id)) changed = true;
+      continue;
+    }
+    auto last = g_placed.find(id);
+    const bool fresh = last == g_placed.end();
+    if (fresh || std::hypot(at.position[0] - last->second.at.position[0], at.position[2] - last->second.at.position[2]) > 0.005f ||
+        HeadingApart(at.heading, last->second.at.heading) > 0.002f) {
+      Placed& one = g_placed[id];
+      one.at = at;
+      one.changed = fresh ? std::chrono::steady_clock::time_point{} : now;
+      changed = true;
+    } else if (now - last->second.changed < kStillTravelling + std::chrono::milliseconds(100) &&
+               now - last->second.changed >= kStillTravelling) {
+      changed = true;   // he has stopped: the stage keeps him as any other again
+    }
+  }
+  if (changed) KeepMarks();
+}
+
+// The Actor page's Perform, and `actor perform`: the soldier plays the level's cue `cue` (of
+// stage::Cues()), and a cue that goes somewhere takes his actor along.
+void PerformNow(uintptr_t soldier, size_t cue) {
+  const stage::Outcome outcome = stage::LastOutcome();
+  if (const Item* item = ActorOf(soldier); item && !outcome.busy) {
+    SettleHandCue(item->id);   // one still going ends where it has taken him
+    const std::vector<stage::Cue> cues = stage::Cues();
+    if (cue < cues.size() && CueTravelOf(cues[cue].name)) {
+      HandCue hand;
+      hand.cue = cues[cue].name;
+      hand.asked_after = outcome.serial;
+      hand.asked_at = std::chrono::steady_clock::now();
+      g_hand_cues[item->id] = hand;
+    }
+  }
+  stage::PlayLater(soldier, cue, "The actor");
 }
 
 // The actor has this soldier from now on, and no other actor has him: one that is gone from the
@@ -1234,6 +1465,7 @@ FilmPace PaceNow() {
 // playhead is at while the film's time stands, and plays it while the film runs. `time` in frames.
 void FollowClips(double time, FilmPace pace) {
   const Document& doc = *g_doc;
+  if (pace != FilmPace::ThroughFrozen) g_travel_time = time;
   Carry(g_follower.Tick(doc.shot(), time, std::max(1, doc.film().fps), pace,
                         [](int item) { return static_cast<uint64_t>(SoldierOf(item)); }));
 }
@@ -2251,8 +2483,12 @@ class GameHost : public ui::Host {
     stage::Refresh(&error);
   }
 
-  void StageCue(uint64_t id, size_t cue) override { stage::PlayLater(static_cast<uintptr_t>(id), cue, "The actor"); }
-  void StageStop(uint64_t id) override { stage::StopLater(static_cast<uintptr_t>(id), "The actor"); }
+  void StageCue(uint64_t id, size_t cue) override { PerformNow(static_cast<uintptr_t>(id), cue); }
+  void StageStop(uint64_t id) override {
+    // A cue by hand that is stopped leaves him where it had taken him.
+    if (const Item* item = ActorOf(static_cast<uintptr_t>(id))) SettleHandCue(item->id);
+    stage::StopLater(static_cast<uintptr_t>(id), "The actor");
+  }
   // One a clip holds at the playhead's moment is not stopped by hand: the playhead moves him.
   bool Performing(uint64_t id) const override {
     const uintptr_t soldier = static_cast<uintptr_t>(id);
@@ -2493,6 +2729,8 @@ void RestoreLook() {
   CloseBoothLocked(false);   // the catalog's booth goes with the free camera
   ShowEveryone();   // every soldier the plugin hid is drawn again, the person's own too
   LeaveClips();     // what the film's clips had the actors at ends
+  g_hand_cues.clear();
+  g_placed.clear();
   stage::KeepMarks({});   // and the actors are let go where they stand: the level is the person's again
 }
 
@@ -2550,6 +2788,7 @@ void Frame(const ui::Fonts& fonts, const FrameArgs& args) {
   g_monitor[1] = monitor.y;
   g_monitor[2] = monitor.w;
   g_monitor[3] = monitor.h;
+  FollowTravel(args.dt);
   Apply();
   overlay::Took(overlay::Cost::Frame, started);
 }
@@ -3004,6 +3243,43 @@ bool FaceActor(int item, float degrees, std::string* error) {
   edited->heading = degrees;
   edited->faced = true;
   KeepMarks();
+  return true;
+}
+
+bool PerformActor(int item, size_t cue, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  CheckLeases();
+  const auto lease = g_leases.find(item);
+  if (!ActorItem(item) || lease == g_leases.end()) {
+    *error = "no actor " + std::to_string(item) + " with a soldier in the film";
+    return false;
+  }
+  if (cue >= stage::Cues().size()) {
+    *error = "no such cue";
+    return false;
+  }
+  if (stage::LastOutcome().busy) {
+    *error = "the stage is busy";
+    return false;
+  }
+  PerformNow(lease->second.soldier, cue);
+  return true;
+}
+
+bool ActorWhereabouts(int item, Whereabouts* out) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  CheckLeases();
+  const auto lease = g_leases.find(item);
+  const Item* actor = ActorItem(item);
+  if (!actor || lease == g_leases.end()) return false;
+  Placement at;
+  if (!PlacementOf(*actor, lease->second.soldier, &at)) return false;
+  for (int i = 0; i < 3; ++i) out->position[i] = at.position[i];
+  out->heading = at.heading;
+  const auto placed = g_placed.find(item);
+  out->travels = placed != g_placed.end() && std::chrono::steady_clock::now() - placed->second.changed < kStillTravelling;
   return true;
 }
 

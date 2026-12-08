@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "core/cast.h"
+#include "core/root_motion.h"
 
 namespace bf6d::stage {
 
@@ -92,6 +93,9 @@ struct Parts {
   uintptr_t player = 0;
 };
 Parts PartsOf(uintptr_t client_soldier);
+// For research: his motion machine's own transform (position, then rotation; see Face) and where it
+// is; with `write`, its position is set to that first.
+bool MachinePlace(uintptr_t client_soldier, float out[8], uintptr_t* where, const float* write, std::string* error);
 // Plays cue `index` (of Cues()) on him.
 bool Play(uintptr_t client_soldier, size_t index, std::string* error);
 // Ends what he is playing, a cue that loops included: the motion machine player's slot 11
@@ -141,6 +145,15 @@ void Pose(uintptr_t client_soldier, const std::string& cue, int sixtieths);
 void EndPerformance(uintptr_t client_soldier);
 // Whether the film has him standing at a moment of a cue (Pose).
 bool HeldByTheFilm(uintptr_t client_soldier);
+// Where a cue takes him (core/root_motion.h): the trajectory of its clip, read from the level's
+// copy of the cue, with the cue's own clock. A state's clip player part (table 0x1488B9EE0) plays a
+// ClipControllerAsset (table 0x14854C688, at the part's +0x28 or +0x48) whose animation (+0x40) is
+// a DctAnimationAsset (table 0x14854EBE0) and whose rate is the float at +0x54; the animation's
+// data: holder [+0x58] (its low two bits cleared), [holder+0x20] a record of the key table (+4),
+// the data's size (u32, +0xC) and the data (+0x10); the decoder's table of terms is at 0x1491E0480.
+// Read once a cue and kept. False, with why, for a cue without such a clip, one whose data does not
+// read, and one whose root leaves the ground (core/root_motion.h Grounded).
+bool TravelOf(const std::string& cue, CueTravel* out, std::string* why);
 struct FilmHold {
   size_t posed = 0;     // soldiers the film has standing at a moment of a cue
   size_t playing = 0;   // soldiers playing a clip's cue
@@ -163,6 +176,10 @@ struct Keep {
   // more than 3 degrees away from it.
   bool faced = false;
   float heading = 0;               // radians
+  // His mark goes on with a cue that takes him somewhere (core/root_motion.h): he is moved with it
+  // and turned with it as soon as it has gone a centimetre or turned a third of a degree, many times
+  // a second, and nothing is waited for between.
+  bool travels = false;
 };
 void KeepMarks(const std::vector<Keep>& marks);
 // Every kept soldier is put on his mark once more, strayed or not (others may have pushed him).

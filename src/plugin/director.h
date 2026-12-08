@@ -157,6 +157,18 @@ bool ShowActor(int item, bool visible, std::string* error);
 bool MarkActor(int item, const float* position, std::string* error);
 // Gives it a facing (degrees, Item::heading), kept with its mark (one undo step).
 bool FaceActor(int item, float degrees, std::string* error);
+// Plays the level's cue `cue` (of stage::Cues()) on the actor's soldier, as the Actor page's Perform
+// does: a cue that goes somewhere takes him along (core/root_motion.h), and his mark is where it
+// leaves him.
+bool PerformActor(int item, size_t cue, std::string* error);
+// Where an actor stands now by the film and his cues (core/root_motion.h): false when no cue of
+// his goes anywhere.
+struct Whereabouts {
+  float position[3] = {0, 0, 0};
+  float heading = 0;     // radians
+  bool travels = false;  // he is being taken along now
+};
+bool ActorWhereabouts(int item, Whereabouts* out);
 
 // The actors' performances on the timeline (core/performance.h), for commands. AddClip puts the
 // cue of that name on the actor's track from frame `start` for `length` frames (0: as long as the

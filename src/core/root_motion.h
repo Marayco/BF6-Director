@@ -1,0 +1,107 @@
+#pragma once
+
+// Where a cue takes an actor: the travel and the turn of its clip's root.
+//
+// A cue's clip moves the whole body as it goes (a stumble a metre forward, a turn about), but the
+// game plays a cue on an AI soldier in place: his steps go nowhere and he never turns (measured
+// live 2026-12-08 in the Prologue: through Explosion_From_R090_01, 90 degrees and 0.3 m, his
+// heading and position did not change by a thousandth). Nothing in the engine carries a clip's root
+// to an AI. The clip itself has it: its trajectory, the first rotation channel and the first vector
+// channel of its data. So the director reads it and moves the actor along it, from the moment of
+// the cue the film is at: a scrubbed timeline puts him where the cue would have taken him by then.
+//
+// Space: the clip's own, of a soldier who stands at its start with +z ahead of him, +x to his left
+// and +y up (a blast from the front pushes him to -z; the turns are about +y, positive to his left).
+// A soldier at heading h (core/cast.h) is turned by h + pi from that space into the world's.
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "core/film.h"
+
+namespace bf6d {
+
+// One key of a clip's trajectory: the frame of the clip it stands for, its rotation (x y z w) and
+// its position, in the clip's own space.
+struct TrajectoryKey {
+  float frame = 0;
+  float rotation[4] = {0, 0, 0, 1};
+  float position[3] = {0, 0, 0};
+};
+
+struct Trajectory {
+  float rate = 60;   // the clip's frames a second
+  std::vector<TrajectoryKey> keys;   // in the order of their frames
+};
+
+// A clip's data as the game keeps it, compressed by blocks of eight keys with a discrete cosine
+// transform (the engine's decoder: 0x140832E70 and the functions it calls, ported and checked live
+// against every cue of the Prologue). From its start:
+//   u16 keys, rotation channels, vector channels, other channels; u16 at 8 a divisor; byte 10 a
+//   scale (tenths); byte 11 the width that a width of 15 stands for; then a byte for each channel
+//   (the high nibble: how many terms it keeps); then, from the next even offset, a descriptor for
+//   each channel (four int16 bases, then a u16 of four 4-bit widths for each term, the first in the
+//   top nibble); then the bits, read from the lowest up.
+struct DctClip {
+  const uint8_t* data = nullptr;
+  size_t size = 0;
+  const uint16_t* frames = nullptr;   // the clip's frame of each key: as many as the data says keys
+  size_t frame_count = 0;
+  const float* basis = nullptr;       // the engine's table: 8 keys of a block x 8 terms x 4 floats
+};
+// The trajectory of such a clip at `rate` frames a second: the first rotation channel and the
+// first vector channel at every key. False, with why, when the data does not read as one.
+bool DecodeDctTrajectory(const DctClip& clip, float rate, Trajectory* out, std::string* error);
+
+// Whether a trajectory moves him along the ground only, turning about the up axis: one that climbs
+// or tilts by more than a little (a vignette's, which puts its root on a seat or a crate) is not
+// carried to the actor.
+bool Grounded(const Trajectory& trajectory);
+
+// How far a cue has taken him from where he stood at its start, in that start's own terms.
+struct Travel {
+  float side = 0;    // metres to his left
+  float ahead = 0;   // metres ahead
+  float turn = 0;    // radians, positive to his left (as core/cast.h counts a heading)
+};
+// `b` after `a`: b counted from where a left him.
+Travel Then(const Travel& a, const Travel& b);
+// After `seconds` of the clip, from its first key; held at its last key after it.
+Travel TravelAt(const Trajectory& trajectory, double seconds);
+
+// A cue as the travel goes: its trajectory, and its clock (core/performance.h CueClock).
+struct CueTravel {
+  Trajectory trajectory;
+  int length = 0;      // 60ths of a second it plays once through
+  bool loops = false;  // it starts over (each time from where the last left him)
+};
+// After `seconds` of the cue: a cue that loops travels on through each round, one that plays once
+// stays where it ended.
+Travel TravelInto(const CueTravel& cue, double seconds);
+// Whether the cue takes him anywhere at all: a centimetre or half a degree, at any moment.
+bool Moves(const CueTravel& cue);
+
+// Where an actor stands: his feet and his heading (radians, core/cast.h).
+struct Placement {
+  float position[3] = {0, 0, 0};
+  float heading = 0;
+};
+// From `from` by `travel`; the height stays (the floor under him is the game's to say).
+Placement Moved(const Placement& from, const Travel& travel);
+// Where he stood if `travel` brought him to `to`: Moved(Before(to, t), t) is `to`.
+Placement Before(const Placement& to, const Travel& travel);
+
+// How far his clips have taken an actor by the film's `time` (frames at `fps`): every clip before
+// the time to its end (a clip cut short ends its cue there), and the one the time is inside of to
+// that moment. Clips in the order of their starts (core/performance.h PlaceClip). `travel_of`
+// gives a clip's cue by its label, nullptr for one that goes nowhere.
+using TravelOf = std::function<const CueTravel*(const std::string& cue)>;
+Travel TravelAlong(const std::vector<Clip>& clips, double time, int fps, const TravelOf& travel_of);
+// Where that leaves an actor whose mark is `mark`.
+Placement PlacementAt(const std::vector<Clip>& clips, double time, int fps, const Placement& mark,
+                      const TravelOf& travel_of);
+
+}  // namespace bf6d
