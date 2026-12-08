@@ -491,6 +491,9 @@ class DirectorUi {
   void HandleShortcuts();
   void Advance(float dt);
   void StopPlayback();
+  // N, and the Play/Pause button while a film plays: the world and the film stop and go together
+  // (core/time_control.h PauseOrUnpause). Needs the host's world clock.
+  void PauseKey();
   const Item* Camera() const;          // the camera in use: the selected one, else the first
   // What the key button does now: 0 nothing to key, 1 add, 2 update, 3 remove.
   int KeyState() const;

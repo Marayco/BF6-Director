@@ -142,26 +142,49 @@ bool GamePlaysCuesTrue(float world_scale) {
   return steps > 0 && std::fabs(static_cast<double>(world_scale) * 2.0 - steps) < 1e-3;
 }
 
+int PoseSubsteps(float world_scale) {
+  if (!(world_scale > 0) || !std::isfinite(world_scale) || GamePlaysCuesTrue(world_scale)) return 1;
+  // 2 x scale 60ths go by at each tick: cut into parts of half that, two new ones come at each.
+  const double parts = std::ceil(1.0 / static_cast<double>(world_scale) - 1e-4);
+  return static_cast<int>(std::clamp(parts, 1.0, static_cast<double>(kMostPoseSubsteps)));
+}
+
+namespace {
+
+// `moment` 60ths in parts of `parts`: floor, a hair let through (a moment computed as 0.9999 of a
+// part is that part).
+int UnitsOf(double moment, int parts) {
+  return static_cast<int>(std::floor(std::max(0.0, moment) * static_cast<double>(parts) + 1e-6));
+}
+
+}  // namespace
+
 HandCueDriver::HandCueDriver(bool game_plays) : mode_(game_plays ? Mode::Game : Mode::Posed) {}
 
-HandStep HandCueDriver::Tick(double seconds, bool true_pace) {
+HandStep HandCueDriver::Tick(double seconds, bool true_pace, int substeps) {
   HandStep step;
-  const int at = static_cast<int>(std::floor(std::max(0.0, seconds) * 60.0 + 1e-6));
+  const double moment = std::max(0.0, seconds) * 60.0;
+  const int at = UnitsOf(moment, 1);
   if (true_pace) {
     // Posed: played on from the moment. One the game plays, or plays on, goes by itself.
     if (mode_ != Mode::Posed) return step;
     mode_ = Mode::Played;
     clocks_ = true;
     step.what = HandStep::What::Play;
-    step.sixtieths = at;
+    step.sixtieths = step.units = at;
     return step;
   }
-  if (mode_ == Mode::Posed && at == last_) return step;
+  const int parts = std::max(1, substeps);
+  const int units = UnitsOf(moment, parts);
+  if (mode_ == Mode::Posed && units == last_ && parts == last_parts_) return step;
   mode_ = Mode::Posed;
-  last_ = at;
+  last_ = units;
+  last_parts_ = parts;
   clocks_ = true;
   step.what = HandStep::What::Pose;
-  step.sixtieths = at;
+  step.sixtieths = units / parts;
+  step.units = units;
+  step.substeps = parts;
   return step;
 }
 
@@ -183,7 +206,7 @@ int ChooseCopy(const std::vector<int>& others, int mine) {
 }
 
 std::vector<ClipOrder> ClipFollower::Tick(const Shot& shot, double time, int fps, FilmPace pace,
-                                          const SoldierOf& soldier_of) {
+                                          const SoldierOf& soldier_of, int substeps) {
   std::vector<ClipOrder> orders;
   const auto end = [&](int item, uint64_t soldier) {
     ClipOrder order;
@@ -211,10 +234,29 @@ std::vector<ClipOrder> ClipFollower::Tick(const Shot& shot, double time, int fps
     if (pace == FilmPace::ThroughFrozen) continue;
     const int index = ClipAt(item.clips, time);
     if (index < 0) {
-      if (had != given_.end()) {
-        end(item.id, soldier);
-        given_.erase(had);
+      if (had == given_.end()) continue;
+      // While the film stands, one posed in a clip that is still there holds its nearer edge: an end
+      // and a new start would each take a blend (ScrubbingOverAClipsEdge in the tests).
+      const Given& given = had->second;
+      const auto kept = std::find_if(item.clips.begin(), item.clips.end(), [&](const Clip& clip) {
+        return clip.start == given.clip_start && clip.label == given.order.cue;
+      });
+      if (pace == FilmPace::Standing && given.order.what == ClipOrder::What::Pose && kept != item.clips.end()) {
+        const double edge = time < static_cast<double>(kept->start) ? static_cast<double>(kept->start)
+                                                                     : static_cast<double>(End(*kept)) - 1e-3;
+        const int sixtieths = SixtiethsInto(*kept, edge, fps);
+        if (sixtieths != given.order.sixtieths || given.order.substeps != 1) {
+          ClipOrder order = given.order;
+          order.soldier = soldier;
+          order.sixtieths = order.units = sixtieths;
+          order.substeps = 1;
+          had->second.order = order;
+          orders.push_back(order);
+        }
+        continue;
       }
+      end(item.id, soldier);
+      given_.erase(had);
       continue;
     }
     const Clip& clip = item.clips[static_cast<size_t>(index)];
@@ -222,13 +264,21 @@ std::vector<ClipOrder> ClipFollower::Tick(const Shot& shot, double time, int fps
     order.item = item.id;
     order.soldier = soldier;
     order.cue = clip.label;
-    order.sixtieths = SixtiethsInto(clip, time, fps);
+    order.sixtieths = order.units = SixtiethsInto(clip, time, fps);
     order.what = pace == FilmPace::Running ? ClipOrder::What::Play : ClipOrder::What::Pose;
+    // A slowed film is posed in parts of a 60th (PoseSubsteps), so that the body moves at every tick.
+    if (pace == FilmPace::Slow && substeps > 1) {
+      const double moment = (time - static_cast<double>(clip.start)) * 60.0 / static_cast<double>(std::max(1, fps));
+      order.substeps = substeps;
+      order.units = UnitsOf(moment, substeps);
+      order.sixtieths = order.units / substeps;
+    }
     if (had != given_.end()) {
       const Given& given = had->second;
       const bool same_clip = given.order.what == order.what && given.order.cue == order.cue && given.clip_start == clip.start;
       // A cue that plays goes on by itself; a pose stands until the playhead says another moment.
-      if (same_clip && (order.what == ClipOrder::What::Play ? in_step : given.order.sixtieths == order.sixtieths)) continue;
+      const bool same_moment = given.order.units == order.units && given.order.substeps == order.substeps;
+      if (same_clip && (order.what == ClipOrder::What::Play ? in_step : same_moment)) continue;
     }
     given_[item.id] = Given{order, clip.start};
     orders.push_back(order);

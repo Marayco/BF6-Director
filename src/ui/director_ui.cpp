@@ -84,11 +84,15 @@ void DirectorUi::BuildActions() {
     doc_->SetPlayhead(doc_->playhead() + frames);
   };
 
+  // While a film plays the button is the pause key (N): it holds the film with the world, and lets
+  // both go on. Where the world's clock is out of reach (the UI lab) it stops the film as before.
   add("play", "Play or pause", "Playback", ImGuiKey_Space, 0, false, [this] {
-    if (doc_->playing()) {
-      StopPlayback();
-    } else {
+    if (!doc_->playing()) {
       doc_->Play();
+    } else if (host_->Has(Knob::WorldFrozen)) {
+      PauseKey();
+    } else {
+      StopPlayback();
     }
   });
   // In the game the director's keys (F3 here, N for freeze) are the free camera watcher's: the
@@ -198,12 +202,7 @@ void DirectorUi::BuildActions() {
       Notify("The world's clock is out of reach here.", 2);
       return;
     }
-    const bool frozen = host_->Get(Knob::WorldFrozen) > 0.5f;
-    const PauseStep step =
-        PauseOrUnpause(frozen, doc_->playing(), held_, doc_->playhead() >= doc_->shot().length - 1);
-    // Told even when the world stays frozen: the host holds a film that plays through it.
-    host_->Set(Knob::WorldFrozen, step.world_frozen ? 1.0f : 0.0f);
-    if (step.film_starts) doc_->Play();
+    PauseKey();
   });
 
   add("undo", "Undo", "Edit", ImGuiKey_Z, 1, true, [this] {
@@ -401,6 +400,14 @@ void DirectorUi::Notify(const std::string& text, int level) {
 }
 
 void DirectorUi::StopPlayback() { doc_->Stop(); }
+
+void DirectorUi::PauseKey() {
+  const bool frozen = host_->Get(Knob::WorldFrozen) > 0.5f;
+  const PauseStep step = PauseOrUnpause(frozen, doc_->playing(), held_);
+  // Told even when the world stays frozen: the host holds a film that plays through it.
+  host_->Set(Knob::WorldFrozen, step.world_frozen ? 1.0f : 0.0f);
+  held_ = step.film_held;   // the button shows Play at once, not a frame later
+}
 
 const Item* DirectorUi::Camera() const {
   // The selected camera while one is selected, else the first one.

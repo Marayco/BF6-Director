@@ -92,6 +92,14 @@ int ChooseCopy(const std::vector<int>& others, int mine);
 int CueSixtiethsPerTick(float world_scale);
 // True when the game plays a cue at the world's own speed: the scale is a whole number of halves.
 bool GamePlaysCuesTrue(float world_scale);
+// How many parts a 60th of a cue is cut into where the director poses it because the game cannot
+// play it at the world's pace (GamePlaysCuesTrue false): two new parts at each of the game's ticks,
+// so that the body moves at every tick. 1 at a true pace or in a world that stands. The game cuts
+// them by the clip's own time scale (the float at +0x50 of its ClipControllerAsset, 1 as the level
+// has it): measured live 2026-12-08 on the back flinch, at 0.5 a pose at 40 was the pose at 20 at
+// 1, 80 the pose at 40, and 41 one between 20 and 21.
+inline constexpr int kMostPoseSubsteps = 16;
+int PoseSubsteps(float world_scale);
 
 // --- following the clips ---
 
@@ -116,7 +124,11 @@ struct ClipOrder {
   uint64_t soldier = 0;
   What what = What::End;
   std::string cue;     // the clip's label (Pose, Play)
-  int sixtieths = 0;   // how far into the clip the film is (Pose, Play)
+  int sixtieths = 0;   // how far into the clip the film is, in whole 60ths (Pose, Play)
+  // The same in parts of a 60th (PoseSubsteps): a pose in a slowed world stands between 60ths.
+  // `substeps` 1 and `units` equal to `sixtieths` everywhere else.
+  int units = 0;
+  int substeps = 1;
 };
 
 // Follows the actors' clips from tick to tick and says what to ask of their soldiers, each thing
@@ -130,7 +142,9 @@ class ClipFollower {
  public:
   // The soldier an actor's item has, 0 for none.
   using SoldierOf = std::function<uint64_t(int item)>;
-  std::vector<ClipOrder> Tick(const Shot& shot, double time, int fps, FilmPace pace, const SoldierOf& soldier_of);
+  // `substeps`: the parts of a 60th a Slow pace poses in (PoseSubsteps); other paces take whole 60ths.
+  std::vector<ClipOrder> Tick(const Shot& shot, double time, int fps, FilmPace pace, const SoldierOf& soldier_of,
+                              int substeps = 1);
   // The film lets its actors go: everyone it had at something ends it.
   std::vector<ClipOrder> Leave();
   // What an actor was last asked for; false when nothing.
@@ -158,6 +172,8 @@ struct HandStep {
   };
   What what = What::Nothing;
   int sixtieths = 0;
+  int units = 0;      // the same in parts of a 60th, as ClipOrder has it
+  int substeps = 1;
 };
 
 // Counts a cue played by hand on with the director: the game plays it while the world runs at a
@@ -168,14 +184,16 @@ class HandCueDriver {
   // `game_plays`: the game was handed the cue to play from its start.
   explicit HandCueDriver(bool game_plays = true);
   // `seconds` into the cue, of the world's own time; `true_pace`: the game keeps up with it now.
-  HandStep Tick(double seconds, bool true_pace);
+  // `substeps`: the parts of a 60th it is posed in while it does not (PoseSubsteps).
+  HandStep Tick(double seconds, bool true_pace, int substeps = 1);
   // It is over, or given up. End once, when the film's clocks were used.
   HandStep Over();
 
  private:
   enum class Mode { Game, Posed, Played };
   Mode mode_;
-  int last_ = -1;
+  int last_ = -1;        // the last pose, in parts of a 60th
+  int last_parts_ = 1;   // and those parts
   bool clocks_ = false;
 };
 

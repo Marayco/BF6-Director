@@ -672,4 +672,11 @@ uint64_t PairServer(uint64_t client, const float client_position[3], const std::
   }
   return best;
 }
+
+Carry CarryTravel(const TravelStep& step) {
+  if (step.moved > kGlideReach || step.off > kGlideReach) return Carry::Jump;
+  if (step.moved > kGlideMoved || step.turned > kGlideTurned) return Carry::Glide;
+  if (step.off > kTravelOff || step.turned_off > kTravelTurnedOff) return Carry::Glide;
+  return Carry::Nothing;
+}
 }  // namespace bf6d

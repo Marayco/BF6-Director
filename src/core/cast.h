@@ -442,4 +442,24 @@ struct ServerAt {
 uint64_t PairServer(uint64_t client, const float client_position[3], const std::vector<MadePair>& made,
                     const std::map<uint64_t, uint64_t>& pairs, const std::vector<ServerAt>& servers, float reach);
 
+// How a soldier whose mark a cue takes along (stage::Keep::travels) is carried after it. A teleport
+// comes on his brain's update, 30 times a second at best, and his client half, which guesses ahead
+// between updates, went back and forth (measured live 2026-12-08 at a film speed of 0.25: his client
+// walked 1.73 m for a travel of 1.35 m, 51 steps of it backwards). Written into his motion machine's
+// own transform, the place the game takes up again each tick, he goes as the game moves anyone (the
+// same travel: 1.35 m walked, no step backwards). So he glides, and is teleported only for a jump.
+enum class Carry { Nothing, Glide, Jump };
+inline constexpr float kGlideReach = 0.5f;      // metres: a step longer than this is a jump
+inline constexpr float kGlideMoved = 0.001f;    // metres his mark goes before he is moved with it
+inline constexpr float kGlideTurned = 0.002f;   // radians it turns before he is turned with it
+inline constexpr float kTravelOff = 0.05f;      // metres off a mark that stands, once a move has shown
+inline constexpr float kTravelTurnedOff = 0.02f;   // radians off its heading, the same
+struct TravelStep {
+  float moved = 0;        // metres from where he was last sent to his mark now
+  float turned = 0;       // radians from the heading he was last turned to (0 without a facing)
+  float off = 0;          // metres he is seen off his mark once a move has had time to show (0: not looked)
+  float turned_off = 0;   // radians he is seen turned away from it, the same
+};
+Carry CarryTravel(const TravelStep& step);
+
 }  // namespace bf6d

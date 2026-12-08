@@ -881,7 +881,16 @@ try {
   $r = Tool cmd --pid $b.id time use $b.timeScale
   Check 'time: takes the address of a time scale' ($r.code -eq 0 -and $r.json.found -eq $true -and (Near $r.json.scale 1))
   $r = Tool cmd --pid $b.id time freeze
-  Check 'time: freezes' ($r.code -eq 0 -and $r.json.frozen -eq $true -and (Bytes $b.id $b.timeScale 4) -eq '00000000')
+  # A world that freezes breathes first (core/time_control.h kFreezeSettleMs: 0.005, 0x3BA3D70A),
+  # then stands still.
+  Check 'time: freezes with a breath' ($r.code -eq 0 -and $r.json.frozen -eq $true -and (Bytes $b.id $b.timeScale 4) -eq '0AD7A33B')
+  $still = $false
+  $until = (Get-Date).AddSeconds(3)
+  while (-not $still -and (Get-Date) -lt $until) {
+    Start-Sleep -Milliseconds 100
+    $still = (Bytes $b.id $b.timeScale 4) -eq '00000000'
+  }
+  Check 'time: a frozen world stands still after its breath' $still
   $r = Tool cmd --pid $b.id time resume
   Check 'time: resumes' ($r.code -eq 0 -and $r.json.frozen -eq $false -and (Bytes $b.id $b.timeScale 4) -eq '0000803F')
   $r = Tool cmd --pid $b.id time scale 0.25

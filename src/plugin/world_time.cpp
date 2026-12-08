@@ -89,6 +89,23 @@ uintptr_t Kept(float* value) {
 // The control as the host's own value has it.
 TimeControl FromHost(float value) { return WithTimeScale(TimeControl{}, value); }
 
+void BreathLoop();
+
+// Breathe with g_mutex held.
+void BreatheLocked(int milliseconds) {
+  if (g_breather_stop || !g_held || !IsFrozen(g_time) || Locate(nullptr) != g_address) return;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, milliseconds));
+  if (!g_breathing) {
+    if (!xhook::memory::WriteSafe(g_address, &g_breath_scale, sizeof(g_breath_scale))) return;
+    g_breathing = true;
+    g_breath_until = until;
+    if (!g_breather.joinable()) g_breather = std::thread(BreathLoop);
+  } else {
+    g_breath_until = std::max(g_breath_until, until);
+  }
+  g_breath_wake.notify_all();
+}
+
 template <typename Change>
 bool Apply(Change change, std::string* error) {
   std::lock_guard<std::mutex> lock(g_mutex);
@@ -127,6 +144,8 @@ bool Apply(Change change, std::string* error) {
   // Get reads the scale where it was just written.
   g_kept = address;
   g_kept_at = std::chrono::steady_clock::now();
+  // A world that has just frozen takes a breath first (core/time_control.h kFreezeSettleMs).
+  if (const int settle = SettleOnFreezeMs(time, next)) BreatheLocked(settle);
   return true;
 }
 
@@ -246,17 +265,7 @@ bool Restore(std::string* error) {
 
 void Breathe(int milliseconds) {
   std::lock_guard<std::mutex> lock(g_mutex);
-  if (g_breather_stop || !g_held || !IsFrozen(g_time) || Locate(nullptr) != g_address) return;
-  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, milliseconds));
-  if (!g_breathing) {
-    if (!xhook::memory::WriteSafe(g_address, &g_breath_scale, sizeof(g_breath_scale))) return;
-    g_breathing = true;
-    g_breath_until = until;
-    if (!g_breather.joinable()) g_breather = std::thread(BreathLoop);
-  } else {
-    g_breath_until = std::max(g_breath_until, until);
-  }
-  g_breath_wake.notify_all();
+  BreatheLocked(milliseconds);
 }
 
 bool Pass(float seconds, float pace) {

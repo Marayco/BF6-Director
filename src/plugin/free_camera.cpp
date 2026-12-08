@@ -282,9 +282,8 @@ void Act(DirectorAction action) {
   bool done = true;
   switch (action) {
     case DirectorAction::TogglePause: {
-      // The world and the film stop together and go together: frozen with the film stopped, N
-      // sets the world going and plays the film from the playhead (core/time_control.h). A film
-      // started some other way in a frozen world still plays through it.
+      // The world and the film stop together and go together (core/time_control.h). N never
+      // starts a stopped film: that is Play's (Space) or the cinematic's (F3).
       bool frozen = false;
       done = director::TogglePause(&frozen, &error);
       if (done) fly::PathPause(frozen);

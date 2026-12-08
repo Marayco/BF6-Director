@@ -329,6 +329,17 @@ uintptr_t ClipPartOf(uintptr_t state) {
   return 0;
 }
 
+constexpr uintptr_t kClipController = 0x14854C688;   // ClipControllerAsset
+
+// The clip a clip player part plays: its ClipControllerAsset, at +0x28 (or +0x48), 0 when none.
+uintptr_t ClipControllerOf(uintptr_t part) {
+  for (const uintptr_t at : {uintptr_t{0x28}, uintptr_t{0x48}}) {
+    const uintptr_t clip = Word(part + at);
+    if (clip && vtable_probe::TableOf(clip) == kClipController && Word(clip + 0x40)) return clip;
+  }
+  return 0;
+}
+
 constexpr int kLongestCue = 60 * 600;   // in 60ths: ten minutes
 
 // The clock that stands in a clip player part now.
@@ -387,6 +398,30 @@ bool WriteClock(uintptr_t part, const CueClock& clock) {
   return ok;
 }
 
+// A clip's own time scale, the float at +0x50 of its ClipControllerAsset (1 on every clip read so
+// far): a 60th of the cue's clock shows that much of the clip. The film cuts a 60th into parts with it
+// while it poses a slowed cue (core/performance PoseSubsteps): measured live 2026-12-08 on the back
+// flinch, at 0.5 a pose at 40 was the pose at 20 at 1, and 41 one between 20 and 21. The clip is
+// the level's, shared by every copy of the cue; what the level gave it is written down the first time
+// and put back when no soldier of the film's is at a part that plays it (TidyClocks), and on unload.
+// Clip -> its own scale; under g_clock_mutex.
+constexpr uintptr_t kClipScale = 0x50;
+std::map<uintptr_t, float> g_own_scales;
+
+// Cuts a 60th of the clip the part plays into `substeps` parts (1: as the level made it). With
+// g_clock_mutex held. False when the part has no clip of its own or its scale does not read as one.
+bool CutClipLocked(uintptr_t part, int substeps) {
+  const uintptr_t clip = part ? ClipControllerOf(part) : 0;
+  float now = 0;
+  if (!clip || !Read(clip + kClipScale, &now) || !(now > 0.001f) || now > 16.0f) return false;
+  const auto kept = g_own_scales.find(clip);
+  const float own = kept != g_own_scales.end() ? kept->second : now;
+  const float want = own / static_cast<float>(std::clamp(substeps, 1, kMostPoseSubsteps));
+  if (now == want) return true;
+  if (kept == g_own_scales.end()) g_own_scales[clip] = now;
+  return xhook::memory::WriteSafe(clip + kClipScale, &want, sizeof(want));
+}
+
 // Gives a part a clock of the film's. What the level gave it is written down the first time.
 bool SetClock(uintptr_t part, const CueClock& clock) {
   std::lock_guard<std::mutex> clocks(g_clock_mutex);
@@ -420,6 +455,28 @@ void TidyClocks() {
     if (ReadClock(part, &now) && now == kept.last && !WriteClock(part, kept.own)) {
       log::Line("stage: the clock of a cue's part %p could not be put back", reinterpret_cast<void*>(part));
     }
+  }
+  // And the scale of every clip no part of the film's plays any more.
+  std::vector<uintptr_t> playing;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (const auto& [soldier, role] : g_roles) playing.push_back(role.part);
+  }
+  std::vector<uintptr_t> clips;
+  for (uintptr_t part : playing) {
+    if (const uintptr_t clip = ClipControllerOf(part)) clips.push_back(clip);
+  }
+  for (auto it = g_own_scales.begin(); it != g_own_scales.end();) {
+    if (std::find(clips.begin(), clips.end(), it->first) != clips.end()) {
+      ++it;
+      continue;
+    }
+    float now = 0;
+    if (vtable_probe::TableOf(it->first) == kClipController && Read(it->first + kClipScale, &now) && now != it->second &&
+        !xhook::memory::WriteSafe(it->first + kClipScale, &it->second, sizeof(float))) {
+      log::Line("stage: the time scale of a clip %p could not be put back", reinterpret_cast<void*>(it->first));
+    }
+    it = g_own_scales.erase(it);
   }
 }
 
@@ -1515,6 +1572,8 @@ struct Asked {
   uintptr_t client_soldier = 0;
   std::string cue;     // empty: he ends what the film has him at
   int sixtieths = 0;   // how far into the clip's cue the film is
+  int units = 0;       // the same in parts of a 60th (Pose in a slowed world; core/performance PoseSubsteps)
+  int substeps = 1;
   bool hold = false;   // he stands at that moment (Pose); else he plays on from it (Perform)
   std::chrono::steady_clock::time_point at{};
 };
@@ -1579,8 +1638,8 @@ bool PoseAt(const Asked& asked, std::string* error) {
   }
   const uintptr_t part = ClipPartOf(cue.state);
   CueClock own;
-  const int point = Holdable(part, &own) ? CuePoint(asked.sixtieths, own.length, own.loops) : 0;
-  if (point <= 0) {
+  const bool holdable = Holdable(part, &own);
+  if (!holdable || CuePoint(asked.sixtieths, own.length, own.loops) <= 0) {
     *error = "that cue has no clock to hold it by: it shows when the film plays";
     return EndRole(asked.client_soldier);
   }
@@ -1591,6 +1650,15 @@ bool PoseAt(const Asked& asked, std::string* error) {
     const auto found = g_roles.find(asked.client_soldier);
     if (found != g_roles.end()) before = found->second;
   }
+  // In parts of a 60th where the film asks for them and the clip can be cut so (CutClipLocked);
+  // else in whole 60ths, the clip as the level made it.
+  int parts = std::clamp(asked.substeps, 1, kMostPoseSubsteps);
+  {
+    std::lock_guard<std::mutex> clocks(g_clock_mutex);
+    if (parts > 1 && !CutClipLocked(part, parts)) parts = 1;
+    if (parts == 1) CutClipLocked(part, 1);
+  }
+  const int point = parts > 1 ? CuePoint(asked.units, own.length * parts, own.loops) : CuePoint(asked.sixtieths, own.length, own.loops);
   if (!SetClock(part, HeldAt(point))) {
     *error = "the cue's clock could not be written";
     return false;
@@ -1638,6 +1706,11 @@ bool PlayFrom(const Asked& asked, std::vector<Begun>* begun, std::string* error)
     std::lock_guard<std::mutex> lock(g_mutex);
     const auto found = g_roles.find(asked.client_soldier);
     if (found != g_roles.end()) before = found->second;
+  }
+  {
+    // The game plays it: in whole 60ths, the clip as the level made it.
+    std::lock_guard<std::mutex> clocks(g_clock_mutex);
+    CutClipLocked(part, 1);
   }
   const bool at_it = before.state == cue.state && StateInMailbox(player, nullptr) == cue.state;
   const int point = holdable && (asked.sixtieths > 0 || at_it) ? CuePoint(asked.sixtieths, own.length, own.loops) : 0;
@@ -1746,12 +1819,14 @@ void Perform(uintptr_t client_soldier, const std::string& cue, int sixtieths) {
   Ask(std::move(asked));
 }
 
-void Pose(uintptr_t client_soldier, const std::string& cue, int sixtieths) {
+void Pose(uintptr_t client_soldier, const std::string& cue, int units, int substeps) {
   if (cue.empty()) return;
   Asked asked;
   asked.client_soldier = client_soldier;
   asked.cue = cue;
-  asked.sixtieths = std::max(0, sixtieths);
+  asked.substeps = std::clamp(substeps, 1, kMostPoseSubsteps);
+  asked.units = std::max(0, units);
+  asked.sixtieths = asked.units / asked.substeps;
   asked.hold = true;
   Ask(std::move(asked));
 }
@@ -1770,7 +1845,6 @@ bool HeldByTheFilm(uintptr_t client_soldier) {
 
 namespace {
 
-constexpr uintptr_t kClipController = 0x14854C688;   // ClipControllerAsset
 constexpr uintptr_t kDctAnimation = 0x14854EBE0;     // DctAnimationAsset
 constexpr uintptr_t kDctBasis = 0x1491E0480;         // the DCT decoder's terms: 8 x 8 x 4 floats
 constexpr uint32_t kLargestClip = 8u << 20;
@@ -1785,14 +1859,6 @@ struct ReadTravel {
 };
 std::mutex g_travel_mutex;
 std::map<std::string, ReadTravel> g_travels;
-
-uintptr_t ClipControllerOf(uintptr_t part) {
-  for (const uintptr_t at : {uintptr_t{0x28}, uintptr_t{0x48}}) {
-    const uintptr_t clip = Word(part + at);
-    if (clip && vtable_probe::TableOf(clip) == kClipController && Word(clip + 0x40)) return clip;
-  }
-  return 0;
-}
 
 bool ReadTravelOf(uintptr_t state, CueTravel* out, std::string* why) {
   const uintptr_t part = ClipPartOf(state);
@@ -3135,11 +3201,10 @@ constexpr float kMoved = 0.02f;    // metres a mark moves before he is moved wit
 constexpr float kTurned = 0.005f;      // radians a mark's facing turns before he is turned with it
 constexpr float kTurnedAway = 0.05f;   // radians he turns away from it (3 degrees) before he is turned back
 constexpr auto kPatience = std::chrono::milliseconds(1500);   // between putting one soldier back
-constexpr float kTravelMoved = 0.01f;    // metres a travelling mark goes before he is moved with it
-constexpr float kTravelTurned = 0.006f;  // radians it turns (a third of a degree) before he is turned
-constexpr float kTravelOff = 0.05f;      // metres off a travelling mark, once a move has shown, before he is moved again
-constexpr float kTravelTurnedOff = 0.02f;  // radians (about a degree) off its heading, the same
+// A travelling mark is followed as core/cast CarryTravel says; he is looked at once a step has had
+// this long to show, and his keeper comes round this often while one travels.
 constexpr auto kTravelShown = std::chrono::milliseconds(400);
+constexpr auto kTravelPass = std::chrono::milliseconds(4);
 constexpr auto kRescan = std::chrono::seconds(15);
 
 std::mutex g_keep_mutex;
@@ -3221,23 +3286,23 @@ float Apart(const float a[3], const float b[3]) {
   return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
-// A travelling mark (Keep::travels): he is moved to where it has gone, and turned to its heading.
-void TravelOn(const Keep& mark, float lift, Held* h, bool again) {
+// A travelling mark (Keep::travels) that jumped (core/cast Carry::Jump), or one whose soldier cannot
+// glide: he is teleported to where it has gone, and turned to its heading.
+void TravelOn(const Keep& mark, float lift, Held* h) {
   std::string error;
   bool ok = true;
-  const bool move = again || Apart(mark.position, h->sent) > kTravelMoved || std::fabs(h->lift - lift) > 0.05f;
   // Turned before he is moved, and with every move: a turn written just after his brain's update
   // (where a move returns) is lost to the game's copying every time (measured live 2026-12-08: 53
   // turns so written during a stumble, none shown), one written between updates holds, and one the
   // game lost is not left lost.
   const float lifted[3] = {mark.position[0], mark.position[1] + lift, mark.position[2]};
-  if (mark.faced && (move || HeadingApart(mark.heading, h->turned) > kTravelTurned)) {
+  if (mark.faced) {
     ok = FaceNow(mark.client_soldier, mark.heading, &error);
     h->turned = mark.heading;
     h->ever_turned = true;
     h->turned_at = std::chrono::steady_clock::now();
   }
-  if (ok && move) {
+  if (ok) {
     // The move carries his heading in its transform: while a cue plays, the game turns him back to
     // the one a move carries (measured live 2026-12-08: moved with the heading the person still saw,
     // he was turned back to it on every move of a stumble; moved with the turn, he kept it).
@@ -3253,12 +3318,90 @@ void TravelOn(const Keep& mark, float lift, Held* h, bool again) {
   }
   std::lock_guard<std::mutex> lock(g_keep_mutex);
   if (ok) {
-    if (move) ++g_kept.moves;
+    ++g_kept.moves;
     if (mark.faced) ++g_kept.turns;
   } else {
     ++g_kept.failures;
     g_kept.error = error;
   }
+}
+
+// A travelling mark followed smoothly (core/cast Carry::Glide): his place and his turn are written
+// into his motion machine's own transform (RotationSlot; the 16 bytes before the turn are his place),
+// from this thread, between his brain's updates. The game takes him on from there at its next tick
+// and his client half follows as it follows any walk. Measured live 2026-12-08 (a stumble played at
+// a film speed of 0.25, his place written as the film went): server and client halves both went
+// the 1.35 m of the cue's travel and never stepped back; teleported, the client went 1.73 m, 51
+// steps of it backwards. His height stays the game's; only the rise of the floor under the mark since
+// the last step is added to it. False when that transform is not found: he is then teleported.
+bool Glide(const Keep& mark, Held* h, std::string* error) {
+  Cast cast;
+  if (!Resolve(mark.client_soldier, &cast, error)) return false;
+  // A frozen world's motion machines stand still: it takes a breath, or he is not taken on (measured
+  // live 2026-12-08: a scrub over his clip in a frozen world, 72 steps written, he never moved).
+  world_time::Breathe(400);
+  const uintptr_t rotation = RotationSlot(cast.soldier, error);
+  if (!rotation) return false;
+  float place[4];
+  if (!xhook::memory::ReadSafe(rotation - 16, place, sizeof(place))) {
+    *error = "his place in his motion machine is unreadable";
+    return false;
+  }
+  place[0] = mark.position[0];
+  place[1] += mark.position[1] - h->sent[1];
+  place[2] = mark.position[2];
+  if (mark.faced) StoreAim(cast.soldier, mark.heading);
+  if (!StoreTurn(rotation - 16, place)) {
+    *error = "his place in his motion machine could not be written";
+    return false;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (mark.faced) {
+    float q[4];
+    HeadingRotation(mark.heading, q);
+    if (!StoreTurn(rotation, q)) {
+      *error = "his facing could not be written";
+      return false;
+    }
+    h->turned = mark.heading;
+    h->ever_turned = true;
+    h->turned_at = now;
+  }
+  for (int i = 0; i < 3; ++i) h->sent[i] = mark.position[i];
+  h->at = now;
+  return true;
+}
+
+// One pass over a travelling mark: glided, teleported or left (core/cast CarryTravel).
+void FollowTravelling(const Keep& mark, float lift, Held* h, std::chrono::steady_clock::time_point now) {
+  TravelStep step;
+  step.moved = Apart(mark.position, h->sent);
+  step.turned = mark.faced ? HeadingApart(mark.heading, h->turned) : 0;
+  // Where a cue puts him is exact: once a step has had time to show, he is looked at, and carried
+  // again when he stands off it (a step the game lost, a turn written as a cue was taken up: measured
+  // live 2026-12-08, the playhead brought back into a clip from past it, that turn did not show once
+  // in eleven).
+  if (now - h->at > kTravelShown && now - h->turned_at > kTravelShown) {
+    actors::Actor actor;
+    if (actors::Find(mark.client_soldier, &actor)) {
+      step.off = std::hypot(actor.position[0] - mark.position[0], actor.position[2] - mark.position[2]);
+      step.turned_off = mark.faced ? HeadingApart(actor.heading, mark.heading) : 0;
+    }
+  }
+  const Carry carry = CarryTravel(step);
+  if (carry == Carry::Nothing) return;
+  if (carry == Carry::Glide) {
+    std::string error;
+    if (Glide(mark, h, &error)) {
+      std::lock_guard<std::mutex> lock(g_keep_mutex);
+      ++g_kept.glides;
+      return;
+    }
+    // No transform of his own to write: teleported, as before there was a glide.
+    static std::atomic<uint32_t> said{0};
+    if (said++ < 5) log::Line("stage: %p cannot glide (%s): teleported", reinterpret_cast<void*>(mark.client_soldier), error.c_str());
+  }
+  TravelOn(mark, lift, h);
 }
 
 // A soldier of the stage's own does not walk the level's paths: the following of his waypoint
@@ -3350,6 +3493,7 @@ void KeepLoop() {
       scanned = now;
     }
     bool busy = false;
+    bool travelling = false;   // a mark a cue takes along: its soldier glides after it (FollowTravelling)
     if (status.ready) {
       for (const Keep& mark : marks) {
         if (g_keeper_stop) break;
@@ -3370,22 +3514,8 @@ void KeepLoop() {
         const float lift = std::isfinite(mark.lift) && mark.lift >= 0 ? mark.lift : 0.3f;
         // Taken along by a cue: moved and turned with his mark as it goes, nothing else.
         if (mark.travels && h.ever) {
-          busy = true;   // looked at again soon: the mark goes on
-          // Where a cue puts him is exact: once a move has had time to show, he is moved again when
-          // he stands more than a few centimetres off it.
-          // So is the turn: one written as a cue is taken up can be lost (measured live 2026-12-08:
-          // the playhead brought back into a clip from past it, the turn did not show once in eleven).
-          bool again = false;
-          if (now - h.at > kTravelShown && now - h.turned_at > kTravelShown) {
-            actors::Actor actor;
-            again = actors::Find(mark.client_soldier, &actor) &&
-                    (std::hypot(actor.position[0] - mark.position[0], actor.position[2] - mark.position[2]) > kTravelOff ||
-                     (mark.faced && HeadingApart(actor.heading, mark.heading) > kTravelTurnedOff));
-          }
-          if (again || Apart(mark.position, h.sent) > kTravelMoved || std::fabs(h.lift - lift) > 0.05f ||
-              (mark.faced && HeadingApart(mark.heading, h.turned) > kTravelTurned)) {
-            TravelOn(mark, lift, &h, again);
-          }
+          busy = travelling = true;   // looked at again soon: the mark goes on
+          FollowTravelling(mark, lift, &h, now);
           continue;
         }
         if (!performing && ShouldRelease(h.tug, Seconds(now), IsMade(mark.client_soldier))) {
@@ -3483,7 +3613,13 @@ void KeepLoop() {
       }
       if (since >= 1.0) swept = now;
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(busy ? 15 : 100));
+    // While a mark travels he is written to many times a tick, so the game's tick takes up a step
+    // at most a few milliseconds old and the steps come out even.
+    if (travelling) {
+      std::this_thread::sleep_for(kTravelPass);
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(busy ? 15 : 100));
+    }
   }
 }
 

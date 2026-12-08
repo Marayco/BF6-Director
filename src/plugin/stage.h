@@ -141,7 +141,10 @@ Outcome LastOutcome();
 // cannot be held (he stands as he is) and plays from its start. Each soldier of the film's is given
 // a copy of the cue of his own while the level has one; two at one copy show the same moment.
 void Perform(uintptr_t client_soldier, const std::string& cue, int sixtieths = 0);
-void Pose(uintptr_t client_soldier, const std::string& cue, int sixtieths);
+// `units` into the cue in parts of a 60th, `substeps` parts to a 60th (core/performance
+// PoseSubsteps; 1: `units` are 60ths). Parts are shown by cutting the clip's own time scale
+// (stage.cpp CutClipLocked), put back when nobody of the film's is at it any more.
+void Pose(uintptr_t client_soldier, const std::string& cue, int units, int substeps = 1);
 void EndPerformance(uintptr_t client_soldier);
 // Whether the film has him standing at a moment of a cue (Pose).
 bool HeldByTheFilm(uintptr_t client_soldier);
@@ -176,9 +179,10 @@ struct Keep {
   // more than 3 degrees away from it.
   bool faced = false;
   float heading = 0;               // radians
-  // His mark goes on with a cue that takes him somewhere (core/root_motion.h): he is moved with it
-  // and turned with it as soon as it has gone a centimetre or turned a third of a degree, many times
-  // a second, and nothing is waited for between.
+  // His mark goes on with a cue that takes him somewhere (core/root_motion.h): he glides with it,
+  // his place and turn written into his motion machine's own transform as soon as it has gone a
+  // millimetre or turned a tenth of a degree, and is teleported only when it jumps (core/cast
+  // CarryTravel).
   bool travels = false;
 };
 void KeepMarks(const std::vector<Keep>& marks);
@@ -317,7 +321,8 @@ Cleared LastClear();
 
 struct Kept {
   size_t marks = 0;      // soldiers being kept
-  uint64_t moves = 0;    // moves made since the plugin came
+  uint64_t moves = 0;    // moves made since the plugin came (teleports)
+  uint64_t glides = 0;   // steps of a travelling mark written into the motion machine (stage.cpp Glide)
   uint64_t turns = 0;    // turns made since the plugin came
   uint64_t releases = 0; // soldiers let go of by the level's own looping state (stage.cpp Release)
   uint64_t quieted = 0;  // times something was taken out of the mailbox of a soldier of the director's own

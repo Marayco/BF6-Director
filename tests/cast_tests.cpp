@@ -1254,6 +1254,39 @@ void TestALevelSoldierKeepsHisPairOrTakesTheNearestFreeServer() {
   const std::map<uint64_t, uint64_t> taken = {{0xC1, kLevelServer}};
   CHECK(PairServer(kLevelClient, at, kMade, taken, TwoMadeAndOneOfTheLevel(), 0.5f) == 0);
 }
+
+// How a mark that a cue takes along is followed (CarryTravel). By teleports alone the actor's
+// stumble stuttered: each came on his brain's update, and his client half went back and forth
+// between them.
+TravelStep Stepped(float moved, float turned = 0, float off = 0, float turned_off = 0) {
+  TravelStep step;
+  step.moved = moved;
+  step.turned = turned;
+  step.off = off;
+  step.turned_off = turned_off;
+  return step;
+}
+
+void TestATravellingMarkIsFollowedSmoothlyStepByStep() {
+  CHECK(CarryTravel(Stepped(0.01f)) == Carry::Glide);
+  CHECK(CarryTravel(Stepped(0.002f)) == Carry::Glide);   // a slow film: millimetres a frame
+  CHECK(CarryTravel(Stepped(0.0005f)) == Carry::Nothing);
+  CHECK(CarryTravel(Stepped(0, 0.003f)) == Carry::Glide);
+  CHECK(CarryTravel(Stepped(0, 0.001f)) == Carry::Nothing);
+  CHECK(CarryTravel(Stepped(0.4f, 0.5f)) == Carry::Glide);
+}
+
+void TestAMarkThatJumpsIsATeleport() {
+  CHECK(CarryTravel(Stepped(0.6f)) == Carry::Jump);   // the playhead taken elsewhere by hand
+  CHECK(CarryTravel(Stepped(0, 0, 0.8f)) == Carry::Jump);   // he is far from it for another reason
+}
+
+void TestOneLeftShortOfAStillMarkIsCarriedAgain() {
+  CHECK(CarryTravel(Stepped(0, 0, 0.06f)) == Carry::Glide);
+  CHECK(CarryTravel(Stepped(0, 0, 0.03f)) == Carry::Nothing);
+  CHECK(CarryTravel(Stepped(0, 0, 0, 0.03f)) == Carry::Glide);
+  CHECK(CarryTravel(Stepped(0, 0, 0, 0.01f)) == Carry::Nothing);
+}
 }  // namespace
 
 int main() {
@@ -1319,5 +1352,8 @@ int main() {
   TestASoldierOutOfThePictureIsNotTaken();
   TestOfTwoInTheMiddleTheNearerIsTaken();
   TestTheMiddleFollowsTheCamera();
+  TestATravellingMarkIsFollowedSmoothlyStepByStep();
+  TestAMarkThatJumpsIsATeleport();
+  TestOneLeftShortOfAStillMarkIsCarriedAgain();
   return test::Finish("cast_tests");
 }

@@ -9,6 +9,7 @@
 #include <cstring>
 #include <vector>
 
+#include "core/performance.h"
 #include "core/png_writer.h"
 #include "core/pointer_census.h"
 #include "core/portrait.h"
@@ -1665,7 +1666,7 @@ std::string StageCommand(const Tokens& t) {
       "usage: stage refresh | stage state | stage cues [words...] | stage mark <soldier> <x> <y> <z> [heading] | "
       "stage travel <cue> [seconds] | "
       "stage parts <soldier> | stage play <soldier> <cue> | stage stop <soldier> | stage hold <soldier> on|off | "
-      "stage pose <soldier> <cue> <sixtieths> | stage from <soldier> <cue> <sixtieths> | stage end <soldier> | "
+      "stage pose <soldier> <cue> <sixtieths> [parts to a 60th] | stage from <soldier> <cue> <sixtieths> | stage end <soldier> | "
       "stage kinds | stage spawn <x> <y> <z> [heading [kind]] | stage made | stage spawners | "
       "stage unspawn <spawner> | stage clear | stage cleared";
   std::string error;
@@ -1684,6 +1685,7 @@ std::string StageCommand(const Tokens& t) {
         .U64("clocks", film.clocks)
         .U64("kept", k.marks)
         .U64("moves", k.moves)
+        .U64("glides", k.glides)
         .U64("turns", k.turns)
         .U64("releases", k.releases)
         .U64("quieted", k.quieted)
@@ -1932,14 +1934,20 @@ std::string StageCommand(const Tokens& t) {
   }
   // As the film's clips ask (stage.h Pose, Perform, EndPerformance): only a request, carried out
   // on the stage's own thread. The cue by its number in `stage cues`.
-  if (t.size() == 5 && (t[1] == "pose" || t[1] == "from")) {
-    uint64_t cue = 0, sixtieths = 0;
-    if (!protocol::ParseU64(t[3], &cue) || !protocol::ParseU64(t[4], &sixtieths) || sixtieths > 60 * 600) return protocol::Error(usage);
+  // A pose may be given in parts of a 60th: `stage pose <soldier> <cue> <parts> <parts to a 60th>`.
+  if ((t.size() == 5 || (t.size() == 6 && t[1] == "pose")) && (t[1] == "pose" || t[1] == "from")) {
+    uint64_t cue = 0, sixtieths = 0, substeps = 1;
+    if (!protocol::ParseU64(t[3], &cue) || !protocol::ParseU64(t[4], &sixtieths) || sixtieths > 60 * 600 * kMostPoseSubsteps) {
+      return protocol::Error(usage);
+    }
+    if (t.size() == 6 && (!protocol::ParseU64(t[5], &substeps) || substeps < 1 || substeps > kMostPoseSubsteps)) {
+      return protocol::Error(usage);
+    }
     const std::vector<stage::Cue> cues = stage::Cues();
     if (cue >= cues.size()) return protocol::Error("no such cue");
     const std::string name = cues[static_cast<size_t>(cue)].name;
     if (t[1] == "pose") {
-      stage::Pose(static_cast<uintptr_t>(soldier), name, static_cast<int>(sixtieths));
+      stage::Pose(static_cast<uintptr_t>(soldier), name, static_cast<int>(sixtieths), static_cast<int>(substeps));
     } else {
       stage::Perform(static_cast<uintptr_t>(soldier), name, static_cast<int>(sixtieths));
     }

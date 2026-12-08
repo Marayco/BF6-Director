@@ -223,11 +223,48 @@ void StandingPosesAtThePlayhead() {
   CHECK_EQ(orders.size(), size_t{1});
   CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 60));
   CHECK(follower.Tick(shot, 34.1, 24, FilmPace::Standing, OneEach).empty());
-  // Out of the clip: he ends it, once.
+  // Out of the clip past its end: he holds its last moment, once (ScrubbingOverAClipsEdge).
   orders = follower.Tick(shot, 58, 24, FilmPace::Standing, OneEach);
   CHECK_EQ(orders.size(), size_t{1});
-  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::End));
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 119));
   CHECK(follower.Tick(shot, 80, 24, FilmPace::Standing, OneEach).empty());
+}
+
+// Regression (2026-12-08): every crossing of a clip's start ended his cue and took it up again, and
+// each took a blend, for which a frozen world was run at half speed for 0.6 s (measured live: a
+// drag over frame 30 and back, six crossings, six such runs). While the film stands, one posed in a
+// clip holds its nearer edge when the playhead leaves it, and nothing is ended or taken up anew.
+void ScrubbingOverAClipsEdge() {
+  const Shot shot = ShotWith({Make(10, 48, "Kneel")});
+  ClipFollower follower;
+  CHECK(follower.Tick(shot, 5, 24, FilmPace::Standing, OneEach).empty());   // never posed: nothing to hold
+  std::vector<ClipOrder> orders = follower.Tick(shot, 22, 24, FilmPace::Standing, OneEach);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 30));
+  // Back over the start: its first moment, once.
+  orders = follower.Tick(shot, 8, 24, FilmPace::Standing, OneEach);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 0));
+  CHECK(follower.Tick(shot, 3, 24, FilmPace::Standing, OneEach).empty());
+  CHECK(follower.Tick(shot, 9.9, 24, FilmPace::Standing, OneEach).empty());
+  CHECK(follower.Tick(shot, 10, 24, FilmPace::Standing, OneEach).empty());   // the start itself is that moment
+  orders = follower.Tick(shot, 11, 24, FilmPace::Standing, OneEach);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 2));
+  // The film plays from before the clip: he is let go until it begins, as before.
+  follower.Tick(shot, 4, 24, FilmPace::Standing, OneEach);
+  orders = follower.Tick(shot, 4.1, 24, FilmPace::Running, OneEach);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::End));
+  // A film that plays on slowly lets him go past the end as well.
+  ClipFollower slow;
+  slow.Tick(shot, 50, 24, FilmPace::Standing, OneEach);
+  orders = slow.Tick(shot, 58.2, 24, FilmPace::Slow, OneEach);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::End));
+  // The clip he holds is taken off: he ends it.
+  Shot changed = shot;
+  ClipFollower held;
+  held.Tick(changed, 22, 24, FilmPace::Standing, OneEach);
+  held.Tick(changed, 5, 24, FilmPace::Standing, OneEach);
+  changed.items[1].clips.clear();
+  orders = held.Tick(changed, 5, 24, FilmPace::Standing, OneEach);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::End));
 }
 
 void RunningPlaysTheCues() {
@@ -300,10 +337,10 @@ void ThroughAFrozenWorldNobodyIsAsked() {
   follower.Tick(shot, 22, 24, FilmPace::Standing, OneEach);
   CHECK(follower.Tick(shot, 30, 24, FilmPace::ThroughFrozen, OneEach).empty());
   CHECK(follower.Tick(shot, 70, 24, FilmPace::ThroughFrozen, OneEach).empty());   // past the clip's end, too
-  // The film stops there: he is asked for what the playhead says.
+  // The film stops there: he holds the edge of the clip he stood in (ScrubbingOverAClipsEdge).
   std::vector<ClipOrder> orders = follower.Tick(shot, 70, 24, FilmPace::Standing, OneEach);
   CHECK_EQ(orders.size(), size_t{1});
-  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::End));
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 119));
   // A world that runs again mid-film: the clips are taken up where the film is.
   ClipFollower other;
   other.Tick(shot, 22, 24, FilmPace::Standing, OneEach);
@@ -475,6 +512,58 @@ void AHandCueSlowedHalfway() {
   CHECK(Step(driver.Over(), HandStep::What::End));
 }
 
+// Regression (2026-12-08): posed a 60th at a time, a slowed actor's body moved 15 times a second at
+// 0.25x and 6 at 0.1x, while the game ticks 30 times. A clip's own time scale (its asset's float at
+// +0x50) cuts a 60th finer: at 0.5 a pose at 41 stood between 20 and 21 at 1 (measured live). So a
+// slowed film is posed in parts of a 60th, enough for two new parts at each tick.
+void ASlowWorldIsPosedAtEachOfTheGamesTicks() {
+  CHECK_EQ(PoseSubsteps(1.0f), 1);    // the game plays it
+  CHECK_EQ(PoseSubsteps(0.5f), 1);
+  CHECK_EQ(PoseSubsteps(2.0f), 1);
+  CHECK_EQ(PoseSubsteps(0.75f), 2);   // posed: 1.5 60ths a tick, three parts
+  CHECK_EQ(PoseSubsteps(0.25f), 4);   // half a 60th a tick: two parts
+  CHECK_EQ(PoseSubsteps(0.1f), 10);
+  CHECK_EQ(PoseSubsteps(0.05f), kMostPoseSubsteps);
+  CHECK_EQ(PoseSubsteps(0.001f), kMostPoseSubsteps);
+  CHECK_EQ(PoseSubsteps(0.0f), 1);    // a world that stands: whole 60ths, as the playhead has them
+  CHECK_EQ(PoseSubsteps(std::numeric_limits<float>::quiet_NaN()), 1);
+}
+
+void ASlowWorldPosesBetweenSixtieths() {
+  const Shot shot = ShotWith({Make(10, 48, "Kneel")});
+  ClipFollower follower;
+  // 24 frames a second: a frame is 2.5 60ths. A quarter of a 60th is a tenth of a frame.
+  std::vector<ClipOrder> orders = follower.Tick(shot, 10.0, 24, FilmPace::Slow, OneEach, 4);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 0) && orders[0].units == 0 &&
+        orders[0].substeps == 4);
+  CHECK(follower.Tick(shot, 10.05, 24, FilmPace::Slow, OneEach, 4).empty());   // an eighth of a 60th
+  orders = follower.Tick(shot, 10.1, 24, FilmPace::Slow, OneEach, 4);
+  CHECK(orders.size() == 1 && orders[0].units == 1 && orders[0].sixtieths == 0);
+  orders = follower.Tick(shot, 10.5, 24, FilmPace::Slow, OneEach, 4);
+  CHECK(orders.size() == 1 && orders[0].units == 5 && orders[0].sixtieths == 1);
+  // At the world's own pace there are no parts: whole 60ths, played.
+  orders = follower.Tick(shot, 22, 24, FilmPace::Running, OneEach, 4);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::Play, "Kneel", 30) && orders[0].substeps == 1 &&
+        orders[0].units == 30);
+  // Standing, the same.
+  orders = follower.Tick(shot, 22.5, 24, FilmPace::Standing, OneEach, 4);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 31) && orders[0].substeps == 1 &&
+        orders[0].units == 31);
+}
+
+void AHandCueInASlowWorldIsPosedBetweenSixtieths() {
+  HandCueDriver driver(false);
+  HandStep step = driver.Tick(0.0, false, 4);
+  CHECK(Step(step, HandStep::What::Pose, 0) && step.units == 0 && step.substeps == 4);
+  CHECK(Step(driver.Tick(0.002, false, 4), HandStep::What::Nothing));   // under a quarter of a 60th
+  step = driver.Tick(0.005, false, 4);
+  CHECK(Step(step, HandStep::What::Pose, 0) && step.units == 1);
+  step = driver.Tick(0.02, false, 4);
+  CHECK(Step(step, HandStep::What::Pose, 1) && step.units == 4);
+  step = driver.Tick(0.5, true, 4);   // the world keeps up: played, in whole 60ths
+  CHECK(Step(step, HandStep::What::Play, 30) && step.substeps == 1 && step.units == 30);
+}
+
 }  // namespace
 
 int main() {
@@ -489,6 +578,7 @@ int main() {
   ClocksThatHoldAndRunOn();
   WhichCopyOfACue();
   StandingPosesAtThePlayhead();
+  ScrubbingOverAClipsEdge();
   RunningPlaysTheCues();
   StartedInsideAClipItGoesOnFromThere();
   TheTimeMovedWhileItRuns();
@@ -501,5 +591,8 @@ int main() {
   AHandCueTheGameKeepsUpWith();
   AHandCueInASlowWorld();
   AHandCueSlowedHalfway();
+  ASlowWorldIsPosedAtEachOfTheGamesTicks();
+  ASlowWorldPosesBetweenSixtieths();
+  AHandCueInASlowWorldIsPosedBetweenSixtieths();
   return test::Finish("performance_tests");
 }

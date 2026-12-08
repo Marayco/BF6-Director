@@ -986,7 +986,7 @@ void CarryHand(const HandCue& hand, const HandStep& step) {
     case HandStep::What::Nothing:
       break;
     case HandStep::What::Pose:
-      stage::Pose(hand.soldier, hand.cue, step.sixtieths);
+      stage::Pose(hand.soldier, hand.cue, step.units, step.substeps);
       break;
     case HandStep::What::Play:
       stage::Perform(hand.soldier, hand.cue, step.sixtieths);
@@ -1064,7 +1064,7 @@ void FollowTravel(double seconds) {
       continue;
     }
     // A frozen world holds what he is at, played or posed.
-    if (!world.frozen) CarryHand(hand, hand.driver.Tick(hand.seconds, true_pace));
+    if (!world.frozen) CarryHand(hand, hand.driver.Tick(hand.seconds, true_pace, world.found ? PoseSubsteps(world.value) : 1));
   }
   for (int id : over) EndHandCue(id);
   const auto now = std::chrono::steady_clock::now();
@@ -1086,8 +1086,10 @@ void FollowTravel(double seconds) {
     }
     auto last = g_placed.find(id);
     const bool fresh = last == g_placed.end();
-    if (fresh || std::hypot(at.position[0] - last->second.at.position[0], at.position[2] - last->second.at.position[2]) > 0.005f ||
-        HeadingApart(at.heading, last->second.at.heading) > 0.002f) {
+    // A millimetre, as finely as the stage glides him (core/cast kGlideMoved): at a slow film speed
+    // a coarser step showed as a step.
+    if (fresh || std::hypot(at.position[0] - last->second.at.position[0], at.position[2] - last->second.at.position[2]) > kGlideMoved ||
+        HeadingApart(at.heading, last->second.at.heading) > kGlideTurned * 0.5f) {
       Placed& one = g_placed[id];
       one.at = at;
       one.changed = fresh ? std::chrono::steady_clock::time_point{} : now;
@@ -1562,7 +1564,7 @@ void Carry(const std::vector<ClipOrder>& orders) {
         stage::EndPerformance(soldier);
         break;
       case ClipOrder::What::Pose:
-        stage::Pose(soldier, order.cue, order.sixtieths);
+        stage::Pose(soldier, order.cue, order.units, order.substeps);
         break;
       case ClipOrder::What::Play:
         stage::Perform(soldier, order.cue, order.sixtieths);
@@ -1590,8 +1592,11 @@ FilmPace PaceNow() {
 void FollowClips(double time, FilmPace pace) {
   const Document& doc = *g_doc;
   if (pace != FilmPace::ThroughFrozen) g_travel_time = time;
+  // A slowed film poses its actors in parts of a 60th, a new one at each of the game's ticks.
+  const world_time::State world = world_time::Get();
+  const int substeps = pace == FilmPace::Slow && world.found ? PoseSubsteps(world.value) : 1;
   Carry(g_follower.Tick(doc.shot(), time, std::max(1, doc.film().fps), pace,
-                        [](int item) { return static_cast<uint64_t>(SoldierOf(item)); }));
+                        [](int item) { return static_cast<uint64_t>(SoldierOf(item)); }, substeps));
 }
 
 // The film lets its actors go (the free camera is left, the plugin goes): what it had them at ends.
@@ -2194,7 +2199,10 @@ class GameHost : public ui::Host {
         return;
       case Knob::WorldFrozen: {
         const bool frozen = value > 0.5f;
-        if (frozen ? world_time::Freeze(&error) : world_time::Resume(&error)) HoldLocked(frozen);
+        if (frozen ? world_time::Freeze(&error) : world_time::Resume(&error)) {
+          HoldLocked(frozen);
+          g_freeze_after_play = false;   // as N: the person says whether the world runs from here
+        }
         g_snap.time = world_time::Get();
         return;
       }
@@ -3221,14 +3229,13 @@ bool TogglePause(bool* frozen, std::string* error) {
   Ensure();
   Document& doc = *g_doc;
   const bool was_frozen = world_time::Get().frozen;
-  const PauseStep step = PauseOrUnpause(was_frozen, doc.playing(), g_held, doc.playhead() >= doc.shot().length - 1);
+  const PauseStep step = PauseOrUnpause(was_frozen, doc.playing(), g_held);
   if (step.world_frozen != was_frozen && !(step.world_frozen ? world_time::Freeze(error) : world_time::Resume(error))) {
     return false;
   }
   g_held = step.film_held;
   // The person says whether the world runs from here: the film no longer freezes it when it stops.
   g_freeze_after_play = false;
-  if (step.film_starts) doc.Play();
   *frozen = step.world_frozen;
   Apply();
   return true;

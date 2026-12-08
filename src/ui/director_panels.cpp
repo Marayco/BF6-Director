@@ -10,6 +10,7 @@
 #include "core/cast.h"
 #include "core/motion.h"
 #include "core/performance.h"
+#include "core/time_control.h"
 #include "core/timecode.h"
 #include "imgui_internal.h"
 #include "ui/director_ui.h"
@@ -1643,10 +1644,10 @@ void DirectorUi::DrawTimeline() {
   const float button = px(28);
   const float by = area.y + std::round((strip - button) * 0.5f);
   float x = area.x + px(10);
-  const bool playing = doc_->playing();
+  const bool moving = PlayButtonShowsPause(doc_->playing(), held_);
   const GroupButton transport[] = {{"to-start", Icon::ToStart},
                                    {"step-back", Icon::StepBack},
-                                   {"play", playing ? Icon::Pause : Icon::Play, playing},
+                                   {"play", moving ? Icon::Pause : Icon::Play, moving},
                                    {"step-forward", Icon::StepForward},
                                    {"to-end", Icon::ToEnd}};
   x += ButtonGroup(ImVec2(x, by), px(31), button, transport, 5) + px(14);

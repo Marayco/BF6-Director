@@ -35,6 +35,8 @@ void Shutdown();
 // the supported build, and for research.
 bool Use(uintptr_t address, std::string* error);
 
+// A world that freezes from running breathes for kFreezeSettleMs first (core/time_control.h), so
+// the soldiers the person sees are not left behind the next time one moves.
 bool Freeze(std::string* error);
 bool Resume(std::string* error);
 bool Toggle(std::string* error);

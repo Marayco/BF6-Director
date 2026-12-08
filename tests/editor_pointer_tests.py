@@ -255,10 +255,16 @@ def test_the_editor_size() -> None:
 def test_pause() -> None:
     stopped = lab("run freeze")
     check("N freezes a world that runs", stopped.get("frozen") is True and stopped.get("playing") is False)
+    # Regression (2026-12-08): N started a film that stood.
     going = lab("run freeze; run freeze")
-    check("N again lets the world run and starts the film", going.get("frozen") is False and going.get("playing") is True)
+    check("N again lets the world run and starts no film", going.get("frozen") is False and going.get("playing") is False)
     playing = lab("run freeze", state="playing")
-    check("N freezes the world under a film that plays", playing.get("frozen") is True)
+    check("N freezes the world under a film that plays and holds it",
+          playing.get("frozen") is True and playing.get("playing") is True)
+    again = lab("run freeze; run freeze", state="playing")
+    check("N again lets both go on", again.get("frozen") is False and again.get("playing") is True)
+    button = lab("run play", state="playing")
+    check("the play button pauses a playing film as N does", button.get("frozen") is True and button.get("playing") is True)
 
 
 def actors(result: dict) -> list:
