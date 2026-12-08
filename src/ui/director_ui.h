@@ -263,6 +263,10 @@ class Host {
   // draws each actor's soldier unless the actor is hidden, and the level's other soldiers as the
   // World page says.
   virtual std::vector<ActorInfo> Actors() const { return {}; }
+  // Where the actor `item` stands now when a cue takes him away from his mark (its root motion,
+  // core/root_motion.h), and the way he faces there (radians): his ring is drawn there. False when he
+  // stands on his mark.
+  virtual bool StandsAt(int item, float out[3], float* heading) const { return false; }
   // The soldier of the level nearest the middle of the picture that the actor `item` may take (0:
   // an actor not added yet): not the person's own, nor another actor's. 0 when there is none,
   // with the reason as a sentence in `error`; `name` is the soldier's.

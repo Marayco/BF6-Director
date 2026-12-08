@@ -95,6 +95,15 @@ bool BrowserOpen();
 // The editor's windows of their own that are open, the one in front last: "animations" for
 // the browser, else the name of the effect whose settings it holds ("dof", "bloom"...).
 std::vector<std::string> PopOuts();
+// How the editor saw the picture since the last call: views from the camera the game drew with
+// and from the flight, and the most the drawn one trailed the flight (metres, degrees).
+struct ViewsUsed {
+  uint64_t drawn = 0;
+  uint64_t flight = 0;
+  float apart_m = 0;
+  float apart_deg = 0;
+};
+ViewsUsed TakeViewsUsed();
 
 // The director's keys while flying.
 // Middle mouse: keys the camera on the playhead, or, when that frame has a key, one second

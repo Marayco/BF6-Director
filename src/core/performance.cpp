@@ -131,6 +131,48 @@ CueClock RunningFrom(const CueClock& own, int point, int late) {
   return CueClock{own.length, point + std::max(0, late), own.loops};
 }
 
+int CueSixtiethsPerTick(float world_scale) {
+  if (!(world_scale > 0) || !std::isfinite(world_scale)) return 0;
+  // A hair is let through: a scale written as a float of a half may read a little under it.
+  return static_cast<int>(std::floor(static_cast<double>(world_scale) * 2.0 + 1e-3));
+}
+
+bool GamePlaysCuesTrue(float world_scale) {
+  const int steps = CueSixtiethsPerTick(world_scale);
+  return steps > 0 && std::fabs(static_cast<double>(world_scale) * 2.0 - steps) < 1e-3;
+}
+
+HandCueDriver::HandCueDriver(bool game_plays) : mode_(game_plays ? Mode::Game : Mode::Posed) {}
+
+HandStep HandCueDriver::Tick(double seconds, bool true_pace) {
+  HandStep step;
+  const int at = static_cast<int>(std::floor(std::max(0.0, seconds) * 60.0 + 1e-6));
+  if (true_pace) {
+    // Posed: played on from the moment. One the game plays, or plays on, goes by itself.
+    if (mode_ != Mode::Posed) return step;
+    mode_ = Mode::Played;
+    clocks_ = true;
+    step.what = HandStep::What::Play;
+    step.sixtieths = at;
+    return step;
+  }
+  if (mode_ == Mode::Posed && at == last_) return step;
+  mode_ = Mode::Posed;
+  last_ = at;
+  clocks_ = true;
+  step.what = HandStep::What::Pose;
+  step.sixtieths = at;
+  return step;
+}
+
+HandStep HandCueDriver::Over() {
+  HandStep step;
+  if (!clocks_) return step;
+  clocks_ = false;
+  step.what = HandStep::What::End;
+  return step;
+}
+
 int ChooseCopy(const std::vector<int>& others, int mine) {
   if (mine >= 0 && mine < static_cast<int>(others.size())) return mine;
   int best = -1;

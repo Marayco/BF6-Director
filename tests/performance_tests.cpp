@@ -1,5 +1,6 @@
 #include "core/performance.h"
 
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -383,6 +384,97 @@ void LeavingEndsWhatWasAsked() {
   CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 30));
 }
 
+// Regression (2026-12-08, the user at 0.1x: "they just wont even be doing animations and the
+// character is moving"): the game moves a cue on by whole 60ths at each of its 30 ticks a second,
+// so a world slower than 0.5 does not move it at all, and 0.75 plays it at 0.5 (measured live).
+void TheGameCountsCuesInWholeSixtieths() {
+  CHECK_EQ(CueSixtiethsPerTick(1.0f), 2);
+  CHECK_EQ(CueSixtiethsPerTick(2.0f), 4);
+  CHECK_EQ(CueSixtiethsPerTick(1.5f), 3);
+  CHECK_EQ(CueSixtiethsPerTick(0.5f), 1);
+  CHECK_EQ(CueSixtiethsPerTick(0.75f), 1);
+  CHECK_EQ(CueSixtiethsPerTick(0.25f), 0);
+  CHECK_EQ(CueSixtiethsPerTick(0.1f), 0);
+  CHECK_EQ(CueSixtiethsPerTick(0.0f), 0);
+  CHECK_EQ(CueSixtiethsPerTick(-1.0f), 0);
+  CHECK_EQ(CueSixtiethsPerTick(std::numeric_limits<float>::quiet_NaN()), 0);
+  CHECK(GamePlaysCuesTrue(1.0f));
+  CHECK(GamePlaysCuesTrue(0.5f));
+  CHECK(GamePlaysCuesTrue(2.0f));
+  CHECK(GamePlaysCuesTrue(1.5f));
+  CHECK(GamePlaysCuesTrue(0.5f * 0.9999f));   // a float a hair off is the same speed
+  CHECK(!GamePlaysCuesTrue(0.75f));
+  CHECK(!GamePlaysCuesTrue(0.25f));
+  CHECK(!GamePlaysCuesTrue(0.1f));
+  CHECK(!GamePlaysCuesTrue(0.2778f));   // a video's world at 30 frames a second
+  CHECK(!GamePlaysCuesTrue(0.0f));
+  CHECK(!GamePlaysCuesTrue(std::numeric_limits<float>::quiet_NaN()));
+}
+
+// A film that plays through a world too slow for the game's cues: every actor is posed at the
+// moment the playhead is at, anew at each 60th, and played again once the world can keep up.
+void ASlowWorldPosesEachMoment() {
+  const Shot shot = ShotWith({Make(10, 48, "Kneel")});
+  ClipFollower follower;
+  CHECK(follower.Tick(shot, 9.9, 24, FilmPace::Slow, OneEach).empty());
+  std::vector<ClipOrder> orders = follower.Tick(shot, 10.0, 24, FilmPace::Slow, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 0));
+  // Less than a 60th further: nothing.
+  CHECK(follower.Tick(shot, 10.3, 24, FilmPace::Slow, OneEach).empty());
+  // The next 60th: posed there.
+  orders = follower.Tick(shot, 10.4, 24, FilmPace::Slow, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 1));
+  // The world is fast enough again: played on from the moment.
+  orders = follower.Tick(shot, 22, 24, FilmPace::Running, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Play, "Kneel", 30));
+  // And slow again: posed.
+  orders = follower.Tick(shot, 22.5, 24, FilmPace::Slow, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 31));
+  // Past the clip: ended.
+  orders = follower.Tick(shot, 58, 24, FilmPace::Slow, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::End));
+}
+
+bool Step(const HandStep& step, HandStep::What what, int sixtieths = 0) {
+  return step.what == what && (what == HandStep::What::Nothing || what == HandStep::What::End || step.sixtieths == sixtieths);
+}
+
+// A cue played by hand that the game plays at the world's own pace is left to it: nothing is
+// asked of the film's clocks, so nothing has to be ended.
+void AHandCueTheGameKeepsUpWith() {
+  HandCueDriver driver(true);
+  CHECK(Step(driver.Tick(0.0, true), HandStep::What::Nothing));
+  CHECK(Step(driver.Tick(0.7, true), HandStep::What::Nothing));
+  CHECK(Step(driver.Over(), HandStep::What::Nothing));
+}
+
+// One begun in a world too slow for it is posed at each 60th it reaches, played on from there when
+// the world can keep up, and ended when it is over.
+void AHandCueInASlowWorld() {
+  HandCueDriver driver(false);
+  CHECK(Step(driver.Tick(0.0, false), HandStep::What::Pose, 0));
+  CHECK(Step(driver.Tick(0.01, false), HandStep::What::Nothing));
+  CHECK(Step(driver.Tick(0.02, false), HandStep::What::Pose, 1));
+  CHECK(Step(driver.Tick(0.025, false), HandStep::What::Nothing));
+  CHECK(Step(driver.Tick(0.5, true), HandStep::What::Play, 30));
+  CHECK(Step(driver.Tick(0.6, true), HandStep::What::Nothing));
+  CHECK(Step(driver.Over(), HandStep::What::End));
+  CHECK(Step(driver.Over(), HandStep::What::Nothing));   // once
+}
+
+// One the game was playing when the world was slowed: posed from where it is.
+void AHandCueSlowedHalfway() {
+  HandCueDriver driver(true);
+  CHECK(Step(driver.Tick(0.3, true), HandStep::What::Nothing));
+  CHECK(Step(driver.Tick(0.4, false), HandStep::What::Pose, 24));
+  CHECK(Step(driver.Over(), HandStep::What::End));
+}
+
 }  // namespace
 
 int main() {
@@ -404,5 +496,10 @@ int main() {
   OnlyActorsWithClipsAndSoldiers();
   ClipsChangedUnderThePlayhead();
   LeavingEndsWhatWasAsked();
+  TheGameCountsCuesInWholeSixtieths();
+  ASlowWorldPosesEachMoment();
+  AHandCueTheGameKeepsUpWith();
+  AHandCueInASlowWorld();
+  AHandCueSlowedHalfway();
   return test::Finish("performance_tests");
 }

@@ -981,6 +981,10 @@ try {
     Check 'ui: knows the picture''s size and buffers' ("$($s.width)" -eq $g.pictureWidth -and "$($s.height)" -eq $g.pictureHeight -and $s.buffers -eq 2)
     Check 'ui: draws frames' ($s.frames -gt 0 -and $s.presents -ge $s.frames)
     Check 'ui: what it draws is in the frame the host presents' ((U64Of (Tool cmd --pid $g.id r $g.drawnPixels 8)) -gt 500)
+    # The ring under an actor is drawn from the camera the game drew the frame with (2026-12-08: it
+    # trailed the picture by 0.3 m while the camera moved). Without Streamline there is none.
+    Check 'ui: says which camera it saw the picture with, and none from a game that drew none' ($s.views -and
+      $s.views.drawn -eq 0 -and $s.views.apart_m -eq 0)
 
     # The editor shows the host's own picture in its monitor: a copy of the frame as the host
     # made it, whatever the host left in its alpha (the stand-in leaves 0 there).

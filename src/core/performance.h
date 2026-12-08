@@ -83,13 +83,26 @@ CueClock RunningFrom(const CueClock& own, int point, int late);
 // the one with the fewest. -1 when there is none.
 int ChooseCopy(const std::vector<int>& others, int mine);
 
+// --- the game's own pace ---
+
+// The game moves a cue on at each tick of its world (30 a second) by whole 60ths of a second:
+// floor(world scale * 2) of them, the rest thrown away. Measured live 2026-12-08 (pid 48268, the
+// front flinch held against poses of known moments): at 1 and 0.5 the cue runs true, at 0.75 it
+// runs at 0.5, at 0.25, 0.2 and 0.1 it does not move at all. 0 for a scale that is no speed.
+int CueSixtiethsPerTick(float world_scale);
+// True when the game plays a cue at the world's own speed: the scale is a whole number of halves.
+bool GamePlaysCuesTrue(float world_scale);
+
 // --- following the clips ---
 
 // How the film's time goes at a tick.
 enum class FilmPace {
   Standing,       // it does not advance: the film is stopped, or a playing one waits for the frozen world
-  Running,        // it advances, and the world runs
+  Running,        // it advances, and the world runs at a pace the game plays its cues at
   ThroughFrozen,  // it advances through a frozen world: a move through a still scene
+  Slow,           // it advances, and the world runs at a pace the game cannot play its cues at
+                  // (GamePlaysCuesTrue): each actor is posed at the playhead's moment, as while
+                  // standing, anew at every 60th
 };
 
 // What the film asks of an actor's soldier.
@@ -131,6 +144,39 @@ class ClipFollower {
   std::map<int, Given> given_;
   double time_ = 0;
   bool ran_ = false;   // the last tick's pace was Running
+};
+
+// --- a cue played by hand ---
+
+// What to ask of the soldier of a cue played by hand (the Actor page's Perform) now.
+struct HandStep {
+  enum class What {
+    Nothing,
+    Pose,   // he stands at that moment of the cue (stage Pose)
+    Play,   // he plays it on from that moment (stage Perform)
+    End,    // what the film's clocks had him at ends (stage EndPerformance)
+  };
+  What what = What::Nothing;
+  int sixtieths = 0;
+};
+
+// Counts a cue played by hand on with the director: the game plays it while the world runs at a
+// pace it keeps (GamePlaysCuesTrue), and the director poses him at each 60th it reaches while the
+// world is slower; when it is over, what the film's clocks were asked for is ended.
+class HandCueDriver {
+ public:
+  // `game_plays`: the game was handed the cue to play from its start.
+  explicit HandCueDriver(bool game_plays = true);
+  // `seconds` into the cue, of the world's own time; `true_pace`: the game keeps up with it now.
+  HandStep Tick(double seconds, bool true_pace);
+  // It is over, or given up. End once, when the film's clocks were used.
+  HandStep Over();
+
+ private:
+  enum class Mode { Game, Posed, Played };
+  Mode mode_;
+  int last_ = -1;
+  bool clocks_ = false;
 };
 
 }  // namespace bf6d

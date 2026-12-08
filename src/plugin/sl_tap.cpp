@@ -42,6 +42,8 @@ constexpr size_t kResourceNative = 0x28;   // the ID3D12Resource
 constexpr size_t kResourceState = 0x40;    // u32
 constexpr size_t kViewToClip = 0x20;       // Constants: float4x4 cameraViewToClip
 constexpr size_t kCameraPos = 0x178;
+constexpr size_t kCameraUp = 0x184;
+constexpr size_t kCameraRight = 0x190;
 constexpr size_t kCameraFwd = 0x19C;
 constexpr size_t kCameraNear = 0x1A8;
 constexpr size_t kCameraFar = 0x1AC;
@@ -142,6 +144,8 @@ bool ReadCamera(const uint8_t* constants, Camera* out) {
     std::memcpy(out->view_to_clip, constants + kViewToClip, sizeof(out->view_to_clip));
     std::memcpy(out->position, constants + kCameraPos, sizeof(out->position));
     std::memcpy(out->forward, constants + kCameraFwd, sizeof(out->forward));
+    std::memcpy(out->up, constants + kCameraUp, sizeof(out->up));
+    std::memcpy(out->right, constants + kCameraRight, sizeof(out->right));
     out->near_plane = *reinterpret_cast<const float*>(constants + kCameraNear);
     out->far_plane = *reinterpret_cast<const float*>(constants + kCameraFar);
     out->fov = *reinterpret_cast<const float*>(constants + kCameraFov);
@@ -226,6 +230,7 @@ int ConstantsDetour(const uint8_t* constants, const void* frame, const void* vie
     Camera camera;
     if (ReadCamera(constants, &camera)) {
       camera.frame = FrameIndex(frame);
+      camera.at = GetTickCount64();
       std::lock_guard<std::mutex> lock(g_data);
       g_camera = camera;
     }
@@ -369,6 +374,14 @@ State Get() {
   state.depth.resource = nullptr;
   state.camera = g_camera;
   return state;
+}
+
+bool DrawnCamera(Camera* out, uint64_t max_age_ms) {
+  if (!g_swapped.load()) return false;
+  std::lock_guard<std::mutex> lock(g_data);
+  if (!g_camera.valid || GetTickCount64() - g_camera.at > max_age_ms) return false;
+  *out = g_camera;
+  return true;
 }
 
 bool TakeDepth(Tag* out, Camera* camera, uint64_t max_age_ms) {

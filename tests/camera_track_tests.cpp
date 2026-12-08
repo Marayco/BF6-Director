@@ -2,6 +2,7 @@
 
 #include "check.h"
 #include "core/camera_track.h"
+#include "core/fly_camera.h"
 
 using namespace bf6d;
 
@@ -108,6 +109,55 @@ void TestWhereAKeyFromTheFlightGoes() {
   CHECK(FlightKeyFrame(camera, 0, 0, 1.0f) == 0);      // no frame rate: no step, the key there is seen anew
 }
 
+// Regression (2026-12-08): the game draws a frame with the camera of two ticks before (measured
+// live: 5 to 22 cm behind the flight's pose while it moved), so the editor draws over the picture
+// with that camera, as the game handed it to Streamline: its axes and lens.
+void TestAViewFromTheAxesItWasDrawnWith() {
+  FlyPose pose;
+  pose.position[0] = -967.5f;
+  pose.position[1] = 199.6f;
+  pose.position[2] = 172.2f;
+  pose.yaw = 2.0085f;
+  pose.pitch = -0.31f;
+  pose.roll = 0.4547f;
+  float m[16] = {};
+  WriteFlyMatrix(pose, m);
+  const float right[3] = {m[0], m[1], m[2]};
+  const float up[3] = {m[4], m[5], m[6]};
+  const float forward[3] = {-m[8], -m[9], -m[10]};
+  CameraView view;
+  CHECK(ViewFromAxes(pose.position, right, up, forward, 0.9599311f, &view));
+  CHECK(Near(view.position[0], pose.position[0]) && Near(view.position[1], pose.position[1]) &&
+        Near(view.position[2], pose.position[2]));
+  CHECK(Near(view.yaw, pose.yaw, 1e-3f));
+  CHECK(Near(view.pitch, pose.pitch, 1e-3f));
+  CHECK(Near(view.roll, pose.roll, 1e-3f));
+  CHECK(Near(view.fov, 55.0f, 1e-2f));
+  // Axes that are no camera's, or no lens: none.
+  const float none[3] = {0, 0, 0};
+  CHECK(!ViewFromAxes(pose.position, right, up, none, 0.96f, &view));
+  CHECK(!ViewFromAxes(pose.position, right, up, forward, 0.0f, &view));
+  CHECK(!ViewFromAxes(pose.position, right, up, forward, std::nanf(""), &view));
+  const float far_off[3] = {std::nanf(""), 0, 0};
+  CHECK(!ViewFromAxes(far_off, right, up, forward, 0.96f, &view));
+}
+
+// The axes as this game hands them to Streamline: its right and forward are the camera's left and
+// back (read live 2026-12-08 at three poses, these numbers at yaw 0.3, pitch 0.2, no roll, 55 deg).
+void TestTheGamesOwnAxes() {
+  const float position[3] = {-966.95f, 199.47f, 171.02f};
+  const float right[3] = {-0.9553f, 0.0f, 0.2955f};
+  const float up[3] = {0.0587f, 0.9801f, 0.1898f};
+  const float forward[3] = {0.2896f, -0.1987f, 0.9363f};
+  CameraView view;
+  CHECK(ViewFromDrawnCamera(position, right, up, forward, 0.95990f, &view));
+  CHECK(Near(view.yaw, 0.3f, 2e-3f));
+  CHECK(Near(view.pitch, 0.2f, 2e-3f));
+  CHECK(Near(view.roll, 0.0f, 2e-3f));
+  CHECK(Near(view.fov, 55.0f, 0.05f));
+  CHECK(Near(view.position[2], 171.02f));
+}
+
 }  // namespace
 
 int main() {
@@ -117,5 +167,7 @@ int main() {
   TestACameraWithoutKeysHasNoPath();
   TestKeysWithoutViewsAreLeftOut();
   TestWhereAKeyFromTheFlightGoes();
+  TestAViewFromTheAxesItWasDrawnWith();
+  TestTheGamesOwnAxes();
   return test::Finish("camera_track_tests");
 }

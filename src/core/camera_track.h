@@ -10,6 +10,16 @@ namespace bf6d {
 
 CameraView ViewOf(const FlyPose& pose, float fov);
 FlyPose PoseOf(const CameraView& view);
+// The view of a camera given as its axes, as the game hands them to Streamline for a frame: where
+// it is, its right, up and forward (the way it looks), and its vertical field of view in radians.
+// False for axes that are no camera's or a lens that is none.
+bool ViewFromAxes(const float position[3], const float right[3], const float up[3], const float forward[3],
+                  float fov_radians, CameraView* out);
+// The same for the axes as this game fills Streamline's camera with: its "right" points to the
+// picture's left and its "forward" behind the camera (measured live 2026-12-08: at three poses,
+// rolled too, they gave the flight's own yaw, pitch and roll only so).
+bool ViewFromDrawnCamera(const float position[3], const float right[3], const float up[3], const float forward[3],
+                         float fov_radians, CameraView* out);
 
 // The path through a camera's keys. Empty for anything that is not a camera; a key without
 // a view is left out.

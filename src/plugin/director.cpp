@@ -41,6 +41,7 @@
 #include "plugin/log.h"
 #include "plugin/overlay.h"
 #include "plugin/settings.h"
+#include "plugin/sl_tap.h"
 #include "plugin/world_time.h"
 #include "ui/files.h"
 #include "xhook/core/memory.hpp"
@@ -847,17 +848,31 @@ const CueTravel* CueTravelOf(const std::string& cue) {
 std::map<int, float> g_travel_from;
 
 // A cue played by hand (the Actor page's Perform): it goes on from where the film has him, counted
-// in the world's own time from when the stage carried it out; when it is over, the actor's mark is
-// where it left him.
+// in the world's own time from when the stage carried it out. The game plays it while the world
+// runs at a pace it keeps; in a slower one the director poses him at each moment (core/performance
+// HandCueDriver). When it is over he goes back to his mark, turned as he stood.
 struct HandCue {
   std::string cue;
+  uintptr_t soldier = 0;
   uint64_t asked_after = 0;   // stage::LastOutcome().serial when it was asked for
   std::chrono::steady_clock::time_point asked_at{};
   bool begun = false;
   double seconds = 0;
+  double length = 0;          // the cue's own, in seconds; 0 when not known (it is never over)
+  bool loops = false;
+  HandCueDriver driver;
 };
 std::map<int, HandCue> g_hand_cues;
 constexpr auto kHandCueWait = std::chrono::seconds(5);   // for the stage to carry one out
+
+// An actor without a facing of his own whom a cue by hand turned: he is turned back to the heading
+// he had before it, for a while after it ends (KeepMarks).
+struct TurnBack {
+  float heading = 0;
+  std::chrono::steady_clock::time_point until{};
+};
+std::map<int, TurnBack> g_turn_backs;
+constexpr auto kTurnBackFor = std::chrono::seconds(3);
 
 // Where each actor was last placed, and when that last changed: he is taken along (Keep::travels)
 // while it changes.
@@ -873,7 +888,8 @@ bool HasTravel(const Item& item) {
   for (const Clip& clip : item.clips) {
     if (CueTravelOf(clip.label)) return true;
   }
-  return g_hand_cues.count(item.id) != 0;
+  const auto hand = g_hand_cues.find(item.id);
+  return hand != g_hand_cues.end() && CueTravelOf(hand->second.cue);
 }
 
 // The film's time the actors' clips were last followed at (FollowClips): a film that plays on
@@ -941,6 +957,13 @@ void KeepMarks() {
         keep.heading = placed.heading;
         const auto last = g_placed.find(id);
         keep.travels = last != g_placed.end() && now - last->second.changed < kStillTravelling;
+      } else if (const auto back = g_turn_backs.find(id); back != g_turn_backs.end()) {
+        if (now < back->second.until) {
+          keep.faced = true;
+          keep.heading = back->second.heading;
+        } else {
+          g_turn_backs.erase(back);
+        }
       }
       // He stands on the floor under his mark, put a few centimetres above it.
       float height = 0;
@@ -956,50 +979,66 @@ void KeepMarks() {
   stage::KeepMarks(marks);
 }
 
-// A cue by hand is over (or stopped): the actor's mark is where it left him, so that he stays there.
-void SettleHandCue(int id) {
+// What a cue by hand asks of his soldier now (HandCueDriver).
+void CarryHand(const HandCue& hand, const HandStep& step) {
+  if (!hand.soldier) return;
+  switch (step.what) {
+    case HandStep::What::Nothing:
+      break;
+    case HandStep::What::Pose:
+      stage::Pose(hand.soldier, hand.cue, step.sixtieths);
+      break;
+    case HandStep::What::Play:
+      stage::Perform(hand.soldier, hand.cue, step.sixtieths);
+      break;
+    case HandStep::What::End:
+      stage::EndPerformance(hand.soldier);
+      break;
+  }
+}
+
+// A cue by hand is over (or stopped, or another takes its place): he goes back to his mark, and one
+// without a facing of his own is turned back as he stood before it. His mark is not changed (until
+// 2026-12-08 it was moved to where the cue had left him).
+void EndHandCue(int id) {
   const auto hand = g_hand_cues.find(id);
   if (hand == g_hand_cues.end()) return;
-  const HandCue done = hand->second;
+  HandCue done = std::move(hand->second);
   g_hand_cues.erase(hand);
+  CarryHand(done, done.driver.Over());
   const Item* item = ActorItem(id);
-  const CueTravel* travel = CueTravelOf(done.cue);
-  if (!item || !item->marked || !travel || !done.begun) return;
+  if (!item || item->faced || !CueTravelOf(done.cue)) return;
   const auto from = g_travel_from.find(id);
-  Placement mark;
-  for (int i = 0; i < 3; ++i) mark.position[i] = item->position[i];
-  mark.heading = item->faced ? item->heading * kRadians : (from != g_travel_from.end() ? from->second : 0.0f);
-  if (!item->faced && from == g_travel_from.end()) return;
-  // Where he is: his clips' travel, then the cue's. The mark becomes the spot his clips would take
-  // to there.
-  const Travel clips = ClipTravel(*item);
-  const Placement now = Moved(Moved(mark, clips), TravelInto(*travel, done.seconds));
-  const Placement moved = Before(now, clips);
-  float degrees = std::fmod(moved.heading / kRadians, 360.0f);
-  if (degrees < 0) degrees += 360.0f;
-  Item* edited = g_doc->EditItem(id, "Perform");
-  edited->position[0] = moved.position[0];
-  edited->position[2] = moved.position[2];
-  edited->heading = degrees;
-  edited->faced = true;
+  if (from != g_travel_from.end()) {
+    g_turn_backs[id] = TurnBack{from->second, std::chrono::steady_clock::now() + kTurnBackFor};
+  }
+}
+
+// Every cue by hand ends where it is (the flight is left): what the film's clocks had them at ends.
+void DropHandCues() {
+  for (auto& [id, hand] : g_hand_cues) CarryHand(hand, hand.driver.Over());
+  g_hand_cues.clear();
+  g_turn_backs.clear();
 }
 
 // Once a frame, on the game's thread (the floor under a moving actor is asked there): cues by hand go
 // on, and the stage is told where everyone stands as soon as it changes.
 void FollowTravel(double seconds) {
   if (!g_supported || !g_doc || !fly::Get().flying) {
-    g_hand_cues.clear();
+    DropHandCues();
     g_placed.clear();
     return;
   }
   CheckLeases();
   const stage::Outcome outcome = stage::LastOutcome();
   const world_time::State world = world_time::Get();
-  const double pace = world.frozen ? 0.0 : static_cast<double>(world.held ? world.scale : world.value);
+  // The world's own pace as it is written: the World page's speed times the film's (until
+  // 2026-12-08 the first alone, so at a film speed of 0.1 a cue's travel ran ten times ahead of it).
+  const double pace = world.frozen ? 0.0 : world.found ? static_cast<double>(world.value) : 1.0;
+  const bool true_pace = !world.found || GamePlaysCuesTrue(world.value);
   std::vector<int> over;
   for (auto& [id, hand] : g_hand_cues) {
-    const CueTravel* travel = CueTravelOf(hand.cue);
-    if (!ActorItem(id) || !travel) {
+    if (!ActorItem(id)) {
       over.push_back(id);
       continue;
     }
@@ -1019,12 +1058,15 @@ void FollowTravel(double seconds) {
       hand.begun = true;
     }
     hand.seconds += std::max(0.0, seconds) * pace;
-    if (!travel->loops && hand.seconds >= travel->length / 60.0) {
-      hand.seconds = travel->length / 60.0;
+    if (!hand.loops && hand.length > 0 && hand.seconds >= hand.length) {
+      hand.seconds = hand.length;
       over.push_back(id);
+      continue;
     }
+    // A frozen world holds what he is at, played or posed.
+    if (!world.frozen) CarryHand(hand, hand.driver.Tick(hand.seconds, true_pace));
   }
-  for (int id : over) SettleHandCue(id);
+  for (int id : over) EndHandCue(id);
   const auto now = std::chrono::steady_clock::now();
   bool changed = !over.empty();
   for (auto placed = g_placed.begin(); placed != g_placed.end();) {
@@ -1063,14 +1105,28 @@ void FollowTravel(double seconds) {
 void PerformNow(uintptr_t soldier, size_t cue) {
   const stage::Outcome outcome = stage::LastOutcome();
   if (const Item* item = ActorOf(soldier); item && !outcome.busy) {
-    SettleHandCue(item->id);   // one still going ends where it has taken him
+    EndHandCue(item->id);   // one still going ends; this one begins from his mark
+    g_turn_backs.erase(item->id);
     const std::vector<stage::Cue> cues = stage::Cues();
-    if (cue < cues.size() && CueTravelOf(cues[cue].name)) {
+    if (cue < cues.size()) {
       HandCue hand;
       hand.cue = cues[cue].name;
+      hand.soldier = soldier;
+      hand.length = cues[cue].seconds;
+      hand.loops = cues[cue].loops;
+      if (const CueTravel* travel = CueTravelOf(hand.cue); travel && hand.length <= 0) hand.length = travel->length / 60.0;
+      // In a world too slow for the game's cues the director poses him from its first moment on
+      // (FollowTravel); the stage is asked for nothing else.
+      const world_time::State world = world_time::Get();
+      if (world.found && !world.frozen && !GamePlaysCuesTrue(world.value)) {
+        hand.driver = HandCueDriver(false);
+        hand.begun = true;
+        g_hand_cues[item->id] = std::move(hand);
+        return;
+      }
       hand.asked_after = outcome.serial;
       hand.asked_at = std::chrono::steady_clock::now();
-      g_hand_cues[item->id] = hand;
+      g_hand_cues[item->id] = std::move(hand);
     }
   }
   stage::PlayLater(soldier, cue, "The actor");
@@ -1515,11 +1571,18 @@ void Carry(const std::vector<ClipOrder>& orders) {
   }
 }
 
+// How a film that goes on goes, by the world: through a frozen one, through one the game plays its
+// cues in, or through one too slow for them (core/performance GamePlaysCuesTrue).
+FilmPace RunningPace(const world_time::State& world) {
+  if (world.frozen) return FilmPace::ThroughFrozen;
+  return !world.found || GamePlaysCuesTrue(world.value) ? FilmPace::Running : FilmPace::Slow;
+}
+
 // How the film's time goes now (core/performance.h): it stands while the film is stopped or waits
 // for the frozen world; a film that plays on through a frozen world is a move through a still scene.
 FilmPace PaceNow() {
   if (!g_doc->playing() || g_held) return FilmPace::Standing;
-  return world_time::Get().frozen ? FilmPace::ThroughFrozen : FilmPace::Running;
+  return RunningPace(world_time::Get());
 }
 
 // The film's clips, tick by tick: an actor inside a clip stands at the moment of its cue the
@@ -1922,8 +1985,9 @@ void WriteVideo(const std::string& path) {
       Force(pose.position, angles, fov);
       g_doc->SetTime(frame);   // the editor's playhead shows how far it is
       Apply(false);
-      // The actors' clips, as when the film plays.
-      FollowClips(frame, running ? FilmPace::Running : FilmPace::ThroughFrozen);
+      // The actors' clips, as when the film plays. The world runs slowed for a video (about 0.28 at
+      // 30 frames a second), too slow for the game's cues: they are posed frame by frame then.
+      FollowClips(frame, running ? RunningPace(world_time::Get()) : FilmPace::ThroughFrozen);
     }
     // A frame that took longer than its share starts the clock again from here.
     if (Clock::now() > due + std::chrono::milliseconds(40)) due = Clock::now();
@@ -2018,6 +2082,36 @@ bool StartVideo(const std::string& path) {
   g_video.frames = 0;
   g_video_cancel.store(false);
   g_video_thread = std::thread([path]() { WriteVideo(path); });
+  return true;
+}
+
+// The camera the game drew its last frame with (sl_tap::DrawnCamera), as the editor's view. Not
+// one that has stopped coming, nor one far from the flight (another view the game describes).
+constexpr uint64_t kDrawnCameraAge = 250;   // milliseconds
+constexpr float kDrawnCameraReach = 3.0f;   // metres from the flight's newest pose
+// Which camera the editor's view was, and the most the drawn one trailed the flight since the
+// last `ui state` (director::ViewsUsed): the proof the ring follows the picture, not the flight.
+std::atomic<uint64_t> g_views_drawn{0}, g_views_flight{0};
+std::atomic<float> g_views_apart_m{0}, g_views_apart_deg{0};
+void Widest(std::atomic<float>& most, float value) {
+  float seen = most.load();
+  while (value > seen && !most.compare_exchange_weak(seen, value)) {
+  }
+}
+bool DrawnView(const fly::State& flight, CameraView* view) {
+  sl_tap::Camera camera;
+  if (!sl_tap::DrawnCamera(&camera, kDrawnCameraAge)) return false;
+  CameraView drawn;
+  if (!ViewFromDrawnCamera(camera.position, camera.right, camera.up, camera.forward, camera.fov, &drawn)) return false;
+  const float dx = drawn.position[0] - flight.position[0], dy = drawn.position[1] - flight.position[1],
+              dz = drawn.position[2] - flight.position[2];
+  const float apart = dx * dx + dy * dy + dz * dz;
+  if (apart > kDrawnCameraReach * kDrawnCameraReach) return false;
+  Widest(g_views_apart_m, std::sqrt(apart));
+  float turn = std::fabs(std::remainder(drawn.yaw - flight.yaw, 6.2831853f));
+  turn = std::max(turn, std::fabs(drawn.pitch - flight.pitch));
+  Widest(g_views_apart_deg, turn * 57.29578f);
+  *view = drawn;
   return true;
 }
 
@@ -2255,6 +2349,14 @@ class GameHost : public ui::Host {
   bool View(CameraView* view) const override {
     const fly::State state = Flight();
     if (!state.flying) return false;
+    // The camera the game drew the picture with, which trails the flight by two of its ticks: what
+    // is drawn over the picture (an actor's ring) and what a click points at stay on it while the
+    // camera moves.
+    if (DrawnView(state, view)) {
+      g_views_drawn.fetch_add(1);
+      return true;
+    }
+    g_views_flight.fetch_add(1);
     FlyPose pose;
     for (int i = 0; i < 3; ++i) pose.position[i] = state.position[i];
     pose.yaw = state.yaw;
@@ -2571,14 +2673,24 @@ class GameHost : public ui::Host {
 
   void StageCue(uint64_t id, size_t cue) override { PerformNow(static_cast<uintptr_t>(id), cue); }
   void StageStop(uint64_t id) override {
-    // A cue by hand that is stopped leaves him where it had taken him.
-    if (const Item* item = ActorOf(static_cast<uintptr_t>(id))) SettleHandCue(item->id);
+    // A cue by hand that is stopped ends as one that is over: he goes back to his mark.
+    if (const Item* item = ActorOf(static_cast<uintptr_t>(id))) EndHandCue(item->id);
     stage::StopLater(static_cast<uintptr_t>(id), "The actor");
   }
-  // One a clip holds at the playhead's moment is not stopped by hand: the playhead moves him.
+  // One a clip holds at the playhead's moment is not stopped by hand: the playhead moves him. One the
+  // director poses through a cue by hand in a slow world is.
   bool Performing(uint64_t id) const override {
     const uintptr_t soldier = static_cast<uintptr_t>(id);
+    if (const Item* item = ActorOf(soldier); item && g_hand_cues.count(item->id)) return true;
     return stage::Performing(soldier) && !stage::HeldByTheFilm(soldier);
+  }
+
+  bool StandsAt(int item, float out[3], float* heading) const override {
+    const auto placed = g_placed.find(item);
+    if (placed == g_placed.end()) return false;
+    for (int i = 0; i < 3; ++i) out[i] = placed->second.at.position[i];
+    if (heading) *heading = placed->second.at.heading;
+    return true;
   }
 
   std::vector<ui::SoldierChoice> Castable() const override {
@@ -2820,7 +2932,7 @@ void RestoreLook() {
   CloseBoothLocked(false);   // the catalog's booth goes with the free camera
   ShowEveryone();   // every soldier the plugin hid is drawn again, the person's own too
   LeaveClips();     // what the film's clips had the actors at ends
-  g_hand_cues.clear();
+  DropHandCues();
   g_placed.clear();
   stage::KeepMarks({});   // and the actors are let go where they stand: the level is the person's again
 }
@@ -2835,6 +2947,11 @@ void FlightStarted() {
   ApplyCast(actors::List());   // only the actors are drawn, unless the World page says otherwise
   HideInterfaceUnlessShown();
   KeepMarks();
+  // The camera the game draws each frame with is heard of from here on (DrawnView).
+  if (g_supported && !sl_tap::Get().on) {
+    std::string error;
+    if (!sl_tap::Start(&error)) log::Line("director: the camera each frame is drawn with is not heard of: %s", error.c_str());
+  }
 }
 
 void Frame(const ui::Fonts& fonts, const FrameArgs& args) {
@@ -3023,6 +3140,15 @@ std::vector<std::string> PopOuts() {
   if (!g_ui) return out;
   for (const Knob knob : g_ui->popouts()) out.push_back(knob == Knob::Count ? "animations" : KnobName(knob));
   return out;
+}
+
+ViewsUsed TakeViewsUsed() {
+  ViewsUsed used;
+  used.drawn = g_views_drawn.exchange(0);
+  used.flight = g_views_flight.exchange(0);
+  used.apart_m = g_views_apart_m.exchange(0);
+  used.apart_deg = g_views_apart_deg.exchange(0);
+  return used;
 }
 
 bool KeyHere(std::string* error) {

@@ -1216,6 +1216,11 @@ std::string Ui(const Tokens& t) {
         }
         return json + "]";
       }())
+      .Raw("views", [] {
+        const director::ViewsUsed used = director::TakeViewsUsed();
+        return "{\"drawn\":" + std::to_string(used.drawn) + ",\"flight\":" + std::to_string(used.flight) +
+               ",\"apart_m\":" + Number(used.apart_m) + ",\"apart_deg\":" + Number(used.apart_deg) + "}";
+      }())
       // What the editor's work costs, in milliseconds: the average and the longest over about
       // the last second (overlay::Timing). A new scale is rare, so its last time is kept too.
       .Raw("frame_avg_ms", Number(state.frame.average_ms))
@@ -2433,6 +2438,8 @@ std::string SlTap(const Tokens& t) {
                                             .Raw("inverted", std::to_string(c.depth_inverted))
                                             .Raw("position", Floats(c.position, 3))
                                             .Raw("forward", Floats(c.forward, 3))
+                                            .Raw("up", Floats(c.up, 3))
+                                            .Raw("right", Floats(c.right, 3))
                                             .Raw("view_to_clip", Floats(c.view_to_clip, 16))
                                             .Done();
   return Reply()

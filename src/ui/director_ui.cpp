@@ -1066,6 +1066,14 @@ void DirectorUi::DrawActorsInPicture() {
     if (item.kind != ItemKind::Actor || item.hidden) continue;
     float feet[3];
     if (!ActorFeet(item, feet)) continue;
+    // Taken along by a cue: under him, where he is now, not on the mark he left.
+    float stands[3];
+    float stands_facing = 0;
+    const bool taken = host_->StandsAt(item.id, stands, &stands_facing);
+    if (taken) {
+      feet[0] = stands[0];
+      feet[2] = stands[2];
+    }
     const bool picked = picks_.count(item.id) > 0 || item.id == carrying_;   // the one carried is lit as a picked one is
     // On the floor he stands on, whatever height his mark was given.
     float floor = 0;
@@ -1084,8 +1092,8 @@ void DirectorUi::DrawActorsInPicture() {
       list->AddPolyline(points, kSegments, colour, ImDrawFlags_Closed, px(picked ? 2.0f : 1.25f));
     }
     // The way the actor faces: a tick from the ring outwards (forward is (-sin h, 0, -cos h)).
-    float heading = 0;
-    if (ActorHeading(item, &heading)) {
+    float heading = stands_facing;
+    if (taken || ActorHeading(item, &heading)) {
       const float fx = -std::sin(heading), fz = -std::cos(heading);
       const float inner[3] = {feet[0] + fx * 0.45f, feet[1], feet[2] + fz * 0.45f};
       const float outer[3] = {feet[0] + fx * 0.85f, feet[1], feet[2] + fz * 0.85f};

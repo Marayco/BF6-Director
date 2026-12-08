@@ -40,12 +40,15 @@ struct Camera {
   float view_to_clip[16] = {}; // row-major, as Streamline's float4x4
   float position[3] = {};
   float forward[3] = {};
+  float up[3] = {};
+  float right[3] = {};
   float near_plane = 0;
   float far_plane = 0;
   float fov = 0;               // vertical, radians
   float aspect = 0;
   int depth_inverted = 2;      // 0 no, 1 yes, 2 not said
   uint32_t frame = 0;
+  uint64_t at = 0;             // GetTickCount64 when the game handed it over
 };
 
 struct State {
@@ -71,6 +74,12 @@ bool Start(std::string* error);
 // when one may still be inside: the plugin must then stay mapped.
 bool Stop();
 State Get();
+
+// The camera the game last drew a frame with, if it came within `max_age_ms` and the tap is on.
+// The game draws with the camera of two of its ticks before (measured live 2026-12-08: 5 to 22 cm
+// behind the free camera's newest pose while it moved), so what is drawn over its picture is placed
+// with this one.
+bool DrawnCamera(Camera* out, uint64_t max_age_ms);
 
 // The depth last tagged, with a reference of the caller's own on its resource (to Release),
 // if it was tagged within `max_age_ms`. False when there is none.
