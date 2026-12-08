@@ -71,20 +71,30 @@ $inc = "/I`"$root\src`""
 function Sources([string]$dir) {
   Get-ChildItem -Path (Join-Path $root $dir) -Filter *.cpp | Sort-Object Name | ForEach-Object { $_.FullName }
 }
-function Quote($items) { ($items | ForEach-Object { "`"$_`"" }) -join ' ' }
 function Objects([string]$objDir, $sources) {
   $sources | ForEach-Object { Join-Path $objDir ([IO.Path]::GetFileNameWithoutExtension($_) + '.obj') }
+}
+# cmd.exe takes no line longer than 8,191 characters and does not say so: the linker is handed
+# what is left of the line and answers "cannot open file '||.obj'". A list of the tree's files
+# grows with the tree and with the length of the path it sits under, so every such list goes to
+# the compiler or the linker in a response file, and a line keeps a handful of paths
+# (tests\build_plan_tests.py).
+function FileList([string]$name, $files) {
+  $path = Join-Path $objRoot "$name.rsp"
+  Set-Content -Path $path -Value @($files | ForEach-Object { '"' + $_ + '"' }) -Encoding ASCII
+  '@"' + $path + '"'
 }
 
 $coreSrc = Sources 'src\core'
 $coreObj = Objects $dirs.core $coreSrc
+$coreObjList = FileList 'core-obj' $coreObj
 
 $cmds = @(
   '@echo off',
   # vcvarsall looks for vswhere on PATH.
   "set `"PATH=%PATH%;$(Split-Path -Parent $vswhere)`"",
   "call `"$vcvars`" amd64 >nul || exit /b 1",
-  "cl $common $inc $(Quote $coreSrc) /Fo`"$($dirs.core)\\`" || exit /b 1"
+  "cl $common $inc $(FileList 'core-src' $coreSrc) /Fo`"$($dirs.core)\\`" || exit /b 1"
 )
 
 # The catalog's pictures (assets\portraits, one PNG a kind of soldier) are packed into one file
@@ -118,7 +128,7 @@ if ($wantPlugin -or $wantUi) {
   })
   if ($stale) {
     $thirdParty = "/nologo /c /MP /std:c++17 /EHsc /W3 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE $opt"
-    $cmds += "cl $thirdParty $iinc $(Quote $stale) /Fo`"$($dirs.imgui)\\`" || exit /b 1"
+    $cmds += "cl $thirdParty $iinc $(FileList 'imgui-src' $stale) /Fo`"$($dirs.imgui)\\`" || exit /b 1"
   }
 }
 
@@ -126,7 +136,7 @@ if ($wantPlugin -or $wantUi) {
 $uiSrc = Sources 'src\ui'
 $uiObj = Objects $dirs.ui $uiSrc
 if ($wantPlugin -or $wantUi) {
-  $cmds += "cl $common $inc $iinc $(Quote $uiSrc) /Fo`"$($dirs.ui)\\`" || exit /b 1"
+  $cmds += "cl $common $inc $iinc $(FileList 'ui-src' $uiSrc) /Fo`"$($dirs.ui)\\`" || exit /b 1"
 }
 
 if ($wantPlugin) {
@@ -134,24 +144,27 @@ if ($wantPlugin) {
   $obj = Objects $dirs.plugin $src
   $imguiObj = Objects $dirs.imgui $imguiPluginSrc
   $xinc = "/I`"$XHookRoot\include`" /I`"$XHookRoot\third_party\zydis\amalgamated-dist`" /DZYDIS_STATIC_BUILD /DZYCORE_STATIC_BUILD"
-  $cmds += "cl $common $inc $iinc $xinc $(Quote $src) /Fo`"$($dirs.plugin)\\`" || exit /b 1"
+  $cmds += "cl $common $inc $iinc $xinc $(FileList 'plugin-src' $src) /Fo`"$($dirs.plugin)\\`" || exit /b 1"
+  $objList = FileList 'plugin-obj' (@($obj) + @($uiObj) + @($imguiObj) + @($coreObj))
   # /MAP: a crash dump's plugin offsets can be named from bf6director.map.
-  $cmds += "link /nologo /DLL /MAP $(Quote $obj) $(Quote $uiObj) $(Quote $imguiObj) $(Quote $coreObj) `"$assetsRes`" `"$xhookLib`" kernel32.lib user32.lib psapi.lib advapi32.lib d3d12.lib dxgi.lib dxguid.lib d3dcompiler.lib imm32.lib shell32.lib ole32.lib uuid.lib /OUT:`"$($dirs.outPlugin)\bf6director.dll`" /IMPLIB:`"$($dirs.plugin)\bf6director.lib`" || exit /b 1"
+  $cmds += "link /nologo /DLL /MAP $objList `"$assetsRes`" `"$xhookLib`" kernel32.lib user32.lib psapi.lib advapi32.lib d3d12.lib dxgi.lib dxguid.lib d3dcompiler.lib imm32.lib shell32.lib ole32.lib uuid.lib /OUT:`"$($dirs.outPlugin)\bf6director.dll`" /IMPLIB:`"$($dirs.plugin)\bf6director.lib`" || exit /b 1"
 }
 
 if ($wantTool) {
   $src = Sources 'src\tool'
   $obj = Objects $dirs.tool $src
-  $cmds += "cl $common $inc $(Quote $src) /Fo`"$($dirs.tool)\\`" || exit /b 1"
-  $cmds += "link /nologo $(Quote $obj) $(Quote $coreObj) kernel32.lib user32.lib gdi32.lib ole32.lib windowscodecs.lib psapi.lib /OUT:`"$($dirs.outTool)\bf6d.exe`" || exit /b 1"
+  $cmds += "cl $common $inc $(FileList 'tool-src' $src) /Fo`"$($dirs.tool)\\`" || exit /b 1"
+  $objList = FileList 'tool-obj' (@($obj) + @($coreObj))
+  $cmds += "link /nologo $objList kernel32.lib user32.lib gdi32.lib ole32.lib windowscodecs.lib psapi.lib /OUT:`"$($dirs.outTool)\bf6d.exe`" || exit /b 1"
 }
 
 if ($wantUi) {
   $imguiObj = Objects $dirs.imgui $imguiLabSrc
   $labSrc = Sources 'tools\ui-lab'
   $labObj = Objects $dirs.lab $labSrc
-  $cmds += "cl $common $inc $iinc $(Quote $labSrc) /Fo`"$($dirs.lab)\\`" || exit /b 1"
-  $cmds += "link /nologo $(Quote $labObj) $(Quote $uiObj) $(Quote $imguiObj) $(Quote $coreObj) `"$assetsRes`" kernel32.lib user32.lib gdi32.lib ole32.lib windowscodecs.lib d3d11.lib dxgi.lib d3dcompiler.lib dwmapi.lib imm32.lib shell32.lib uuid.lib /OUT:`"$($dirs.outUi)\bf6-ui-lab.exe`" || exit /b 1"
+  $cmds += "cl $common $inc $iinc $(FileList 'lab-src' $labSrc) /Fo`"$($dirs.lab)\\`" || exit /b 1"
+  $objList = FileList 'lab-obj' (@($labObj) + @($uiObj) + @($imguiObj) + @($coreObj))
+  $cmds += "link /nologo $objList `"$assetsRes`" kernel32.lib user32.lib gdi32.lib ole32.lib windowscodecs.lib d3d11.lib dxgi.lib d3dcompiler.lib dwmapi.lib imm32.lib shell32.lib uuid.lib /OUT:`"$($dirs.outUi)\bf6-ui-lab.exe`" || exit /b 1"
 }
 
 $testExes = @()
@@ -161,7 +174,7 @@ if ($wantTests) {
     $o = Join-Path $dirs.tests "$name.obj"
     $exe = Join-Path $dirs.outTests "$name.exe"
     $cmds += "cl $common $inc /I`"$root\tests`" `"$s`" /Fo`"$o`" || exit /b 1"
-    $cmds += "link /nologo `"$o`" $(Quote $coreObj) kernel32.lib user32.lib advapi32.lib /OUT:`"$exe`" || exit /b 1"
+    $cmds += "link /nologo `"$o`" $coreObjList kernel32.lib user32.lib advapi32.lib /OUT:`"$exe`" || exit /b 1"
     if ($name -like '*_tests') { $testExes += $exe }
   }
 }
