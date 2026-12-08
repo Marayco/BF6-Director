@@ -28,6 +28,9 @@ struct Settings {
   uint32_t accent = kDefaultAccent;   // 0xRRGGBB: the colour of where you are (core/accent.h)
   // R: the picked actors turn with the mouse at once until R again; false, R makes a drag turn them.
   bool turn_follows_mouse = true;
+  // "Select your actor": the soldier chosen also stands in the game's picture, in front of the
+  // camera, before he is placed (the eye in its window). Off: the cards' pictures are enough.
+  bool catalog_preview = false;
 };
 
 // The editor's scale: the one it takes by itself at the window's size (core/ui_layout.h

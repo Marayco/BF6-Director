@@ -148,8 +148,9 @@ class Document {
   bool DuplicateShot();
   bool DeleteShot();                               // false for the last remaining shot
   // Returns its id and selects it. With a gesture, later edits of the same gesture join its
-  // undo step.
-  int AddItem(ItemKind kind, std::string name, std::string_view gesture = {});
+  // undo step. Without `select` the selection stays where it was (selecting ends a gesture, so an
+  // item that is to be placed in the same step as it is added is added so).
+  int AddItem(ItemKind kind, std::string name, std::string_view gesture = {}, bool select = true);
   bool RemoveSelected();
   bool ToggleKey();                                // on the selection, at the playhead
   // Keys a camera at the playhead with what it sees: a new key, or the key there seen anew.

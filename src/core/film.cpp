@@ -412,7 +412,7 @@ bool Document::DeleteShot() {
   return true;
 }
 
-int Document::AddItem(ItemKind kind, std::string name, std::string_view gesture) {
+int Document::AddItem(ItemKind kind, std::string name, std::string_view gesture, bool select) {
   BeginEdit("Add " + std::string(kind == ItemKind::Actor     ? "actor"
                                  : kind == ItemKind::Vehicle ? "vehicle"
                                  : kind == ItemKind::Camera  ? "camera"
@@ -432,7 +432,7 @@ int Document::AddItem(ItemKind kind, std::string name, std::string_view gesture)
   if (kind == ItemKind::World) where = current.items.end();
   const int id = item.id;
   current.items.insert(where, std::move(item));
-  state_.selected = id;
+  if (select) state_.selected = id;
   return id;
 }
 

@@ -633,9 +633,29 @@ void TestAStepGivenUpLeavesNoTrace() {
   CHECK(!doc.AbandonGesture(""));
 }
 
+// An item added beside the selection (a new actor carried by the pointer: the camera in use stays
+// the one selected) leaves its gesture under way, so the steps that place it are one with the add.
+void TestAnItemAddedBesideTheSelection() {
+  Document doc(TwoShots());
+  doc.Select(3);
+  const size_t items = doc.shot().items.size();
+  const int id = doc.AddItem(ItemKind::Actor, "Actor 9", "place-actor", false);
+  CHECK(doc.shot().items.size() == items + 1);
+  CHECK(doc.selected_id() == 3);
+  doc.EditItem(id, "Place actor", "place-actor")->position[0] = 2.0f;
+  CHECK(doc.UndoLabel() == "Add actor");
+  CHECK(doc.Undo() && !doc.CanUndo());
+  CHECK(doc.shot().items.size() == items && doc.selected_id() == 3);
+  CHECK(doc.Redo() && doc.selected_id() == 3 && doc.shot().items.size() == items + 1);
+  // Added the usual way, it is the selection.
+  const int usual = doc.AddItem(ItemKind::Actor, "Actor 10");
+  CHECK(doc.selected_id() == usual);
+}
+
 }  // namespace
 
 int main() {
+  TestAnItemAddedBesideTheSelection();
   TestSettingTheTime();
   TestSample();
   TestSelectionAndPlayhead();

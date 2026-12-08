@@ -146,6 +146,24 @@ void TestHowRTurnsActorsComesBack() {
   CHECK(Read(R"({"format": "bf6-director-settings", "turn_follows_mouse": "no"})").turn_follows_mouse);
 }
 
+// The catalog shows the soldier chosen in the game's own picture only when asked to: off until its
+// eye is pressed, and kept.
+void TestTheCatalogsPreviewComesBack() {
+  const Settings defaults;
+  CHECK(!defaults.catalog_preview);
+  bool ok = false;
+  CHECK(!Read(SettingsToText(defaults), &ok).catalog_preview);
+  CHECK(ok);
+  Settings shown;
+  shown.catalog_preview = true;
+  const std::string text = SettingsToText(shown);
+  CHECK(text.find("\"catalog_preview\": true") != std::string::npos);
+  CHECK(Read(text, &ok).catalog_preview);
+  CHECK(ok);
+  CHECK(!Read(R"({"format": "bf6-director-settings", "version": 1})").catalog_preview);
+  CHECK(!Read(R"({"format": "bf6-director-settings", "catalog_preview": "yes"})").catalog_preview);
+}
+
 // The accent (Settings > Editor) is amber until another is chosen, is kept as #RRGGBB, and comes
 // back as it was left. A file that names a colour some other way, or not at all, leaves it be.
 void TestTheAccentComesBack() {
@@ -260,5 +278,6 @@ int main() {
   TestTheLabelAndTheMotionsComeBack();
   TestTheAccentComesBack();
   TestHowRTurnsActorsComesBack();
+  TestTheCatalogsPreviewComesBack();
   return test::Finish("settings_io_tests");
 }
