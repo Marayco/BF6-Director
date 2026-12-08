@@ -286,7 +286,14 @@ float FacingToward(const float from[3], const float to[3]) {
 
 float HeadingApart(float a, float b) { return std::fabs(Wrapped(a - b)); }
 
-bool ShouldRelease(const Tug& tug, double now) {
+float AimYaw(float heading) {
+  float yaw = std::fmod(kPi - heading, 2 * kPi);
+  if (yaw < 0) yaw += 2 * kPi;
+  return yaw < 2 * kPi ? yaw : 0.0f;   // a hair under 0 rounds up to the whole turn
+}
+
+bool ShouldRelease(const Tug& tug, double now, bool made) {
+  if (made) return false;
   constexpr double kWindow = 8.0;     // seconds the put-backs are counted over
   constexpr double kRest = 20.0;      // seconds between two releases
   constexpr int kPutBacks = 3;
@@ -314,6 +321,47 @@ std::vector<size_t> ReleaseCues(const std::vector<std::string>& names) {
     }
   }
   return order;
+}
+
+bool PlayedByTheLevel(uint64_t in_mailbox, uint64_t played) { return in_mailbox != 0 && in_mailbox != played; }
+
+bool ShouldClearMailbox(uint64_t in_mailbox, uint64_t played, bool performing) {
+  return in_mailbox != 0 && (in_mailbox != played || !performing);
+}
+
+bool Walks(const float before[3], const float after[3], float seconds) {
+  if (!(seconds > 0)) return false;
+  const float dx = after[0] - before[0], dz = after[2] - before[2];
+  return std::sqrt(dx * dx + dz * dz) / seconds > 0.3f;   // a walk is 1.7 m/s, the game's unrest under 0.1
+}
+
+float WalkLookSeconds(float time_scale) {
+  constexpr float kTicks = 0.066f, kLongest = 0.4f, kLeastOfTheWorlds = 0.02f;
+  if (!(time_scale * kLongest >= kLeastOfTheWorlds)) return 0.0f;   // a NaN fails this too
+  return std::min(std::max(kTicks / time_scale, kTicks), kLongest);
+}
+
+bool AskOut(uint64_t in_mailbox, uint64_t asked, double since, bool frozen) {
+  if (in_mailbox != asked) return true;
+  return !frozen && since >= 2.0;
+}
+
+Settle NextToSettle(const Standing& standing, const Tried& tried) {
+  if (standing.mailbox && tried.cleared < kSettleTries) return Settle::ClearMailbox;
+  const bool unsettled = standing.walking || standing.refused || (standing.fresh && tried.stilled == 0);
+  if (unsettled && tried.stilled < kSettleTries) return Settle::Still;
+  if (standing.off > kOffMark && tried.put_back < kSettleTries) return Settle::PutBack;
+  if (!standing.turned && tried.turned < kSettleTries) return Settle::Turn;
+  return Settle::Done;
+}
+
+bool SweepDue(double age, double since) { return age < kFreshSeconds || since >= 1.0; }
+
+bool ShouldPausePath(int32_t path, uint32_t flags) { return path != -1 && (flags & kPathPaused) == 0; }
+
+uint64_t OwnSoldier(uint64_t named, const std::vector<uint64_t>& all, const std::vector<uint64_t>& of_own_class) {
+  if (named != 0 && std::find(all.begin(), all.end(), named) != all.end()) return named;
+  return of_own_class.size() == 1 ? of_own_class.front() : 0;
 }
 
 uint64_t DefaultSpawner(const std::vector<SpawnerChoice>& spawners, uint64_t preferred) {
@@ -369,6 +417,143 @@ std::string KitLabel(std::string_view path) {
     label += word;
   }
   return label.empty() ? std::string("Soldier") : label;
+}
+
+namespace {
+
+bool Has(std::string_view text, std::string_view part) { return text.find(part) != std::string_view::npos; }
+
+}  // namespace
+
+bool KitOffered(std::string_view path) { return !path.empty() && !Has(path, "GlacierMP/"); }
+
+Arms ArmsSeen(Arms known, bool armed, bool ours) {
+  if (!ours && known != Arms::Unknown) return known;
+  return armed ? Arms::Armed : Arms::Unarmed;
+}
+
+WeaponLook WeaponSeen(bool in_hands, int as_it_is_ms, int quiet_ms) {
+  if (in_hands) return as_it_is_ms >= kWeaponSteadyMs ? WeaponLook::InHands : WeaponLook::Wait;
+  return std::min(as_it_is_ms, quiet_ms) >= kWeaponWatchMs ? WeaponLook::PutAway : WeaponLook::Wait;
+}
+
+namespace {
+
+// The best of `slots` for a soldier of `kit`, the spawner `skip` left out. `ordinary_kit` is the
+// level's ordinary soldier's (CommonestKit of all its spawners, `skip` among them).
+bool ChooseAmong(const std::vector<SpawnerSlot>& slots, std::string_view kit, std::string_view ordinary_kit,
+                 uint64_t skip, SlotChoice* out) {
+  if (kit.empty()) return false;
+  int best = -1;
+  for (const SpawnerSlot& slot : slots) {
+    if (!slot.ready || slot.id == 0 || (skip != 0 && slot.id == skip)) continue;
+    SlotChoice choice;
+    choice.spawner = slot.id;
+    choice.swap_kit = slot.kit != kit;
+    choice.lift_limit = slot.alive > 0;
+    choice.alone = slot.alive <= 0;
+    choice.ordinary = !slot.kit.empty() && slot.kit == ordinary_kit;
+    choice.walks = slot.walks;
+    choice.arms = slot.arms;
+    choice.kits = slot.kits;
+    const bool only_ours = slot.ours >= slot.alive;
+    const bool proven = slot.kits == Kits::Given && slot.arms == Arms::Armed;
+    const int worth = (slot.kits != Kits::Ignored ? 512 : 0) + (choice.ordinary ? 256 : 0) + (slot.walks ? 0 : 128) +
+                      (slot.arms != Arms::Unarmed ? 64 : 0) + (choice.alone ? 32 : 0) + (proven ? 16 : 0) +
+                      (slot.arms == Arms::Armed ? 8 : 0) + (slot.kits == Kits::Given ? 4 : 0) + (only_ours ? 2 : 0) +
+                      (choice.swap_kit ? 0 : 1);
+    if (worth > best) {
+      best = worth;
+      *out = choice;
+    }
+  }
+  return best >= 0;
+}
+
+}  // namespace
+
+bool ChooseSlot(const std::vector<SpawnerSlot>& slots, std::string_view kit, SlotChoice* out) {
+  return ChooseAmong(slots, kit, CommonestKit(slots), 0, out);
+}
+
+Kits KitsSeen(Kits known, bool given, bool ours) {
+  if (!ours && known != Kits::Unknown) return known;
+  return given ? Kits::Given : Kits::Ignored;
+}
+
+namespace {
+
+// What a spawner promises a soldier, by what it is known for: his kit, then that he stands where
+// he is put (one of the level's ordinary spawners), then his weapon.
+int Promise(Kits kits, bool ordinary, Arms arms) {
+  return (kits != Kits::Ignored ? 4 : 0) + (ordinary ? 2 : 0) + (arms != Arms::Unarmed ? 1 : 0);
+}
+
+}  // namespace
+
+bool WorthMakingAgain(const std::vector<SpawnerSlot>& slots, uint64_t spawner, std::string_view kit) {
+  const SpawnerSlot* his = nullptr;
+  for (const SpawnerSlot& slot : slots) {
+    if (slot.id == spawner && spawner != 0) his = &slot;
+  }
+  if (!his || his->alive != 1 || his->ours != 1) return false;
+  const std::string ordinary_kit = CommonestKit(slots);
+  const bool ordinary = !his->kit.empty() && his->kit == ordinary_kit;
+  SlotChoice next;
+  return ChooseAmong(slots, kit, ordinary_kit, spawner, &next) &&
+         Promise(next.kits, next.ordinary, next.arms) > Promise(his->kits, ordinary, his->arms);
+}
+
+std::string CommonestKit(const std::vector<SpawnerSlot>& slots) {
+  std::string common;
+  size_t most = 0;
+  for (const SpawnerSlot& one : slots) {
+    if (one.kit.empty()) continue;
+    size_t count = 0;
+    for (const SpawnerSlot& other : slots) count += other.kit == one.kit ? 1 : 0;
+    if (count > most) {
+      most = count;
+      common = one.kit;
+    }
+  }
+  return common;
+}
+
+bool MayUnspawn(const SpawnerSlot& slot) { return slot.alive > 0 && slot.ours >= slot.alive; }
+
+CastPlan PlanCast(const std::vector<CastActor>& actors, const std::vector<CastSoldier>& made, uint64_t keep) {
+  CastPlan plan;
+  const auto taken = [&](uint64_t soldier) {
+    for (const CastActor& actor : actors) {
+      if (actor.soldier == soldier) return true;
+    }
+    return false;
+  };
+  for (const CastActor& actor : actors) {
+    if (actor.kit.empty() || actor.soldier != 0) continue;
+    for (const CastSoldier& one : made) {
+      if (one.kit != actor.kit || one.soldier == 0 || one.soldier == keep || taken(one.soldier)) continue;
+      plan.give_item = actor.item;
+      plan.give_soldier = one.soldier;
+      return plan;
+    }
+    plan.make_item = actor.item;
+    return plan;
+  }
+  // Every actor has his soldier: the spawners whose soldiers are all spare take them away.
+  for (const CastSoldier& one : made) {
+    if (one.spawner == 0) continue;
+    bool seen = false;
+    for (uint64_t spawner : plan.unspawn) seen = seen || spawner == one.spawner;
+    if (seen) continue;
+    bool all_spare = true;
+    for (const CastSoldier& other : made) {
+      if (other.spawner != one.spawner) continue;
+      if (!other.removable || other.soldier == keep || taken(other.soldier)) all_spare = false;
+    }
+    if (all_spare) plan.unspawn.push_back(one.spawner);
+  }
+  return plan;
 }
 
 }  // namespace bf6d

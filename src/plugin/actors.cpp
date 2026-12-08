@@ -1,10 +1,13 @@
 #include "plugin/actors.h"
 
 #include <cmath>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <set>
+#include <vector>
 
+#include "core/cast.h"
 #include "xhook/core/memory.hpp"
 
 namespace bf6d::actors {
@@ -34,7 +37,9 @@ bool ReadWord(uintptr_t address, uintptr_t* out) { return xhook::memory::ReadVal
 
 bool Plausible(uintptr_t pointer) { return pointer >= 0x10000 && pointer < 0x7FFFFFFF0000ull && (pointer & 7) == 0; }
 
-uintptr_t LocalSoldier() {
+// The soldier the game's pointer to the person's player names; 0 when it leads nowhere (it did
+// after a checkpoint was loaded again, 2026-12-08: core/cast OwnSoldier).
+uintptr_t NamedSoldier() {
   uintptr_t root = 0;
   uintptr_t player = 0;
   uintptr_t soldier = 0;
@@ -75,6 +80,19 @@ void Walk(uintptr_t class_info, Visit visit) {
     back = link;
     link = pair[0];
   }
+}
+
+// The person's own soldier (core/cast OwnSoldier): the one the game names, else the only one of
+// the classes the person's soldier is built from (the first two of kSoldierClasses).
+uintptr_t LocalSoldier() {
+  std::vector<uint64_t> all, own_class;
+  for (size_t i = 0; i < std::size(kSoldierClasses); ++i) {
+    Walk(kSoldierClasses[i], [&](uintptr_t entity) {
+      all.push_back(entity);
+      if (i < 2) own_class.push_back(entity);
+    });
+  }
+  return static_cast<uintptr_t>(OwnSoldier(NamedSoldier(), all, own_class));
 }
 
 // Under the lock.

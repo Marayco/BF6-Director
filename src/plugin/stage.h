@@ -23,9 +23,10 @@
 //     tick. Its rotation, written once, turned a soldier 90 degrees, and he kept it (see Face).
 //   - Cue: the player's slot 7, 0x143CCBB30(player, state, params, 0), plays a MotionMachine
 //     external state; the states come from the level's PlayMotionMachineExternalStateEntity
-//     objects (table 0x1488B2298; data [+0x38], state [data+0xA8], params data+0x20). A squad
-//     mate played an explosion flinch on cue. The state must belong to the soldier's motion
-//     machine: state +0x78 equals the player's +0x210.
+//     objects (table 0x1488B2298; data [+0x38], state [data+0xA8], params data+0x20) and from
+//     that data by itself (table 0x1488BAA98), which stays loaded when the entities go with the
+//     level's soldiers. A squad mate played an explosion flinch on cue. The state must belong to
+//     the soldier's motion machine: state +0x78 equals the player's +0x210.
 //   - Hold: the brain's event handler 0x1437AA230 takes Pause 0x0DD8DDF7 and Unpause
 //     0xCE2E462C as a 16-byte EntityEvent {0x148588E40, id, 0}; it acts while brain +0x80 is set.
 //     It ran without trouble; its effect on an idle squad mate could not be seen (he stood still
@@ -39,6 +40,8 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+
+#include "core/cast.h"
 
 namespace bf6d::stage {
 
@@ -54,6 +57,7 @@ struct Status {
   bool scanning = false;
   bool ready = false;        // a scan has finished
   size_t soldiers = 0;       // server soldiers found
+  size_t spawners = 0;       // the level's spawners of AI soldiers
   size_t cues = 0;
   size_t warping = 0;        // cues left out: they warp the soldier away (core/cast CueStaysInPlace)
   double seconds = 0;        // the last scan took
@@ -74,10 +78,11 @@ uintptr_t ServerOf(uintptr_t client_soldier);
 bool Mark(uintptr_t client_soldier, const float position[3], std::string* error);
 // As Mark, turned to heading (radians, as actors::Actor::heading counts it).
 bool MarkFacing(uintptr_t client_soldier, const float position[3], float heading, std::string* error);
-// Turns him to heading (radians, actors::Actor::heading's sense): writes the rotation of his motion
-// machine's own transform (core/cast HeadingRotation) on his brain's update. Writing the game's
-// other copies of his facing, or calling its facing setter (0x14502F090), does not hold: they are
-// all recomputed from this one every tick.
+// Turns him to heading (radians, actors::Actor::heading's sense). His facing has two masters. While
+// he plays an external state it is his body's: the rotation of his motion machine's own transform
+// (core/cast HeadingRotation), from which the game's other copies are recomputed every tick. With
+// nothing to play it is his AI's: where he aims (core/cast AimYaw), and his body is turned to that.
+// Both are written, from the stage's own thread.
 bool Face(uintptr_t client_soldier, float heading, std::string* error);
 // For research: his server soldier, brain and motion machine player, 0 where not found.
 struct Parts {
@@ -161,15 +166,31 @@ void PutBackAll();
 //     client had 33 soldiers where it had 32. The pointer is put back at once.
 //   - The new soldier has a brain and a motion machine as the level's have, and stood where he
 //     was made for as long as he was watched; he is moved, turned and cued as they are.
-// A spawner update does nothing while the world stands still: a frozen world takes a breath for it
-// (world_time.h), as for every other thing the stage asks of the game.
+// More of the same day (pid 82644):
+//   - A spawner makes a soldier of any kit the game has loaded, not only its own: the kit is
+//     written where the spawner reads it for as long as the request takes. That is a record of
+//     the level's for a spawner placed by a prefab (stage.cpp KitRecordOf: 23 of the Prologue's
+//     ambient spawners share one), else the AI spawner's data ([ai+0x38]+0x20).
+//   - The request needs no soldier: it is made from a spawner's own update (slot 11, 30 a second,
+//     in a frozen world too). Not every spawner is updated; any that is carries the request for
+//     any other (stage.cpp OnSpawner).
+//   - A spawner that holds no soldier makes one within its own limit, and he is then the only
+//     one it has: he can be taken away again (Unspawn takes all a spawner's soldiers, never one).
+//   - Whether a soldier comes with his weapon in his hands goes by the spawner (core/cast Arms):
+//     the squad's Support, Recon and Assault spawners gave every kit with empty hands, the
+//     Engineer's and the ambient ones armed. It is read on the client soldier ([+0x1700]+0x81 is
+//     1 while the weapon is put away) and learned; a soldier who came with empty hands is made
+//     again elsewhere when that promises better (core/cast WorthMakingAgain).
+//   - A new soldier's AI is paused (Hold): he stands where he is put and does nothing by himself.
+// Spawner updates run while the world stands still; what a request sets off does not: a frozen
+// world takes a breath for it (world_time.h), as for every other thing the stage asks of the game.
 // Spawn puts him at `position` (his feet), turned to `heading` (radians). A soldier made before
 // that no actor has any more (`taken` are the soldiers in use) is given again rather than
 // another made. Only a request: it takes up to some seconds on a thread of the stage's own, one
 // at a time, and LastSpawn says how the last one went.
 struct Spawned {
-  bool busy = false;
-  uint64_t serial = 0;        // counts finished requests
+  bool busy = false;          // the stage's thread is at work (a soldier made or taken away)
+  uint64_t serial = 0;        // counts finished requests for a soldier
   bool failed = false;
   std::string note;           // why, as a sentence
   uintptr_t client_soldier = 0;
@@ -177,31 +198,34 @@ struct Spawned {
 };
 // `kind` is one of Kinds(), or 0 for the level's ordinary soldier; `lift` as Keep's. With `park`,
 // that soldier is first moved to `park_at`, out of the way (the catalog's booth: the one who stood
-// there makes room for the next).
-void SpawnLater(const float position[3], float heading, const std::vector<uintptr_t>& taken, uint64_t kind = 0,
+// there makes room for the next). False when the stage is at work: nothing was asked.
+bool SpawnLater(const float position[3], float heading, const std::vector<uintptr_t>& taken, uint64_t kind = 0,
                 float lift = 0.3f, uintptr_t park = 0, const float* park_at = nullptr);
 Spawned LastSpawn();
-// The kinds of soldier this level can make: one for each kit its spawners give. Read live
-// 2026-12-07: an AI spawner's data is [ai+0x38]; its +0x20 is the kit (table 0x148674808) with its
-// path at [kit+0x18]. The Prologue has four: 28 spawners of
-// Game/GlacierSP/Kits/Enemies/Assault/PDAISC_Enemy_Assault_SP_Build_Random and one each of
-// Test/TestData/SP/Kits/PDAISC_Squad_{Support,Recon,Assault}_Testrange. Empty until a scan (Refresh)
-// has finished.
+// The kinds of soldier this level can make: every kit the game has loaded that names a character
+// and that the campaign can draw (core/cast KitOffered), read from the game's table of assets
+// (stage.cpp LoadedKits). Read live 2026-12-07 in the Prologue: 27 kits loaded, 22 offered (enemy
+// Assault, Engineer and Recon, friendly Assault, Engineer and Recon, the squad's named members,
+// pilots and others), where the level's own spawners give five. Empty until a scan (Refresh) has
+// finished.
 struct Kind {
   uint64_t id = 0;        // the kit
   std::string name;       // core/cast KitLabel of its path
   std::string kit;        // the path
-  size_t spawners = 0;
-  size_t ready = 0;       // of them, those that can take a request now
+  size_t spawners = 0;    // the level's spawners that give it as they stand
+  size_t ready = 0;       // spawners that can make one now (any spawner makes any kind)
   size_t made = 0;        // soldiers of this kind the stage made
 };
 std::vector<Kind> Kinds();
 // The soldiers the stage made, with what was read when each was: the proof that he is new.
 struct Made {
-  uintptr_t client_soldier = 0;
+  uintptr_t client_soldier = 0;  // 0 while he is being made, or when his client half never showed
   uintptr_t server_soldier = 0;
   uintptr_t spawner = 0;         // the character spawner that built him
-  uint64_t kind = 0;             // Kinds(): the kit he was given
+  uint64_t kind = 0;             // Kinds(): the kit he was asked for
+  std::string kit;               // its path
+  bool right = false;            // he was not seen to be of another kit (one who was is never given to an actor)
+  bool armed = false;            // his weapon was seen in his hands
   size_t spawner_before = 0;    // soldiers in its list before and after
   size_t spawner_after = 0;
   size_t players_before = 0;     // AI players of the game before and after
@@ -212,12 +236,52 @@ struct Made {
 };
 std::vector<Made> MadeSoldiers();
 bool IsMade(uintptr_t client_soldier);
+// A soldier of the director's own does nothing by himself: his AI is held from the moment he is
+// made, and nothing is left lying in his motion machine's mailbox (core/cast ShouldClearMailbox).
+// The level plays a state of its own on what some of its spawners make, each time one is made there
+// and about a second after (measured live 2026-12-07, the Prologue emptied: of 22 ordinary spawners
+// 12 gave their new soldier the vignette of the soldier they made for the level, where he stood or
+// at a post up to 22 m away); and a cue that plays once stays in the mailbox when it is over, which
+// sent five of 22 walking off, one of them 66 m (2026-12-08). The stage takes both out: when it
+// places him, and from its keeper for every soldier it made, on a mark or not.
+//
+// And some kinds set off the moment they are made, before their AI is held (2026-12-08: three or
+// four of the Prologue's 22, the squad's at a run); a walk begun goes on, held or not. A state in
+// his mailbox ends it for good, so the stage plays a flinch and takes it out 0.2 s later, of which
+// nothing shows. A new soldier is settled in that order (core/cast NextToSettle): mailbox emptied,
+// walk ended, put on his place, turned. The level's state reaches him up to a second and a half
+// after he is made, which may be after that: the keeper looks at a new soldier on every pass, takes
+// it out and puts him back where he was put (measured: all 22 on their places, turned, and still
+// there a minute later, on the server and in the picture).
+
+// The level's spawners that give a kit, as core/cast takes them: how many soldiers each has, how
+// many of those the stage made, and what it is known to give.
+std::vector<SpawnerSlot> Spawners();
+// Asks these spawners to take all their soldiers away (the game's Unspawn): the level's own and
+// the director's alike. On the stage's thread; false when it is at work.
+bool UnspawnLater(const std::vector<uint64_t>& spawners);
+// Every AI soldier of the level goes: each spawner that has soldiers takes them away. Measured
+// live 2026-12-07 in the Prologue: its 67 AI soldiers were gone, their client halves with them,
+// and none came back; the spawners made soldiers again afterwards. The person's own soldier stays.
+struct Cleared {
+  bool busy = false;
+  uint64_t serial = 0;   // counts finished requests
+  bool failed = false;   // soldiers are left
+  std::string note;      // why, as a sentence
+  size_t spawners = 0;   // spawners that took their soldiers away
+  size_t soldiers = 0;   // soldiers that went
+  size_t left = 0;       // soldiers on the client afterwards, the person's own not counted
+};
+bool ClearLevelLater();
+Cleared LastClear();
 
 struct Kept {
   size_t marks = 0;      // soldiers being kept
   uint64_t moves = 0;    // moves made since the plugin came
   uint64_t turns = 0;    // turns made since the plugin came
   uint64_t releases = 0; // soldiers let go of by the level's own looping state (stage.cpp Release)
+  uint64_t quieted = 0;  // times something was taken out of the mailbox of a soldier of the director's own
+  uint64_t paths = 0;    // times the following of a waypoint path was paused for one (stage.cpp HoldPaths)
   uint64_t failures = 0;
   std::string error;     // the last move's that failed
 };

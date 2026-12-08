@@ -103,6 +103,11 @@ float HeadingOfRotation(const float q[4]);
 float FacingToward(const float from[3], const float to[3]);
 // How far apart two headings are, the short way round: 0 to pi.
 float HeadingApart(float a, float b);
+// Where a soldier aims, as the game keeps it for a heading: pi minus the heading, from 0 up to a
+// whole turn. A soldier with nothing to play is turned to it by his own AI and kept there (measured
+// live 2026-12-08: with only his body turned he was turned back within 0.4 s every time; with this
+// written he turned to it and stayed), so a turn is written to both.
+float AimYaw(float heading);
 
 // A kept soldier the level keeps taking back: some levels hold a soldier in a looping state of
 // their own that snaps him to a post and undoes his turns (measured live 2026-12-07, Soldier 21
@@ -112,11 +117,101 @@ struct Tug {
   int failed_turns = 0;            // turns the game undid, in a row
   double released_at = -1e9;       // seconds of the last release
 };
-// Three put-backs within 8 s, or two undone turns in a row; never twice within 20 s.
-bool ShouldRelease(const Tug& tug, double now);
+// Three put-backs within 8 s, or two undone turns in a row; never twice within 20 s. And never a
+// soldier of the director's own (`made`): nothing of the level's holds him once its state is
+// stopped (ShouldClearMailbox), so one who is pushed off his mark is put back and no more.
+bool ShouldRelease(const Tug& tug, double now, bool made);
 // The cues to try for a release, best first: flinches from the front, then other flinches, then
 // the rest (a cue plays only on the kind of motion machine it was made for).
 std::vector<size_t> ReleaseCues(const std::vector<std::string>& names);
+
+// A soldier of the director's own does nothing by himself. The level plays a state of its own on
+// what some of its spawners make (measured live 2026-12-07 in the Prologue, emptied: a new soldier
+// of 12 of 22 ordinary spawners was given the vignette, or taken to the post, of the soldier that
+// spawner made for the level, about a second after he was made and again for each one made there;
+// he looped it until it was stopped, and stopped it stayed away). `in_mailbox` is the state in the
+// layer his motion machine plays external states on (0 for none), `played` the state the director
+// last played on him (0 for none): what is there and is not the director's is the level's.
+bool PlayedByTheLevel(uint64_t in_mailbox, uint64_t played);
+// Whether what lies in the mailbox of a soldier of the director's own is to be taken out: the
+// level's state, and the director's own cue once it is over (`performing` false). A cue that plays
+// once stays there when it has ended, and the game then takes the soldier for busy with it: his AI
+// lets go of him, and he may walk off (measured live 2026-12-08 on 22 made soldiers: the five who
+// left their marks, one of them 66 m, all had a finished cue lying there; none of the fifteen with
+// an empty mailbox moved in an hour; with it taken out the five stood still). With nothing there
+// his AI, which the stage holds, keeps him where he stands and facing where he aims (AimYaw).
+bool ShouldClearMailbox(uint64_t in_mailbox, uint64_t played, bool performing);
+
+// Whether a soldier seen at `before` and, `seconds` later, at `after` walks: he moves along the
+// ground at more than a stroll's start. A fall is no walk, and neither is the game's own unrest.
+// Some kinds of soldier set off the moment they are made, before the stage has their AI held, and
+// a walk begun goes on to its end, held or not (measured live 2026-12-08: a squad soldier ran on at
+// 4.7 m/s for as long as he was watched, another had gone 9.9 m before he stood).
+bool Walks(const float before[3], const float after[3], float seconds);
+// How long on the clock to wait between the two looks, for the speed the world runs at (1 as the
+// game has it): two ticks of the world's own time, 0.4 s at most. 0 when even that is too little of
+// the world's time to tell a walk by (a world that stands, or a frozen one taking a breath).
+float WalkLookSeconds(float time_scale);
+
+// Whether to ask (again) for what lies in a soldier's mailbox to be taken out. `in_mailbox`: the
+// state there; `asked`: the state last asked out of it (0 for none), `since` seconds ago. What was
+// asked goes when his motion machine next runs: within a tick or two in a world that runs, and in a
+// frozen one not until it moves, however often it is asked (measured live 2026-12-08). So it is
+// asked once, and again only in a world that runs and has had its time.
+bool AskOut(uint64_t in_mailbox, uint64_t asked, double since, bool frozen);
+
+// A soldier of the director's own just put in his place, as he is found.
+struct Standing {
+  bool mailbox = false;   // something lies in his mailbox that is to be taken out (ShouldClearMailbox)
+  bool fresh = false;     // he was made just now: his AI may have begun something before it was held
+  bool walking = false;   // he moves along the ground by himself (Walks)
+  float off = 0;          // metres from where he was put, along the ground
+  bool turned = false;    // he was turned as asked, and it held
+  bool refused = false;   // the last turn did not hold
+};
+// What has been tried on him so far, each counted.
+struct Tried {
+  int cleared = 0;
+  int stilled = 0;
+  int put_back = 0;
+  int turned = 0;
+};
+enum class Settle { Done, ClearMailbox, Still, PutBack, Turn };
+constexpr float kOffMark = 0.1f;   // metres off his place before he is put back on it
+constexpr int kSettleTries = 2;    // times each thing is tried on one soldier
+// What he needs next, one thing at a time and in the order that works (measured live 2026-12-08 on
+// 22 new soldiers): what the level plays on him is taken out first (it takes him to a post of its
+// own, one 23 m away, and holds his facing); then a walk is ended, or whatever keeps a turn from
+// holding (put back walking, he walks on from his mark; the stage ends it with a state in his
+// mailbox, taken out again at once), and for one just made that is done once whether he is seen to
+// walk or not (in a frozen world a walk begun does not show until the world runs: one placed frozen
+// ran 7 m when it did, and stayed when what his AI was at had been ended while it stood); then he
+// is put back on his place; then turned. Each thing is tried kSettleTries times: what does not work
+// is left and the rest still done.
+Settle NextToSettle(const Standing& standing, const Tried& tried);
+
+// How often the mailbox of a soldier of the director's own that no mark keeps is looked at: on
+// every pass while he is new, since the level's state reaches a new soldier up to a second and a
+// half after he is made (measured live 2026-12-08) and takes him away at once; once a second after.
+// `age`: seconds since he was put in his place; `since`: seconds since everyone was last looked at.
+constexpr double kFreshSeconds = 4.0;
+bool SweepDue(double age, double since);
+
+// A soldier of the director's own does not walk the level's waypoint paths (patrol routes). For
+// each AI agent the game keeps the path he follows (`path`, -1 for none) and a word of `flags`, of
+// which its own Pause sets kPathPaused; while it is set no move is asked of him, whatever holds
+// his AI (which does not stop a path: plugin/stage.cpp HoldPaths has the measurements). True when
+// he follows a path and its following is not paused: the stage then sets the bit. The game clears
+// it whenever it sets him off anew, so the stage looks again and again.
+inline constexpr uint32_t kPathPaused = 0x200;
+bool ShouldPausePath(int32_t path, uint32_t flags);
+
+// The person's own soldier among `all` the soldiers of the level: the one the game's pointer to
+// the person's player names (`named`, 0 when it led nowhere) while he is one of them; else the only
+// one `of_own_class`, the class the game builds the person's soldier from (the AI's are of
+// another). 0 when neither tells. The pointer went stale when a checkpoint was loaded again
+// (measured live 2026-12-08): the person's own soldier was then taken for one of the level's.
+uint64_t OwnSoldier(uint64_t named, const std::vector<uint64_t>& all, const std::vector<uint64_t>& of_own_class);
 
 // A soldier of the director's own is made by one of the level's spawners, run once more
 // (plugin/stage.h Spawn). `kind` is what the spawner makes (the kit it gives its soldier);
@@ -138,5 +233,133 @@ uint64_t SpawnerOfKind(const std::vector<SpawnerChoice>& spawners, uint64_t kind
 // engine's marks ("Game/.../PDAISC_Enemy_Assault_SP_Build_Random" is "Enemy Assault"). "Soldier"
 // when the path names nothing.
 std::string KitLabel(std::string_view path);
+
+// Whether the catalog offers a kit the level carries (by its path): one of the campaign's. A
+// multiplayer kit's soldier is made and nothing of him is drawn (its meshes are not loaded in the
+// campaign: measured live 2026-12-07).
+bool KitOffered(std::string_view path);
+
+// Whether a spawner's soldiers come with their weapon in their hands or put away. It goes by the
+// spawner, not by the kit (measured live 2026-12-07, the same note: three kits on five of the
+// Prologue's spawners; the squad's Support, Recon and Assault spawners gave every kit with empty
+// hands, the Engineer's and an ambient soldier's gave every kit armed, paused or not), and nothing
+// read of a spawner says which: it is learned by looking at its soldiers. A soldier is looked at
+// once his weapon has settled: one of the squad's three had it in his hands as he appeared and put
+// it away within two seconds (the stage waits, plugin/stage.cpp MakeAt).
+enum class Arms { Unknown, Armed, Unarmed };
+// What a spawner is known to give after one of its soldiers was looked at. One the director made
+// (`ours`) settles it. One of the level's own is a first guess, taken only while nothing is known:
+// he may have put his weapon away for what he is doing (10 of the Prologue's 28 ambient soldiers
+// had, and their spawners arm what they make).
+Arms ArmsSeen(Arms known, bool armed, bool ours);
+
+// What one look at a new soldier's weapon says of the spawner that made him. He may put it away
+// for a state the level plays on him the moment he is made, which says nothing of the spawner
+// (measured live in the Prologue: one who had it in his hands as he appeared put it away 0.35 s
+// later, as the level's `Player` state arrived, 2026-12-08; another came with it put away under a
+// forklift vignette and had it in his hands 60 ms after the state was taken out). `as_it_is_ms`:
+// how long his weapon has been as it is; `quiet_ms`: how long his mailbox has held nothing of the
+// level's (0 while it does). In his hands it counts after kWeaponSteadyMs, whatever plays; put
+// away, once it has been away, and his mailbox quiet, for kWeaponWatchMs.
+enum class WeaponLook { Wait, InHands, PutAway };
+inline constexpr int kWeaponSteadyMs = 400;
+inline constexpr int kWeaponWatchMs = 1500;
+WeaponLook WeaponSeen(bool in_hands, int as_it_is_ms, int quiet_ms);
+
+// Whether a spawner gives the kit it is asked for (the kit is written where the spawner reads it
+// for the request: a record of the level's for a spawner a prefab placed, else its AI spawner's
+// data; plugin/stage.h), or a soldier of its own whatever is asked. That goes by the spawner too
+// (measured live 2026-12-07 in the Prologue: the 26 spawners that read a record and the squad's
+// four gave each kit asked; four whose data names the enemies' assault kit gave another soldier),
+// and is learned by looking: a soldier's character (the model the game built him from) is one of
+// his kit's, or it is not. One the director made settles it; of the level's own only one who is of
+// his spawner's kit says something (another may be a soldier made there for another kit).
+enum class Kits { Unknown, Given, Ignored };
+Kits KitsSeen(Kits known, bool given, bool ours);
+
+// One of the level's spawners, as the stage reads it (plugin/stage.h).
+struct SpawnerSlot {
+  uint64_t id = 0;
+  std::string kit;     // the kit it gives its soldiers; empty when it has none
+  int alive = 0;       // its soldiers that live
+  int ours = 0;        // of them, those the director made
+  bool ready = false;  // it can take a request now
+  Arms arms = Arms::Unknown;
+  Kits kits = Kits::Unknown;
+  bool walks = false;  // its soldiers follow one of the level's waypoint paths (ShouldPausePath)
+};
+// How a soldier of one kit is made.
+struct SlotChoice {
+  uint64_t spawner = 0;
+  bool swap_kit = false;    // the spawner gives another kit: his is written in for the request
+  bool lift_limit = false;  // it has a living soldier: its limit of one alive is lifted for the request
+  bool alone = false;       // he will be its only soldier
+  bool ordinary = false;    // it is one of the level's ordinary soldiers' (CommonestKit)
+  bool walks = false;       // its soldiers follow a path of the level's: his following is paused
+  Arms arms = Arms::Unknown;   // what the spawner is known to give
+  Kits kits = Kits::Unknown;
+};
+// The spawner a soldier of `kit` comes from, of those that can take a request: one not known to
+// make its own soldier whatever is asked before one that is; then one of the level's ordinary
+// soldiers' (of the kit most of its spawners give) before any other, because what a new soldier
+// does by himself goes by his spawner, not by his kit: the level plays its states on what a
+// spawner makes and gives him his orders. Measured live in the Prologue: its ambient soldiers'
+// spawners gave every kit, armed, and their soldiers stood where they were put (2026-12-07 and
+// -08, 22 kinds); the squad's had every turn undone, and the ones the level keeps for its battle
+// fought, until the person's own soldier was killed (2026-12-08; with the order before this one,
+// which put a weapon and being alone first, one soldier misread with empty hands sent the next
+// twenty to those). Then one whose soldiers do not walk a path of the level's: such a soldier sets
+// off along it the moment he is made, held or not, and each one made there sets the others off
+// again (3 of the Prologue's 23 ordinary spawners, the first of them among them, 2026-12-08; the
+// stage pauses the following, ShouldPausePath, which shows as a start and a stop). Then one not
+// known to give empty hands; then one he will be alone in (it can
+// take him away again without taking anybody else: each new soldier gets a spawner of his own
+// while there is one); then one proven (seen to give the kit asked, armed); then one seen to arm;
+// then one seen to give the kit asked; then one that holds only the director's own; then one that
+// gives his kit as it is; the earlier of two as good. What an untried spawner gives is seen as
+// the soldier is made, and he is made again elsewhere when it is wrong (WorthMakingAgain). False
+// when none can take a request, or without a kit. The choice says what its spawner is known for:
+// the stage refuses one known to ignore the kit, and says so when it is not an ordinary one.
+bool ChooseSlot(const std::vector<SpawnerSlot>& slots, std::string_view kit, SlotChoice* out);
+// A soldier who came out wrong (of another kind than asked, or with empty hands) is made again
+// elsewhere, this many times at most for one soldier.
+inline constexpr int kArmedTries = 4;
+// Whether to: `spawner`, where he was made, holds him alone (it can take him away without taking
+// anybody else), and of the others the one a soldier of `kit` would come from promises better
+// than `spawner` is now known to give: the kit asked where his was ignored; or, the kit being
+// given, an ordinary spawner where his is another kind's; or, both the same, a weapon in his hands
+// where his were empty. So never for his weapon from an ordinary spawner to another kind's.
+bool WorthMakingAgain(const std::vector<SpawnerSlot>& slots, uint64_t spawner, std::string_view kit);
+// The level's ordinary soldier: the kit most of its spawners give, the earlier of two as common.
+// Empty when none has a kit.
+std::string CommonestKit(const std::vector<SpawnerSlot>& slots);
+// A spawner takes all its soldiers away at once (the game's Unspawn): it may be asked to when it
+// has soldiers and every one of them is the director's own.
+bool MayUnspawn(const SpawnerSlot& slot);
+
+// The film's actors are made to match the film: an actor of a kind (Item::kit) that has no
+// soldier gets one, and a soldier the director made that no actor has is taken away again.
+struct CastActor {
+  int item = 0;
+  std::string kit;        // empty: one of the level's taken into the film, never made
+  uint64_t soldier = 0;   // the soldier he has; 0 for none
+};
+struct CastSoldier {      // a soldier the director made
+  uint64_t soldier = 0;
+  std::string kit;
+  uint64_t spawner = 0;
+  bool removable = false; // his spawner holds only the director's own (MayUnspawn)
+};
+struct CastPlan {
+  int give_item = 0;              // this actor is given give_soldier, a spare one of his kind
+  uint64_t give_soldier = 0;
+  int make_item = 0;              // else a soldier is made for this actor
+  std::vector<uint64_t> unspawn;  // spawners to ask to take their soldiers away
+};
+// One step at a time: the first actor of a kind without a soldier is given a spare soldier of his
+// kind (one no actor has) or, with none, has one made. Only when every actor has his soldier are
+// spawners asked to take theirs away: those whose soldiers are all spare and removable. `keep` is
+// a spare soldier that stays whatever happens (the one the catalog shows), or 0.
+CastPlan PlanCast(const std::vector<CastActor>& actors, const std::vector<CastSoldier>& made, uint64_t keep);
 
 }  // namespace bf6d

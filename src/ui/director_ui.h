@@ -260,7 +260,7 @@ class Host {
   }
   // Gives the actor `item` that soldier, in place of the one it had.
   virtual void GiveSoldier(int item, uint64_t soldier) {}
-  // What the line from rom to 	o meets first of the level's ground and buildings (not its
+  // What the line from `from` to `to` meets first of the level's ground and buildings (not its
   // soldiers): how the editor knows where the floor is. False when it meets nothing or the host
   // cannot tell; the editor then guesses from where the soldiers stand.
   virtual bool Ground(const float from[3], const float to[3], float hit[3]) const { return false; }
@@ -475,7 +475,7 @@ class DirectorUi {
   bool PlaceAt(const CameraView& view, float aspect, float u, float v, float guess, float out[3], bool* grounded) const;
   // The height the editor guesses the ground at without the host's word: the nearest actor's feet.
   float GuessedGround(const CameraView& view) const;
-  // The figure of a new actor at eet, with its shadow on the ground.
+  // The figure of a new actor at `feet`, with its shadow on the ground.
   void DrawGhost(ImDrawList* list, const CameraView& view, float aspect, const float feet[3], bool waiting);
   void TakeSoldier(int item_id);
   void RemoveActor(int item_id);

@@ -1867,7 +1867,10 @@ class GameHost : public ui::Host {
       if (ActorOf(soldier.entity)) taken.push_back(soldier.entity);
     }
     const float lift = !grounded ? 0.3f : world_time::Get().frozen ? kFrozenLift : kGroundLift;
-    stage::SpawnLater(place, heading, taken, kind, lift);
+    if (!stage::SpawnLater(place, heading, taken, kind, lift)) {
+      *error = "A soldier is being made or taken away: try again in a moment";
+      return false;
+    }
     kinds_once_ = false;
     return true;
   }

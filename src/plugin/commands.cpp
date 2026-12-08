@@ -1617,13 +1617,16 @@ std::string KeysCommand(const Tokens& t) {
 // stage refresh | stage state | stage cues [words...] | stage mark <soldier> <x> <y> <z> [heading] |
 // stage parts <soldier> |
 // stage play <soldier> <cue> | stage stop <soldier> | stage hold <soldier> on|off. A soldier is a
-// client soldier's id, as `actor soldiers` gives it. stage kinds: the kinds of soldier the level's
-// spawners make; stage spawn takes one by its place in that list.
+// client soldier's id, as `actor soldiers` gives it. stage kinds: the kinds of soldier the game has
+// loaded; stage spawn takes one by its place in that list. stage spawners: the level's spawners and
+// what each is known to give; stage unspawn <spawner>: it takes all its soldiers away; stage clear:
+// every spawner does (stage cleared: how that went).
 std::string StageCommand(const Tokens& t) {
   const std::string usage =
       "usage: stage refresh | stage state | stage cues [words...] | stage mark <soldier> <x> <y> <z> [heading] | "
       "stage parts <soldier> | stage play <soldier> <cue> | stage stop <soldier> | stage hold <soldier> on|off | "
-      "stage kinds | stage spawn <x> <y> <z> [heading [kind]] | stage made";
+      "stage kinds | stage spawn <x> <y> <z> [heading [kind]] | stage made | stage spawners | "
+      "stage unspawn <spawner> | stage clear | stage cleared";
   std::string error;
   if (t.size() == 2 && t[1] == "refresh") {
     if (!stage::Refresh(&error)) return protocol::Error(error);
@@ -1638,11 +1641,14 @@ std::string StageCommand(const Tokens& t) {
         .U64("moves", k.moves)
         .U64("turns", k.turns)
         .U64("releases", k.releases)
+        .U64("quieted", k.quieted)
+        .U64("paths", k.paths)
         .U64("failures", k.failures)
         .Str("keep_error", k.error)
         .Bool("scanning", s.scanning)
         .Bool("ready", s.ready)
         .U64("soldiers", s.soldiers)
+        .U64("spawners", s.spawners)
         .U64("cues", s.cues)
         .U64("warping", s.warping)
         .Raw("seconds", Number(static_cast<float>(s.seconds)))
@@ -1706,9 +1712,54 @@ std::string StageCommand(const Tokens& t) {
       if (!protocol::ParseU64(t[6], &index) || index >= kinds.size()) return protocol::Error("no such kind (stage kinds)");
       kind = kinds[static_cast<size_t>(index)].id;
     }
-    if (stage::LastSpawn().busy) return protocol::Error("a soldier is being made");
-    stage::SpawnLater(position, heading, {}, kind);
+    if (!stage::SpawnLater(position, heading, {}, kind)) return protocol::Error("the stage is at work: try again in a moment");
     return Reply().Bool("ok", true).Bool("started", true).Done();
+  }
+  if (t.size() == 2 && t[1] == "spawners") {
+    const auto arms = [](Arms a) { return a == Arms::Armed ? "armed" : a == Arms::Unarmed ? "unarmed" : "unknown"; };
+    const auto kits = [](Kits k) { return k == Kits::Given ? "given" : k == Kits::Ignored ? "ignored" : "unknown"; };
+    std::string list = "[";
+    for (const SpawnerSlot& slot : stage::Spawners()) {
+      if (list.size() > 1) list.push_back(',');
+      list += Reply()
+                  .Addr("spawner", static_cast<uintptr_t>(slot.id))
+                  .Str("kit", KitLabel(slot.kit))
+                  .U64("alive", static_cast<uint64_t>(slot.alive))
+                  .U64("ours", static_cast<uint64_t>(slot.ours))
+                  .Bool("ready", slot.ready)
+                  .Str("arms", arms(slot.arms))
+                  .Str("kits", kits(slot.kits))
+                  .Bool("walks", slot.walks)
+                  .Done();
+    }
+    list.push_back(']');
+    return Reply().Bool("ok", true).Raw("spawners", list).Done();
+  }
+  if (t.size() == 3 && t[1] == "unspawn") {
+    uint64_t spawner = 0;
+    if (!protocol::ParseU64(t[2], &spawner)) return protocol::Error(usage);
+    bool known = false;
+    for (const SpawnerSlot& slot : stage::Spawners()) known = known || slot.id == spawner;
+    if (!known) return protocol::Error("not a spawner of this level (stage spawners)");
+    if (!stage::UnspawnLater({spawner})) return protocol::Error("the stage is at work: try again in a moment");
+    return Reply().Bool("ok", true).Bool("started", true).Done();
+  }
+  if (t.size() == 2 && t[1] == "clear") {
+    if (!stage::ClearLevelLater()) return protocol::Error("the stage is at work: try again in a moment");
+    return Reply().Bool("ok", true).Bool("started", true).Done();
+  }
+  if (t.size() == 2 && t[1] == "cleared") {
+    const stage::Cleared last = stage::LastClear();
+    return Reply()
+        .Bool("ok", true)
+        .Bool("busy", last.busy)
+        .U64("serial", last.serial)
+        .Bool("failed", last.failed)
+        .Str("note", last.note)
+        .U64("spawners", last.spawners)
+        .U64("soldiers", last.soldiers)
+        .U64("left", last.left)
+        .Done();
   }
   if (t.size() == 2 && t[1] == "made") {
     const stage::Spawned last = stage::LastSpawn();
@@ -1720,6 +1771,9 @@ std::string StageCommand(const Tokens& t) {
                   .Addr("server", made.server_soldier)
                   .Addr("spawner", made.spawner)
                   .Addr("kind", static_cast<uintptr_t>(made.kind))
+                  .Str("kit", KitLabel(made.kit))
+                  .Bool("right", made.right)
+                  .Bool("armed", made.armed)
                   .U64("spawner_before", made.spawner_before)
                   .U64("spawner_after", made.spawner_after)
                   .U64("ai_players_before", made.players_before)

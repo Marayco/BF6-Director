@@ -272,20 +272,46 @@ void TestHeadingsAreComparedTheShortWayRound() {
 // it undoes). The keeper sees the tug-of-war and releases him once.
 void TestTheKeeperReleasesASoldierTheLevelKeepsTakingBack() {
   Tug tug;
-  CHECK(!ShouldRelease(tug, 10.0));
+  CHECK(!ShouldRelease(tug, 10.0, false));
   tug.put_backs = {1.0, 2.5};
-  CHECK(!ShouldRelease(tug, 3.0));                // twice is not yet a fight
+  CHECK(!ShouldRelease(tug, 3.0, false));         // twice is not yet a fight
   tug.put_backs = {1.0, 2.5, 3.9};
-  CHECK(ShouldRelease(tug, 4.0));                 // three times within 8 s is
-  CHECK(!ShouldRelease(tug, 9.5));                // the first of them is too old by then
+  CHECK(ShouldRelease(tug, 4.0, false));          // three times within 8 s is
+  CHECK(!ShouldRelease(tug, 9.5, false));         // the first of them is too old by then
   tug.put_backs = {};
   tug.failed_turns = 1;
-  CHECK(!ShouldRelease(tug, 4.0));
+  CHECK(!ShouldRelease(tug, 4.0, false));
   tug.failed_turns = 2;
-  CHECK(ShouldRelease(tug, 4.0));                 // his turn undone twice in a row
+  CHECK(ShouldRelease(tug, 4.0, false));          // his turn undone twice in a row
   tug.released_at = 0.0;
-  CHECK(!ShouldRelease(tug, 15.0));               // not again within 20 s of the last release
-  CHECK(ShouldRelease(tug, 21.0));
+  CHECK(!ShouldRelease(tug, 15.0, false));        // not again within 20 s of the last release
+  CHECK(ShouldRelease(tug, 21.0, false));
+}
+
+// Nothing of the level's holds a soldier of the director's own once its state is stopped: pushed
+// off his mark (by another soldier, say) he is put back, and no flinch is played on him for it.
+void TestASoldierOfTheDirectorsOwnIsNeverReleased() {
+  Tug tug;
+  tug.put_backs = {1.0, 2.5, 3.9};
+  tug.failed_turns = 2;
+  CHECK(ShouldRelease(tug, 4.0, false));
+  CHECK(!ShouldRelease(tug, 4.0, true));
+}
+
+// A soldier with nothing to play is turned by his own AI to where he aims, and the game keeps that
+// as a yaw of its own: pi minus the heading, from 0 up to a whole turn (measured live 2026-12-08:
+// a soldier at heading 1.2 held 1.9416 there, and -2.5 written came back as 3.7832).
+void TestTheAimIsKeptAsAYawOfItsOwn() {
+  constexpr float kPi = 3.14159265f;
+  CHECK_NEAR(AimYaw(1.2f), 1.9416f, 1e-4f);
+  CHECK_NEAR(AimYaw(0.0f), kPi, 1e-5f);
+  CHECK_NEAR(AimYaw(-kPi / 2), 1.5f * kPi, 1e-5f);
+  CHECK_NEAR(AimYaw(kPi + 2.5f), 3.7832f, 1e-4f);
+  for (float h : {-9.0f, -3.0f, -1.0f, 0.0f, 0.5f, 2.0f, 3.1f, 3.14159265f, 12.0f}) {
+    const float yaw = AimYaw(h);
+    CHECK(yaw >= 0.0f && yaw < 2 * kPi);
+    CHECK_NEAR(HeadingApart(kPi - yaw, h), 0.0f, 1e-4f);
+  }
 }
 
 void TestTheReleaseIsAFlinchWhereHeStands() {
@@ -298,6 +324,182 @@ void TestTheReleaseIsAFlinchWhereHeStands() {
   if (order.size() != 4) return;
   CHECK(order[0] == 2 && order[1] == 1);          // a flinch from the front first, then other flinches
   CHECK(ReleaseCues({}).empty());
+}
+
+// The level plays a state of its own on what some of its spawners make: a soldier of the
+// director's own does nothing by himself, so what he plays that the director did not is stopped.
+void TestAStateTheDirectorDidNotPlayIsTheLevels() {
+  const uint64_t vignette = 0xD27526D60, flinch = 0xD275F4650;
+  CHECK(!PlayedByTheLevel(0, 0));                 // nothing plays
+  CHECK(!PlayedByTheLevel(0, flinch));            // the director's cue was stopped: nothing plays
+  CHECK(PlayedByTheLevel(vignette, 0));           // the level's, on a soldier the director never cued
+  CHECK(PlayedByTheLevel(vignette, flinch));      // the level's, played over what the director played before
+  CHECK(!PlayedByTheLevel(flinch, flinch));       // the director's own, playing or over (it stays where it was played)
+}
+
+// A cue that plays once stays in the soldier's mailbox when it is over, and the game then takes
+// him for busy: his AI lets go of him and he may walk off (measured live 2026-12-08: every soldier
+// that left his mark had a finished cue lying there, none with an empty mailbox ever moved, and
+// with it taken out they stood still). So what lies there is taken out once it is over, as the
+// level's own state is.
+void TestACueThatIsOverIsTakenOutOfTheMailbox() {
+  const uint64_t vignette = 0xD27526D60, flinch = 0xD275F4650;
+  CHECK(!ShouldClearMailbox(0, 0, false));               // nothing lies there
+  CHECK(!ShouldClearMailbox(0, flinch, false));
+  CHECK(!ShouldClearMailbox(0, flinch, true));           // asked for, and not there yet
+  CHECK(!ShouldClearMailbox(flinch, flinch, true));      // the director's cue, playing
+  CHECK(ShouldClearMailbox(flinch, flinch, false));      // the director's cue, over
+  CHECK(ShouldClearMailbox(vignette, 0, false));         // the level's
+  CHECK(ShouldClearMailbox(vignette, flinch, false));
+  CHECK(ShouldClearMailbox(vignette, flinch, true));     // the level's, come over the director's cue
+}
+
+// A soldier just made may be running off (his AI began it before it was held) while he is looked at.
+void TestAWalkIsToldFromAFallAndFromStandingStill() {
+  const float put[3] = {-967.0f, 199.41f, 171.4f};
+  const float ran[3] = {-967.3f, 199.11f, 171.5f};       // 0.32 m along the ground in 66 ms: 4.8 m/s
+  const float walked[3] = {-967.11f, 199.11f, 171.4f};   // 0.11 m: 1.7 m/s
+  const float fell[3] = {-967.0f, 199.11f, 171.4f};      // dropped onto the floor, and nowhere along it
+  const float stood[3] = {-967.004f, 199.41f, 171.403f}; // 5 mm: the game's own unrest
+  CHECK(Walks(put, ran, 0.066f));
+  CHECK(Walks(put, walked, 0.066f));
+  CHECK(!Walks(put, fell, 0.066f));
+  CHECK(!Walks(put, stood, 0.066f));
+  CHECK(!Walks(put, put, 0.066f));
+  CHECK(!Walks(put, ran, 0.0f));                         // no time between the two looks: not known
+  CHECK(!Walks(put, ran, -1.0f));
+}
+
+// The two looks are a few ticks of the world's own time apart: in a slowed world that takes longer
+// on the clock, and in one that stands (or breathes) a walk cannot be told at all.
+void TestAWalkIsLookedForInTheWorldsOwnTime() {
+  CHECK_NEAR(WalkLookSeconds(1.0f), 0.066f, 1e-4f);
+  CHECK_NEAR(WalkLookSeconds(2.0f), 0.066f, 1e-4f);      // never less than two ticks of the clock's
+  CHECK_NEAR(WalkLookSeconds(0.25f), 0.264f, 1e-3f);
+  CHECK_NEAR(WalkLookSeconds(0.1f), 0.4f, 1e-4f);        // never more than 0.4 s of it
+  CHECK_NEAR(WalkLookSeconds(0.05f), 0.4f, 1e-4f);       // 20 ms of the world's: the least that tells
+  CHECK(WalkLookSeconds(0.04f) == 0.0f);
+  CHECK(WalkLookSeconds(0.005f) == 0.0f);                // a frozen world taking a breath
+  CHECK(WalkLookSeconds(0.0f) == 0.0f);
+  CHECK(WalkLookSeconds(-1.0f) == 0.0f);
+  CHECK(WalkLookSeconds(std::nanf("")) == 0.0f);
+}
+
+// What the stage asks out of a mailbox goes when the motion machine next runs: at once in a world
+// that runs, and in one that stands not until it moves (measured live 2026-12-08: a vignette stopped
+// in a frozen world lay there, stopped, until the world ran; asking again each second did nothing).
+void TestWhatLiesInAMailboxIsAskedOutOnceWhileTheWorldStands() {
+  const uint64_t flinch = 0xD275F4650, vignette = 0xD27526D60;
+  CHECK(AskOut(flinch, 0, 1e9, false));           // never asked
+  CHECK(AskOut(flinch, 0, 1e9, true));
+  CHECK(AskOut(flinch, vignette, 0.1, true));     // asked for another one: this one is new
+  CHECK(!AskOut(flinch, flinch, 0.1, true));      // asked a moment ago, and the world stands
+  CHECK(!AskOut(flinch, flinch, 3600.0, true));   // however long it stands
+  CHECK(!AskOut(flinch, flinch, 0.5, false));     // the world runs: a moment for it to go
+  CHECK(AskOut(flinch, flinch, 2.0, false));      // still there: asked again
+}
+
+void TestASoldierJustPlacedIsSettledOneThingAtATime() {
+  const Tried none;
+  Standing s;
+  s.turned = true;
+  CHECK(NextToSettle(s, none) == Settle::Done);          // on his mark, still, turned
+  s.turned = false;
+  CHECK(NextToSettle(s, none) == Settle::Turn);
+  // What the level plays on him goes first: it takes him to a post of its own and holds him there.
+  s = Standing();
+  s.mailbox = true;
+  s.walking = true;
+  s.off = 23.0f;
+  CHECK(NextToSettle(s, none) == Settle::ClearMailbox);
+  // Then his walk is ended: put back while he walks, he walks on from his mark.
+  s.mailbox = false;
+  CHECK(NextToSettle(s, none) == Settle::Still);
+  s.walking = false;
+  CHECK(NextToSettle(s, none) == Settle::PutBack);
+  s.off = 0.05f;                                         // where he was dropped, give or take
+  CHECK(NextToSettle(s, none) == Settle::Turn);
+  s.off = kOffMark + 0.01f;
+  CHECK(NextToSettle(s, none) == Settle::PutBack);
+  // A turn that did not hold: his AI has him at something, which is ended before he is turned again.
+  s.off = 0;
+  s.refused = true;
+  CHECK(NextToSettle(s, none) == Settle::Still);
+  s.refused = false;
+  s.turned = true;
+  CHECK(NextToSettle(s, none) == Settle::Done);
+}
+
+// In a frozen world a walk his AI has begun does not show until the world runs again (measured live
+// 2026-12-08: one placed frozen ran 7 m when it did; with what his AI was at ended while the world
+// stood, he stayed). So one just made has it ended once, seen to walk or not.
+void TestASoldierJustMadeIsStilledOnceWhetherHeWalksOrNot() {
+  const Tried none;
+  Standing s;
+  s.fresh = true;
+  s.turned = true;
+  CHECK(NextToSettle(s, none) == Settle::Still);
+  Tried once;
+  once.stilled = 1;
+  CHECK(NextToSettle(s, once) == Settle::Done);          // once is enough for one who stands
+  s.walking = true;
+  CHECK(NextToSettle(s, once) == Settle::Still);         // one who walks on is stilled again
+  s.walking = false;
+  s.mailbox = true;
+  CHECK(NextToSettle(s, none) == Settle::ClearMailbox);  // the level's state still goes first
+  s.mailbox = false;
+  s.fresh = false;
+  CHECK(NextToSettle(s, none) == Settle::Done);          // one given again was stilled when he was made
+}
+
+void TestSettlingGivesUpRatherThanGoOnForEver() {
+  Standing s;
+  s.mailbox = true;
+  s.walking = true;
+  s.off = 5.0f;
+  Tried tried;
+  // Each thing is tried kSettleTries times; what did not work is left, and the rest still done.
+  tried.cleared = kSettleTries;
+  CHECK(NextToSettle(s, tried) == Settle::Still);
+  tried.stilled = kSettleTries;
+  CHECK(NextToSettle(s, tried) == Settle::PutBack);
+  tried.put_back = kSettleTries;
+  CHECK(NextToSettle(s, tried) == Settle::Turn);
+  tried.turned = kSettleTries;
+  CHECK(NextToSettle(s, tried) == Settle::Done);
+  // One short of the limit is still tried.
+  tried.cleared = kSettleTries - 1;
+  CHECK(NextToSettle(s, tried) == Settle::ClearMailbox);
+  // A turn refused with nothing left to end it with: he is left as he is.
+  Standing refused;
+  refused.refused = true;
+  Tried spent;
+  spent.stilled = kSettleTries;
+  spent.turned = kSettleTries;
+  CHECK(NextToSettle(refused, spent) == Settle::Done);
+  // Whatever is found, the steps run out: never more than four kinds of them, kSettleTries each.
+  Tried count;
+  int steps = 0;
+  for (; steps < 100; ++steps) {
+    const Settle next = NextToSettle(s, count);
+    if (next == Settle::Done) break;
+    if (next == Settle::ClearMailbox) ++count.cleared;
+    if (next == Settle::Still) ++count.stilled;
+    if (next == Settle::PutBack) ++count.put_back;
+    if (next == Settle::Turn) ++count.turned;
+  }
+  CHECK(steps == 4 * kSettleTries);
+}
+
+// The level's state comes to a new soldier up to a second and a half after he is made.
+void TestANewSoldiersMailboxIsLookedAtOften() {
+  CHECK(SweepDue(0.0, 0.0));        // just placed: on every pass
+  CHECK(SweepDue(1.5, 0.02));
+  CHECK(SweepDue(kFreshSeconds - 0.1, 0.02));
+  CHECK(!SweepDue(kFreshSeconds + 0.1, 0.02));
+  CHECK(!SweepDue(60.0, 0.9));      // after that once a second
+  CHECK(SweepDue(60.0, 1.0));
+  CHECK(SweepDue(3600.0, 5.0));
 }
 
 // A new actor's soldier is made by one of the level's own spawners (plugin/stage.h Spawn).
@@ -429,6 +631,449 @@ void TestASoldierOfAChosenKindComesFromASpawnerOfIt() {
   spawners[0].ready = false;
   CHECK(SpawnerOfKind(spawners, 7, 0) == 0);         // none of the kind ready
 }
+
+const char kEnemyKit[] = "Game/GlacierSP/Kits/Enemies/Assault/PDAISC_Enemy_Assault_SP_Build_Random";
+const char kSupportTestKit[] = "Test/TestData/SP/Kits/PDAISC_Squad_Support_Testrange";
+const char kAssaultTestKit[] = "Test/TestData/SP/Kits/PDAISC_Squad_Assault_Testrange";
+const char kAssaultM01Kit[] = "Game/GlacierSP/Kits/Mission01/Gameplay/PDAISC_Squad_Assault_M01";
+const char kFriendlyKit[] = "Game/GlacierSP/Kits/Friendlies/US/PDAISC_Friendlies_Assault_US";
+
+// The catalog offers every kit of the campaign the level carries, each under a name of its own;
+// not a multiplayer kit (its soldier is made and nothing of him is drawn: measured live
+// 2026-12-07 in the Prologue).
+void TestTheCatalogOffersTheCampaignsKits() {
+  CHECK(KitOffered(kEnemyKit));
+  CHECK(KitOffered("Game/GlacierSP/Kits/Mission09/PDAISC_Squad_Assault_M09"));
+  CHECK(KitOffered("Test/TestData/SP/Kits/PDAISC_Squad_Engineer_Testrange"));
+  CHECK(!KitOffered("Game/GlacierMP/Kits/Engineer/PDAISC_MP_Engineer_Coalition"));
+  CHECK(!KitOffered(""));
+  // The Prologue's twelve are told apart by their names.
+  const char* const kits[] = {
+      kEnemyKit,
+      "Game/GlacierSP/Kits/Enemies/Assault/PDAISC_Enemy_Assault_SP_Build_Random_Flashlight",
+      kFriendlyKit,
+      "Game/GlacierSP/Kits/Friendlies/US/PDAISC_Friendlies_Engineer_US",
+      kAssaultM01Kit,
+      "Game/GlacierSP/Kits/Mission01/Gameplay/PDAISC_Squad_Recon_M01",
+      "Game/GlacierSP/Kits/Mission01/Gameplay/PDAISC_Squad_Support_M01",
+      "Game/GlacierSP/Kits/Mission09/PDAISC_Squad_Assault_M09",
+      kAssaultTestKit,
+      "Test/TestData/SP/Kits/PDAISC_Squad_Recon_Testrange",
+      kSupportTestKit,
+      "Test/TestData/SP/Kits/PDAISC_Squad_Engineer_Testrange",
+  };
+  std::vector<std::string> names;
+  for (const char* kit : kits) {
+    const std::string name = KitLabel(kit);
+    CHECK(std::find(names.begin(), names.end(), name) == names.end());
+    names.push_back(name);
+  }
+  CHECK(KitLabel(kAssaultM01Kit) == "Squad Assault M01");
+  CHECK(KitLabel(kits[1]) == "Enemy Assault Flashlight");
+}
+
+// Whether a soldier comes with his weapon in his hands goes by the spawner that makes him, not by
+// his kit (measured live 2026-12-07 in the Prologue: three kits on five spawners, paused at once
+// or left alone: the squad's Support, Recon and Assault spawners gave every kit with empty hands,
+// the Engineer's and an ambient soldier's gave every kit armed). Nothing read of a spawner says
+// which, so it is learned by looking at the soldiers: one the director made settles it; one of the
+// level's own is a first guess only (he may have put his weapon away for what he is doing).
+void TestWhatASpawnerGivesIsLearnedByLooking() {
+  CHECK(ArmsSeen(Arms::Unknown, true, true) == Arms::Armed);
+  CHECK(ArmsSeen(Arms::Unknown, false, true) == Arms::Unarmed);
+  CHECK(ArmsSeen(Arms::Armed, false, true) == Arms::Unarmed);
+  CHECK(ArmsSeen(Arms::Unarmed, true, true) == Arms::Armed);
+  CHECK(ArmsSeen(Arms::Unknown, true, false) == Arms::Armed);
+  CHECK(ArmsSeen(Arms::Unknown, false, false) == Arms::Unarmed);
+  CHECK(ArmsSeen(Arms::Armed, false, false) == Arms::Armed);
+  CHECK(ArmsSeen(Arms::Unarmed, true, false) == Arms::Unarmed);
+}
+
+// A new actor's soldier is made by one of the level's spawners. Of its ordinary ones (the test
+// after this one) that can take a request, the best is not known to give empty hands; then leaves
+// him alone in it, so that it can take him away again without taking anybody else; then was seen
+// to arm; then holds only the director's own.
+void TestANewSoldierComesFromTheBestSlot() {
+  std::vector<SpawnerSlot> slots = {
+      {0x10, kEnemyKit, 1, 0, true, Arms::Unarmed},   // one with its soldier, seen with empty hands
+      {0x20, kEnemyKit, 1, 0, true, Arms::Armed},     // one with its soldier, armed
+      {0x30, kEnemyKit, 0, 0, true, Arms::Unknown},   // one that never made a soldier
+      {0x40, kEnemyKit, 0, 0, true, Arms::Unarmed},   // an empty one seen to give empty hands
+  };
+  SlotChoice choice;
+  CHECK(ChooseSlot(slots, kAssaultTestKit, &choice));
+  CHECK(choice.spawner == 0x30 && choice.swap_kit && !choice.lift_limit && choice.alone && choice.arms == Arms::Unknown);
+  CHECK(choice.ordinary);
+  CHECK(ChooseSlot(slots, kEnemyKit, &choice));
+  CHECK(choice.spawner == 0x30 && !choice.swap_kit && !choice.lift_limit && choice.alone);
+
+  // It has an actor now and was seen to arm him: the next goes there rather than to one that
+  // holds a soldier of the level's.
+  slots[2].alive = 1, slots[2].ours = 1, slots[2].arms = Arms::Armed;
+  CHECK(ChooseSlot(slots, kAssaultTestKit, &choice));
+  CHECK(choice.spawner == 0x30 && choice.swap_kit && choice.lift_limit && !choice.alone && choice.arms == Arms::Armed);
+  // An empty one nothing is known of comes before sharing: alone, he can be taken away alone.
+  slots.push_back({0x50, kEnemyKit, 0, 0, true, Arms::Unknown});
+  CHECK(ChooseSlot(slots, kAssaultTestKit, &choice));
+  CHECK(choice.spawner == 0x50 && choice.alone && choice.arms == Arms::Unknown);
+  // Of two empty ones, the one seen to arm.
+  slots.push_back({0x60, kEnemyKit, 0, 0, true, Arms::Armed});
+  CHECK(ChooseSlot(slots, kAssaultTestKit, &choice));
+  CHECK(choice.spawner == 0x60 && choice.swap_kit);
+
+  // Busy ones are passed over: the one that arms and holds the level's, its limit lifted.
+  slots[2].ready = slots[4].ready = slots[5].ready = false;
+  CHECK(ChooseSlot(slots, kAssaultM01Kit, &choice));
+  CHECK(choice.spawner == 0x20 && choice.lift_limit && choice.swap_kit && !choice.alone && choice.arms == Arms::Armed);
+  // Nothing left that arms: with empty hands rather than not at all, alone first.
+  slots[1].ready = false;
+  CHECK(ChooseSlot(slots, kAssaultTestKit, &choice));
+  CHECK(choice.spawner == 0x40 && choice.arms == Arms::Unarmed && choice.alone && choice.swap_kit);
+  slots[3].ready = false;
+  CHECK(ChooseSlot(slots, kAssaultTestKit, &choice));
+  CHECK(choice.spawner == 0x10 && choice.lift_limit);
+  slots[0].ready = false;
+  CHECK(!ChooseSlot(slots, kAssaultTestKit, &choice));
+  CHECK(!ChooseSlot({}, kEnemyKit, &choice));
+  slots[0].ready = true;
+  CHECK(!ChooseSlot(slots, "", &choice));
+}
+
+// What a new soldier does by himself goes by the spawner that made him, not by his kit: the level
+// plays its states on what a spawner makes and gives him his orders. So he comes from one of the
+// level's ordinary spawners (those of the kit most of its spawners give) while one can take a
+// request, whatever else is known of the others. Measured live in the Prologue: on 2026-12-07,
+// its soldiers taken away, the ambient soldiers' spawners gave every kit and their soldiers stood
+// where they were put; on 2026-12-08 one soldier read with empty hands (a state of the level's had
+// him put his weapon away as he was looked at) sent the stage to the others for the next twenty,
+// with the old order (one not known for empty hands, then one he is alone in, before an ordinary
+// one): the squad's spawners' soldiers had every turn undone, the ones the level keeps for its
+// battle fought them, and the person's own soldier was killed (the game's "Mission failed").
+void TestTheLevelsOrdinarySpawnersComeBeforeAnyOther() {
+  std::vector<SpawnerSlot> slots = {
+      {0x10, kSupportTestKit, 0, 0, true},   // a squad mate's, emptied
+      {0x20, kFriendlyKit, 0, 0, true},      // two of the level's ordinary soldiers'
+      {0x30, kFriendlyKit, 0, 0, true},
+  };
+  SlotChoice choice;
+  CHECK(ChooseSlot(slots, kEnemyKit, &choice));
+  CHECK(choice.spawner == 0x20 && choice.swap_kit && choice.alone && choice.ordinary);
+  // For the squad mate's own kit too: it is written into an ordinary one.
+  CHECK(ChooseSlot(slots, kSupportTestKit, &choice));
+  CHECK(choice.spawner == 0x20 && choice.swap_kit);
+  // A squad mate's seen to arm still comes after.
+  slots[0].arms = Arms::Armed;
+  CHECK(ChooseSlot(slots, kEnemyKit, &choice));
+  CHECK(choice.spawner == 0x20);
+  // Even after ordinary ones known to give empty hands: a soldier without his weapon out stands
+  // where he is put, which is worth more.
+  slots[1].arms = slots[2].arms = Arms::Unarmed;
+  CHECK(ChooseSlot(slots, kEnemyKit, &choice));
+  CHECK(choice.spawner == 0x20 && choice.arms == Arms::Unarmed);
+  // And even when he has to share: an ordinary one that holds a soldier of the level's comes
+  // before an empty squad mate's (a level nobody emptied: each ordinary spawner holds its soldier).
+  slots[0].arms = slots[1].arms = slots[2].arms = Arms::Unknown;
+  slots[1].alive = slots[2].alive = 1;
+  CHECK(ChooseSlot(slots, kEnemyKit, &choice));
+  CHECK(choice.spawner == 0x20 && choice.lift_limit && !choice.alone && choice.ordinary);
+  // Another kind's only when no ordinary one can take a request; the choice says so.
+  slots[1].ready = slots[2].ready = false;
+  CHECK(ChooseSlot(slots, kEnemyKit, &choice));
+  CHECK(choice.spawner == 0x10 && choice.alone && !choice.ordinary);
+  // Of two of other kinds as good, the one that gives his kit as it is.
+  slots.push_back({0x40, kAssaultTestKit, 0, 0, true});
+  CHECK(ChooseSlot(slots, kAssaultTestKit, &choice));
+  CHECK(choice.spawner == 0x40 && !choice.swap_kit && !choice.ordinary);
+  // Not an ordinary one known to make its own soldier whatever is asked, though: the kind asked
+  // for comes first.
+  slots[1].ready = true, slots[1].kits = Kits::Ignored;
+  CHECK(ChooseSlot(slots, kEnemyKit, &choice));
+  CHECK(choice.spawner == 0x10);
+}
+
+// Each new soldier gets a spawner of his own while there is one: alone in it he can be taken away
+// again without taking anybody else, which a soldier who shares his spawner cannot. Measured live
+// 2026-12-07: with the old order (a proven spawner before an empty one) 22 soldiers of 22 kinds
+// were all made by the one spawner that had proven itself first.
+void TestEachNewSoldierGetsASpawnerOfHisOwnWhileThereIsOne() {
+  std::vector<SpawnerSlot> slots = {
+      {0x10, kSupportTestKit, 1, 1, true, Arms::Armed, Kits::Given},   // proven, and holding the first actor
+      {0x20, kFriendlyKit, 0, 0, true},                                // two empty ones nothing is known of
+      {0x30, kFriendlyKit, 0, 0, true},
+  };
+  SlotChoice choice;
+  CHECK(ChooseSlot(slots, kEnemyKit, &choice));
+  CHECK(choice.spawner == 0x20 && choice.alone && !choice.lift_limit);
+  slots[1].alive = slots[1].ours = 1, slots[1].arms = Arms::Armed, slots[1].kits = Kits::Given;
+  CHECK(ChooseSlot(slots, kEnemyKit, &choice));
+  CHECK(choice.spawner == 0x30 && choice.alone);
+  // None left to be alone in: he shares one that holds only the director's own, an ordinary one.
+  slots[2].alive = 1;   // a soldier of the level's came back into the last
+  CHECK(ChooseSlot(slots, kEnemyKit, &choice));
+  CHECK(choice.spawner == 0x20 && choice.lift_limit && !choice.alone);
+}
+
+// A spawner whose soldiers walk one of the level's waypoint paths (a patrol route) comes after the
+// other ordinary ones. Measured live in the Prologue, 2026-12-08: 3 of its 23 ordinary spawners
+// are such, the first of them among them. A soldier made there set off along the route the moment
+// he was made, at 1.75 m/s and up to 14 m from his place, with his AI held; and each soldier made
+// there afterwards set every one made before off again.
+void TestASpawnerWhoseSoldiersWalkAPathComesAfterTheOtherOrdinaryOnes() {
+  std::vector<SpawnerSlot> slots = {
+      {0x10, kFriendlyKit, 1, 0, true},   // the first ordinary one: its soldier patrols
+      {0x20, kFriendlyKit, 1, 0, true},   // two whose soldiers stand
+      {0x30, kFriendlyKit, 1, 0, true},
+      {0x40, kSupportTestKit, 0, 0, true, Arms::Armed, Kits::Given},   // a squad mate's, emptied and proven
+  };
+  slots[0].walks = true;
+  SlotChoice choice;
+  CHECK(ChooseSlot(slots, kEnemyKit, &choice));
+  CHECK(choice.spawner == 0x20 && choice.ordinary && !choice.walks);
+  // Whatever else speaks for the one whose soldiers walk: proven, armed, and he would be alone in it.
+  slots[0].alive = 0, slots[0].arms = Arms::Armed, slots[0].kits = Kits::Given;
+  slots[1].arms = slots[2].arms = Arms::Unarmed;
+  CHECK(ChooseSlot(slots, kEnemyKit, &choice));
+  CHECK(choice.spawner == 0x20);
+  // It still comes before another kind's: there the following of his path can be paused and he
+  // stands (ShouldPausePath), where a squad mate's soldier is not held at all. The choice says it.
+  slots[1].ready = slots[2].ready = false;
+  CHECK(ChooseSlot(slots, kEnemyKit, &choice));
+  CHECK(choice.spawner == 0x10 && choice.ordinary && choice.walks);
+  // But not before one that gives the kind asked for when it does not.
+  slots[0].kits = Kits::Ignored;
+  CHECK(ChooseSlot(slots, kEnemyKit, &choice));
+  CHECK(choice.spawner == 0x40 && !choice.walks);
+}
+
+// A soldier of the director's own does not walk the level's paths. For each AI agent the game
+// keeps the waypoint path he follows (-1 for none) and a word of flags, one bit of which its own
+// Pause sets: while it is set no move is asked of him. Measured live in the Prologue, 2026-12-08,
+// at a spawner whose soldiers patrol: one made with the bit set 0.4 s after he was built never
+// left his place (minutes); two who were walking had no move asked of them 0.25 s after it was
+// set and stood half a metre on. The game clears it again when it sets him off anew (each soldier
+// made at that spawner did, for all of them), so it is looked at again and again.
+void TestASoldierOnAPathHasItsFollowingPaused() {
+  CHECK(kPathPaused == 0x200);
+  CHECK(!ShouldPausePath(-1, 0));        // no path: most soldiers, and one in a state of the level's
+  CHECK(ShouldPausePath(38, 0x01C0));    // just set off, as the game leaves the flags at a start
+  CHECK(ShouldPausePath(38, 0x01C8));
+  CHECK(ShouldPausePath(38, 0x01E0));    // walking from one node to the next
+  CHECK(ShouldPausePath(38, 0x41E0));
+  CHECK(ShouldPausePath(38, 0x01E2));    // at its end, or waiting at its start: the next start takes him along
+  CHECK(ShouldPausePath(0, 0x01C0));     // a path's id may be 0
+  CHECK(!ShouldPausePath(38, 0x03C0));   // paused a moment ago
+  CHECK(!ShouldPausePath(38, 0x03C1));   // and as the game has it once it took note
+  CHECK(!ShouldPausePath(38, 0x43E1));
+}
+
+// Which soldier is the person's own. The game's pointer to the person's player names him, as a
+// rule; after the checkpoint was loaded again (2026-12-08, the Prologue, after "Mission failed")
+// it led to memory that is no player's any more, and the director took the person's own soldier
+// for one of the level's. He is then the only soldier of the class the game builds the person's
+// from (the AI's soldiers are of another class).
+void TestThePersonsOwnSoldierIsFoundWhenTheGamesPointerIsStale() {
+  const std::vector<uint64_t> all = {0xA0, 0xB0, 0xC0};
+  CHECK(OwnSoldier(0xA0, all, {0xA0}) == 0xA0);    // as a rule: named, and among the soldiers
+  CHECK(OwnSoldier(0, all, {0xA0}) == 0xA0);       // the pointer leads nowhere
+  CHECK(OwnSoldier(0xDEAD0, all, {0xA0}) == 0xA0); // or to a soldier that is not there any more
+  CHECK(OwnSoldier(0xB0, all, {0xA0}) == 0xB0);    // one the game names and that is there is taken at its word
+  CHECK(OwnSoldier(0, all, {}) == 0);              // nobody of the person's class: not known
+  CHECK(OwnSoldier(0, all, {0xA0, 0xC0}) == 0);    // two of them: not told apart
+  CHECK(OwnSoldier(0, {}, {}) == 0);
+}
+
+// Some spawners make a soldier of their own whatever kit they are asked for (measured live
+// 2026-12-07 in the Prologue: four of the spawners whose data names the enemies' assault kit gave
+// another soldier, whose character is not one of that kit's). That is learned by looking too, as the
+// weapon is: a soldier the director made settles it, one of the level's own is a first guess.
+void TestWhetherASpawnerGivesTheKitAskedIsLearnedByLooking() {
+  CHECK(KitsSeen(Kits::Unknown, true, true) == Kits::Given);
+  CHECK(KitsSeen(Kits::Unknown, false, true) == Kits::Ignored);
+  CHECK(KitsSeen(Kits::Given, false, true) == Kits::Ignored);
+  CHECK(KitsSeen(Kits::Ignored, true, true) == Kits::Given);
+  CHECK(KitsSeen(Kits::Unknown, true, false) == Kits::Given);
+  CHECK(KitsSeen(Kits::Unknown, false, false) == Kits::Ignored);
+  CHECK(KitsSeen(Kits::Given, false, false) == Kits::Given);
+  CHECK(KitsSeen(Kits::Ignored, true, false) == Kits::Ignored);
+}
+
+// The kind asked for comes before the weapon: a soldier of another kind is not the one asked for.
+void TestANewSoldierComesFromASpawnerThatGivesHisKit() {
+  std::vector<SpawnerSlot> slots = {
+      {0x10, kEnemyKit, 0, 0, true, Arms::Armed, Kits::Ignored},         // arms, but makes its own soldier
+      {0x20, kSupportTestKit, 0, 0, true, Arms::Unarmed, Kits::Given},   // gives the kit, with empty hands
+  };
+  SlotChoice choice;
+  CHECK(ChooseSlot(slots, kFriendlyKit, &choice));
+  CHECK(choice.spawner == 0x20 && choice.kits == Kits::Given && choice.arms == Arms::Unarmed);
+  // One nothing is known of before either.
+  slots.push_back({0x30, kEnemyKit, 0, 0, true, Arms::Unknown, Kits::Unknown});
+  CHECK(ChooseSlot(slots, kFriendlyKit, &choice));
+  CHECK(choice.spawner == 0x30 && choice.kits == Kits::Unknown);
+  // One he will be alone in before one proven (it gives the kit asked, armed) that he would share:
+  // what an untried spawner gives is seen as he is made, and alone he can be taken away again.
+  slots.push_back({0x40, kAssaultTestKit, 2, 2, true, Arms::Armed, Kits::Given});
+  CHECK(ChooseSlot(slots, kFriendlyKit, &choice));
+  CHECK(choice.spawner == 0x30 && choice.alone);
+  // Of two he would share, the proven one before one nothing is known of.
+  slots[2].ready = false;
+  slots.push_back({0x50, kFriendlyKit, 1, 0, true, Arms::Unknown, Kits::Unknown});
+  CHECK(ChooseSlot(slots, kFriendlyKit, &choice));
+  CHECK(choice.spawner == 0x40 && choice.lift_limit && !choice.alone);
+  // Only the one that makes its own is free: it is named, and said to ignore the kit, so that the
+  // stage can refuse rather than hand over a soldier of another kind.
+  slots[1].ready = slots[2].ready = slots[3].ready = slots[4].ready = false;
+  CHECK(ChooseSlot(slots, kFriendlyKit, &choice));
+  CHECK(choice.spawner == 0x10 && choice.kits == Kits::Ignored);
+}
+
+// A soldier who came out wrong (of another kind, or with empty hands) is made again elsewhere
+// when his spawner can take him away alone and another one promises better.
+void TestASoldierWhoCameOutWrongIsMadeAgainElsewhere() {
+  std::vector<SpawnerSlot> slots = {
+      {0x10, kEnemyKit, 1, 1, true, Arms::Unarmed, Kits::Given},   // where he was made: empty hands
+      {0x20, kEnemyKit, 0, 0, true, Arms::Unknown, Kits::Unknown},
+  };
+  CHECK(WorthMakingAgain(slots, 0x10, kFriendlyKit));
+  slots[1].arms = Arms::Unarmed;   // the other is no better
+  CHECK(!WorthMakingAgain(slots, 0x10, kFriendlyKit));
+  slots[1].arms = Arms::Unknown, slots[1].kits = Kits::Ignored;   // or worse
+  CHECK(!WorthMakingAgain(slots, 0x10, kFriendlyKit));
+  slots[1].kits = Kits::Unknown, slots[1].ready = false;   // or busy
+  CHECK(!WorthMakingAgain(slots, 0x10, kFriendlyKit));
+  slots[1].ready = true;
+  slots[0].alive = 2;   // he is not alone: taking him away would take another with him
+  CHECK(!WorthMakingAgain(slots, 0x10, kFriendlyKit));
+  slots[0].alive = 2, slots[0].ours = 2;   // even another of the director's own
+  CHECK(!WorthMakingAgain(slots, 0x10, kFriendlyKit));
+  slots[0].alive = 1, slots[0].ours = 1;
+  // Of another kind, though armed: one that gives his kit with empty hands is better.
+  slots[0].kits = Kits::Ignored, slots[0].arms = Arms::Armed;
+  slots[1].arms = Arms::Unarmed;
+  CHECK(WorthMakingAgain(slots, 0x10, kFriendlyKit));
+  slots[0].kits = Kits::Given;   // he came out right: nothing to make again
+  CHECK(!WorthMakingAgain(slots, 0x10, kFriendlyKit));
+  CHECK(!WorthMakingAgain(slots, 0x99, kFriendlyKit));   // a spawner that is gone
+}
+
+// Never for his weapon from one of the level's ordinary spawners to another kind's: there he
+// would stand with it in his hands and do what that spawner's soldiers do (the firefight of
+// 2026-12-08 began this way). For his kind he is: a soldier of another kind is not the one asked.
+void TestASoldierIsNotMadeAgainAwayFromTheOrdinarySpawnersForHisWeapon() {
+  std::vector<SpawnerSlot> slots = {
+      {0x10, kFriendlyKit, 1, 1, true, Arms::Unarmed, Kits::Given},   // an ordinary one: empty hands
+      {0x20, kFriendlyKit, 1, 0, false, Arms::Unarmed, Kits::Given},  // the other ordinary one is busy
+      {0x30, kSupportTestKit, 0, 0, true, Arms::Armed, Kits::Given},  // a squad mate's, proven
+  };
+  CHECK(!WorthMakingAgain(slots, 0x10, kEnemyKit));
+  // The other ordinary one, free again and not known for empty hands, is worth it.
+  slots[1].ready = true, slots[1].arms = Arms::Unknown;
+  CHECK(WorthMakingAgain(slots, 0x10, kEnemyKit));
+  slots[1].ready = false;
+  // His kind was ignored where he was made: then another kind's spawner that gives it is better.
+  slots[0].kits = Kits::Ignored;
+  CHECK(WorthMakingAgain(slots, 0x10, kEnemyKit));
+  // And from another kind's spawner to an ordinary one always, whatever its weapon: there he
+  // stands where he is put.
+  slots = {
+      {0x30, kSupportTestKit, 1, 1, true, Arms::Armed, Kits::Given},    // where he was made
+      {0x10, kFriendlyKit, 1, 0, true, Arms::Unarmed, Kits::Unknown},   // two ordinary ones
+      {0x20, kFriendlyKit, 1, 0, true, Arms::Unarmed, Kits::Unknown},
+  };
+  CHECK(WorthMakingAgain(slots, 0x30, kEnemyKit));
+}
+
+// A new soldier's weapon is looked at to learn what his spawner gives, and he may put it away
+// for a state the level plays on him the moment he is made. Measured live in the Prologue: one who
+// had it in his hands as he appeared put it away 0.35 s later, as the level's `Player` state
+// arrived (2026-12-08, the soldier the firefight began with); another came with it put away under
+// a forklift vignette of the level's and had it in his hands 60 ms after the state was taken out.
+// So a weapon put away counts against the spawner only once his mailbox has held nothing of the
+// level's for the whole watch; one in his hands counts once it has been there steadily.
+void TestAWeaponPutAwayForAStateOfTheLevelsSaysNothingOfTheSpawner() {
+  // In his hands: after kWeaponSteadyMs, whatever plays.
+  CHECK(WeaponSeen(true, 0, 0) == WeaponLook::Wait);
+  CHECK(WeaponSeen(true, kWeaponSteadyMs - 1, 5000) == WeaponLook::Wait);
+  CHECK(WeaponSeen(true, kWeaponSteadyMs, 5000) == WeaponLook::InHands);
+  CHECK(WeaponSeen(true, kWeaponSteadyMs, 0) == WeaponLook::InHands);
+  // Put away while a state of the level's lies in his mailbox (quiet for 0 ms): nothing is said,
+  // however long.
+  CHECK(WeaponSeen(false, 0, 0) == WeaponLook::Wait);
+  CHECK(WeaponSeen(false, 1151, 0) == WeaponLook::Wait);       // the soldier of 2026-12-08
+  CHECK(WeaponSeen(false, 60000, 0) == WeaponLook::Wait);
+  // The state is out: he has the whole watch to take it up again.
+  CHECK(WeaponSeen(false, 1317, 166) == WeaponLook::Wait);     // the same soldier as the old watch ended
+  CHECK(WeaponSeen(false, 5000, kWeaponWatchMs - 1) == WeaponLook::Wait);
+  CHECK(WeaponSeen(false, 5000, kWeaponWatchMs) == WeaponLook::PutAway);
+  // Nothing ever lay in his mailbox and he came without: said after the watch.
+  CHECK(WeaponSeen(false, kWeaponWatchMs - 1, kWeaponWatchMs - 1) == WeaponLook::Wait);
+  CHECK(WeaponSeen(false, kWeaponWatchMs, kWeaponWatchMs) == WeaponLook::PutAway);
+  // Put away a moment ago, the mailbox quiet for long: he is given the time it has been away,
+  // no more (a soldier who puts it away by himself is one who comes without).
+  CHECK(WeaponSeen(false, 200, 9000) == WeaponLook::Wait);
+  CHECK(WeaponSeen(false, kWeaponWatchMs, 9000) == WeaponLook::PutAway);
+}
+
+// Asked for no kind in particular, the stage makes the level's ordinary soldier: the kit most of
+// its spawners give.
+void TestTheLevelsOrdinarySoldierIsTheKitMostSpawnersGive() {
+  CHECK(CommonestKit({{0x10, kSupportTestKit, 1, 0, true}, {0x20, kEnemyKit, 0, 0, false}, {0x30, kEnemyKit, 0, 0, true}}) ==
+        kEnemyKit);
+  CHECK(CommonestKit({{0x10, kSupportTestKit, 1, 0, true}, {0x20, kEnemyKit, 0, 0, true}}) == kSupportTestKit);
+  CHECK(CommonestKit({{0x10, "", 0, 0, true}}).empty());
+  CHECK(CommonestKit({}).empty());
+}
+
+// A spawner takes all its soldiers away at once, so it is asked to only when every one of them is
+// the director's own.
+void TestASpawnerTakesAwayOnlyTheDirectorsOwn() {
+  CHECK(MayUnspawn({0x10, kEnemyKit, 1, 1, true}));
+  CHECK(MayUnspawn({0x10, kEnemyKit, 3, 3, false}));   // busy or not
+  CHECK(!MayUnspawn({0x10, kEnemyKit, 2, 1, true}));   // one of the level's is in it
+  CHECK(!MayUnspawn({0x10, kEnemyKit, 0, 0, true}));   // nothing to take away
+}
+
+// The film's actors are made to match it: an actor of a kind (Item::kit) without a soldier is
+// given a spare one of his kind, else one is made for him; a spawner whose soldiers no actor has
+// takes them away once every actor has his.
+void TestTheCastFollowsTheFilm() {
+  const std::string enemy = kEnemyKit, friendly = kFriendlyKit;
+  std::vector<CastActor> actors = {{1, enemy, 0xA1}, {2, friendly, 0}, {3, enemy, 0}};
+  std::vector<CastSoldier> made = {{0xA1, enemy, 0x30, true}};
+  CastPlan plan = PlanCast(actors, made, 0);
+  CHECK(plan.give_item == 0 && plan.make_item == 2 && plan.unspawn.empty());   // the first without one
+
+  // A spare of his kind is given rather than another made, and stays while an actor waits.
+  made.push_back({0xB7, enemy, 0x31, true});
+  made.push_back({0xB8, friendly, 0x32, true});
+  plan = PlanCast(actors, made, 0);
+  CHECK(plan.give_item == 2 && plan.give_soldier == 0xB8 && plan.make_item == 0 && plan.unspawn.empty());
+  actors[1].soldier = 0xB8;
+  plan = PlanCast(actors, made, 0);
+  CHECK(plan.give_item == 3 && plan.give_soldier == 0xB7);
+  actors[2].soldier = 0xB7;
+
+  // Everyone has his: nothing to do.
+  plan = PlanCast(actors, made, 0);
+  CHECK(plan.give_item == 0 && plan.make_item == 0 && plan.unspawn.empty());
+
+  // An actor taken out of the film: his soldier's spawner takes him away...
+  actors.erase(actors.begin() + 1);
+  plan = PlanCast(actors, made, 0);
+  CHECK(plan.make_item == 0 && plan.unspawn.size() == 1 && plan.unspawn[0] == 0x32);
+  // ...unless it would take an actor's with him, or the level's (it cannot take one alone)...
+  made[2].spawner = 0x30;
+  CHECK(PlanCast(actors, made, 0).unspawn.empty());
+  made[2].spawner = 0x32, made[2].removable = false;
+  CHECK(PlanCast(actors, made, 0).unspawn.empty());
+  made[2].removable = true;
+  // ...or he is the one the catalog shows.
+  CHECK(PlanCast(actors, made, 0xB8).unspawn.empty());
+  // An actor with no kind (one of the level's, taken into the film) is never made.
+  actors.push_back({9, "", 0});
+  plan = PlanCast(actors, made, 0);
+  CHECK(plan.make_item == 0 && plan.give_item == 0 && plan.unspawn.size() == 1);
+}
 }  // namespace
 
 int main() {
@@ -437,11 +1082,38 @@ int main() {
   TestAFigureStandsOnItsSpot();
   TestAKindOfSoldierIsNamedAfterItsKit();
   TestASoldierOfAChosenKindComesFromASpawnerOfIt();
+  TestTheCatalogOffersTheCampaignsKits();
+  TestWhatASpawnerGivesIsLearnedByLooking();
+  TestANewSoldierComesFromTheBestSlot();
+  TestTheLevelsOrdinarySpawnersComeBeforeAnyOther();
+  TestEachNewSoldierGetsASpawnerOfHisOwnWhileThereIsOne();
+  TestASpawnerWhoseSoldiersWalkAPathComesAfterTheOtherOrdinaryOnes();
+  TestASoldierOnAPathHasItsFollowingPaused();
+  TestThePersonsOwnSoldierIsFoundWhenTheGamesPointerIsStale();
+  TestWhetherASpawnerGivesTheKitAskedIsLearnedByLooking();
+  TestANewSoldierComesFromASpawnerThatGivesHisKit();
+  TestASoldierWhoCameOutWrongIsMadeAgainElsewhere();
+  TestASoldierIsNotMadeAgainAwayFromTheOrdinarySpawnersForHisWeapon();
+  TestAWeaponPutAwayForAStateOfTheLevelsSaysNothingOfTheSpawner();
+  TestTheLevelsOrdinarySoldierIsTheKitMostSpawnersGive();
+  TestASpawnerTakesAwayOnlyTheDirectorsOwn();
+  TestTheCastFollowsTheFilm();
   TestAHeadingIsTheRotationTheGameKeeps();
   TestAnActorCanBeTurnedTowardAPoint();
   TestHeadingsAreComparedTheShortWayRound();
   TestTheKeeperReleasesASoldierTheLevelKeepsTakingBack();
+  TestASoldierOfTheDirectorsOwnIsNeverReleased();
+  TestTheAimIsKeptAsAYawOfItsOwn();
   TestTheReleaseIsAFlinchWhereHeStands();
+  TestAStateTheDirectorDidNotPlayIsTheLevels();
+  TestACueThatIsOverIsTakenOutOfTheMailbox();
+  TestAWalkIsToldFromAFallAndFromStandingStill();
+  TestAWalkIsLookedForInTheWorldsOwnTime();
+  TestWhatLiesInAMailboxIsAskedOutOnceWhileTheWorldStands();
+  TestASoldierJustPlacedIsSettledOneThingAtATime();
+  TestASoldierJustMadeIsStilledOnceWhetherHeWalksOrNot();
+  TestSettlingGivesUpRatherThanGoOnForEver();
+  TestANewSoldiersMailboxIsLookedAtOften();
   TestANewSoldierComesFromAnOrdinarySpawnerThatIsReady();
   TestACueThatWarpsItsSoldierIsNotOffered();
   TestAPointShowsWhereTheLensPutsIt();

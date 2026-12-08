@@ -220,7 +220,9 @@ int Eject(DWORD pid, bool quiet_if_absent, std::string* error) {
   }
   std::string reply;
   if (!PipeRequest(pid, "unload", 5000, &reply, error)) return 1;
-  const ULONGLONG deadline = GetTickCount64() + 5000;
+  // The plugin takes the soldiers it made out of the level before it goes: with two dozen of them
+  // that took 5.5 s (measured 2026-12-08), and a wait of 5 s here left the game without a plugin.
+  const ULONGLONG deadline = GetTickCount64() + 20000;
   while (FindPlugin(pid, nullptr)) {
     if (GetTickCount64() > deadline) {
       *error = "the plugin acknowledged the unload but is still loaded";

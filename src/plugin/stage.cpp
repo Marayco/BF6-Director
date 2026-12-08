@@ -1,6 +1,7 @@
 #include "plugin/stage.h"
 
 #include <windows.h>
+#include <intrin.h>
 #include <xmmintrin.h>
 
 #include <algorithm>
@@ -9,8 +10,10 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <set>
@@ -32,6 +35,7 @@ namespace {
 constexpr uintptr_t kServerAiSoldier = 0x148643910;    // ServerSPAICharacterEntity
 constexpr uintptr_t kServerSoldier = 0x1489A7080;      // ServerSoldierEntity (the person's own)
 constexpr uintptr_t kPlayMmEntity = 0x1488B2298;       // PlayMotionMachineExternalStateEntity
+constexpr uintptr_t kPlayMmData = 0x1488BAA98;         // its data (entity +0x38), loaded with the level
 constexpr uintptr_t kBrain = 0x148648008;              // the AI brain component
 constexpr uintptr_t kServerMmComponent = 0x1488B3218;  // ServerMotionMachineComponent
 constexpr uintptr_t kMmPlayer = 0x1488B3AC0;           // its player (the mailbox)
@@ -49,12 +53,39 @@ constexpr uintptr_t kCharacterSpawner = 0x148643230;   // ServerSPAICharacterSpa
 constexpr uintptr_t kAiSpawner = 0x14862CCA8;          // ServerDiceAISpawnerEntity
 constexpr uintptr_t kAiSpawnerOnEvent = 0x141423760;   // its slot 5
 constexpr uint32_t kSpawn = 0x0DC320DE;
+constexpr uint32_t kUnspawn = 0xCE486545;
 constexpr uintptr_t kAiManager = 0x14A02BF08;          // [it]: AI players at +0x10/+0x18
+constexpr uintptr_t kAssetTable = 0x149ACF0A0;         // {u64 key, asset*} sorted by key: begin here, end at +8
+constexpr uintptr_t kKitClassInfo = 0x149303770;       // the kit's class: +0x38/+0x3A its first and last class id
+constexpr uintptr_t kCharacter = 0x1488A1F38;          // a character definition (CD_*): who a soldier is built as
+constexpr uintptr_t kCharacterComponent = 0x1488A1170; // the client soldier's component that keeps it at +0x60
+constexpr uintptr_t kKitReference = 0x14928A910;       // the type of a property record that holds a kit
 
 constexpr uint32_t kBrainUpdateSlot = 39;   // 30 a second, on the server's AI thread
+constexpr uint32_t kSpawnerUpdateSlot = 11; // a character spawner's: 30 a second, in a frozen world too
 constexpr uint32_t kCallTimeoutMs = 3000;
+constexpr uint32_t kPumpTimeoutMs = 500;    // for a spawner that may not be updated at all (OnSpawner)
 constexpr uintptr_t kOwnerOffset = 0x17B0;  // brain and MM component +0x18 = soldier + this
 constexpr uintptr_t kPlayerFromComponent = 0x6230;
+constexpr uintptr_t kAimYawOffset = 0x1584; // server soldier: where he aims (core/cast AimYaw)
+// The game's own record of each AI soldier, read by his AI every tick: [kAgents] is the agent
+// system, [it + kAgentRecords] an array of one record for each AI slot; a soldier's slot is the int
+// at [soldier + kAiControlOffset] + 0x50. The byte at kAgentInState is 1 for as long as a state
+// lies in the layer of his mailbox (found live 2026-12-08).
+constexpr uintptr_t kAgents = 0x14A02BF10;
+constexpr uintptr_t kAgentRecords = 0xC9150;
+constexpr uintptr_t kAgentRecordSize = 0x2A0;
+constexpr uintptr_t kAgentInState = 0x279;
+constexpr uintptr_t kAiControlOffset = 0x1700;
+// And of the waypoint path each agent follows (the level's patrol routes): [it + kAgentPaths], one
+// entry for each AI slot; +kPathId the path's id (-1: none), +kPathFlags a word of flags, of which
+// the game's own Pause sets core/cast kPathPaused (the handlers 0x14241FF20 and 0x14241FEE0 of the
+// level's waypoint follower set and clear it, checked against code).
+constexpr uintptr_t kAgentPaths = 0xC9840;
+constexpr uintptr_t kAgentPathSize = 0x170;
+constexpr uintptr_t kPathId = 0x38;
+constexpr uintptr_t kPathFlags = 0xA4;
+constexpr int kAgentSlots = 128;
 constexpr float kPairDistance = 0.5f;
 constexpr int kTurnAttempts = 8;
 
@@ -70,7 +101,22 @@ std::thread g_worker;
 std::atomic<bool> g_stop{false};
 // The soldiers the stage made itself (Spawn), under g_mutex.
 std::vector<Made> g_made;
-uintptr_t g_spawner = 0;   // the character spawner the last one came from
+// The level's character spawners, under g_mutex: those of the soldiers a scan found and those the
+// scan found itself. One found once stays known (a scan reads only memory the game has in use, so
+// a spawner with no soldier is missed by some); each is checked by its table whenever it is used.
+std::vector<uintptr_t> g_spawners;
+// What a spawner was seen to give its soldiers (core/cast ArmsSeen, KitsSeen), under g_mutex. Known
+// by where it takes its kit from (FamilyOf): 23 of the Prologue's ambient spawners share one place,
+// and what one of them gives the others give.
+std::map<uintptr_t, Arms> g_arms;
+std::map<uintptr_t, Kits> g_kits;
+// The character spawners one of whose soldiers was seen on a waypoint path of the level's (core/cast
+// SpawnerSlot::walks), under g_mutex. That goes by the spawner itself, not by where it takes its
+// kit from: 3 of the 23 that share one record in the Prologue. Kept once seen: a soldier's path is
+// forgotten by the game while a state plays on him and when he is moved.
+std::set<uintptr_t> g_walks;
+// The plugin is going: no new work is taken, and a soldier is not made a second time.
+std::atomic<bool> g_leaving{false};
 // Client soldiers playing a cue the director gave them (Play): until Stop for a cue that loops,
 // and for as long as the cue is for one that plays once, counted in the world's own time.
 struct Act {
@@ -79,6 +125,33 @@ struct Act {
   std::chrono::steady_clock::time_point counted{};
 };
 std::map<uintptr_t, Act> g_performing;
+// Server soldier -> the state the stage last played on him (a cue, or the flinch that frees him),
+// under g_mutex: what lies in his mailbox and is not this, the level played (core/cast
+// PlayedByTheLevel).
+std::map<uintptr_t, uintptr_t> g_played;
+// Held while a cue is asked for and written down as playing, and while what lies in a mailbox is
+// looked at and taken out (QuietMade): between the two a cue just asked for would look like one
+// that is over, or like the level's.
+std::mutex g_mailbox_mutex;
+// Server soldier -> where a soldier of the stage's own was last put in his place, and when
+// (SettlePlaced), under g_mutex: what the level plays on a new soldier may take him from there after
+// he was settled, and he is put back (the keeper).
+struct Post {
+  float lifted[3] = {0, 0, 0};
+  float heading = 0;
+  std::chrono::steady_clock::time_point at{};
+};
+std::map<uintptr_t, Post> g_posts;
+// Server soldier -> the state last asked out of his mailbox, and when (QuietMade; core/cast AskOut),
+// under g_mutex.
+struct AskedOut {
+  uintptr_t state = 0;
+  std::chrono::steady_clock::time_point at{};
+};
+std::map<uintptr_t, AskedOut> g_asked_out;
+// One soldier is settled at a time: the thread that makes soldiers and the keeper both do it.
+// Taken before g_mailbox_mutex, never after.
+std::mutex g_settle_mutex;
 
 template <typename T>
 bool Read(uintptr_t address, T* out) {
@@ -93,6 +166,81 @@ uintptr_t Word(uintptr_t address) {
 bool IsServerSoldier(uintptr_t object) {
   const uintptr_t table = vtable_probe::TableOf(object);
   return table == kServerAiSoldier || table == kServerSoldier;
+}
+
+// A character spawner whose AI spawner answers ([[+0x240]] - 8).
+bool IsSpawner(uintptr_t object) {
+  if (!object || vtable_probe::TableOf(object) != kCharacterSpawner) return false;
+  const uintptr_t handle = Word(object + 0x240);
+  const uintptr_t inner = handle ? Word(handle) : 0;
+  return inner > 8 && vtable_probe::TableOf(inner - 8) == kAiSpawner;
+}
+
+// The level's own record of the kit a spawner gives, 0 when it has none. A spawner placed by a
+// prefab of the level's takes its kit from a property of that prefab, not from its AI spawner's
+// data: behind the spawner lies a table of pointers to the prefab's property records (40 bytes
+// each: the value, then its type), and the one whose type is a kit's (kKitReference) is read when
+// a soldier is made. Measured live 2026-12-07 in the Prologue: 23 ambient spawners point (from
+// +0x5A8, a pointer with its lowest bit clear) at one record that holds Friendlies_Assault_US,
+// while their shared data names Enemy_Assault_SP_Build_Random; with the data's kit changed they
+// made the same US soldier, and with the record's changed they made the kit written there (a
+// named squad member, an enemy sniper, an enemy rifleman: seen in the game's own frames), armed.
+// The squad's four spawners have no such record and give the kit of their data.
+std::mutex g_records_mutex;
+std::map<uintptr_t, uintptr_t> g_kit_records;   // character spawner -> its record, 0 for none
+uintptr_t KitRecordOf(uintptr_t character) {
+  {
+    std::lock_guard<std::mutex> lock(g_records_mutex);
+    const auto known = g_kit_records.find(character);
+    if (known != g_kit_records.end() && (known->second == 0 || Word(known->second + 8) == kKitReference)) {
+      return known->second;
+    }
+  }
+  uintptr_t record = 0;
+  uint64_t words[32];
+  for (uintptr_t at = character + 0x2C0; at < character + 0x1000 && !record; at += sizeof(words)) {
+    if (!xhook::memory::ReadSafe(at, words, sizeof(words))) break;
+    for (uint64_t word : words) {
+      const uintptr_t one = static_cast<uintptr_t>(word & ~uint64_t{1});
+      if (one < 0x10000 || one > 0x00007FFFFFFFFFFFull || (one & 7) != 0) continue;
+      if (Word(one + 8) != kKitReference || Word(Word(one)) != kKit) continue;
+      record = one;
+      break;
+    }
+  }
+  std::lock_guard<std::mutex> lock(g_records_mutex);
+  g_kit_records[character] = record;
+  return record;
+}
+
+// What is known of one spawner is known of those that take their kit from the same place: the
+// same record of the level's, or the same data of their AI spawners ([ai+0x38]).
+uintptr_t FamilyOf(uintptr_t character) {
+  if (!IsSpawner(character)) return 0;
+  const uintptr_t record = KitRecordOf(character);
+  return record ? record : Word(Word(Word(character + 0x240)) - 8 + 0x38);
+}
+
+// How many soldiers of a spawner live (its list, +0x250 to +0x258).
+size_t ListCount(uintptr_t character) {
+  const uintptr_t begin = Word(character + 0x250), end = Word(character + 0x258);
+  return begin && end >= begin && end - begin <= 8 * 256 ? static_cast<size_t>((end - begin) / 8) : 0;
+}
+
+// A server soldier who lives. One taken away leaves his memory as it was for a while, his table
+// included, so an AI soldier counts only while the spawner that made him (+0x130) still lists him.
+bool Alive(uintptr_t soldier) {
+  const uintptr_t table = vtable_probe::TableOf(soldier);
+  if (table == kServerSoldier) return true;
+  if (table != kServerAiSoldier) return false;
+  const uintptr_t spawner = Word(soldier + 0x130);
+  if (!IsSpawner(spawner)) return true;   // made some other way: nothing to check him against
+  const uintptr_t begin = Word(spawner + 0x250);
+  const size_t count = ListCount(spawner);
+  for (size_t i = 0; i < count; ++i) {
+    if (Word(begin + 8 * i) == soldier) return true;
+  }
+  return false;
 }
 
 bool ServerPosition(uintptr_t soldier, float out[3]) {
@@ -159,10 +307,78 @@ std::string StateName(uintptr_t state) {
   return {};
 }
 
+// Whether he has his weapon in his hands: the client soldier's weapons component ([+0x1700]) keeps
+// a byte at +0x81 that is 1 while it is put away. Measured live 2026-12-07 on 19 soldiers against
+// their pictures: 0 on the seven who held a rifle, 1 on the twelve whose hands were empty (the
+// rifle on their back). False when it cannot be read.
+bool ClientArmed(uintptr_t client_soldier, bool* armed) {
+  const uintptr_t weapons = Word(client_soldier + 0x1700);
+  uint8_t away = 0;
+  if (!weapons || !Read(weapons + 0x81, &away) || away > 1) return false;
+  *armed = away == 0;
+  return true;
+}
+
+// The character a client soldier was built as: a pointer to his definition (table kCharacter, the
+// CD_* assets) at +0x60 of one of his components (table kCharacterComponent; his components are
+// listed at [+0x68] as a server soldier's are). Read live 2026-12-07 on six soldiers made of six
+// kits: the component was the second of 49 each time, inside the soldier's own memory (at +0x22F0
+// or +0x4660) or apart from it, and the character one of the kit's every time (CD_TRT6053BELT_M
+// for the enemies' recon kit, CD_CHA6007ROOK for the squad's). 0 when none is read.
+uintptr_t CharacterOf(uintptr_t client_soldier) {
+  const uintptr_t list = client_soldier ? Word(client_soldier + 0x68) : 0;
+  uint8_t count = 0;
+  if (!list || !Read(list + 8, &count)) return 0;
+  for (uint8_t i = 0; i < count; ++i) {
+    const uintptr_t component = Word(list + 0x10 + i * 0x20u + 0x10);
+    if (!component || Word(component) != kCharacterComponent) continue;
+    const uintptr_t character = Word(component + 0x60);
+    return character && Word(character) == kCharacter ? character : 0;
+  }
+  return 0;
+}
+
+// Whether a client soldier is of a kit: his character is the kit's own ([kit+0x50]) or one of its
+// list ([kit+0x90], pointers, their count in the four bytes before them). Read live 2026-12-07 on
+// the 27 kits the Prologue has loaded: the enemies' and friendlies' kits have a list (64, 4 or 2),
+// the named squad's kits their one character, and five kits none at all (the multiplayer game's
+// four and one of a cinematic's): of those nothing can be said.
+enum class OfKit { NotKnown, Yes, No };
+OfKit IsOfKit(uintptr_t kit, uintptr_t client_soldier) {
+  if (!kit || Word(kit) != kKit) return OfKit::NotKnown;
+  const uintptr_t first = Word(kit + 0x50), list = Word(kit + 0x90);
+  uint32_t count = 0;
+  if (list && (!Read(list - 4, &count) || count > 256)) count = 0;
+  if (!first && count == 0) return OfKit::NotKnown;
+  const uintptr_t character = CharacterOf(client_soldier);
+  if (!character) return OfKit::NotKnown;
+  if (character == first) return OfKit::Yes;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (Word(list + 8 * i) == character) return OfKit::Yes;
+  }
+  return OfKit::No;
+}
+
+// What the level's own soldiers say of their spawners (further down, with the spawners).
+void Learn();
+// The keeper looks after every soldier the stage made, kept on a mark or not (further down).
+void StartKeeper();
+
 void Scan() {
   const auto started = std::chrono::steady_clock::now();
   std::string error;
-  const std::vector<std::string> values = {"0x148643910", "0x1489A7080", "0x1488B2298"};
+  // The level's cues are read from its PlayMotionMachineExternalStateEntity objects and from the
+  // data of such entities by itself: the data stays loaded with the level when the entities go
+  // (measured live 2026-12-07 in the Prologue: with every AI soldier taken away 6 of 44 entities
+  // were left, and all 30 data objects with their states).
+  const std::vector<std::string> values = {"0x148643910", "0x1489A7080", "0x1488B2298", "0x1488BAA98",
+                                           "0x148643230"};
+  {
+    // Where each spawner takes its kit from is looked up again: a level that came since may have
+    // put another spawner where one stood.
+    std::lock_guard<std::mutex> lock(g_records_mutex);
+    g_kit_records.clear();
+  }
   if (!seek::Start(values, &error)) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_status.scanning = false;
@@ -179,6 +395,7 @@ void Scan() {
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
   }
   std::vector<uintptr_t> soldiers;
+  std::vector<uintptr_t> spawners;
   std::vector<Cue> cues;
   size_t warping = 0;
   for (size_t v = 0; v < values.size(); ++v) {
@@ -187,11 +404,16 @@ void Scan() {
     if (!seek::Hits(values[v], seek::kMaxHits, &hits, &total)) continue;
     for (uintptr_t hit : hits) {
       if (v < 2) {
-        if (IsServerSoldier(hit)) soldiers.push_back(hit);
+        if (Alive(hit)) soldiers.push_back(hit);
         continue;
       }
-      if (Word(hit) != kPlayMmEntity) continue;
-      const uintptr_t data = Word(hit + 0x38);
+      if (v == 4) {
+        if (IsSpawner(hit)) spawners.push_back(hit);
+        continue;
+      }
+      // An entity keeps its data at +0x38; a hit on the data's table is the data.
+      if (Word(hit) != (v == 2 ? kPlayMmEntity : kPlayMmData)) continue;
+      const uintptr_t data = v == 2 ? Word(hit + 0x38) : hit;
       const uintptr_t state = data ? Word(data + 0xA8) : 0;
       if (!state || !Word(state + 0x78)) continue;
       if (std::any_of(cues.begin(), cues.end(), [&](const Cue& c) { return c.state == state; })) continue;
@@ -210,11 +432,11 @@ void Scan() {
   }
   std::sort(cues.begin(), cues.end(), [](const Cue& a, const Cue& b) { return a.name < b.name; });
   const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  {
   std::lock_guard<std::mutex> lock(g_mutex);
   // A soldier made while the scan ran may have been missed by it: he is known all the same.
   for (const Made& made : g_made) {
-    if (IsServerSoldier(made.server_soldier) &&
-        std::find(soldiers.begin(), soldiers.end(), made.server_soldier) == soldiers.end()) {
+    if (Alive(made.server_soldier) && std::find(soldiers.begin(), soldiers.end(), made.server_soldier) == soldiers.end()) {
       soldiers.push_back(made.server_soldier);
     }
   }
@@ -222,6 +444,28 @@ void Scan() {
   for (auto it = g_pairs.begin(); it != g_pairs.end();) {
     const bool found = std::find(g_soldiers.begin(), g_soldiers.end(), it->second) != g_soldiers.end();
     it = found ? std::next(it) : g_pairs.erase(it);
+  }
+  // The spawners: the scan's own, those the soldiers came from, and those known before.
+  for (uintptr_t soldier : g_soldiers) spawners.push_back(Word(soldier + 0x130));
+  spawners.insert(spawners.end(), g_spawners.begin(), g_spawners.end());
+  g_spawners.clear();
+  for (uintptr_t spawner : spawners) {
+    if (IsSpawner(spawner) && std::find(g_spawners.begin(), g_spawners.end(), spawner) == g_spawners.end()) {
+      g_spawners.push_back(spawner);
+    }
+  }
+  std::sort(g_spawners.begin(), g_spawners.end());
+  // What is known of a family of spawners is kept while a spawner of it is still there.
+  std::set<uintptr_t> families;
+  for (uintptr_t spawner : g_spawners) families.insert(FamilyOf(spawner));
+  for (auto it = g_arms.begin(); it != g_arms.end();) {
+    it = families.count(it->first) ? std::next(it) : g_arms.erase(it);
+  }
+  for (auto it = g_kits.begin(); it != g_kits.end();) {
+    it = families.count(it->first) ? std::next(it) : g_kits.erase(it);
+  }
+  for (auto it = g_walks.begin(); it != g_walks.end();) {
+    it = std::binary_search(g_spawners.begin(), g_spawners.end(), *it) ? std::next(it) : g_walks.erase(it);
   }
   g_cues = std::move(cues);
   g_status.scanning = false;
@@ -231,42 +475,139 @@ void Scan() {
   g_status.warping = warping;
   g_status.seconds = seconds;
   g_status.error.clear();
-  log::Line("stage: %zu server soldiers, %zu cues in %.1f s", g_status.soldiers, g_status.cues, seconds);
+  g_status.spawners = g_spawners.size();
+  log::Line("stage: %zu server soldiers, %zu spawners, %zu cues in %.1f s", g_status.soldiers, g_spawners.size(),
+            g_status.cues, seconds);
+  }
+  Learn();
 }
 
-// Runs function(args) on the brain's own update. The brain gets a table probe the first time.
-// One call at a time: the editor's requests and the keeper of the marks share the game's AI thread.
+// One call into the game at a time: the editor's requests, the keeper of the marks and the making
+// of soldiers share the game's server thread.
 std::mutex g_call_mutex;
-bool OnBrain(uintptr_t brain, uintptr_t function, const uint64_t args[4], std::string* error) {
-  std::lock_guard<std::mutex> lock(g_call_mutex);
+// The spawner whose update answered last (OnSpawner), and where its search goes on; under
+// g_call_mutex.
+uintptr_t g_pump = 0;
+size_t g_pump_turn = 0;
+
+enum class Called { Done, TimedOut, Failed };
+
+// Runs function(args) where the game itself passes `slot` of `object`'s table, on the game's own
+// thread. The object gets a table probe for it (vtable_probe.h); one put on for a call that did not
+// run comes off again unless `keep_probe`. With g_call_mutex held. A call that timed out was
+// withdrawn: it does not run later.
+Called CallOn(uintptr_t object, uint32_t slot, uintptr_t function, const uint64_t args[4], uint32_t timeout_ms,
+              bool keep_probe, std::string* error) {
   // A frozen world's AI does not run: it takes a breath for the call (world_time.h).
-  world_time::Breathe(static_cast<int>(kCallTimeoutMs) + 200);
+  world_time::Breathe(static_cast<int>(timeout_ms) + 200);
   struct Settled {
     ~Settled() { world_time::Settle(250); }
   } settled;
-  if (!vtable_probe::Has(brain)) {
+  bool added = false;
+  if (!vtable_probe::Has(object)) {
     uint32_t watched = 0;
-    if (!vtable_probe::Add(brain, 0, error, &watched)) return false;
+    if (!vtable_probe::Add(object, 0, error, &watched)) return Called::Failed;
+    added = true;
+    if (watched <= slot) {
+      std::string ignored;
+      vtable_probe::Remove(object, &ignored);
+      *error = "its table is shorter than the slot asked for";
+      return Called::Failed;
+    }
   }
   uint64_t value = 0;
   uint32_t fault = 0;
   uint32_t thread = 0;
-  switch (vtable_probe::Call(brain, kBrainUpdateSlot, function, args, kCallTimeoutMs, &value, &fault, &thread)) {
-    case safe_point::CallStatus::Done:
+  const safe_point::CallStatus status = vtable_probe::Call(object, slot, function, args, timeout_ms, &value, &fault, &thread);
+  if (status == safe_point::CallStatus::Done) return Called::Done;
+  if (added && !keep_probe) {
+    std::string ignored;
+    vtable_probe::Remove(object, &ignored);
+  }
+  if (status == safe_point::CallStatus::TimedOut) return Called::TimedOut;
+  if (status == safe_point::CallStatus::Faulted) {
+    char text[96];
+    std::snprintf(text, sizeof(text), "the game's code faulted (0x%08X) and was stopped", fault);
+    *error = text;
+  } else {
+    *error = "no call point";
+  }
+  return Called::Failed;
+}
+
+// Runs function(args) on the brain's own update. The brain gets a table probe the first time.
+bool OnBrain(uintptr_t brain, uintptr_t function, const uint64_t args[4], std::string* error) {
+  std::lock_guard<std::mutex> lock(g_call_mutex);
+  // Only of a soldier who lives and whom the stage knows. One taken away is forgotten under this
+  // mutex before he goes (Unspawn), so nothing is asked of a brain that is being destroyed.
+  const uintptr_t owner = vtable_probe::TableOf(brain) == kBrain ? Word(brain + 0x18) : 0;
+  bool known = false;
+  if (owner > kOwnerOffset) {
+    const uintptr_t soldier = owner - kOwnerOffset;
+    {
+      std::lock_guard<std::mutex> inner(g_mutex);
+      known = std::find(g_soldiers.begin(), g_soldiers.end(), soldier) != g_soldiers.end();
+    }
+    known = known && Alive(soldier);
+  }
+  if (!known) {
+    *error = "he is no longer in the level";
+    return false;
+  }
+  switch (CallOn(brain, kBrainUpdateSlot, function, args, kCallTimeoutMs, true, error)) {
+    case Called::Done:
       return true;
-    case safe_point::CallStatus::TimedOut:
+    case Called::TimedOut:
       *error = "his brain did not run within 3 s (the world may be frozen): nothing was done";
       return false;
-    case safe_point::CallStatus::Faulted: {
-      char text[96];
-      std::snprintf(text, sizeof(text), "the game's code faulted (0x%08X) and was stopped", fault);
-      *error = text;
-      return false;
-    }
     default:
-      *error = "no call point";
       return false;
   }
+}
+
+// Runs function(args) on a character spawner's own update (slot 11), on the server's thread.
+// Measured live 2026-12-07 in the Prologue: the squad's four spawners pass that slot 30 times a
+// second with or without soldiers, in a frozen world too; an ambient one passes it only while it
+// has a soldier, and a call handed to an empty one never runs. Any spawner's update will do: a
+// Spawn event for an empty ambient spawner sent from another's update made its soldier 0.6 s
+// later, and Unspawn works the same way. So the one that answered last is asked first, then
+// `first`, then those that have soldiers, then the others in turn.
+bool OnSpawner(uintptr_t first, uintptr_t function, const uint64_t args[4], std::string* error) {
+  std::vector<uintptr_t> known;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    known = g_spawners;
+  }
+  std::lock_guard<std::mutex> lock(g_call_mutex);
+  std::vector<uintptr_t> order;
+  const auto add = [&](uintptr_t one) {
+    if (one && IsSpawner(one) && std::find(order.begin(), order.end(), one) == order.end()) order.push_back(one);
+  };
+  add(g_pump);
+  add(first);
+  for (uintptr_t one : known) {
+    if (ListCount(one) > 0) add(one);
+  }
+  for (size_t i = 0; i < known.size(); ++i) add(known[(i + g_pump_turn) % known.size()]);
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(kCallTimeoutMs);
+  for (uintptr_t one : order) {
+    if (g_stop || std::chrono::steady_clock::now() > until) break;
+    const bool pump = one == g_pump;
+    switch (CallOn(one, kSpawnerUpdateSlot, function, args, pump ? 1000 : kPumpTimeoutMs, false, error)) {
+      case Called::Done:
+        g_pump = one;
+        return true;
+      case Called::Failed:
+        return false;
+      case Called::TimedOut:
+        if (pump) g_pump = 0;
+        ++g_pump_turn;
+        break;
+    }
+  }
+  *error = order.empty() ? "this level has no spawner of AI soldiers"
+                         : "none of the level's spawners is being updated: nothing was done";
+  return false;
 }
 
 struct Cast {
@@ -491,6 +832,23 @@ bool StoreTurn(uintptr_t rotation, const float q[4]) {
   }
 }
 
+// Where he aims, for a heading (core/cast AimYaw): the float the game's own getter reads
+// (server soldier +0xF00, an object in him, slot 9: `movss xmm0, [rcx+0x684]`). While he plays an
+// external state the game sets it from his body every tick; with nothing to play it is his AI's own
+// (the yaw plus what the AI steers, and a held AI steers nothing) and his body is turned to it.
+// False when what is there now is no such yaw: then nothing is written.
+bool StoreAim(uintptr_t soldier, float heading) {
+  float now = 0;
+  if (!Read(soldier + kAimYawOffset, &now) || !std::isfinite(now) || now < -7.0f || now > 7.0f) return false;
+  const float yaw = AimYaw(heading);
+  __try {
+    *reinterpret_cast<volatile float*>(soldier + kAimYawOffset) = yaw;
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+}
+
 }  // namespace
 
 bool Face(uintptr_t client_soldier, float heading, std::string* error) {
@@ -511,12 +869,19 @@ bool Face(uintptr_t client_soldier, float heading, std::string* error) {
   // froze read back as written and never reached the soldier the person sees, three times out of
   // three, while the same turn written once more did within 0.7 s. So there the turn counts only
   // when his client half shows it, and is written again when it does not.
+  //
+  // And a soldier with nothing to play is turned by his AI to where he aims (measured live
+  // 2026-12-08 on 22 made soldiers: with only the turn above written, 14 of the 15 whose mailbox
+  // was empty were turned back within 0.4 s, by a turn on the spot that stops up to 0.4 rad short;
+  // with the aim written he turned to it and stayed). So where he aims is written first, each
+  // time: his body and his aim then agree and his AI has nothing to turn.
   const bool frozen = world_time::Get().frozen;
   bool held = false;
   for (int attempt = 0; attempt < kTurnAttempts; ++attempt) {
     world_time::Breathe(400);   // a frozen world's motion machines stand still (world_time.h)
     const uintptr_t rotation = RotationSlot(cast.soldier, error);
     if (!rotation) return false;
+    StoreAim(cast.soldier, heading);
     if (!StoreTurn(rotation, q)) {
       *error = "his facing could not be written";
       return false;
@@ -583,15 +948,88 @@ bool PlayCue(uintptr_t client_soldier, size_t index, std::string* error) {
     *error = "that cue belongs to another kind of motion machine, or the level that had it is gone";
     return false;
   }
+  // Written down before it is asked for: from the request on it is the stage's own, not the level's.
+  uintptr_t before = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    before = g_played[cast.soldier];
+    g_played[cast.soldier] = cue.state;
+    g_asked_out.erase(cast.soldier);   // what is played now was not asked out yet, whatever was before
+  }
   const uint64_t args[4] = {player, cue.state, cue.params, 0};
   const bool ok = OnBrain(cast.brain, kPlay, args, error);
-  if (ok) log::Line("stage: cue %s on %p", cue.name.c_str(), reinterpret_cast<void*>(cast.soldier));
+  if (ok) {
+    log::Line("stage: cue %s on %p", cue.name.c_str(), reinterpret_cast<void*>(cast.soldier));
+  } else {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_played[cast.soldier] = before;
+  }
   return ok;
+}
+
+// The state in the layer a soldier's motion machine plays external states on: 0 when it is empty
+// (mailbox: the layer in use at +0x3B8, each layer's state at +0x220 + layer * 0x20).
+uintptr_t StateInMailbox(uintptr_t player, uint8_t* layer_out) {
+  uint8_t layer = 0;
+  if (!player || !Read(player + 0x3B8, &layer) || layer >= 12) return 0;
+  if (layer_out) *layer_out = layer;
+  return Word(player + 0x220 + layer * 0x20u);
+}
+
+// Whether the game's record of his AI has him in a state (kAgents): his AI reads it each tick, and
+// while it is set it lets go of what it had him at. False when the record cannot be read.
+// A server soldier's AI slot: his place in the game's arrays of agents (kAgents). -1 when it
+// cannot be read.
+int AgentSlot(uintptr_t server_soldier) {
+  const uintptr_t control = Word(server_soldier + kAiControlOffset);
+  int32_t slot = -1;
+  return control && Read(control + 0x50, &slot) && slot >= 0 && slot < kAgentSlots ? slot : -1;
+}
+
+bool AiHasHimInState(uintptr_t server_soldier, bool* in_state) {
+  const uintptr_t system = Word(kAgents);
+  const uintptr_t records = system ? Word(system + kAgentRecords) : 0;
+  const int slot = AgentSlot(server_soldier);
+  uint8_t byte = 0;
+  if (!records || slot < 0) return false;
+  if (!Read(records + static_cast<uintptr_t>(slot) * kAgentRecordSize + kAgentInState, &byte) || byte > 1) return false;
+  *in_state = byte == 1;
+  return true;
+}
+
+// Where the game keeps the waypoint path a soldier follows (kAgentPaths), and what stands there:
+// false when it cannot be read.
+bool PathOf(uintptr_t server_soldier, uintptr_t* entry, int32_t* path, uint32_t* flags) {
+  const uintptr_t system = Word(kAgents);
+  const uintptr_t paths = system ? Word(system + kAgentPaths) : 0;
+  const int slot = AgentSlot(server_soldier);
+  if (!paths || slot < 0) return false;
+  *entry = paths + static_cast<uintptr_t>(slot) * kAgentPathSize;
+  return Read(*entry + kPathId, path) && Read(*entry + kPathFlags, flags);
+}
+
+// Sets or clears bits of a word the game changes from its own threads without a lock, in one
+// interlocked step: a change of the game's is never lost to it. (This one may be lost to the
+// game's, which is why what was set is looked at again.)
+bool ChangeBits(uintptr_t address, uint32_t bits, bool set) {
+  if (address % 4 != 0) return false;
+  __try {
+    volatile long* word = reinterpret_cast<volatile long*>(address);
+    if (set) {
+      _InterlockedOr(word, static_cast<long>(bits));
+    } else {
+      _InterlockedAnd(word, static_cast<long>(~bits));
+    }
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
 }
 
 }  // namespace
 
 bool Play(uintptr_t client_soldier, size_t index, std::string* error) {
+  std::lock_guard<std::mutex> mailbox(g_mailbox_mutex);
   if (!PlayCue(client_soldier, index, error)) return false;
   std::lock_guard<std::mutex> lock(g_mutex);
   Act act;
@@ -637,6 +1075,7 @@ bool Stop(uintptr_t client_soldier, std::string* error) {
     return false;
   }
   const uint64_t args[4] = {player, layer, 0, 0};
+  std::lock_guard<std::mutex> mailbox(g_mailbox_mutex);
   const bool ok = OnBrain(cast.brain, kAbortLayer, args, error);
   if (ok) {
     log::Line("stage: stopped what %p played on layer %u", reinterpret_cast<void*>(cast.soldier), static_cast<unsigned>(layer));
@@ -666,14 +1105,16 @@ bool Performing(uintptr_t client_soldier) {
 namespace {
 
 // Plays the first in-place cue his motion machine takes (core/cast ReleaseCues): it replaces a
-// state that holds him. `played` is its name.
+// state that holds him. `played` is its name. It is played as a cue the director gave him (Play):
+// he is left alone for as long as it is, and on a soldier of the stage's own it is taken out of
+// his mailbox when it is over.
 bool PlayRelease(uintptr_t client_soldier, const std::atomic<bool>& stop, std::string* played, std::string* error) {
   std::vector<std::string> names;
   for (const Cue& cue : Cues()) names.push_back(cue.name);
   *error = "no cue of the level plays on him";
   for (size_t index : ReleaseCues(names)) {
     if (stop) return false;
-    if (PlayCue(client_soldier, index, error)) {
+    if (Play(client_soldier, index, error)) {
       *played = names[index];
       return true;
     }
@@ -826,20 +1267,30 @@ Outcome LastOutcome() {
 
 namespace {
 
-// The pair of spawners a soldier of the level came from (stage.h, Spawn).
+// The pair of spawners the level makes a soldier with (stage.h, Spawn).
 struct Spawner {
-  uintptr_t character = 0;   // the ServerSPAICharacterSpawnEntity that built him
+  uintptr_t character = 0;   // the ServerSPAICharacterSpawnEntity that builds the soldier
   uintptr_t ai = 0;          // its ServerDiceAISpawnerEntity
-  uintptr_t data = 0;        // the character spawner's data: what it makes
-  uintptr_t soldier = 0;     // a living soldier of it: his brain's update is where the request is made
-  uintptr_t kind = 0;        // the kit its AI spawner gives (stage.h Kinds), 0 when none was read
+  uintptr_t data = 0;        // the character spawner's data: its limits
+  uintptr_t ai_data = 0;     // the AI spawner's data: its +0x20 is a kit
+  uintptr_t record = 0;      // the level's record of its kit (KitRecordOf), 0 for none
+  uintptr_t family = 0;      // FamilyOf: what is known of it is known under this
+  uintptr_t kind = 0;        // the kit it gives as it stands (stage.h Kinds), 0 when none was read
   std::string kit;           // the kit's path
+  size_t alive = 0;          // its soldiers that live
   bool ready = false;        // it can take a request now
 };
 
-size_t ListCount(uintptr_t character) {
-  const uintptr_t begin = Word(character + 0x250), end = Word(character + 0x258);
-  return begin && end >= begin ? static_cast<size_t>((end - begin) / 8) : 0;
+// A spawner's living soldiers (+0x250 to +0x258).
+std::vector<uintptr_t> SoldiersOf(uintptr_t character) {
+  std::vector<uintptr_t> soldiers;
+  const uintptr_t begin = Word(character + 0x250);
+  const size_t count = ListCount(character);
+  for (size_t i = 0; i < count; ++i) {
+    const uintptr_t soldier = Word(begin + 8 * i);
+    if (IsServerSoldier(soldier)) soldiers.push_back(soldier);
+  }
+  return soldiers;
 }
 
 size_t AiPlayers() {
@@ -848,33 +1299,33 @@ size_t AiPlayers() {
   return begin && end >= begin ? static_cast<size_t>((end - begin) / 8) : 0;
 }
 
-bool SpawnerOf(uintptr_t soldier, Spawner* out) {
-  const uintptr_t character = Word(soldier + 0x130);
-  if (!character || vtable_probe::TableOf(character) != kCharacterSpawner) return false;
-  const uintptr_t handle = Word(character + 0x240);
-  const uintptr_t inner = handle ? Word(handle) : 0;
-  const uintptr_t ai = inner > 8 ? inner - 8 : 0;
-  if (!ai || vtable_probe::TableOf(ai) != kAiSpawner) return false;
+bool ReadSpawner(uintptr_t character, Spawner* out) {
+  if (!IsSpawner(character)) return false;
+  *out = Spawner();
   out->character = character;
-  out->ai = ai;
+  out->ai = Word(Word(character + 0x240)) - 8;
   out->data = Word(character + 0x40);
-  out->soldier = soldier;
-  const uintptr_t ai_data = Word(ai + 0x38);
-  const uintptr_t kit = ai_data ? Word(ai_data + 0x20) : 0;
-  if (kit && vtable_probe::TableOf(kit) == kKit) {
+  out->ai_data = Word(out->ai + 0x38);
+  out->record = KitRecordOf(character);
+  out->family = out->record ? out->record : out->ai_data;
+  const uintptr_t kit = out->record ? Word(out->record) : out->ai_data ? Word(out->ai_data + 0x20) : 0;
+  if (kit && Word(kit) == kKit) {
     out->kind = kit;
     out->kit = AsciiAt(Word(kit + 0x18), 200);
   }
+  out->alive = ListCount(character);
   uint8_t enabled = 0, pending = 1, stored = 1, state = 1;
   uint32_t bits = 1, flags = 0;
   int32_t unlimited = 0, alive = 0;
   // Its limit of soldiers alive is read through +0x188: a source of the level's when one is set
   // and live (bit 0x40 of its +0x24), else the int +0x190 points at, the data's own (+0x124).
+  // Read live 2026-12-07 on the Prologue's 32 spawners after each had taken its soldiers away:
+  // every one read as ready here, and made a soldier again.
   const uintptr_t source = Word(character + 0x188);
   const bool own_limit = !source || (Read(source + 0x24, &flags) && (flags & 0x40) == 0);
   out->ready = out->data && own_limit && Read(character + 0x2BC, &enabled) && enabled == 1 &&
                Read(character + 0x2BF, &pending) && pending == 0 && Read(character + 0x2B8, &bits) && bits == 0 &&
-               Read(character + 0x230, &stored) && stored == 0 && Read(ai + 0xC0, &state) && state == 0 &&
+               Read(character + 0x230, &stored) && stored == 0 && Read(out->ai + 0xC0, &state) && state == 0 &&
                Word(character + 0x190) == out->data + 0x124 && Read(out->data + 0x124, &alive) && alive >= 1 &&
                Read(out->data + 0x120, &unlimited) && unlimited == -1;
   return true;
@@ -883,6 +1334,38 @@ bool SpawnerOf(uintptr_t soldier, Spawner* out) {
 bool WriteWord(uintptr_t address, uintptr_t value) {
   return xhook::memory::WriteSafe(address, &value, sizeof(value));
 }
+
+// The kit a spawner gives its next soldier is written where the spawner reads it (its record of
+// the level's, and its AI spawner's data when that names a kit), and put back afterwards.
+struct KitSwap {
+  uintptr_t record = 0, record_was = 0;
+  uintptr_t data_at = 0, data_was = 0;
+  bool Put(const Spawner& spawner, uintptr_t kit) {
+    if (Word(kit) != kKit) return false;
+    const uintptr_t at = spawner.ai_data ? spawner.ai_data + 0x20 : 0;
+    const uintptr_t named = at ? Word(at) : 0;
+    if (named && Word(named) == kKit) {
+      if (!WriteWord(at, kit)) return false;
+      data_at = at;
+      data_was = named;
+    }
+    if (spawner.record) {
+      const uintptr_t was = Word(spawner.record);
+      if (Word(was) != kKit || Word(spawner.record + 8) != kKitReference || !WriteWord(spawner.record, kit)) {
+        Back();
+        return false;
+      }
+      record = spawner.record;
+      record_was = was;
+    }
+    return record || data_at;
+  }
+  void Back() {
+    if (record) WriteWord(record, record_was);
+    if (data_at) WriteWord(data_at, data_was);
+    record = data_at = 0;
+  }
+};
 
 bool IsTaken(const std::vector<uintptr_t>& taken, uintptr_t client) {
   return std::find(taken.begin(), taken.end(), client) != taken.end();
@@ -900,9 +1383,496 @@ bool WaitFor(int ms, Done done) {
   }
 }
 
+// A 16-byte event {table, id, 0} for the game's event handlers, in memory the game may read.
+struct Event {
+  uintptr_t at = 0;
+  explicit Event(uint32_t id) {
+    size_t granted = 0;
+    at = scratch_memory::Alloc(16, &granted);
+    if (!at) return;
+    const uint64_t table = kEntityEvent;
+    std::memset(reinterpret_cast<void*>(at), 0, 16);
+    std::memcpy(reinterpret_cast<void*>(at), &table, 8);
+    std::memcpy(reinterpret_cast<void*>(at + 8), &id, 4);
+  }
+  ~Event() {
+    if (at) scratch_memory::Free(at);
+  }
+  Event(const Event&) = delete;
+  Event& operator=(const Event&) = delete;
+};
+
+// The soldiers are gone, or about to go: nothing of the stage's holds them any more.
+void Forget(const std::vector<uintptr_t>& servers) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  for (uintptr_t soldier : servers) {
+    g_soldiers.erase(std::remove(g_soldiers.begin(), g_soldiers.end(), soldier), g_soldiers.end());
+    for (auto it = g_pairs.begin(); it != g_pairs.end();) {
+      if (it->second == soldier) {
+        g_performing.erase(it->first);
+        it = g_pairs.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    g_made.erase(std::remove_if(g_made.begin(), g_made.end(), [&](const Made& m) { return m.server_soldier == soldier; }),
+                 g_made.end());
+    g_played.erase(soldier);
+    g_posts.erase(soldier);
+    g_asked_out.erase(soldier);
+  }
+  g_status.soldiers = g_soldiers.size();
+}
+
+// A soldier the stage made who is no longer a soldier, or whom his spawner no longer lists, is
+// gone (the level took him away, or went itself): he is forgotten.
+void Prune() {
+  std::vector<Made> made;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    made = g_made;
+  }
+  std::vector<uintptr_t> gone;
+  for (const Made& one : made) {
+    if (!IsServerSoldier(one.server_soldier)) {
+      gone.push_back(one.server_soldier);
+      continue;
+    }
+    if (!IsSpawner(one.spawner)) continue;   // not to be read just now: he is kept
+    const std::vector<uintptr_t> listed = SoldiersOf(one.spawner);
+    if (std::find(listed.begin(), listed.end(), one.server_soldier) == listed.end()) gone.push_back(one.server_soldier);
+  }
+  if (!gone.empty()) Forget(gone);
+}
+
+// The level's spawners that give a kit, as core/cast ChooseSlot takes them.
+std::vector<SpawnerSlot> ReadSlots(std::vector<Spawner>* spawners) {
+  Prune();
+  std::vector<uintptr_t> known;
+  std::vector<Made> made;
+  std::map<uintptr_t, Arms> arms;
+  std::map<uintptr_t, Kits> kits;
+  std::set<uintptr_t> walks;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    known = g_spawners;
+    made = g_made;
+    arms = g_arms;
+    kits = g_kits;
+    walks = g_walks;
+  }
+  std::vector<SpawnerSlot> slots;
+  std::vector<uintptr_t> walking;   // spawners seen for the first time with a soldier on a path
+  for (uintptr_t character : known) {
+    Spawner one;
+    if (!ReadSpawner(character, &one) || one.kind == 0 || one.kit.empty()) continue;
+    SpawnerSlot slot;
+    slot.id = character;
+    slot.kit = one.kit;
+    slot.alive = static_cast<int>(one.alive);
+    slot.walks = walks.count(character) != 0;
+    for (uintptr_t soldier : SoldiersOf(character)) {
+      const bool ours = std::any_of(made.begin(), made.end(), [&](const Made& m) { return m.server_soldier == soldier; });
+      slot.ours += ours ? 1 : 0;
+      // One of its soldiers on a path of the level's, the level's own or one made there: what it
+      // makes next is put on that path too (core/cast SpawnerSlot::walks).
+      uintptr_t entry = 0;
+      int32_t path = -1;
+      uint32_t flags = 0;
+      if (!slot.walks && PathOf(soldier, &entry, &path, &flags) && path != -1) {
+        slot.walks = true;
+        walking.push_back(character);
+      }
+    }
+    slot.ready = one.ready;
+    if (const auto found = arms.find(one.family); found != arms.end()) slot.arms = found->second;
+    if (const auto found = kits.find(one.family); found != kits.end()) slot.kits = found->second;
+    slots.push_back(std::move(slot));
+    if (spawners) spawners->push_back(std::move(one));
+  }
+  if (!walking.empty()) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_walks.insert(walking.begin(), walking.end());
+  }
+  return slots;
+}
+
+// What the level's own soldiers say of their spawners, as they stand now (core/cast ArmsSeen,
+// KitsSeen): a first guess, taken only for a family of spawners nothing is known of yet. A family
+// is taken to arm when one of its soldiers has his weapon out, and to give the kit asked when one
+// of them is of the kit it names. That none is says nothing: a soldier a director made there
+// before, of another kit, would speak against a spawner that gave him just what was asked
+// (measured live 2026-12-07: one such soldier left at the Engineer's spawner had it read as
+// ignoring its kit). Only a soldier the stage made itself settles that a spawner ignores the kit.
+void Learn() {
+  struct Said {
+    bool arms = false, armed = false;
+    bool kits = false, given = false;
+  };
+  std::map<uintptr_t, Said> said;
+  for (const actors::Actor& actor : actors::List()) {
+    if (actor.player) continue;
+    const uintptr_t server = ServerOf(actor.entity);
+    Spawner spawner;
+    if (!server || !ReadSpawner(Word(server + 0x130), &spawner) || !spawner.family) continue;
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      if (std::any_of(g_made.begin(), g_made.end(), [&](const Made& m) { return m.server_soldier == server; })) continue;
+    }
+    Said& one = said[spawner.family];
+    bool armed = false;
+    if (ClientArmed(actor.entity, &armed)) {
+      one.arms = true;
+      one.armed = one.armed || armed;
+    }
+    const OfKit of = IsOfKit(spawner.kind, actor.entity);
+    if (of != OfKit::NotKnown) {
+      one.kits = true;
+      one.given = one.given || of == OfKit::Yes;
+    }
+  }
+  std::lock_guard<std::mutex> lock(g_mutex);
+  for (const auto& [family, one] : said) {
+    if (one.arms) {
+      const auto known = g_arms.find(family);
+      g_arms[family] = ArmsSeen(known == g_arms.end() ? Arms::Unknown : known->second, one.armed, false);
+    }
+    if (one.kits && one.given) {
+      const auto known = g_kits.find(family);
+      g_kits[family] = KitsSeen(known == g_kits.end() ? Kits::Unknown : known->second, true, false);
+    }
+  }
+}
+
+// Asks spawners to take all their soldiers away: the game's Unspawn event to each one's AI spawner.
+// Measured live 2026-12-07 in the Prologue: 24 soldiers of one spawner were gone 1.15 s later, their
+// AI players and their client halves with them, and the spawner made soldiers again afterwards; all
+// 67 AI soldiers of the level went this way, and none came back. A table probe is taken off a
+// soldier's brain before he goes. `taken` counts the soldiers that went; false when a spawner kept
+// its soldiers, with the reason in `error`.
+bool Unspawn(const std::vector<uintptr_t>& characters, size_t* taken, std::string* error) {
+  *taken = 0;
+  struct Asked {
+    Spawner spawner;
+    std::vector<uintptr_t> soldiers;
+    bool sent = false;
+  };
+  std::vector<Asked> asked;
+  std::vector<uintptr_t> all;
+  for (uintptr_t character : characters) {
+    Asked one;
+    if (!g_supported || !ReadSpawner(character, &one.spawner)) {
+      *error = "not a spawner of this level";
+      return false;
+    }
+    one.soldiers = SoldiersOf(character);
+    if (ListCount(character) == 0) continue;
+    all.insert(all.end(), one.soldiers.begin(), one.soldiers.end());
+    asked.push_back(std::move(one));
+  }
+  if (asked.empty()) return true;
+  Event event(kUnspawn);
+  if (!event.at) {
+    *error = "no memory";
+    return false;
+  }
+  // What the stage knows of them, to put back should they stay after all.
+  std::vector<Made> made;
+  std::map<uintptr_t, uintptr_t> pairs;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (const Made& one : g_made) {
+      if (std::find(all.begin(), all.end(), one.server_soldier) != all.end()) made.push_back(one);
+    }
+    for (const auto& pair : g_pairs) {
+      if (std::find(all.begin(), all.end(), pair.second) != all.end()) pairs.insert(pair);
+    }
+  }
+  // Where the game keeps the path each of the stage's own follows: what the stage paused there is
+  // let go once he is gone (the game uses an agent's records again for the next one it makes).
+  std::map<uintptr_t, uintptr_t> paths;
+  for (const Made& one : made) {
+    uintptr_t entry = 0;
+    int32_t path = -1;
+    uint32_t flags = 0;
+    if (PathOf(one.server_soldier, &entry, &path, &flags)) paths[one.server_soldier] = entry;
+  }
+  {
+    // No call of the stage's is on one of their brains now, and none comes after: they are
+    // forgotten before the mutex is let go (OnBrain refuses a soldier the stage does not know).
+    std::lock_guard<std::mutex> lock(g_call_mutex);
+    Forget(all);
+    for (uintptr_t soldier : all) {
+      const uintptr_t brain = ComponentOf(soldier, kBrain);
+      std::string ignored;
+      if (brain && vtable_probe::Has(brain)) vtable_probe::Remove(brain, &ignored);
+    }
+  }
+  const auto started = std::chrono::steady_clock::now();
+  for (Asked& one : asked) {
+    const uint64_t args[4] = {one.spawner.ai, event.at, 0, 0};
+    one.sent = OnSpawner(one.spawner.character, kAiSpawnerOnEvent, args, error);
+    if (!one.sent) break;   // no spawner answers: the next would fail the same way
+  }
+  const auto left = [&] {
+    size_t count = 0;
+    for (const Asked& one : asked) count += ListCount(one.spawner.character);
+    return count;
+  };
+  const bool sent = std::all_of(asked.begin(), asked.end(), [](const Asked& one) { return one.sent; });
+  const bool gone = WaitFor(sent ? 8000 : 2500, [&] { return left() == 0; });
+  // Whoever is still listed stays, and is known again as he was; whoever went is forgotten once
+  // more (a scan that ended meanwhile may have found him still).
+  std::vector<uintptr_t> stayed;
+  for (const Asked& one : asked) {
+    const std::vector<uintptr_t> listed = SoldiersOf(one.spawner.character);
+    stayed.insert(stayed.end(), listed.begin(), listed.end());
+  }
+  std::vector<uintptr_t> went;
+  for (uintptr_t soldier : all) {
+    if (std::find(stayed.begin(), stayed.end(), soldier) == stayed.end()) went.push_back(soldier);
+  }
+  Forget(went);
+  *taken = went.size();
+  size_t let_go = 0;
+  for (uintptr_t soldier : went) {
+    const auto found = paths.find(soldier);
+    uint32_t flags = 0;
+    if (found == paths.end() || !Read(found->second + kPathFlags, &flags) || (flags & kPathPaused) == 0) continue;
+    if (ChangeBits(found->second + kPathFlags, kPathPaused, false)) ++let_go;
+  }
+  if (let_go) log::Line("stage: %zu paused paths let go with the soldiers that went", let_go);
+  if (!stayed.empty()) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (uintptr_t soldier : stayed) {
+      if (std::find(g_soldiers.begin(), g_soldiers.end(), soldier) == g_soldiers.end()) g_soldiers.push_back(soldier);
+    }
+    for (const Made& one : made) {
+      const bool known = std::any_of(g_made.begin(), g_made.end(), [&](const Made& m) { return m.server_soldier == one.server_soldier; });
+      if (!known && std::find(stayed.begin(), stayed.end(), one.server_soldier) != stayed.end()) g_made.push_back(one);
+    }
+    for (const auto& pair : pairs) {
+      if (std::find(stayed.begin(), stayed.end(), pair.second) != stayed.end()) g_pairs.insert(pair);
+    }
+    g_status.soldiers = g_soldiers.size();
+  }
+  log::Line("stage: %zu of %zu soldiers of %zu spawners taken away in %.1f s", went.size(), all.size(), asked.size(),
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+  if (!gone && sent) *error = "the spawner took the request and its soldiers stayed";
+  return gone;
+}
+
+// Takes out of the mailbox of a soldier the stage made what should not lie there (core/cast
+// ShouldClearMailbox): what the level plays on him, and a cue of the director's that is over. The
+// same call as Stop, and he stands as a soldier with nothing to do, held by his own AI. True when
+// there was something and it is gone. Measured live: on four with the level's state (2026-12-07: a
+// forklift vignette, two of giving orders, a post 14 m away) the layer was empty within 0.5 s and
+// still 30 s later; on seven with a finished flinch (2026-12-08) it was empty within 0.5 s, the
+// game's own record of the AI no longer had him in a state, and none moved or turned afterwards.
+// One the director borrowed from the level keeps what he has.
+enum class Took { Nothing, Cue, Levels };   // what was taken out: the director's cue that was over, or the level's state
+Took QuietMade(uintptr_t client_soldier) {
+  Cast cast;
+  std::string error;
+  if (!IsMade(client_soldier) || !Resolve(client_soldier, &cast, &error)) return Took::Nothing;
+  const uintptr_t player = PlayerOf(cast.soldier);
+  std::lock_guard<std::mutex> mailbox(g_mailbox_mutex);
+  const bool performing = Performing(client_soldier);
+  uint8_t layer = 0;
+  const uintptr_t state = StateInMailbox(player, &layer);
+  uintptr_t played = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const auto found = g_played.find(cast.soldier);
+    if (found != g_played.end()) played = found->second;
+  }
+  if (!ShouldClearMailbox(state, played, performing)) return Took::Nothing;
+  // Asked once, it goes when his motion machine next runs: in a frozen world that is when the world
+  // moves, and asking again each pass would only hold up the keeper (core/cast AskOut).
+  const bool frozen = world_time::Get().frozen;
+  {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(g_mutex);
+    AskedOut& asked = g_asked_out[cast.soldier];
+    if (!AskOut(state, asked.state, std::chrono::duration<double>(now - asked.at).count(), frozen)) return Took::Nothing;
+    asked.state = state;
+    asked.at = now;
+  }
+  const bool levels = PlayedByTheLevel(state, played);
+  const std::string name = StateName(state);
+  const uint64_t args[4] = {player, layer, 0, 0};
+  world_time::Breathe(400);   // his brain does not run in a frozen world (world_time.h)
+  if (!OnBrain(cast.brain, kAbortLayer, args, &error)) {
+    log::Line("stage: %s on %p (%s) could not be taken out: %s", levels ? "what the level plays" : "the cue that is over",
+              reinterpret_cast<void*>(cast.soldier), name.c_str(), error.c_str());
+    return Took::Nothing;
+  }
+  // The layer is empty a few ticks later.
+  const bool gone = WaitFor(frozen ? 300 : 800, [&] { return StateInMailbox(player, nullptr) != state; });
+  log::Line("stage: %s %s on %p: %s", levels ? "the level played" : "over, the cue", name.c_str(),
+            reinterpret_cast<void*>(cast.soldier),
+            gone ? "taken out" : frozen ? "asked out; it goes when the world runs" : "asked to stop, and it is still there");
+  if (!gone) return Took::Nothing;
+  return levels ? Took::Levels : Took::Cue;
+}
+
+// Ends what his AI has him at. Some kinds of soldier set off the moment they are made, before
+// their AI is held, and a walk begun goes on to its end, held or not (measured live 2026-12-08: a
+// squad soldier ran on at 4.7 m/s, 1.6 s after his AI was held and for as long as he was watched).
+// A state in his mailbox ends it: his AI lets go of what it had him at as soon as the game's record
+// has him in a state (AiHasHimInState), and does not take it up again when the state is taken out.
+// So a flinch of the level's is played and taken out again two ticks after the game took note:
+// 0.2 s of it, of which nothing shows. Measured: he stood within 0.3 s, for as long as he was
+// watched, and his turn held. `with`: the cue. False when no cue plays on him, or it stayed.
+bool Still(uintptr_t client_soldier, std::string* with) {
+  Cast cast;
+  std::string error;
+  if (!Resolve(client_soldier, &cast, &error)) return false;
+  const uintptr_t player = PlayerOf(cast.soldier);
+  if (!player) return false;
+  std::vector<std::string> names;
+  for (const Cue& cue : Cues()) names.push_back(cue.name);
+  std::lock_guard<std::mutex> mailbox(g_mailbox_mutex);
+  world_time::Breathe(800);   // his brain does not run in a frozen world (world_time.h)
+  bool played = false;
+  for (size_t index : ReleaseCues(names)) {
+    if (g_stop) return false;
+    if (PlayCue(client_soldier, index, &error)) {
+      *with = names[index];
+      played = true;
+      break;
+    }
+  }
+  if (!played) {
+    log::Line("stage: nothing ends what the AI of %p has him at: %s", reinterpret_cast<void*>(cast.soldier), error.c_str());
+    return false;
+  }
+  bool noted = false;
+  WaitFor(400, [&] {
+    bool in_state = false;
+    noted = AiHasHimInState(cast.soldier, &in_state) && in_state;
+    return noted;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(noted ? 70 : 150));
+  uint8_t layer = 0;
+  const uintptr_t state = StateInMailbox(player, &layer);
+  bool out = state == 0;
+  if (state) {
+    const uint64_t args[4] = {player, layer, 0, 0};
+    out = OnBrain(cast.brain, kAbortLayer, args, &error) && WaitFor(800, [&] { return StateInMailbox(player, nullptr) == 0; });
+  }
+  if (!out) log::Line("stage: the cue that ends what %p was at stayed in his mailbox: %s", reinterpret_cast<void*>(cast.soldier), error.c_str());
+  return out;
+}
+
+// Settles a soldier of the stage's own just put in his place (`lifted`: his mark, and how far over
+// it he was put): on it, standing, turned to `heading`, with nothing of the level's on him. What he
+// needs is done one thing at a time, in the order of core/cast NextToSettle, each tried twice.
+// Measured live 2026-12-08 on the Prologue's 22 kinds: the level played a state of its own on 14 of
+// them (five were taken to a post up to 26 m away), four ran off the moment they were made, and all
+// 22 stood on their places, turned, afterwards. One just made (`fresh`) has what his AI was at
+// ended once, seen to walk or not: in a frozen world a walk does not show until the world runs.
+// He stays the soldier given whether it worked or not. Where he was put is kept (g_posts): the
+// level's state may still come after this.
+void SettlePlaced(uintptr_t client_soldier, const float lifted[3], float heading, bool fresh) {
+  std::lock_guard<std::mutex> settle(g_settle_mutex);
+  Cast cast;
+  std::string error;
+  if (!Resolve(client_soldier, &cast, &error)) return;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    Post& post = g_posts[cast.soldier];
+    for (int i = 0; i < 3; ++i) post.lifted[i] = lifted[i];
+    post.heading = heading;
+    post.at = std::chrono::steady_clock::now();
+  }
+  const uintptr_t player = PlayerOf(cast.soldier);
+  // Two looks a couple of ticks of the world's time apart tell a walk (core/cast WalkLookSeconds:
+  // in a world that stands it cannot be told, and he counts as standing). `at`: where he is.
+  const auto walks = [&](float at[3]) {
+    world_time::Breathe(600);
+    const world_time::State time = world_time::Get();
+    const float scale = time.found ? time.value : 1.0f;
+    const float wait = WalkLookSeconds(scale);
+    float before[3];
+    const auto looked = std::chrono::steady_clock::now();
+    if (!ServerPosition(cast.soldier, before)) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(wait > 0 ? static_cast<int>(wait * 1000) : 66));
+    if (!ServerPosition(cast.soldier, at)) return false;
+    const float seconds = std::chrono::duration<float>(std::chrono::steady_clock::now() - looked).count();
+    return wait > 0 && Walks(before, at, seconds * scale);
+  };
+  Standing standing;
+  standing.fresh = fresh;
+  Tried tried;
+  std::string did;   // for the log: what was done to him besides the turn
+  while (!g_stop && !g_leaving) {
+    float after[3] = {lifted[0], lifted[1], lifted[2]};
+    standing.walking = walks(after);
+    const float dx = after[0] - lifted[0], dz = after[2] - lifted[2];
+    standing.off = std::sqrt(dx * dx + dz * dz);
+    uintptr_t played = 0;
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      const auto found = g_played.find(cast.soldier);
+      if (found != g_played.end()) played = found->second;
+    }
+    standing.mailbox = ShouldClearMailbox(StateInMailbox(player, nullptr), played, Performing(client_soldier));
+    const Settle next = NextToSettle(standing, tried);
+    if (next == Settle::Done) break;
+    if (next == Settle::ClearMailbox) {
+      ++tried.cleared;
+      QuietMade(client_soldier);   // or the keeper has, a moment before: what counts is what lies there now
+      did += StateInMailbox(player, nullptr) ? ", his mailbox not emptied" : ", his mailbox emptied";
+      standing.turned = false;     // what was there may have turned him
+    } else if (next == Settle::Still) {
+      ++tried.stilled;
+      const char* why = standing.walking ? "he walked" : standing.refused ? "a turn did not hold" : "";
+      std::string with;
+      const bool stilled = Still(client_soldier, &with);
+      // What is done to every new soldier is not said each time: only when he walked, or it failed.
+      if (*why) {
+        did += std::string(stilled ? ", stilled (" : ", not stilled (") + why + ")";
+      } else if (!stilled) {
+        did += ", not stilled";
+      }
+      // He comes to rest over the next ticks (0.3 s from a run): looked at before that, he would
+      // be taken for walking still.
+      if (stilled && standing.walking) {
+        WaitFor(800, [&] {
+          float at[3];
+          return !walks(at);
+        });
+      }
+      standing.turned = false;
+      standing.refused = false;
+    } else if (next == Settle::PutBack) {
+      ++tried.put_back;
+      char text[64];
+      std::snprintf(text, sizeof(text), ", put back from %.2f m", standing.off);
+      if (MarkAt(client_soldier, lifted, &error, false)) {
+        did += text;
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));   // his client half follows
+      } else {
+        did += ", not put back: " + error;
+      }
+    } else {
+      ++tried.turned;
+      standing.turned = Face(client_soldier, heading, &error);
+      standing.refused = !standing.turned;
+      if (!standing.turned) did += ", a turn did not hold: " + error;
+    }
+  }
+  if (did.empty() && standing.turned) return;   // as most are: put there, turned, done
+  log::Line("stage: settled %p%s; he is %.2f m from his place, %s%s%s", reinterpret_cast<void*>(cast.soldier), did.c_str(),
+            standing.off, standing.turned ? "turned" : "NOT turned", standing.walking ? ", WALKING" : "",
+            standing.mailbox ? ", with something in his mailbox" : "");
+}
+
 // One made before that no actor has: he is moved to the place and given again.
 bool GiveAgain(const float position[3], float heading, const std::vector<uintptr_t>& taken, uint64_t kind, float lift,
                uintptr_t* client) {
+  Prune();
   std::vector<Made> made;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -910,96 +1880,93 @@ bool GiveAgain(const float position[3], float heading, const std::vector<uintptr
   }
   for (const Made& one : made) {
     actors::Actor actor;
-    if (IsTaken(taken, one.client_soldier) || !actors::Find(one.client_soldier, &actor)) continue;
-    if (!IsServerSoldier(one.server_soldier) || (kind != 0 && one.kind != kind)) continue;
+    if (!one.right || !one.client_soldier || IsTaken(taken, one.client_soldier)) continue;
+    if (!actors::Find(one.client_soldier, &actor) || !IsServerSoldier(one.server_soldier)) continue;
+    if (kind != 0 && one.kind != kind) continue;
     const float lifted[3] = {position[0], position[1] + lift, position[2]};
     std::string error;
-    if (!MarkAt(one.client_soldier, lifted, &error, true, &heading)) continue;
+    // Moved, he is the one given, turned or not: another made in the same place would stand in him.
+    if (!MarkAt(one.client_soldier, lifted, &error, true)) continue;
+    // His client half follows within a frame or two: where he is, is read after that.
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    SettlePlaced(one.client_soldier, lifted, heading, false);
     *client = one.client_soldier;
     return true;
   }
   return false;
 }
 
-// Makes one soldier more (stage.h, Spawn) and puts him at `position`.
-bool Spawn(const float position[3], float heading, const std::vector<uintptr_t>& taken, uint64_t kind, float lift,
-           uintptr_t* client, bool* was_made, std::string* error) {
-  *was_made = false;
-  if (!g_supported) {
-    *error = "not the supported build";
-    return false;
-  }
-  if (GiveAgain(position, heading, taken, kind, lift, client)) return true;
-  // The level's soldiers, and through them its spawners.
-  if (!Get().ready) {
-    std::string ignored;
-    Refresh(&ignored);
-    if (!WaitFor(20000, [] { return Get().ready; })) {
-      *error = "the level's soldiers could not be read";
-      return false;
-    }
-  }
-  std::vector<uintptr_t> soldiers;
-  uintptr_t preferred = 0;
-  {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    soldiers = g_soldiers;
-    preferred = g_spawner;
-  }
-  std::vector<Spawner> spawners;
-  std::vector<SpawnerChoice> choices;
-  for (uintptr_t soldier : soldiers) {
-    Spawner one;
-    if (vtable_probe::TableOf(soldier) != kServerAiSoldier || !SpawnerOf(soldier, &one)) continue;
-    if (!ComponentOf(soldier, kBrain)) continue;
-    const bool known = std::any_of(spawners.begin(), spawners.end(),
-                                   [&](const Spawner& s) { return s.character == one.character; });
-    if (known) continue;
-    spawners.push_back(one);
-    choices.push_back({one.character, one.kind, one.ready});
-  }
-  const uint64_t chosen = kind != 0 ? SpawnerOfKind(choices, kind, preferred) : DefaultSpawner(choices, preferred);
-  if (chosen == 0) {
-    *error = spawners.empty() ? "this level has no spawner of AI soldiers to make one with"
-             : kind != 0      ? "no spawner of that kind of soldier can take a request now"
-                              : "none of the level's spawners can take a request now";
-    return false;
-  }
-  const Spawner spawner = *std::find_if(spawners.begin(), spawners.end(),
-                                        [&](const Spawner& s) { return s.character == chosen; });
+// What a soldier just made turned out to be.
+struct Seen {
+  OfKit of = OfKit::NotKnown;   // of the kit asked
+  int of_after_ms = -1;         // when that could be read
+  bool arms_read = false;
+  bool armed = false;           // his weapon was in his hands when the watch ended
+  int weapon_since_ms = 0;      // since when it was as it ended
+  std::string weapon_line;      // how it went, for the log
+};
 
+// A new soldier's weapon is not settled as he appears: it showed in his hands 0 to 1.0 s after his
+// client half was found (measured live 2026-12-07). It counts once it has been in his hands for
+// kWeaponSteadyMs; one who still has none after kWeaponWatchMs came without, unless a state of the
+// level's lay in his mailbox meanwhile (core/cast WeaponSeen). A look that says nothing by
+// kWeaponGiveUpMs is left at that: nothing is learned of his spawner. Who he was built as is
+// waited for as long as kCharacterWaitMs (CharacterOf).
+// What cannot be seen here: a soldier of the squad's spawners may put his weapon away minutes
+// later (two of three did, the Prologue emptied; what made them is not known), and one made into
+// a spawner whose soldier has his put away comes without from the start.
+constexpr int kWeaponGiveUpMs = 5000;
+constexpr int kCharacterWaitMs = 600;
+
+// The record of a soldier the stage made, changed in place.
+template <typename Change>
+void ChangeMade(uintptr_t server_soldier, Change change) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  for (Made& one : g_made) {
+    if (one.server_soldier == server_soldier) change(one);
+  }
+}
+
+// One soldier of `kit` from the spawner chosen, put at `position`: the level's own chain, run once
+// more (stage.h, Spawn). He is in `out` and among the stage's own from the moment the spawner has
+// built him, whatever fails after that.
+bool MakeAt(const Spawner& spawner, const SlotChoice& choice, uintptr_t kit, const std::string& kit_path,
+            const float position[3], float heading, float lift, Made* out, Seen* seen, std::string* error) {
   std::vector<uintptr_t> clients_before;
   for (const actors::Actor& actor : actors::List()) clients_before.push_back(actor.entity);
+  const std::vector<uintptr_t> before = SoldiersOf(spawner.character);
   Made made;
   made.spawner = spawner.character;
-  made.kind = spawner.kind;
+  made.kind = kit;
+  made.kit = kit_path;
   made.spawner_before = ListCount(spawner.character);
   made.players_before = AiPlayers();
   made.clients_before = clients_before.size();
   const auto started = std::chrono::steady_clock::now();
 
-  // The Spawn event, on the brain's update of the spawner's own soldier (the server's AI thread).
-  size_t granted = 0;
-  const uintptr_t event = scratch_memory::Alloc(16, &granted);
-  if (!event) {
+  Event event(kSpawn);
+  if (!event.at) {
     *error = "no memory";
     return false;
   }
-  const uint64_t table = kEntityEvent;
-  std::memcpy(reinterpret_cast<void*>(event), &table, 8);
-  std::memcpy(reinterpret_cast<void*>(event + 8), &kSpawn, 4);
-  // Its limit of one soldier alive is lifted for as long as the request takes, and put back.
-  const uintptr_t limit = spawner.character + 0x190;
-  if (!WriteWord(limit, spawner.data + 0x120)) {
-    scratch_memory::Free(event);
+  // His kit is written where the spawner reads it for as long as the request takes, and the
+  // spawner's limit of one soldier alive is lifted while it holds one; both are put back.
+  KitSwap swap;
+  if (choice.swap_kit && !swap.Put(spawner, kit)) {
+    *error = "the spawner's kit could not be written";
+    return false;
+  }
+  const uintptr_t limit_at = spawner.character + 0x190;
+  if (choice.lift_limit && !WriteWord(limit_at, spawner.data + 0x120)) {
+    swap.Back();
     *error = "the spawner could not be written";
     return false;
   }
-  const uint64_t args[4] = {spawner.ai, event, 0, 0};
-  const bool sent = OnBrain(ComponentOf(spawner.soldier, kBrain), kAiSpawnerOnEvent, args, error);
+  const uint64_t args[4] = {spawner.ai, event.at, 0, 0};
+  const bool sent = OnSpawner(spawner.character, kAiSpawnerOnEvent, args, error);
   const bool built = sent && WaitFor(6000, [&] { return ListCount(spawner.character) > made.spawner_before; });
-  WriteWord(limit, spawner.data + 0x124);
-  scratch_memory::Free(event);
+  if (choice.lift_limit) WriteWord(limit_at, spawner.data + 0x124);
+  swap.Back();
   if (!sent) return false;
   if (!built) {
     *error = "the game took the request and made no soldier within 6 s";
@@ -1010,8 +1977,10 @@ bool Spawn(const float position[3], float heading, const std::vector<uintptr_t>&
     return false;
   }
   made.spawner_after = ListCount(spawner.character);
-  made.server_soldier = Word(Word(spawner.character + 0x250) + 8 * made.spawner_before);
-  if (!IsServerSoldier(made.server_soldier)) {
+  for (uintptr_t soldier : SoldiersOf(spawner.character)) {
+    if (std::find(before.begin(), before.end(), soldier) == before.end()) made.server_soldier = soldier;
+  }
+  if (!made.server_soldier) {
     *error = "what the spawner made is not a soldier";
     return false;
   }
@@ -1019,16 +1988,31 @@ bool Spawn(const float position[3], float heading, const std::vector<uintptr_t>&
     std::lock_guard<std::mutex> lock(g_mutex);
     g_soldiers.push_back(made.server_soldier);
     g_status.soldiers = g_soldiers.size();
+    g_made.push_back(made);
+    g_played.erase(made.server_soldier);   // nothing was played on him yet, whoever had his memory before
   }
-  // He is moved to his place first: alone there, his client half is told from every other.
+  StartKeeper();
+  *out = made;
   uintptr_t brain = 0;
   if (!WaitFor(3000, [&] { return (brain = ComponentOf(made.server_soldier, kBrain)) != 0; })) {
     *error = "the new soldier has no AI brain";
     return false;
   }
+  // A soldier of the director's is held: he does what the director says and nothing by himself.
+  // (Held, he is still moved, turned and cued: measured live 2026-12-07.)
+  uint8_t takes = 0;
+  if (Read(brain + 0x80, &takes) && takes) {
+    Event pause(kPause);
+    const uint64_t hold[4] = {brain, pause.at, 0, 0};
+    std::string why;
+    if (!pause.at || !OnBrain(brain, kBrainOnEvent, hold, &why)) {
+      log::Line("stage: the new soldier is not held: %s", pause.at ? why.c_str() : "no memory");
+    }
+  }
+  // He is moved to his place first: alone there, his client half is told from every other.
   const float lifted[3] = {position[0], position[1] + lift, position[2]};
   if (!MoveServer(made.server_soldier, brain, lifted, heading, error)) return false;
-  const bool seen = WaitFor(6000, [&] {
+  const bool twin = WaitFor(6000, [&] {
     float at[3];
     if (!ServerPosition(made.server_soldier, at)) return false;
     for (const actors::Actor& actor : actors::List()) {
@@ -1042,7 +2026,7 @@ bool Spawn(const float position[3], float heading, const std::vector<uintptr_t>&
     }
     return false;
   });
-  if (!seen) {
+  if (!twin) {
     *error = "the new soldier did not show on the client within 6 s";
     return false;
   }
@@ -1052,54 +2036,237 @@ bool Spawn(const float position[3], float heading, const std::vector<uintptr_t>&
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_pairs[made.client_soldier] = made.server_soldier;
-    g_made.push_back(made);
-    g_spawner = spawner.character;
   }
+  ChangeMade(made.server_soldier, [&](Made& one) { one = made; });
+  // He is not drawn until the director says so (its cast draws what the plugin hid, when he is to
+  // be seen): the level may play a state of its own on a new soldier and take him to a post of its
+  // own until the stage has taken it out and put him back (measured live 2026-12-08, the Prologue
+  // emptied: 9 of 21 new soldiers, up to 28 m away, for about a second).
+  actors::SetVisible(made.client_soldier, false);
+  // In a frozen world he is there but not drawn, and not yet what he will be, until a little of
+  // the world's time has passed.
+  world_time::Pass(0.12f);
+  // What came: his weapon, and who he was built as. A state the level plays on him as he is made
+  // may have him put his weapon away, which says nothing of his spawner (core/cast WeaponSeen): it
+  // is taken out here as the keeper would, and the weapon is given the watch again from then on.
+  const uintptr_t mailbox = PlayerOf(made.server_soldier);
+  const auto looked = std::chrono::steady_clock::now();
+  const auto since = [&] {
+    return static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - looked).count());
+  };
+  const auto note = [&](const std::string& what, int at) {
+    if (seen->weapon_line.size() < 160) {
+      seen->weapon_line += (seen->weapon_line.empty() ? "" : ", ") + what + " from " + std::to_string(at) + " ms";
+    }
+  };
+  int weapon = -1;    // as last read: 1 in his hands, 0 put away
+  int busy_at = -1;   // when his mailbox last held a state of the level's; -1: it never did
+  WeaponLook look = WeaponLook::Wait;
+  WaitFor(kWeaponGiveUpMs, [&] {
+    int at = since();
+    if (seen->of == OfKit::NotKnown) {
+      seen->of = IsOfKit(kit, made.client_soldier);
+      if (seen->of != OfKit::NotKnown) seen->of_after_ms = at;
+    }
+    if (seen->of == OfKit::No) return true;   // not the soldier asked for: his weapon does not matter
+    if (mailbox && StateInMailbox(mailbox, nullptr)) {
+      if (busy_at < 0) note("a state of the level's on him", at);
+      QuietMade(made.client_soldier);
+      at = since();
+      busy_at = at;
+    }
+    bool now = false;
+    if (ClientArmed(made.client_soldier, &now)) {
+      if (weapon != (now ? 1 : 0)) {
+        weapon = now ? 1 : 0;
+        seen->weapon_since_ms = at;
+        note(now ? "in his hands" : "put away", at);
+      }
+      seen->armed = now;
+      look = WeaponSeen(now, at - seen->weapon_since_ms, busy_at < 0 ? at : at - busy_at);
+    }
+    return look != WeaponLook::Wait && (seen->of != OfKit::NotKnown || at >= kCharacterWaitMs);
+  });
+  seen->arms_read = look != WeaponLook::Wait;
+  if (!seen->arms_read && weapon >= 0) note("not settled when the watch ended", since());
+  made.armed = seen->armed;
+  made.right = seen->of != OfKit::No;
+  ChangeMade(made.server_soldier, [&](Made& one) { one = made; });
+  *out = made;
   log::Line("stage: made a soldier: server %p, client %p, spawner %p (its soldiers %zu -> %zu, AI players %zu -> %zu, "
-            "client soldiers %zu -> %zu) in %.1f s",
+            "client soldiers %zu -> %zu) in %.1f s; kit %s: %s (%d ms); weapon %s",
             reinterpret_cast<void*>(made.server_soldier), reinterpret_cast<void*>(made.client_soldier),
             reinterpret_cast<void*>(made.spawner), made.spawner_before, made.spawner_after, made.players_before,
-            made.players_after, made.clients_before, made.clients_after, made.seconds);
-  // In a frozen world he is there but not drawn until a little of the world's time has passed.
-  world_time::Pass(0.12f);
-  std::string ignored;
-  if (!Face(made.client_soldier, heading, &ignored)) {
-    // A soldier of some kinds comes with his facing held by the game (measured live 2026-12-07 on
-    // the Prologue's three squad kinds: every turn was undone, with no external state in his
-    // player's mailbox). One cue of the level's played to its end frees it for good, and a turn
-    // holds from 0.3 s into it; a cue cut short with Stop does not free him.
-    std::string played, why;
-    if (PlayRelease(made.client_soldier, g_stop, &played, &why)) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(350));
-      const bool turned = Face(made.client_soldier, heading, &ignored);
-      log::Line("stage: the new soldier's facing was held: %s played, %s", played.c_str(),
-                turned ? "and he is turned" : ignored.c_str());
-    } else {
-      log::Line("stage: the new soldier was not turned: %s; %s", ignored.c_str(), why.c_str());
-    }
-  }
-  *client = made.client_soldier;
-  *was_made = true;
+            made.players_after, made.clients_before, made.clients_after, made.seconds, KitLabel(kit_path).c_str(),
+            seen->of == OfKit::Yes ? "his" : seen->of == OfKit::No ? "NOT his (the spawner made its own)" : "not checked",
+            seen->of_after_ms, seen->weapon_line.empty() ? "not read" : seen->weapon_line.c_str());
   return true;
 }
 
+// Makes one soldier more (stage.h, Spawn) and puts him at `position`.
+bool Spawn(const float position[3], float heading, const std::vector<uintptr_t>& taken, uint64_t kind, float lift,
+           uintptr_t* client, bool* was_made, std::string* error) {
+  *was_made = false;
+  if (!g_supported) {
+    *error = "not the supported build";
+    return false;
+  }
+  if (GiveAgain(position, heading, taken, kind, lift, client)) return true;
+  // The level's soldiers, and with them its spawners.
+  if (!Get().ready) {
+    std::string ignored;
+    Refresh(&ignored);
+    if (!WaitFor(20000, [] { return Get().ready; })) {
+      *error = "the level's soldiers could not be read";
+      return false;
+    }
+  }
+  uintptr_t kit = static_cast<uintptr_t>(kind);
+  std::string kit_path;
+  if (kit) {
+    if (Word(kit) != kKit) {
+      *error = "that kind of soldier is not in this level";
+      return false;
+    }
+    kit_path = AsciiAt(Word(kit + 0x18), 200);
+  }
+  for (int attempt = 0;; ++attempt) {
+    std::vector<Spawner> spawners;
+    const std::vector<SpawnerSlot> slots = ReadSlots(&spawners);
+    if (!kit) {
+      // No kind in particular: the level's ordinary soldier.
+      kit_path = CommonestKit(slots);
+      for (const Spawner& one : spawners) {
+        if (one.kit == kit_path) kit = one.kind;
+      }
+    }
+    if (!kit || kit_path.empty()) {
+      *error = "this level has no spawner of AI soldiers to make one with";
+      return false;
+    }
+    SlotChoice choice;
+    if (!ChooseSlot(slots, kit_path, &choice)) {
+      *error = "none of the level's spawners can take a request now";
+      return false;
+    }
+    if (choice.kits == Kits::Ignored) {
+      *error = "the spawners of this level that can take a request make a soldier of their own, not the kind asked for";
+      return false;
+    }
+    const Spawner spawner = *std::find_if(spawners.begin(), spawners.end(),
+                                          [&](const Spawner& s) { return s.character == choice.spawner; });
+    // What a soldier does by himself goes by his spawner (core/cast ChooseSlot): said when he does
+    // not come from one of the level's ordinary ones.
+    if (!choice.ordinary) {
+      log::Line("stage: none of the level's ordinary spawners can take a request: a soldier of %s comes from %p (%s)",
+                KitLabel(kit_path).c_str(), reinterpret_cast<void*>(spawner.character), KitLabel(spawner.kit).c_str());
+    } else if (choice.walks) {
+      log::Line("stage: every ordinary spawner that can take a request has its soldiers walk a path: a soldier of %s "
+                "comes from %p, the following of his path paused",
+                KitLabel(kit_path).c_str(), reinterpret_cast<void*>(spawner.character));
+    }
+    Made made;
+    Seen seen;
+    size_t gone = 0;
+    std::string ignored;
+    if (!MakeAt(spawner, choice, kit, kit_path, position, heading, lift, &made, &seen, error)) {
+      // What was built and could not be finished goes again, when it can go alone.
+      if (made.server_soldier && choice.alone) Unspawn({spawner.character}, &gone, &ignored);
+      return false;
+    }
+    // What the spawner gave is known now (core/cast KitsSeen, ArmsSeen).
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      if (seen.of != OfKit::NotKnown) {
+        const auto known = g_kits.find(spawner.family);
+        g_kits[spawner.family] = KitsSeen(known == g_kits.end() ? Kits::Unknown : known->second, seen.of == OfKit::Yes, true);
+      }
+      if (seen.arms_read) {
+        const auto known = g_arms.find(spawner.family);
+        g_arms[spawner.family] = ArmsSeen(known == g_arms.end() ? Arms::Unknown : known->second, seen.armed, true);
+      }
+    }
+    const bool last = attempt + 1 >= kArmedTries || g_leaving || g_stop;
+    if (seen.of == OfKit::No) {
+      // Not the soldier asked for: he goes when he can go alone, and is never given to an actor.
+      if (choice.alone) Unspawn({spawner.character}, &gone, &ignored);
+      if (last) {
+        *error = "the level's spawners gave a soldier of their own, not the kind asked for";
+        return false;
+      }
+      continue;
+    }
+    if (seen.arms_read && !seen.armed && !last && WorthMakingAgain(ReadSlots(nullptr), spawner.character, kit_path) &&
+        Unspawn({spawner.character}, &gone, &ignored)) {
+      log::Line("stage: he came with empty hands: made again elsewhere");
+      continue;
+    }
+    const float lifted[3] = {position[0], position[1] + lift, position[2]};
+    SettlePlaced(made.client_soldier, lifted, heading, true);
+    *client = made.client_soldier;
+    *was_made = true;
+    return true;
+  }
+}
+
+// One piece of work at a time on a thread of the stage's own: a soldier made, a spawner's soldiers
+// taken away, the level cleared. The work returns what to write down when it is over, which is
+// done in the same breath as the stage is free again.
 std::mutex g_spawn_mutex;
 std::thread g_spawn_thread;
+bool g_working = false;
 Spawned g_spawned;
+Cleared g_cleared;
+
+bool StartWork(std::function<std::function<void()>()> work) {
+  std::lock_guard<std::mutex> lock(g_spawn_mutex);
+  if (g_working || g_leaving || !g_supported) return false;
+  if (g_spawn_thread.joinable()) g_spawn_thread.join();
+  g_working = true;
+  g_spawn_thread = std::thread([work = std::move(work)]() {
+    const std::function<void()> written = work();
+    std::lock_guard<std::mutex> inner(g_spawn_mutex);
+    if (written) written();
+    g_working = false;
+  });
+  return true;
+}
+
+// Every spawner of the level that has soldiers takes them away. `only_ours`: only those that hold
+// none but the director's own.
+bool TakeAway(bool only_ours, size_t* spawners, size_t* soldiers, std::string* error) {
+  *spawners = *soldiers = 0;
+  std::vector<uintptr_t> which;
+  if (only_ours) {
+    for (const SpawnerSlot& slot : ReadSlots(nullptr)) {
+      if (MayUnspawn(slot)) which.push_back(static_cast<uintptr_t>(slot.id));
+    }
+  } else {
+    std::vector<uintptr_t> known;
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      known = g_spawners;
+    }
+    for (uintptr_t character : known) {
+      if (IsSpawner(character) && ListCount(character) > 0) which.push_back(character);
+    }
+  }
+  if (which.empty()) return true;
+  const bool ok = Unspawn(which, soldiers, error);
+  for (uintptr_t character : which) *spawners += ListCount(character) == 0 ? 1 : 0;
+  return ok;
+}
 
 }  // namespace
 
-void SpawnLater(const float position[3], float heading, const std::vector<uintptr_t>& taken, uint64_t kind, float lift,
+bool SpawnLater(const float position[3], float heading, const std::vector<uintptr_t>& taken, uint64_t kind, float lift,
                 uintptr_t park, const float* park_at) {
   const std::array<float, 3> p = {position[0], position[1], position[2]};
   const std::array<float, 3> aside = park_at ? std::array<float, 3>{park_at[0], park_at[1], park_at[2]} : p;
   if (!park_at) park = 0;
-  std::lock_guard<std::mutex> lock(g_spawn_mutex);
-  if (g_spawned.busy) return;
-  if (g_spawn_thread.joinable()) g_spawn_thread.join();
-  g_spawned.busy = true;
   if (!std::isfinite(lift) || lift < 0) lift = 0.3f;
-  g_spawn_thread = std::thread([p, aside, park, heading, taken, kind, lift]() {
+  return StartWork([p, aside, park, heading, taken, kind, lift]() -> std::function<void()> {
     std::string error;
     uintptr_t client = 0;
     bool made = false;
@@ -1110,67 +2277,178 @@ void SpawnLater(const float position[3], float heading, const std::vector<uintpt
     }
     const bool ok = Spawn(p.data(), heading, taken, kind, lift, &client, &made, &error);
     if (!ok) log::Line("stage: no soldier made: %s", error.c_str());
-    std::lock_guard<std::mutex> inner(g_spawn_mutex);
-    g_spawned.busy = false;
-    g_spawned.failed = !ok;
-    g_spawned.note = ok ? std::string() : "No new soldier: " + error + ".";
-    g_spawned.client_soldier = ok ? client : 0;
-    g_spawned.made = made;
-    ++g_spawned.serial;
+    return [ok, error, client, made]() {
+      g_spawned.failed = !ok;
+      g_spawned.note = ok ? std::string() : "No new soldier: " + error + ".";
+      g_spawned.client_soldier = ok ? client : 0;
+      g_spawned.made = made;
+      ++g_spawned.serial;
+    };
   });
 }
 
 Spawned LastSpawn() {
   std::lock_guard<std::mutex> lock(g_spawn_mutex);
-  return g_spawned;
+  Spawned out = g_spawned;
+  out.busy = g_working;
+  return out;
 }
 
+bool UnspawnLater(const std::vector<uint64_t>& spawners) {
+  std::vector<uintptr_t> which;
+  for (uint64_t spawner : spawners) which.push_back(static_cast<uintptr_t>(spawner));
+  return StartWork([which]() -> std::function<void()> {
+    size_t taken = 0;
+    std::string error;
+    if (!Unspawn(which, &taken, &error)) log::Line("stage: soldiers stayed: %s", error.c_str());
+    return {};
+  });
+}
+
+bool ClearLevelLater() {
+  return StartWork([]() -> std::function<void()> {
+    // Every soldier of the level first, as it stands now: their spawners are found through them.
+    std::string ignored;
+    Refresh(&ignored);
+    WaitFor(20000, [] { return !Get().scanning; });
+    size_t spawners = 0, soldiers = 0;
+    std::string error;
+    TakeAway(false, &spawners, &soldiers, &error);
+    // Their client halves go a moment after them.
+    size_t left = 0;
+    WaitFor(3000, [&] {
+      left = 0;
+      for (const actors::Actor& actor : actors::List()) left += actor.player ? 0 : 1;
+      return left == 0;
+    });
+    log::Line("stage: the level was cleared: %zu soldiers of %zu spawners taken away, %zu left%s%s", soldiers, spawners, left,
+              error.empty() ? "" : "; ", error.c_str());
+    return [spawners, soldiers, left, error]() {
+      g_cleared.spawners = spawners;
+      g_cleared.soldiers = soldiers;
+      g_cleared.left = left;
+      g_cleared.failed = left > 0;
+      g_cleared.note = left == 0 ? std::string()
+                                 : std::to_string(left) + (left == 1 ? " soldier stays" : " soldiers stay") +
+                                       (error.empty() ? std::string(": no spawner of the level's has them.") : ": " + error + ".");
+      ++g_cleared.serial;
+    };
+  });
+}
+
+Cleared LastClear() {
+  std::lock_guard<std::mutex> lock(g_spawn_mutex);
+  Cleared out = g_cleared;
+  out.busy = g_working;
+  return out;
+}
+
+std::vector<SpawnerSlot> Spawners() { return g_supported ? ReadSlots(nullptr) : std::vector<SpawnerSlot>(); }
+
+namespace {
+
+struct KitFound {
+  uintptr_t kit = 0;
+  std::string path;
+};
+
+// Every kit the game has loaded that names a character. The game's table of assets ([kAssetTable]
+// to [kAssetTable + 8], 16 bytes an asset: a key, then the asset) holds them under the kit's class
+// id, bits 32 to 47 of the key. Read live 2026-12-07 in the Prologue: 27 kits; the four of the
+// multiplayer game and one of a cinematic's name no character ([kit+0x50] is empty), and a soldier
+// of such a kit is made with nothing of him drawn.
+std::vector<KitFound> LoadedKits() {
+  std::vector<KitFound> kits;
+  const uintptr_t begin = Word(kAssetTable), end = Word(kAssetTable + 8);
+  uint16_t first = 0, last = 0;
+  if (!begin || end <= begin || (end - begin) % 16 != 0 || end - begin > (size_t{64} << 20)) return kits;
+  if (!Read(kKitClassInfo + 0x38, &first) || !Read(kKitClassInfo + 0x3A, &last) || first == 0 || last < first) return kits;
+  std::vector<uint64_t> words(2 * 4096);
+  for (uintptr_t at = begin; at < end;) {
+    const size_t bytes = std::min<size_t>(words.size() * 8, end - at);
+    if (!xhook::memory::ReadSafe(at, words.data(), bytes)) break;
+    for (size_t i = 0; i + 1 < bytes / 8; i += 2) {
+      const uint16_t id = static_cast<uint16_t>(words[i] >> 32);
+      const uintptr_t asset = static_cast<uintptr_t>(words[i + 1]);
+      if (id < first || id > last || asset < 0x10000 || Word(asset) != kKit) continue;
+      if (!Word(asset + 0x50)) continue;
+      KitFound found;
+      found.kit = asset;
+      found.path = AsciiAt(Word(asset + 0x18), 200);
+      const bool known = std::any_of(kits.begin(), kits.end(), [&](const KitFound& k) { return k.kit == asset || k.path == found.path; });
+      if (!found.path.empty() && !known) kits.push_back(std::move(found));
+    }
+    at += bytes;
+  }
+  return kits;
+}
+
+std::mutex g_kits_mutex;
+std::vector<KitFound> g_loaded_kits;
+std::chrono::steady_clock::time_point g_kits_read{};
+
+}  // namespace
+
 std::vector<Kind> Kinds() {
-  std::vector<uintptr_t> soldiers;
+  if (!g_supported) return {};
+  std::vector<Spawner> spawners;
+  const std::vector<SpawnerSlot> slots = ReadSlots(&spawners);
   std::vector<Made> made;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
-    soldiers = g_soldiers;
     made = g_made;
   }
-  std::vector<Kind> kinds;
-  std::vector<uintptr_t> seen;
-  for (uintptr_t soldier : soldiers) {
-    Spawner one;
-    if (vtable_probe::TableOf(soldier) != kServerAiSoldier || !SpawnerOf(soldier, &one) || one.kind == 0) continue;
-    if (std::find(seen.begin(), seen.end(), one.character) != seen.end()) continue;
-    seen.push_back(one.character);
-    auto kind = std::find_if(kinds.begin(), kinds.end(), [&](const Kind& k) { return k.id == one.kind; });
-    if (kind == kinds.end()) {
-      Kind fresh;
-      fresh.id = one.kind;
-      fresh.kit = one.kit;
-      fresh.name = KitLabel(one.kit);
-      kinds.push_back(fresh);
-      kind = kinds.end() - 1;
+  std::vector<KitFound> loaded;
+  {
+    std::lock_guard<std::mutex> lock(g_kits_mutex);
+    const auto now = std::chrono::steady_clock::now();
+    if (g_loaded_kits.empty() || now - g_kits_read > std::chrono::seconds(5)) {
+      g_loaded_kits = LoadedKits();
+      g_kits_read = now;
     }
-    ++kind->spawners;
-    if (one.ready && ComponentOf(soldier, kBrain)) ++kind->ready;
+    loaded = g_loaded_kits;
   }
-  for (Kind& kind : kinds) {
-    kind.made = static_cast<size_t>(
-        std::count_if(made.begin(), made.end(), [&](const Made& m) { return m.kind == kind.id; }));
+  // With no table to read, the kits the level's spawners give.
+  if (loaded.empty()) {
+    for (const Spawner& one : spawners) {
+      if (std::none_of(loaded.begin(), loaded.end(), [&](const KitFound& k) { return k.kit == one.kind; })) {
+        loaded.push_back({one.kind, one.kit});
+      }
+    }
   }
-  // The level's ordinary soldier first, then by name.
-  std::sort(kinds.begin(), kinds.end(), [](const Kind& a, const Kind& b) {
-    return a.spawners != b.spawners ? a.spawners > b.spawners : a.name < b.name;
-  });
+  // A soldier of any kind comes from any spawner that gives the kit it is asked for.
+  const size_t ready = static_cast<size_t>(std::count_if(slots.begin(), slots.end(), [](const SpawnerSlot& slot) {
+    return slot.ready && slot.kits != Kits::Ignored;
+  }));
+  std::vector<Kind> kinds;
+  for (const KitFound& one : loaded) {
+    if (!KitOffered(one.path) || Word(one.kit) != kKit) continue;
+    Kind kind;
+    kind.id = one.kit;
+    kind.kit = one.path;
+    kind.name = KitLabel(one.path);
+    kind.spawners = static_cast<size_t>(
+        std::count_if(slots.begin(), slots.end(), [&](const SpawnerSlot& slot) { return slot.kit == one.path; }));
+    kind.ready = ready;
+    kind.made = static_cast<size_t>(std::count_if(made.begin(), made.end(), [&](const Made& m) {
+      return m.kind == kind.id && m.right && m.client_soldier != 0;
+    }));
+    kinds.push_back(std::move(kind));
+  }
+  std::sort(kinds.begin(), kinds.end(), [](const Kind& a, const Kind& b) { return a.name != b.name ? a.name < b.name : a.kit < b.kit; });
   return kinds;
 }
 
 std::vector<Made> MadeSoldiers() {
+  Prune();
   std::lock_guard<std::mutex> lock(g_mutex);
   return g_made;
 }
 
 bool IsMade(uintptr_t client_soldier) {
   std::lock_guard<std::mutex> lock(g_mutex);
-  return std::any_of(g_made.begin(), g_made.end(), [&](const Made& m) { return m.client_soldier == client_soldier; });
+  return client_soldier != 0 &&
+         std::any_of(g_made.begin(), g_made.end(), [&](const Made& m) { return m.client_soldier == client_soldier; });
 }
 
 namespace {
@@ -1261,9 +2539,71 @@ float Apart(const float a[3], const float b[3]) {
   return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
+// A soldier of the stage's own does not walk the level's paths: the following of his waypoint
+// path is paused as the game's own Pause does it (core/cast ShouldPausePath), for every soldier
+// the stage made, 50 times a second on a thread of its own. Holding his AI does not stop a path.
+// Measured live in the Prologue, 2026-12-08, at a spawner whose soldiers patrol (path 38, six
+// nodes): a soldier made there walked it at 1.75 m/s, his AI held and his mailbox empty, up to
+// 14 m from his place, and the level played a state on him at its nodes; one made with the bit set
+// 0.4 s after he was built never left his place; two who were walking had no move asked of them
+// 0.25 s after it was set and stood half a metre on. The game forgets a path while a state plays
+// on him and when he is moved, and sets him off anew, the bit cleared, whenever a soldier is made
+// at his spawner: so it is looked at again and again.
+// The spawner of a soldier seen on a path is written down (g_walks): the next soldier comes from
+// another while there is one (core/cast ChooseSlot).
+std::thread g_holder;
+std::atomic<bool> g_holder_stop{false};
+
+void HoldPaths(std::map<uintptr_t, std::chrono::steady_clock::time_point>* said) {
+  struct Paused {
+    uintptr_t soldier = 0, spawner = 0;
+    int32_t path = -1;
+    uint32_t flags = 0;
+    bool first = false;   // the first soldier of his spawner seen on a path
+  };
+  std::vector<Paused> paused;
+  {
+    // Under the stage's lock: a soldier about to be taken away is forgotten first (Unspawn), and
+    // is then no longer among these.
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (const Made& one : g_made) {
+      uintptr_t entry = 0;
+      int32_t path = -1;
+      uint32_t flags = 0;
+      if (!IsServerSoldier(one.server_soldier) || !PathOf(one.server_soldier, &entry, &path, &flags) || path == -1) continue;
+      const bool first = g_walks.insert(one.spawner).second;
+      if (!ShouldPausePath(path, flags)) continue;
+      if (ChangeBits(entry + kPathFlags, kPathPaused, true)) paused.push_back({one.server_soldier, one.spawner, path, flags, first});
+    }
+  }
+  if (paused.empty()) return;
+  const auto now = std::chrono::steady_clock::now();
+  for (const Paused& one : paused) {
+    // Said once for a soldier while it goes on: the game may set him off many times over.
+    auto& last = (*said)[one.soldier];
+    if (now - last > std::chrono::seconds(2)) {
+      log::Line("stage: %p was set off along the level's path %d (flags %#x): its following is paused%s",
+                reinterpret_cast<void*>(one.soldier), one.path, one.flags,
+                one.first ? "; the soldiers of his spawner walk a path, the next comes from another" : "");
+    }
+    last = now;
+  }
+  std::lock_guard<std::mutex> lock(g_keep_mutex);
+  g_kept.paths += paused.size();
+}
+
+void HolderLoop() {
+  std::map<uintptr_t, std::chrono::steady_clock::time_point> said;
+  while (!g_holder_stop) {
+    HoldPaths(&said);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+}
+
 void KeepLoop() {
   std::map<uintptr_t, Held> held;
   auto scanned = std::chrono::steady_clock::time_point{};
+  auto swept = std::chrono::steady_clock::time_point{};
   uint32_t put_back = g_put_back.load();
   while (!g_keeper_stop) {
     // Asked to put everyone on his mark again: as if none had been put there yet.
@@ -1293,7 +2633,19 @@ void KeepLoop() {
         if (g_keeper_stop) break;
         Held& h = held[mark.client_soldier];
         const bool performing = Performing(mark.client_soldier);
-        if (!performing && ShouldRelease(h.tug, Seconds(now))) {
+        // What the level plays on a soldier of the director's own is stopped (it comes a second or
+        // so after he is made, and may come after he was placed), and a cue of the director's is
+        // taken out of his mailbox when it is over: where either took him from his mark or turned
+        // him, the next passes put him back and turn him.
+        if (QuietMade(mark.client_soldier) != Took::Nothing) {
+          h.ever_turned = false;
+          h.at = {};
+          busy = true;
+          std::lock_guard<std::mutex> lock(g_keep_mutex);
+          ++g_kept.quieted;
+          continue;
+        }
+        if (!performing && ShouldRelease(h.tug, Seconds(now), IsMade(mark.client_soldier))) {
           Release(mark, &h);
           busy = true;
           continue;
@@ -1302,11 +2654,14 @@ void KeepLoop() {
         // Moved with his mark; and put down again once the floor under a mark he was dropped onto
         // from a guess is known (in a frozen world he would hang where he was dropped from).
         bool move = !h.ever || Apart(mark.position, h.sent) > kMoved || h.lift - lift > 0.1f;
+        bool strayed = false;
+        float facing = mark.heading;
         if (!move && now - h.at > kPatience) {
           actors::Actor actor;
           if (actors::Find(mark.client_soldier, &actor)) {
             const float dx = actor.position[0] - mark.position[0], dz = actor.position[2] - mark.position[2];
-            move = std::sqrt(dx * dx + dz * dz) > kStray;
+            move = strayed = std::sqrt(dx * dx + dz * dz) > kStray;
+            if (!mark.faced) facing = actor.heading;
             // He strayed with his mark where it was: count it, the level may be taking him back.
             if (move && !performing) {
               h.tug.put_backs.push_back(Seconds(now));
@@ -1319,6 +2674,23 @@ void KeepLoop() {
           continue;
         }
         const float lifted[3] = {mark.position[0], mark.position[1] + lift, mark.position[2]};
+        // One of the director's own who left his mark with the mark where it was may be walking:
+        // a walk his AI began goes on when a frozen world runs again, and putting him back does not
+        // end it (measured live 2026-12-08: put back three times in 6 s, 7 m off each time). So he
+        // is settled as when he was placed, which ends it.
+        if (strayed && !performing && IsMade(mark.client_soldier)) {
+          SettlePlaced(mark.client_soldier, lifted, facing, false);
+          for (int i = 0; i < 3; ++i) h.sent[i] = mark.position[i];
+          h.lift = lift;
+          h.ever = true;
+          h.ever_turned = true;
+          h.turned = mark.heading;
+          h.at = h.turned_at = std::chrono::steady_clock::now();
+          busy = true;
+          std::lock_guard<std::mutex> lock(g_keep_mutex);
+          ++g_kept.moves;
+          continue;
+        }
         std::string error;
         const bool ok = MarkAt(mark.client_soldier, lifted, &error, false);
         for (int i = 0; i < 3; ++i) h.sent[i] = mark.position[i];
@@ -1341,8 +2713,48 @@ void KeepLoop() {
           }
         }
       }
+      // The stage's soldiers that no mark keeps (the spares, the one shown in the catalog, one
+      // whose actor has no mark): what lies in their mailboxes is taken out as well, on every pass
+      // while a soldier is new and once a second after (core/cast SweepDue). One the level's state
+      // took from where he had been put is put back there and turned again.
+      const double since = std::chrono::duration<double>(now - swept).count();
+      for (const Made& made : MadeSoldiers()) {
+        if (g_keeper_stop) break;
+        const bool kept = std::any_of(marks.begin(), marks.end(),
+                                      [&](const Keep& k) { return k.client_soldier == made.client_soldier; });
+        if (kept || !made.client_soldier) continue;
+        Post post;
+        bool posted = false;
+        {
+          std::lock_guard<std::mutex> lock(g_mutex);
+          const auto found = g_posts.find(made.server_soldier);
+          if ((posted = found != g_posts.end())) post = found->second;
+        }
+        const double age = posted ? std::chrono::duration<double>(now - post.at).count() : 1e9;
+        if (!SweepDue(age, since)) continue;
+        const Took took = QuietMade(made.client_soldier);
+        if (took == Took::Nothing) continue;
+        busy = true;
+        if (took == Took::Levels && posted) SettlePlaced(made.client_soldier, post.lifted, post.heading, false);
+        std::lock_guard<std::mutex> lock(g_keep_mutex);
+        ++g_kept.quieted;
+      }
+      if (since >= 1.0) swept = now;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(busy ? 15 : 100));
+  }
+}
+
+void StartKeeper() {
+  std::lock_guard<std::mutex> lock(g_keep_mutex);
+  if (g_leaving) return;
+  if (!g_keeper.joinable()) {
+    g_keeper_stop = false;
+    g_keeper = std::thread(KeepLoop);
+  }
+  if (!g_holder.joinable()) {
+    g_holder_stop = false;
+    g_holder = std::thread(HolderLoop);
   }
 }
 
@@ -1350,13 +2762,12 @@ void KeepLoop() {
 
 void KeepMarks(const std::vector<Keep>& marks) {
   if (!g_supported) return;
-  std::lock_guard<std::mutex> lock(g_keep_mutex);
-  g_marks = marks;
-  g_kept.marks = marks.size();
-  if (!marks.empty() && !g_keeper.joinable()) {
-    g_keeper_stop = false;
-    g_keeper = std::thread(KeepLoop);
+  {
+    std::lock_guard<std::mutex> lock(g_keep_mutex);
+    g_marks = marks;
+    g_kept.marks = marks.size();
   }
+  if (!marks.empty()) StartKeeper();
 }
 
 void PutBackAll() { ++g_put_back; }
@@ -1367,6 +2778,9 @@ Kept KeptState() {
 }
 
 void Shutdown() {
+  // No new work from here on; what is being done is finished (a soldier half made is no better
+  // than one made).
+  g_leaving = true;
   g_keeper_stop = true;
   std::thread keeper;
   {
@@ -1375,8 +2789,6 @@ void Shutdown() {
     g_marks.clear();
   }
   if (keeper.joinable()) keeper.join();
-  g_stop = true;
-  if (g_worker.joinable()) g_worker.join();
   std::thread script;
   {
     std::lock_guard<std::mutex> lock(g_script_mutex);
@@ -1397,6 +2809,34 @@ void Shutdown() {
     runner = std::move(g_runner);
   }
   if (runner.joinable()) runner.join();
+  // The paths are held until the last soldier was made: only then does their watch end.
+  g_holder_stop = true;
+  std::thread holder;
+  {
+    std::lock_guard<std::mutex> lock(g_keep_mutex);
+    holder = std::move(g_holder);
+  }
+  if (holder.joinable()) holder.join();
+  // The director's own soldiers go with the director, where they can go without taking one of
+  // the level's along: a copy of the plugin that comes after this one would take them for the
+  // level's (the person saw soldiers placed in an earlier session standing about).
+  if (g_supported) {
+    size_t spawners = 0, soldiers = 0;
+    std::string error;
+    const bool ok = TakeAway(true, &spawners, &soldiers, &error);
+    if (soldiers > 0 || !ok) {
+      log::Line("stage: leaving: %zu soldiers of the director's taken away%s%s", soldiers, ok ? "" : "; ", ok ? "" : error.c_str());
+    }
+    // The spawner whose update carried the stage's calls gets its own table back now, not with
+    // the plugin's last probes: a copy that came meanwhile does not know a spawner that carries
+    // another's table.
+    std::lock_guard<std::mutex> lock(g_call_mutex);
+    std::string ignored;
+    if (g_pump && vtable_probe::Has(g_pump)) vtable_probe::Remove(g_pump, &ignored);
+    g_pump = 0;
+  }
+  g_stop = true;
+  if (g_worker.joinable()) g_worker.join();
 }
 
 }  // namespace bf6d::stage
