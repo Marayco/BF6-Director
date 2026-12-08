@@ -836,6 +836,7 @@ const CueTravel* CueTravelOf(const std::string& cue) {
   const auto known = g_cue_travels.find(cue);
   if (known != g_cue_travels.end()) return known->second.get();
   if (!stage::Get().ready) return nullptr;   // the cues are not known yet: asked again later
+  if (IsClipPath(cue) && !anim_library::Get().done) return nullptr;   // nor the clips
   CueTravel travel;
   std::string why;
   std::unique_ptr<CueTravel> kept;
@@ -1132,6 +1133,26 @@ void PerformNow(uintptr_t soldier, size_t cue) {
     }
   }
   stage::PlayLater(soldier, cue, "The actor");
+}
+
+// The animation browser's Play: the soldier plays a clip of the level's (its path) as a cue by hand,
+// from its start, through the film's way of playing (stage.h Perform; HandCueDriver posed from the
+// first moment): it goes on from where the film has him, carries him where its root motion goes, and
+// he goes back to his mark when it is over.
+void PerformClipNow(uintptr_t soldier, const std::string& path) {
+  anim_library::Clip clip;
+  const Item* item = ActorOf(soldier);
+  if (!item || !anim_library::Lookup(path, &clip) || clip.sixtieths <= 0) return;
+  EndHandCue(item->id);   // one still going ends; this one begins from his mark
+  g_turn_backs.erase(item->id);
+  HandCue hand;
+  hand.cue = path;
+  hand.soldier = soldier;
+  hand.length = clip.sixtieths / 60.0;
+  hand.loops = ClipLoops(path);
+  hand.driver = HandCueDriver(false);
+  hand.begun = true;
+  g_hand_cues[item->id] = std::move(hand);
 }
 
 // The actor has this soldier from now on, and no other actor has him: one that is gone from the
@@ -2641,12 +2662,31 @@ class GameHost : public ui::Host {
       info.name = std::move(clip.name);
       info.frames = clip.frames;
       info.fps = clip.fps;
+      info.sixtieths = clip.sixtieths;
+      info.loaded = clip.loaded;
+      info.rig = clip.rig;
+      info.dofs = clip.dofs;
       out.shown.push_back(std::move(info));
     }
     return out;
   }
 
   void ReadAnimations() override { anim_library::Scan(nullptr); }
+
+  ActorRig RigOf(uint64_t id) const override { return stage::RigOf(static_cast<uintptr_t>(id)); }
+
+  // Known once the stage and the clips are read: a path whose travel is not read yet is not kept as
+  // one that goes nowhere (CueTravelOf keeps what it found).
+  int ClipTravels(const std::string& path) const override {
+    if (!g_supported || !stage::Get().ready || !anim_library::Get().done) return -1;
+    // Read from the clip itself (kept by the stage once read): one not loaded, or whose motion
+    // cannot be read, cannot be told.
+    CueTravel travel;
+    if (!stage::TravelOf(path, &travel, nullptr)) return -2;
+    return Moves(travel) ? 1 : 0;
+  }
+
+  void StagePlayClip(uint64_t id, const std::string& path) override { PerformClipNow(static_cast<uintptr_t>(id), path); }
 
   ui::StageNow StageState() const override {
     ui::StageNow out;
@@ -3547,6 +3587,9 @@ int AddClip(int item, const std::string& cue, int start, int length, std::string
     for (const stage::Cue& one : stage::Cues()) {
       if (one.name == cue && one.seconds > 0) seconds = one.seconds;
     }
+    // A clip of the animation browser, by its path: its own length.
+    anim_library::Clip found;
+    if (IsClipPath(cue) && anim_library::Lookup(cue, &found) && found.sixtieths > 0) seconds = found.sixtieths / 60.0f;
     clip.length = std::max(1, static_cast<int>(std::lround(seconds * static_cast<float>(fps))));
   }
   std::vector<Clip> clips = actor->clips;

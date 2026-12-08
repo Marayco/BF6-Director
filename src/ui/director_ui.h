@@ -23,12 +23,14 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "core/anim_names.h"
+#include "core/clip_fit.h"
 #include "core/film.h"
 #include "core/key_picks.h"
 #include "core/keymap.h"
@@ -131,7 +133,14 @@ struct AnimInfo {
   std::string name;           // its path, such as "Animations/Soldier/Idle/Stand_01"
   float frames = 0;           // 0 when not known
   float fps = 0;              // 0 when not known
+  int sixtieths = 0;          // how long it plays, in 60ths of a second, as the game counts it; 0 when not known
+  bool loaded = true;         // its animation is in memory: it can be played
+  uint64_t rig = 0;           // what it is made for (core/clip_fit.h ClipBody): 0 when not known
+  uint64_t dofs = 0;
 };
+// A clip dragged out of the animation browser (an ImGui payload): its index in the clips the browser
+// was given (AnimListing::shown).
+inline constexpr const char* kClipPayload = "BF6D_CLIP";
 
 // How the stage stands (Host::StageState).
 struct StageNow {
@@ -349,6 +358,15 @@ class Host {
   virtual AnimListing Animations(const std::string& filter, size_t most) const { return {}; }
   // Finds the level's clips again (it takes a few seconds, away from the drawing).
   virtual void ReadAnimations() {}
+  // What a clip must have to fit the soldier `id` (core/clip_fit.h): the rigs and DOF lists of the
+  // clips his own cues play. Empty when the host cannot tell (every clip is then offered).
+  virtual ActorRig RigOf(uint64_t id) const { return {}; }
+  // Whether a clip takes the soldier who plays it somewhere (its root motion): 1 it does, 0 it plays
+  // in place, -1 not known yet (asked again later), -2 it cannot be told (not loaded, not readable).
+  virtual int ClipTravels(const std::string& path) const { return -1; }
+  // The soldier plays the clip from its start, as the Actor page's Perform plays a cue: it goes on
+  // from where the film has him, and he goes back to his mark when it is over.
+  virtual void StagePlayClip(uint64_t id, const std::string& path) {}
   // The person's settings (Settings: the keys, the editor's size). The host keeps them for the
   // next time and acts on the keys that are its own (the director's and the flight's). A host
   // that keeps none gives the defaults, and the editor keeps its changes until it closes.
@@ -582,7 +600,7 @@ class DirectorUi {
   // An actor's performances on the timeline (core/performance.h): a cue put there is a clip of the
   // actor's track, played when the film's time reaches it. A clip is picked by a click, moved by a
   // drag, made longer or shorter by its right edge, and removed with Delete.
-  void AddClip(int item_id, const StageCue& cue);
+  void AddClip(int item_id, const StageCue& cue, int start = -1);   // at the playhead with -1
   void RemovePickedClip();
   int clip_item_ = 0;                  // the actor whose clip is picked; 0 none
   int clip_index_ = -1;
@@ -760,7 +778,16 @@ class DirectorUi {
   void DrawFolderTree(float width);
   void DrawClipRows(float width);
   void DrawChosenClip(ImVec2 min, ImVec2 max);
+  float DrawFitChoice(ImVec2 min, float width);   // which clips it offers; returns its height
+  float DrawChips(ImVec2 min, float width);       // the word chips; returns their height
   void ChooseClip(const AnimInfo& clip);
+  // The actor the browser offers clips for, and puts them on: the one the Actor page shows, else the
+  // film's first. `soldier`: his soldier, 0 when none of the level plays him.
+  const Item* BrowserActor(uint64_t* soldier) const;
+  void RefreshBrowserRig();            // asks the host again what fits him, when he or it changed
+  ClipFit FitFor(const AnimInfo& clip) const;
+  int TravelsOf(const std::string& path, bool ask);   // Host::ClipTravels, kept; asked only with `ask`
+  void PutClipOnTimeline(const AnimInfo& clip, int start = -1);   // on the browser's actor's row
 
   Document* doc_;
   Host* host_;
@@ -906,13 +933,22 @@ class DirectorUi {
   bool browser_open_ = false;
   bool browser_focus_ = false;         // the browser and its search take the keyboard in its next frame
   std::string anim_filter_;            // what the browser searches for
-  std::string browser_folder_;         // the folder it shows; "" every clip
-  std::set<std::string> browser_unfolded_;   // folders of the tree that show the folders in them
+  int browser_section_ = -1;           // the section it shows (core/anim_names ClipSection); -1 every clip
+  std::string browser_folder_;         // the folder of that section it shows; "" the whole section
+  std::set<std::string> browser_unfolded_;   // sections and folders of the tree that show what is in them
   AnimInfo browser_chosen_;            // the clip chosen in it; id 0 while none is
-  std::vector<ClipFolderNode> browser_tree_;
-  unsigned browser_tree_for_ = ~0u;    // the version of `anims_` the tree was made from
-  std::vector<size_t> browser_matches_;   // by folder of the tree: clips that match the search
-  size_t browser_matching_ = 0;        // of every clip, how many match the search
+  int browser_fit_ = 0;                // which clips it offers the actor: 0 those that fit him, 1 and partial ones, 2 every rig
+  std::vector<std::string> browser_chips_;   // the word chips chosen (core/anim_names ClipChips)
+  std::vector<std::vector<ClipFolderNode>> browser_trees_;   // by section: its folders
+  unsigned browser_tree_for_ = ~0u;    // the version of `anims_` the trees were made from
+  std::vector<std::vector<size_t>> browser_matches_;   // by section, by folder: clips the browser offers
+  size_t browser_section_matches_[kClipSections] = {};
+  size_t browser_matching_ = 0;        // of every clip, how many it offers
+  ActorRig browser_rig_;               // what fits the actor it offers clips for (Host::RigOf)
+  uint64_t browser_rig_soldier_ = 0;   // his soldier, when it was asked
+  double browser_rig_at_ = -1;         // ImGui time it was asked
+  unsigned browser_rig_version_ = 0;   // counts the times it changed
+  std::map<std::string, int> browser_travels_;   // Host::ClipTravels, by path, asked once a clip
   std::vector<size_t> browser_rows_;   // of anims_.shown: the clips the list shows
   std::string browser_rows_for_;       // the search and folder those rows were found for
   unsigned browser_rows_version_ = ~0u;

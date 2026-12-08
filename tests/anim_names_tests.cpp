@@ -227,6 +227,21 @@ void TestChipsAreWordsOfTheSearch() {
   CHECK(!ClipMatches("A_3P_Stand_Idle_01", FilterWithChips("", {"Crouch", "Idle"})));
 }
 
+// A clip stretched on the film past its end starts over when it is an idle or a loop, and holds
+// its last moment otherwise (a flinch, a reload).
+void TestAnIdleOrALoopStartsOverAndOthersHoldTheirEnd() {
+  CHECK(ClipLoops("Animations/Glacier/Assets/3P/Locomotion/Stand/A_3P_Stand_Idle_01"));
+  CHECK(ClipLoops("AI_3P_SP_Rifle_Alert_Stand_Idle_01"));
+  CHECK(ClipLoops("Parachute_01_Idle"));
+  CHECK(ClipLoops("Gadgets/Radio_Talk_Loop"));
+  CHECK(ClipLoops("A/b/crouch_idle"));
+  CHECK(!ClipLoops("AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Front_01"));
+  CHECK(!ClipLoops("A/Idle_Folder/Reload_01"));   // the folder does not count
+  CHECK(!ClipLoops("A_3P_Idle2Walk_Fwd"));          // a word of its own only
+  CHECK(!ClipLoops("A_3P_IdleBreak_01"));
+  CHECK(!ClipLoops(""));
+}
+
 }  // namespace
 
 int main() {
@@ -252,5 +267,6 @@ int main() {
   TestEachSectionHasAName();
   TestNamesAreSortedWithTheirNumbersInOrder();
   TestChipsAreWordsOfTheSearch();
+  TestAnIdleOrALoopStartsOverAndOthersHoldTheirEnd();
   return test::Finish("anim_names_tests");
 }

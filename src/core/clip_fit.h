@@ -7,7 +7,9 @@
 // binding 0x14089FC20). A clip made for another rig then drives some joints or none: a wrong pose,
 // not a fault. So the browser sorts clips by what they were made for, against the clips the actor's
 // own cues play: the RigAsset (ClipControllerAsset +0x38) and the DofSetList the animation drives
-// (AnimationAsset +0x48; the cues use Soldier.Fullbody.NoWepParts).
+// (AnimationAsset +0x48; the cues use Soldier.Fullbody.NoWepParts). Measured live 2026-12-08: the rig
+// is empty on the clips read, so a clip without one is told by its DofSetList alone (an arms clip of
+// first person is then "partial", not "other rig").
 
 #include <cstdint>
 #include <vector>
@@ -15,7 +17,7 @@
 namespace bf6d {
 
 enum class ClipFit {
-  Unknown,    // no actor, or his cues' clips were not read: nothing can be said
+  Unknown,    // no actor, or nothing of his cues' clips was read: nothing can be said
   Fits,       // his rig, and the whole body his cues drive
   Partial,    // his rig, part of the body only (upper body, weapon parts)
   OtherRig,   // made for another rig: first-person arms, weapons, props, vehicles, faces

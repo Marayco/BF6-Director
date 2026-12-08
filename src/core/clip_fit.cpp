@@ -6,8 +6,11 @@ namespace bf6d {
 
 ClipFit FitOf(const ClipBody& clip, const ActorRig& actor) {
   if (!clip.loaded) return ClipFit::NotLoaded;
-  if (actor.rigs.empty()) return ClipFit::Unknown;
-  if (!clip.rig || std::find(actor.rigs.begin(), actor.rigs.end(), clip.rig) == actor.rigs.end()) return ClipFit::OtherRig;
+  if (actor.rigs.empty() && actor.dofs.empty()) return ClipFit::Unknown;
+  // A rig is set against his only where both are known.
+  if (clip.rig && !actor.rigs.empty() && std::find(actor.rigs.begin(), actor.rigs.end(), clip.rig) == actor.rigs.end()) {
+    return ClipFit::OtherRig;
+  }
   if (clip.dofs && std::find(actor.dofs.begin(), actor.dofs.end(), clip.dofs) != actor.dofs.end()) return ClipFit::Fits;
   return ClipFit::Partial;
 }

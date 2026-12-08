@@ -52,6 +52,10 @@ bool ClipNameLess(const std::string& a, const std::string& b);
 const std::vector<std::string>& ClipChips();
 std::string FilterWithChips(const std::string& filter, const std::vector<std::string>& chips);
 
+// Whether a clip stretched on the film past its end starts over (an idle, a loop) rather than
+// holding its last moment: its short name has Idle or Loop as a word of its own.
+bool ClipLoops(const std::string& name);
+
 // A folder of the animation browser's tree.
 struct ClipFolderNode {
   std::string path;     // as ClipFolder gives it: "3P/Weapons/Rifles"

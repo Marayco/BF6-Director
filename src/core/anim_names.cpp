@@ -231,4 +231,18 @@ std::vector<ClipFolderNode> ClipFolders(const std::vector<std::string>& names) {
   return tree;
 }
 
+bool ClipLoops(const std::string& name) {
+  const std::string clip = LowerCopy(ClipShortName(name));
+  // Its words: what lies between the underscores, spaces and other marks of the name.
+  size_t begin = 0;
+  for (size_t i = 0; i <= clip.size(); ++i) {
+    const bool letter = i < clip.size() && ((clip[i] >= 'a' && clip[i] <= 'z') || (clip[i] >= '0' && clip[i] <= '9'));
+    if (letter) continue;
+    const std::string word = clip.substr(begin, i - begin);
+    if (word == "idle" || word == "loop") return true;
+    begin = i + 1;
+  }
+  return false;
+}
+
 }  // namespace bf6d

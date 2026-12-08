@@ -521,6 +521,44 @@ def test_removing_the_levels_soldiers() -> None:
           refused.get("level_soldiers") == 12 and "try again" in refused.get("said", ""))
 
 
+# The animation browser of "browser-actor": open on 3P/Traversal with A_3P_Vault_High_01 chosen, and
+# Actor 1's row of the timeline under the cameras'. The rows of the clips, its two buttons, his row.
+VAULT_HIGH = "520,253"
+VAULT_LOW = "520,285"
+CLIP_ADD = "609,447"
+CLIP_PLAY = "640,447"
+ACTOR_LANE_Y = 719
+
+
+def his_clips(result: dict) -> list:
+    return [clip for actor in actors(result) for clip in actor.get("clips", [])]
+
+
+def test_the_animation_browser() -> None:
+    opened = lab("wait", state="browser-actor")
+    check("the browser opens with no clip on his row", opened and his_clips(opened) == [])
+
+    # Dragged out of the list and let go on his row at frame 120: it is his from there, as long as the
+    # clip plays (2.07 s, 124 frames at the film's 60).
+    to = f"{LANE_X + LANE_FRAME * 120:.1f},{ACTOR_LANE_Y}"
+    dropped = lab(f"move {VAULT_HIGH}; down; move 530,258; move 560,320; move 500,600; move {to}; wait; up; wait; wait",
+                  state="browser-actor")
+    clips = his_clips(dropped)
+    check("a clip dragged onto his row is his", len(clips) == 1 and clips[0]["label"].endswith("/A_3P_Vault_High_01"))
+    check("where it was let go, as long as it plays",
+          len(clips) == 1 and near(clips[0]["start"], 120) and near(clips[0]["length"], 124))
+
+    # Another chosen, then + : at the playhead (240).
+    added = lab(f"move {VAULT_LOW}; down; up; wait; move {CLIP_ADD}; down; up; wait; wait", state="browser-actor")
+    clips = his_clips(added)
+    check("+ puts the chosen clip on his row at the playhead",
+          len(clips) == 1 and clips[0]["label"].endswith("/A_3P_Vault_Low_01") and clips[0]["start"] == 240)
+
+    # Play: the actor's soldier plays the chosen clip now, and nothing goes on the timeline.
+    played = lab(f"move {CLIP_PLAY}; down; up; wait; wait", state="browser-actor")
+    check("Play plays the chosen clip on him", played.get("played", "").endswith("/A_3P_Vault_High_01") and his_clips(played) == [])
+
+
 def main() -> int:
     if not os.path.exists(LAB):
         print("SKIP editor_pointer_tests: the UI lab is not built (bf6 build, or scripts/build.ps1 -Target ui)")
@@ -539,6 +577,7 @@ def main() -> int:
     test_selecting_while_the_game_is_busy()
     test_the_catalogs_cards()
     test_removing_the_levels_soldiers()
+    test_the_animation_browser()
     print(f"{'PASS' if failures == 0 else 'FAIL'} editor_pointer_tests ({checks} checks, {failures} failed)")
     return 1 if failures else 0
 

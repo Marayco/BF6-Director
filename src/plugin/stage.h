@@ -42,6 +42,8 @@
 #include <vector>
 
 #include "core/cast.h"
+#include "core/clip_fit.h"
+#include "core/performance.h"
 #include "core/root_motion.h"
 
 namespace bf6d::stage {
@@ -157,6 +159,35 @@ bool HeldByTheFilm(uintptr_t client_soldier);
 // Read once a cue and kept. False, with why, for a cue without such a clip, one whose data does not
 // read, and one whose root leaves the ground (core/root_motion.h Grounded).
 bool TravelOf(const std::string& cue, CueTravel* out, std::string* why);
+// What the film last could not have of him ("<cue>: <why>"); empty when it had all it asked.
+std::string FilmNote(uintptr_t client_soldier);
+
+// Any animation clip of the level's (the browser's, plugin/anim_library.h) on the film: a clip whose
+// label is the clip's path (core/anim_names IsClipPath) is asked for by Perform and Pose as a cue is.
+// He plays it through a cue of the level's, its host (core/clip_swap ChooseHost): the clip is written
+// into the host's clip player part (+0x28) in place of the cue's own, around a parked clock, and
+// played, held and scrubbed as the cue would be, under the clip's own length (round(animation+0x34 /
+// clip+0x50), core/clip_table ClipSixtieths); an idle or a loop starts over (core/anim_names
+// ClipLoops). The level's clip and clock go back, in the reverse order, when nobody of the film's is
+// at the part any more: End, Stop, a soldier gone, `stage clear` (ClearLevelLater), unload; and at
+// once when the clip's key no longer gives it in the engine's table of assets (its partition went).
+// TravelOf reads a path's root motion from the clip itself.
+struct ClipSwap {
+  uintptr_t part = 0;
+  std::string host;                  // the cue that carries it
+  uintptr_t own_clip = 0;            // the level's, put back
+  uintptr_t clip = 0;                // the one in it now
+  uint64_t key = 0;                  // its key in the engine's table of assets
+  std::string clip_name;
+  CueClock own_clock;                // the level's
+  CueClock clock;                    // standing there now
+  std::vector<uintptr_t> soldiers;   // client soldiers of the film's at it
+};
+std::vector<ClipSwap> ClipSwaps();
+// What a clip must have to fit him (core/clip_fit.h): the rigs and DOF lists of the clips his own
+// cues play. Empty while the level's cues are not known (Refresh) or he cannot be resolved.
+ActorRig RigOf(uintptr_t client_soldier);
+
 struct FilmHold {
   size_t posed = 0;     // soldiers the film has standing at a moment of a cue
   size_t playing = 0;   // soldiers playing a clip's cue

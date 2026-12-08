@@ -36,9 +36,18 @@ void TestAClipOfTheRigForPartOfTheBodyIsPartial() {
   CHECK(FitOf(Clip(kSoldierRig, 0), Soldier()) == ClipFit::Partial);   // no list read: not the full body
 }
 
-void TestAClipOfAnotherRigIsOtherRig() {
-  CHECK(FitOf(Clip(kArmsRig, kFullBody), Soldier()) == ClipFit::OtherRig);
-  CHECK(FitOf(Clip(0, kFullBody), Soldier()) == ClipFit::OtherRig);   // no rig at all
+void TestAClipOfAnotherRigIsOtherRig() { CHECK(FitOf(Clip(kArmsRig, kFullBody), Soldier()) == ClipFit::OtherRig); }
+
+// Measured live 2026-12-08: the rig at ClipControllerAsset +0x38 is empty on the clips read, the
+// level's and the browser's. A clip without one is told by the body its animation drives alone.
+void TestAClipWithoutARigIsToldByItsBody() {
+  CHECK(FitOf(Clip(0, kFullBody), Soldier()) == ClipFit::Fits);
+  CHECK(FitOf(Clip(0, kUpperBody), Soldier()) == ClipFit::Partial);
+  ActorRig rigless;   // his own cues' clips have none either: their bodies are all that is known
+  rigless.dofs = {kFullBody};
+  CHECK(FitOf(Clip(0, kFullBody), rigless) == ClipFit::Fits);
+  CHECK(FitOf(Clip(0, kUpperBody), rigless) == ClipFit::Partial);
+  CHECK(FitOf(Clip(kArmsRig, kFullBody), rigless) == ClipFit::Fits);   // no rig of his to set it against
 }
 
 // A clip whose sample data is not streamed in cannot be played, whatever its rig.
@@ -86,6 +95,7 @@ int main() {
   TestAClipOfTheActorsRigAndBodyFits();
   TestAClipOfTheRigForPartOfTheBodyIsPartial();
   TestAClipOfAnotherRigIsOtherRig();
+  TestAClipWithoutARigIsToldByItsBody();
   TestAClipNotLoadedIsNotLoaded();
   TestWithoutAnActorTheFitIsNotKnown();
   TestAnActorMayPlayClipsOfMoreThanOneRig();

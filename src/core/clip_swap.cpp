@@ -112,7 +112,7 @@ std::vector<uint64_t> SwapLedger::Parts() const {
 int ChooseHost(const std::vector<HostChoice>& hosts) {
   int level = -1;
   for (size_t i = 0; i < hosts.size(); ++i) {
-    if (hosts[i].usable && hosts[i].mine) return static_cast<int>(i);
+    if (hosts[i].usable && hosts[i].mine && hosts[i].others == 0) return static_cast<int>(i);
   }
   for (size_t i = 0; i < hosts.size(); ++i) {
     const HostChoice& host = hosts[i];

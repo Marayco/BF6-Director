@@ -9,6 +9,8 @@
 #include <cstring>
 #include <vector>
 
+#include "core/anim_names.h"
+#include "core/clip_fit.h"
 #include "core/performance.h"
 #include "core/png_writer.h"
 #include "core/pointer_census.h"
@@ -1661,6 +1663,39 @@ std::string KeysCommand(const Tokens& t) {
 // loaded; stage spawn takes one by its place in that list. stage spawners: the level's spawners and
 // what each is known to give; stage unspawn <spawner>: it takes all its soldiers away; stage clear:
 // every spawner does (stage cleared: how that went).
+// The clips of the browser's played through cues of the level's (stage.h ClipSwaps), for stage state.
+std::string SwapList() {
+  std::string list = "[";
+  for (const stage::ClipSwap& swap : stage::ClipSwaps()) {
+    std::string soldiers = "[";
+    for (const uintptr_t soldier : swap.soldiers) {
+      char text[24];
+      std::snprintf(text, sizeof(text), "\"0x%llX\"", static_cast<unsigned long long>(soldier));
+      if (soldiers.size() > 1) soldiers.push_back(',');
+      soldiers += text;
+    }
+    soldiers.push_back(']');
+    if (list.size() > 1) list.push_back(',');
+    list += Reply()
+                .Addr("part", swap.part)
+                .Str("host", swap.host)
+                .Addr("own_clip", swap.own_clip)
+                .Addr("clip", swap.clip)
+                .Str("clip_name", swap.clip_name)
+                .Addr("key", static_cast<uintptr_t>(swap.key))
+                .U64("own_length", static_cast<uint64_t>(std::max(0, swap.own_clock.length)))
+                .U64("own_offset", static_cast<uint64_t>(std::max(0, swap.own_clock.offset)))
+                .Bool("own_loops", swap.own_clock.loops)
+                .U64("length", static_cast<uint64_t>(std::max(0, swap.clock.length)))
+                .U64("offset", static_cast<uint64_t>(std::max(0, swap.clock.offset)))
+                .Bool("loops", swap.clock.loops)
+                .Raw("soldiers", soldiers)
+                .Done();
+  }
+  list.push_back(']');
+  return list;
+}
+
 std::string StageCommand(const Tokens& t) {
   const std::string usage =
       "usage: stage refresh | stage state | stage cues [words...] | stage mark <soldier> <x> <y> <z> [heading] | "
@@ -1668,7 +1703,7 @@ std::string StageCommand(const Tokens& t) {
       "stage parts <soldier> | stage play <soldier> <cue> | stage stop <soldier> | stage hold <soldier> on|off | "
       "stage pose <soldier> <cue> <sixtieths> [parts to a 60th] | stage from <soldier> <cue> <sixtieths> | stage end <soldier> | "
       "stage kinds | stage spawn <x> <y> <z> [heading [kind]] | stage made | stage spawners | "
-      "stage unspawn <spawner> | stage clear | stage cleared";
+      "stage unspawn <spawner> | stage clear | stage cleared | stage clip <soldier> <clip path> <sixtieths> [run] | stage unclip <soldier>";
   std::string error;
   if (t.size() == 2 && t[1] == "refresh") {
     if (!stage::Refresh(&error)) return protocol::Error(error);
@@ -1700,6 +1735,7 @@ std::string StageCommand(const Tokens& t) {
         .U64("warping", s.warping)
         .Raw("seconds", Number(static_cast<float>(s.seconds)))
         .Str("error", s.error)
+        .Raw("swaps", SwapList())
         .Done();
   }
   if (t.size() >= 2 && t[1] == "cues") {
@@ -1957,6 +1993,33 @@ std::string StageCommand(const Tokens& t) {
     stage::EndPerformance(static_cast<uintptr_t>(soldier));
     return Reply().Bool("ok", true).Done();
   }
+  // Any clip of the browser's (anim list), by its path, as the film asks for it: held at `sixtieths`
+  // into it, or played on from there with `run`. Only a request: how it went shows in stage state
+  // (swaps) and in `note`, what the film last could not have of him.
+  if ((t.size() == 5 || (t.size() == 6 && t[5] == "run")) && t[1] == "clip") {
+    uint64_t sixtieths = 0;
+    if (!IsClipPath(t[3]) || !protocol::ParseU64(t[4], &sixtieths) || sixtieths > 60 * 600) return protocol::Error(usage);
+    anim_library::Clip clip;
+    if (!anim_library::Lookup(t[3], &clip)) return protocol::Error("no clip of that name is loaded (anim scan, then anim list)");
+    if (t.size() == 6) {
+      stage::Perform(static_cast<uintptr_t>(soldier), t[3], static_cast<int>(sixtieths));
+    } else {
+      stage::Pose(static_cast<uintptr_t>(soldier), t[3], static_cast<int>(sixtieths));
+    }
+    return Reply()
+        .Bool("ok", true)
+        .Addr("clip", clip.asset)
+        .U64("length", static_cast<uint64_t>(std::max(0, clip.sixtieths)))
+        .Str("note", stage::FilmNote(static_cast<uintptr_t>(soldier)))
+        .Done();
+  }
+  if (t.size() == 3 && t[1] == "unclip") {
+    stage::EndPerformance(static_cast<uintptr_t>(soldier));
+    return Reply().Bool("ok", true).Str("note", stage::FilmNote(static_cast<uintptr_t>(soldier))).Done();
+  }
+  if (t.size() == 3 && t[1] == "note") {
+    return Reply().Bool("ok", true).Str("note", stage::FilmNote(static_cast<uintptr_t>(soldier))).Done();
+  }
   if (t.size() == 4 && t[1] == "hold" && (t[3] == "on" || t[3] == "off")) {
     if (!stage::Hold(static_cast<uintptr_t>(soldier), t[3] == "on", &error)) return protocol::Error(error);
     return Reply().Bool("ok", true).Bool("held", t[3] == "on").Done();
@@ -2115,9 +2178,26 @@ std::string Actor(const Tokens& t) {
   return Reply().Bool("ok", true).U64("hidden", actors::HiddenCount()).Raw("actors", list).Done();
 }
 
-// anim scan | anim state | anim list [filter words...] : the level's animation clips.
+// One clip as `anim info` and `anim list` give it.
+Reply ClipReply(const anim_library::Clip& clip) {
+  Reply reply;
+  reply.Addr("id", clip.asset)
+      .Str("name", clip.name)
+      .Raw("frames", Number(clip.frames))
+      .Raw("fps", Number(clip.fps))
+      .U64("length", static_cast<uint64_t>(std::max(0, clip.sixtieths)))
+      .Str("codec", CodecName(clip.codec))
+      .Bool("loaded", clip.loaded)
+      .Bool("loops", ClipLoops(clip.name))
+      .Str("section", SectionLabel(SectionOf(clip.name)));
+  return reply;
+}
+
+// anim scan | anim state | anim table | anim info <clip> [soldier] | anim list [filter words...] :
+// the level's animation clips (plugin/anim_library.h).
 std::string Anim(const Tokens& t) {
-  const std::string usage = "usage: anim scan | anim state | anim list [max] [words to find...]";
+  const std::string usage =
+      "usage: anim scan | anim state | anim table | anim info <clip path or id> [soldier] | anim list [max] [words to find...]";
   std::string error;
   if (t.size() == 2 && t[1] == "scan") {
     if (!anim_library::Scan(&error)) return protocol::Error(error);
@@ -2134,7 +2214,56 @@ std::string Anim(const Tokens& t) {
         .U64("clips", status.clips)
         .U64("read_bytes", status.read_bytes)
         .Raw("seconds", Number(static_cast<float>(status.seconds)))
+        .Bool("from_table", status.from_table)
+        .U64("table_entries", status.table_entries)
+        .Str("error", status.error)
         .Done();
+  }
+  // What the last reading found in the engine's table of assets, clip by clip and by codec.
+  if (t.size() == 2 && t[1] == "table") {
+    const anim_library::Status status = anim_library::Get();
+    const anim_library::Census census = anim_library::TableCensus();
+    Reply codecs;
+    for (int codec = 0; codec < 8; ++codec) codecs.U64(CodecName(static_cast<ClipCodec>(codec)), census.by_codec[codec]);
+    return Reply()
+        .Bool("ok", true)
+        .Bool("done", status.done)
+        .Bool("from_table", status.from_table)
+        .Str("error", status.error)
+        .U64("entries", census.entries)
+        .U64("first_class", census.first_class)
+        .U64("last_class", census.last_class)
+        .U64("clips", census.clips)
+        .U64("named", census.named)
+        .U64("loaded", census.loaded)
+        .U64("partitions", census.partitions)
+        .Raw("codecs", codecs.Done())
+        .Done();
+  }
+  // One clip, read where it stands now, by its path or its address; with a soldier, whether it fits
+  // him (core/clip_fit.h, from the clips his own cues play).
+  if ((t.size() == 3 || t.size() == 4) && t[1] == "info") {
+    anim_library::Clip clip;
+    uint64_t id = 0;
+    const bool found = protocol::ParseU64(t[2], &id) ? anim_library::LookupAsset(static_cast<uintptr_t>(id), &clip)
+                                                     : anim_library::Lookup(t[2], &clip);
+    if (!found) return protocol::Error("no clip of that name is loaded (anim scan, then anim list)");
+    Reply reply = ClipReply(clip);
+    reply.Bool("ok", true)
+        .Addr("key", static_cast<uintptr_t>(clip.key))
+        .U64("partition", AssetPartition(clip.key))
+        .Addr("rig", clip.rig)
+        .Addr("animation", clip.animation)
+        .Addr("dofs", clip.dofs)
+        .Raw("scale", Number(clip.scale));
+    if (t.size() == 4) {
+      uint64_t soldier = 0;
+      if (!protocol::ParseU64(t[3], &soldier)) return protocol::Error(usage);
+      const ActorRig rig = stage::RigOf(static_cast<uintptr_t>(soldier));
+      const ClipFit fit = FitOf(ClipBody{clip.rig, clip.dofs, clip.loaded}, rig);
+      reply.Str("fit", FitLabel(fit)).U64("his_rigs", rig.rigs.size()).U64("his_dofs", rig.dofs.size());
+    }
+    return reply.Done();
   }
   if (t.size() < 2 || t[1] != "list") return protocol::Error(usage);
   uint64_t most = 20;
@@ -2147,12 +2276,7 @@ std::string Anim(const Tokens& t) {
   std::string list = "[";
   for (const anim_library::Clip& clip : anim_library::Find(filter, static_cast<size_t>(most), &matching)) {
     if (list.size() > 1) list.push_back(',');
-    list += Reply()
-                .Addr("id", clip.asset)
-                .Str("name", clip.name)
-                .Raw("frames", Number(clip.frames))
-                .Raw("fps", Number(clip.fps))
-                .Done();
+    list += ClipReply(clip).Done();
   }
   list.push_back(']');
   return Reply().Bool("ok", true).U64("matching", matching).Raw("clips", list).Done();

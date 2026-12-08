@@ -18,7 +18,8 @@
 // hand), world, world-level (the stand-in can take the level's twelve soldiers away),
 // world-level-stay (three of them stay), world-level-refused (it takes no request now), actor,
 // browser (the animation
-// browser in a folder with a clip chosen), browser-all, frozen, playing, palette, shortcuts,
+// browser in a folder with a clip chosen), browser-all, browser-actor (and an actor it offers clips
+// for), frozen, playing, palette, shortcuts,
 // clean, collapsed, empty, toast, settings, settings-editor (Settings on its Editor page),
 // save-as (the Save as dialog), recording (record mode: the picture and the take's timer), makes
 // (the stand-in makes soldiers, as the game does), makes-busy (and is busy with soldiers of its
@@ -475,6 +476,15 @@ class LabHost : public ui::Host {
       clip.name = clips[i].name;
       clip.frames = clips[i].frames;
       clip.fps = clips[i].fps;
+      clip.sixtieths = clips[i].fps > 0 ? static_cast<int>(std::lround(clips[i].frames / clips[i].fps * 60.0f)) : 0;
+      clip.loaded = clips[i].fps > 0;
+      // What each is made for, as the game's rigs go: the soldier's body (rig kSoldierRig, the whole
+      // body kWholeBody), his upper body under a weapon, first-person arms, and props and vehicles.
+      const std::string name = clips[i].name;
+      const bool arms = name.find("/1P/") != std::string::npos;
+      const bool other = name.find("/Vehicles/") != std::string::npos || name.find("/Props/") != std::string::npos;
+      clip.rig = arms ? kArmsRig : other ? kPropRig : kSoldierRig;
+      clip.dofs = name.find("/Weapons/") != std::string::npos ? kUpperBody : kWholeBody;
       clips_.push_back(clip);
     }
     std::sort(clips_.begin(), clips_.end(), [](const ui::AnimInfo& a, const ui::AnimInfo& b) { return a.name < b.name; });
@@ -722,11 +732,18 @@ class LabHost : public ui::Host {
       char row[512];
       std::snprintf(row, sizeof(row),
                     "%s{\"name\":\"%s\",\"kit\":\"%s\",\"soldier\":\"%s\",\"marked\":%s,\"x\":%.3f,\"y\":%.3f,\"z\":%.3f,"
-                    "\"faced\":%s,\"heading\":%.1f}",
+                    "\"faced\":%s,\"heading\":%.1f,\"clips\":[",
                     out.empty() ? "" : ",", item.name.c_str(), item.kit.c_str(), soldier.c_str(), item.marked ? "true" : "false",
                     static_cast<double>(item.position[0]), static_cast<double>(item.position[1]),
                     static_cast<double>(item.position[2]), item.faced ? "true" : "false", static_cast<double>(item.heading));
       out += row;
+      // His performances on the timeline: what each plays, from which frame, for how many.
+      for (size_t c = 0; c < item.clips.size(); ++c) {
+        const Clip& clip = item.clips[c];
+        out += std::string(c ? "," : "") + "{\"label\":\"" + protocol::Escape(clip.label) + "\",\"start\":" +
+               std::to_string(clip.start) + ",\"length\":" + std::to_string(clip.length) + "}";
+      }
+      out += "]}";
     }
     return out;
   }
@@ -778,6 +795,17 @@ class LabHost : public ui::Host {
   // A video being written, as the "video" state pretends.
   ui::VideoNow video_;
   ui::VideoNow VideoState() const override { return video_; }
+  // The lab's rigs: every soldier is of the one body.
+  static constexpr uint64_t kSoldierRig = 0x7100, kArmsRig = 0x7200, kPropRig = 0x7300, kWholeBody = 0x8100, kUpperBody = 0x8200;
+  ActorRig RigOf(uint64_t) const override { return ActorRig{{kSoldierRig}, {kWholeBody}}; }
+  int ClipTravels(const std::string& path) const override {
+    for (const char* word : {"_Walk_", "_Run_", "_Sprint_", "_Vault_", "_Climb_", "_Crawl_"}) {
+      if (path.find(word) != std::string::npos) return 1;
+    }
+    return 0;
+  }
+  void StagePlayClip(uint64_t, const std::string& path) override { played_clip_ = path; }
+  std::string played_clip_;
   ui::AnimListing Animations(const std::string& filter, size_t most) const override {
     ui::AnimListing out;
     out.can_read = true;
@@ -1017,11 +1045,20 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
   }
   if (state == "browser") {
     editor->ShowPage(ui::DirectorUi::Page::Actor);
-    editor->OpenBrowser("3P/Weapons/Rifles", host->ClipEndingIn("A_3P_HK433_Stand_ReloadEmpty_01"));
+    editor->OpenBrowser("3P/Traversal", host->ClipEndingIn("A_3P_Vault_High_01"));
   }
   if (state == "browser-all") {
     editor->ShowPage(ui::DirectorUi::Page::Actor);
     editor->OpenBrowser();
+  }
+  if (state == "browser-actor") {
+    // An actor in the film, the browser open on a folder of clips that fit him, one chosen.
+    const int selected = doc->selected_id();
+    host->GiveSoldier(doc->AddItem(ItemKind::Actor, "Actor 1"), 0x1001);
+    doc->Select(selected);
+    doc->EndGesture();
+    editor->ShowPage(ui::DirectorUi::Page::Actor);
+    editor->OpenBrowser("3P/Traversal", host->ClipEndingIn("A_3P_Vault_High_01"));
   }
   if (state == "look-dof") {
     // Depth of field switched on and its window open beside the page, as from its row's button.
@@ -1116,7 +1153,7 @@ bool OpenLate(const std::string& state, LabHost* host, ui::DirectorUi* editor) {
   if (state == "look-dof-opening") {
     editor->OpenSettings(ui::Knob::LookDof);
   } else if (state == "browser-opening") {
-    editor->OpenBrowser("3P/Weapons/Rifles", host->ClipEndingIn("A_3P_HK433_Stand_ReloadEmpty_01"));
+    editor->OpenBrowser("3P/Traversal", host->ClipEndingIn("A_3P_Vault_High_01"));
   } else if (state == "settings-opening") {
     editor->OpenSettingsWindow(ui::DirectorUi::SettingsPage::Keys);
   } else {
@@ -1188,7 +1225,7 @@ int wmain(int argc, wchar_t** argv) {
                  "                             arrow-up arrow-down, each let go of with ' up' after its name\"]\n"
                  "                  [--accent RRGGBB or a name: amber lime cyan blue violet pink]\n"
                  "states: camera onkey eased update look look-dof look-settings look-grain world world-level\n"
-                 "        world-level-stay world-level-refused actor browser browser-all\n"
+                 "        world-level-stay world-level-refused actor browser browser-all browser-actor\n"
                  "        frozen window window-full window-resizing playing palette shortcuts clean collapsed empty toast\n"
                  "        settings settings-editor save-as label-off\n"
                  "        makes makes-busy catalog catalog-second catalog-cast catalog-preview\n"
@@ -1433,7 +1470,7 @@ int wmain(int argc, wchar_t** argv) {
                       "\"undo\":\"%s\",\"redo\":\"%s\",\"actors\":[%s],\"placing\":%s,\"catalog\":%s,\"chosen\":%d,"
                       "\"catalog_at\":%s,\"cards_at\":%s,\"chosen_at\":%s,\"status_at\":%s,"
                       "\"booth\":%s,\"made\":%d,\"catalog_preview\":%s,"
-                      "\"clear_at\":%s,\"clears\":%d,\"level_soldiers\":%d,\"said\":\"%s\"}\n",
+                      "\"clear_at\":%s,\"clears\":%d,\"level_soldiers\":%d,\"said\":\"%s\",\"played\":\"%s\"}\n",
                       options.width, options.height, static_cast<double>(scale), options.state.c_str(),
                       AccentText(kept.accent).c_str(), kept.camera_label ? "true" : "false",
                       static_cast<double>(kept.interface_size), document.playhead(),
@@ -1445,7 +1482,7 @@ int wmain(int argc, wchar_t** argv) {
                       place(editor.catalog_chosen()).c_str(), place(editor.layout().status).c_str(), flag(host.booth_open_),
                       static_cast<int>(host.made()), flag(kept.catalog_preview),
                       place(editor.clear_button()).c_str(), host.clears_, host.level_soldiers_,
-                      protocol::Escape(editor.last_notice()).c_str());
+                      protocol::Escape(editor.last_notice()).c_str(), protocol::Escape(host.played_clip_).c_str());
           result = 0;
         } else {
           std::printf("{\"ok\":false,\"error\":\"cannot write the PNG\"}\n");

@@ -825,6 +825,18 @@ try {
   Check 'anim: a list of none is an error' ($r.code -ne 0 -and "$($r.json.error)" -match '1\.\.5000')
   $r = Tool cmd --pid $b.id anim sideways
   Check 'anim: an unknown word is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
+  # The engine's table of assets is read only in the supported build: here nothing was read.
+  $r = Tool cmd --pid $b.id anim table
+  Check 'anim: the table outside the game was not read' ($r.code -eq 0 -and $r.json.done -eq $false -and $r.json.entries -eq 0 -and
+    $r.json.clips -eq 0 -and $null -ne $r.json.codecs)
+  $r = Tool cmd --pid $b.id anim info Animations/3P/Stand_Idle_01
+  Check 'anim: info on a clip not read is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'no clip')
+  $r = Tool cmd --pid $b.id stage clip 1 Animations/3P/Stand_Idle_01 10
+  Check 'stage: a clip not read is not played' ($r.code -ne 0 -and "$($r.json.error)" -match 'no clip' -and -not $b.proc.HasExited)
+  $r = Tool cmd --pid $b.id stage clip 1 Stand_Idle_01 10
+  Check 'stage: a clip is named by its path' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
+  $r = Tool cmd --pid $b.id stage state
+  Check 'stage: no clip is swapped in outside the game' ($r.code -eq 0 -and @($r.json.swaps).Count -eq 0)
   $r = Tool cmd --pid $b.id setting get Render 0x1D7 bool
   Check 'setting: only in the supported build' ($r.code -ne 0 -and "$($r.json.error)" -match 'supported build')
   $r = Tool cmd --pid $b.id setting set Render 0x1D7 bool 0

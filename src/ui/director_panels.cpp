@@ -194,7 +194,8 @@ std::string Distance(float metres) {
 
 // A cue as it is shown: without the long prefix the level's names share, its marks as spaces.
 std::string CueTitle(const std::string& name) {
-  std::string shown = name;
+  // A clip of the animation browser is named by its path: its own name is the last part.
+  std::string shown = IsClipPath(name) ? ClipShortName(name) : name;
   for (const char* prefix : {"AI_3P_SP_Rifle_Alert_Stand_React_", "AS_Stand_Civilian_Vignette_M01_",
                              "AS_Stand_Civilain_Vignette_M01_", "AISE_M01_0310_", "AS_Stand_Civilian_"}) {
     const size_t length = std::strlen(prefix);
@@ -1553,8 +1554,8 @@ void DirectorUi::DrawStage(uint64_t soldier, const std::string& name) {
   ImGui::Dummy(ImVec2(row_width_, px(6)));
 }
 
-// The level's animation clips, on the Actor page: how many there are and the way to the
-// browser, where they are searched and chosen. Playing one on the actor is not in yet.
+// The level's animation clips, on the Actor page: how many there are and the way to the browser,
+// where they are searched, chosen, played on the actor and put on his track.
 void DirectorUi::DrawAnimations() {
   RefreshClips();
   if (!anims_.can_read) return;
@@ -1578,7 +1579,8 @@ void DirectorUi::DrawAnimations() {
   ImGui::Dummy(ImVec2(row_width_, 0));
   if (browser_chosen_.id != 0) {
     InfoRow("Chosen clip", ClipShortName(browser_chosen_.name));
-    const std::string length = ClipLength(browser_chosen_.frames, browser_chosen_.fps);
+    std::string length = ClipLengthText(browser_chosen_.sixtieths);
+    if (length.empty()) length = ClipLength(browser_chosen_.frames, browser_chosen_.fps);
     if (!length.empty()) InfoRow("Length", length);
   }
 }
@@ -1954,7 +1956,11 @@ void DirectorUi::DrawTimeline() {
   }
 
   // The actors' tracks: what each performs, and when (core/performance.h). A clip is a cue of the
-  // level; it plays when the film's time reaches it while the film plays.
+  // level, or a clip of the animation browser; it plays when the film's time reaches it while the
+  // film plays.
+  int dropped_clip = -1;   // a clip of the browser let go on a row: its index in anims_.shown
+  int dropped_on = 0;      // that row's actor
+  int dropped_at = 0;      // the frame under the pointer
   for (const Item& item : shot.items) {
     if (item.kind != ItemKind::Actor) continue;
     const ImVec2 at = ImGui::GetCursorScreenPos();
@@ -1968,6 +1974,21 @@ void DirectorUi::DrawTimeline() {
     const bool activated = ImGui::IsItemActivated();
     const bool active = ImGui::IsItemActive();
     const bool deactivated = ImGui::IsItemDeactivated();
+    // A clip dragged out of the animation browser goes onto this row where it is let go: after the
+    // rows are drawn, as it changes them.
+    if (ImGui::BeginDragDropTarget()) {
+      if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(kClipPayload);
+          payload && payload->DataSize == static_cast<int>(sizeof(size_t))) {
+        size_t index = 0;
+        std::memcpy(&index, payload->Data, sizeof(index));
+        if (index < anims_.shown.size()) {
+          dropped_clip = static_cast<int>(index);
+          dropped_on = item.id;
+          dropped_at = std::max(0, x_frame(mouse.x));
+        }
+      }
+      ImGui::EndDragDropTarget();
+    }
     ImGui::PopID();
 
     // The clip under the pointer, and whether the pointer is on its end (which makes it longer or
@@ -2060,7 +2081,7 @@ void DirectorUi::DrawTimeline() {
     if (item.clips.empty() && (current || lane_hovered)) {
       rows->AddText(fonts_.caption, fonts_.caption->FontSize,
                     ImVec2(lane_x + px(4), at.y + std::round((row - fonts_.caption->FontSize) * 0.5f)), color::kTextFaint,
-                    "No performance yet: + on a cue of the Actor page puts one here");
+                    "No performance yet: + on a cue of the Actor page, or a clip dragged from the animation browser");
     }
 
     // The clips: blocks in the actor's tape colour, each with its cue's name.
@@ -2089,6 +2110,14 @@ void DirectorUi::DrawTimeline() {
       }
     }
     rows->PopClipRect();
+  }
+  if (dropped_clip >= 0) {
+    const AnimInfo& clip = anims_.shown[static_cast<size_t>(dropped_clip)];
+    StageCue cue;
+    cue.name = clip.name;
+    cue.seconds = clip.sixtieths > 0 ? static_cast<float>(clip.sixtieths) / 60.0f : 0.0f;
+    cue.loops = ClipLoops(clip.name);
+    AddClip(dropped_on, cue, dropped_at);
   }
 
   // Playhead through the rows.

@@ -527,9 +527,10 @@ void DirectorUi::AddActor() {
   OpenCatalog();
 }
 
-// A cue put on the actor's track at the playhead: as long as the cue plays once through (two seconds
-// when that is not known), cut short where the next clip begins or the film ends.
-void DirectorUi::AddClip(int item_id, const StageCue& cue) {
+// A cue put on the actor's track at the playhead (or at `start`): as long as the cue plays once
+// through (two seconds when that is not known), cut short where the next clip begins or the film
+// ends. A clip of the animation browser goes on as a cue does, its path for its name.
+void DirectorUi::AddClip(int item_id, const StageCue& cue, int start) {
   const Item* actor = nullptr;
   for (const Item& item : doc_->shot().items) {
     if (item.id == item_id && item.kind == ItemKind::Actor) actor = &item;
@@ -537,24 +538,26 @@ void DirectorUi::AddClip(int item_id, const StageCue& cue) {
   if (!actor) return;
   const int fps = std::max(1, doc_->film().fps);
   Clip clip;
-  clip.start = doc_->playhead();
+  clip.start = start >= 0 ? start : doc_->playhead();
   clip.length = std::max(1, static_cast<int>(std::lround((cue.seconds > 0 ? cue.seconds : 2.0f) * static_cast<float>(fps))));
   clip.label = cue.name;
   // Tried on a copy first: an undo step is made only when it finds room.
   std::vector<Clip> clips = actor->clips;
   const int index = PlaceClip(&clips, clip, doc_->shot().length);
   if (index < 0) {
-    Notify("There is no room on " + actor->name + "'s track at the playhead. Move the playhead, or make the film longer.", 2);
+    Notify(start >= 0 ? "There is no room on " + actor->name + "'s track there. Let it go in a gap, or make the film longer."
+                      : "There is no room on " + actor->name + "'s track at the playhead. Move the playhead, or make the film longer.",
+           2);
     return;
   }
   const std::string name = actor->name;
-  const int start = clips[static_cast<size_t>(index)].start;
+  const int placed = clips[static_cast<size_t>(index)].start;
   if (Item* edit = doc_->EditItem(item_id, "Add performance")) edit->clips = std::move(clips);
   clip_item_ = item_id;
   clip_index_ = index;
   clip_focus_ = true;
   panels_.timeline = true;
-  Notify(name + " performs it from " + FormatTimecode(start, fps) + " when the film plays.", 1);
+  Notify(name + " performs it from " + FormatTimecode(placed, fps) + " when the film plays.", 1);
 }
 
 void DirectorUi::RemovePickedClip() {

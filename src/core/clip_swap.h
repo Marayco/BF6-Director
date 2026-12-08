@@ -74,8 +74,9 @@ struct HostChoice {
   int others = 0;            // other soldiers of the film's at it: they would play the clip too
   bool level_plays = false;  // a soldier of the level plays it now: he would play the clip too
 };
-// The host he is at; else the first that nobody plays; else the first only the level plays. Never one
-// another of the film's is at. -1 when there is none.
+// The host he is at, while nobody else of the film's is at it; else the first that nobody plays; else
+// the first only the level plays. Never one another of the film's is at, his own included: that one
+// would play his clip too. -1 when there is none.
 int ChooseHost(const std::vector<HostChoice>& hosts);
 
 }  // namespace bf6d

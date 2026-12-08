@@ -143,6 +143,17 @@ void TestAHostOthersAreAtIsNeverChosen() {
   CHECK(ChooseHost({}) == -1);
 }
 
+// The cue he is at, when another of the film's is at it too (two actors at one copy of a cue), is
+// no host: the other would play the clip too. He is given another.
+void TestTheHostHeSharesWithAnotherActorIsLeft() {
+  std::vector<HostChoice> hosts(2);
+  hosts[0].mine = true;
+  hosts[0].others = 1;
+  CHECK(ChooseHost(hosts) == 1);
+  hosts[1].usable = false;
+  CHECK(ChooseHost(hosts) == -1);
+}
+
 }  // namespace
 
 int main() {
@@ -156,5 +167,6 @@ int main() {
   TestTheHostHeIsAtIsKept();
   TestAFreeHostComesBeforeOneTheLevelPlays();
   TestAHostOthersAreAtIsNeverChosen();
+  TestTheHostHeSharesWithAnotherActorIsLeft();
   return test::Finish("clip_swap_tests");
 }

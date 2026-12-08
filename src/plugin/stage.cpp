@@ -19,9 +19,12 @@
 #include <set>
 #include <thread>
 
+#include "core/anim_names.h"
 #include "core/cast.h"
+#include "core/clip_swap.h"
 #include "core/performance.h"
 #include "plugin/actors.h"
+#include "plugin/anim_library.h"
 #include "plugin/log.h"
 #include "plugin/scratch_memory.h"
 #include "plugin/seek.h"
@@ -422,6 +425,96 @@ bool CutClipLocked(uintptr_t part, int substeps) {
   return xhook::memory::WriteSafe(clip + kClipScale, &want, sizeof(want));
 }
 
+// A clip of the browser's is played through a cue of the level's, its host (core/clip_swap.h): the
+// clip is written into the host's clip player part (+0x28) in place of the cue's own, around a parked
+// clock. Part -> the level's own clip and clock, and the clip in it now; under g_clock_mutex. While a
+// part is swapped, what g_own_clocks keeps as its own is the clip's clock (its length, its loop), so
+// that holding, scrubbing and running go as for a cue; the level's is here, and goes back with the clip.
+SwapLedger g_swaps;
+
+// Puts `to` at the part's +0x28 where `expect` stands, in one interlocked step: the engine reads it
+// from its own threads. Nothing in here that needs unwinding (__try).
+bool ExchangeClip(uintptr_t part, uint64_t expect, uint64_t to) {
+  if (part % 8 != 0) return false;
+  __try {
+    volatile __int64* word = reinterpret_cast<volatile __int64*>(part + 0x28);
+    const __int64 was = _InterlockedCompareExchange64(word, static_cast<__int64>(to), static_cast<__int64>(expect));
+    return static_cast<uint64_t>(was) == expect;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+}
+
+// Carries out a swap's writes (core/clip_swap SwapWrites) on a part that is a clip player, each
+// clip written checked to be a clip. False at the first that fails: the rest are not written.
+bool ApplyWrites(uintptr_t part, const std::vector<PartWrite>& writes) {
+  if (!part || vtable_probe::TableOf(part) != kClipPlayer) return false;
+  for (const PartWrite& write : writes) {
+    bool ok = false;
+    switch (write.field) {
+      case PartWrite::Field::Loop: {
+        const uint8_t loop = write.value ? 1 : 0;
+        ok = xhook::memory::WriteSafe(part + 0x78, &loop, sizeof(loop));
+        break;
+      }
+      case PartWrite::Field::Offset: {
+        const int32_t offset = static_cast<int32_t>(write.value);
+        ok = xhook::memory::WriteSafe(part + 0x74, &offset, sizeof(offset));
+        break;
+      }
+      case PartWrite::Field::Length: {
+        const int32_t length = static_cast<int32_t>(write.value);
+        ok = xhook::memory::WriteSafe(part + 0x70, &length, sizeof(length));
+        break;
+      }
+      case PartWrite::Field::Clip: {
+        const uintptr_t clip = static_cast<uintptr_t>(write.value);
+        ok = vtable_probe::TableOf(clip) == kClipController && Word(clip + 0x40) &&
+             ExchangeClip(part, write.expect, static_cast<uint64_t>(write.value));
+        break;
+      }
+    }
+    if (!ok) return false;
+  }
+  return true;
+}
+
+// Gives a swapped part the level's clip and clock back: park, the clip back by compare-exchange, the
+// level's clock. Only where it still plays the clip swapped in: a part that plays another was made
+// anew by a level that came since, and is that level's. With g_clock_mutex held.
+void PutBackLocked(uintptr_t part) {
+  const SwapLedger::Swap* swap = g_swaps.Find(part);
+  if (!swap) return;
+  std::vector<PartWrite> writes;
+  const uintptr_t now = vtable_probe::TableOf(part) == kClipPlayer ? Word(part + 0x28) : 0;
+  if (!g_swaps.PlanPutBack(part, now, &writes)) {
+    log::Line("stage: a cue's part %p plays another clip than the one put in it: left as it is", reinterpret_cast<void*>(part));
+  } else if (!ApplyWrites(part, writes)) {
+    log::Line("stage: the clip of a cue's part %p could not be put back", reinterpret_cast<void*>(part));
+  } else {
+    log::Line("stage: a cue's part %p plays its own clip again", reinterpret_cast<void*>(part));
+  }
+  g_swaps.Forget(part);
+}
+
+// The clip a cue's part plays as the level made it, and the level's clock of it: what the ledger
+// kept of a part a clip of the browser's is swapped into. With g_clock_mutex held.
+uintptr_t LevelClipLocked(uintptr_t part) {
+  if (const SwapLedger::Swap* swap = g_swaps.Find(part)) return static_cast<uintptr_t>(swap->own_clip);
+  return ClipControllerOf(part);
+}
+bool LevelClockLocked(uintptr_t part, CueClock* out) {
+  if (const SwapLedger::Swap* swap = g_swaps.Find(part)) {
+    *out = swap->own_clock;
+    return true;
+  }
+  return OwnClockLocked(part, out);
+}
+bool LevelClock(uintptr_t part, CueClock* out) {
+  std::lock_guard<std::mutex> clocks(g_clock_mutex);
+  return LevelClockLocked(part, out);
+}
+
 // Gives a part a clock of the film's. What the level gave it is written down the first time.
 bool SetClock(uintptr_t part, const CueClock& clock) {
   std::lock_guard<std::mutex> clocks(g_clock_mutex);
@@ -437,20 +530,29 @@ bool SetClock(uintptr_t part, const CueClock& clock) {
 void TidyClocks() {
   std::lock_guard<std::mutex> clocks(g_clock_mutex);
   std::vector<std::pair<uintptr_t, KeptClock>> free;
+  std::vector<uintptr_t> swapped;   // parts with a clip of the browser's in them that nobody is at
   {
     std::lock_guard<std::mutex> lock(g_mutex);
+    const auto used = [&](uintptr_t part) {
+      return std::any_of(g_roles.begin(), g_roles.end(), [&](const auto& role) { return role.second.part == part; });
+    };
     for (auto it = g_own_clocks.begin(); it != g_own_clocks.end();) {
       const uintptr_t part = it->first;
-      const bool used = std::any_of(g_roles.begin(), g_roles.end(), [&](const auto& role) { return role.second.part == part; });
-      if (used) {
+      if (used(part)) {
         ++it;
         continue;
       }
       free.emplace_back(part, it->second);
       it = g_own_clocks.erase(it);
     }
+    for (const uint64_t part : g_swaps.Parts()) {
+      if (!used(static_cast<uintptr_t>(part))) swapped.push_back(static_cast<uintptr_t>(part));
+    }
   }
+  // A swapped part gets the level's clip back, and its clock with it.
+  for (const uintptr_t part : swapped) PutBackLocked(part);
   for (const auto& [part, kept] : free) {
+    if (std::find(swapped.begin(), swapped.end(), part) != swapped.end()) continue;
     CueClock now;
     if (ReadClock(part, &now) && now == kept.last && !WriteClock(part, kept.own)) {
       log::Line("stage: the clock of a cue's part %p could not be put back", reinterpret_cast<void*>(part));
@@ -508,10 +610,11 @@ void LetRun(uintptr_t part, uintptr_t except) {
 void StateLength(uintptr_t state, float* seconds, bool* loops) {
   *seconds = 0;
   *loops = true;   // not known: taken to play until it is stopped
-  // The level's own clock, also while the film holds the cue at a moment of its own.
+  // The level's own clock, also while the film holds the cue at a moment of its own or plays a clip
+  // of the browser's through it.
   CueClock own;
   const uintptr_t part = ClipPartOf(state);
-  if (!part || !OwnClock(part, &own)) return;
+  if (!part || !LevelClock(part, &own)) return;
   *seconds = static_cast<float>(own.length) / 60.0f;
   *loops = own.loops;
 }
@@ -1272,10 +1375,22 @@ Cue CopyTheFilmIsNotAt(const Cue& asked) {
 // is at, else one no other soldier of the film's is at, else the least taken. False when the level
 // has none his motion machine takes.
 bool CopyForTheFilm(uintptr_t client_soldier, uintptr_t machine, const std::string& name, Cue* out) {
+  std::vector<uint64_t> swapped;   // parts that carry a clip of the browser's
+  {
+    std::lock_guard<std::mutex> clocks(g_clock_mutex);
+    swapped = g_swaps.Parts();
+  }
   std::lock_guard<std::mutex> lock(g_mutex);
+  // A copy that carries another actor's clip is his: whoever else came to it would play that clip.
+  const auto carries = [&](uintptr_t state) {
+    const uintptr_t part = ClipPartOf(state);
+    if (!part || std::find(swapped.begin(), swapped.end(), part) == swapped.end()) return false;
+    return std::any_of(g_roles.begin(), g_roles.end(),
+                       [&](const auto& role) { return role.first != client_soldier && role.second.part == part; });
+  };
   std::vector<const Cue*> copies;
   for (const Cue& cue : g_cues) {
-    if (cue.name == name && Word(cue.state + 0x78) == machine) copies.push_back(&cue);
+    if (cue.name == name && Word(cue.state + 0x78) == machine && !carries(cue.state)) copies.push_back(&cue);
   }
   std::vector<int> others(copies.size(), 0);
   int mine = -1;
@@ -1597,13 +1712,261 @@ constexpr auto kRequestTaken = std::chrono::milliseconds(120);   // the game has
 constexpr float kBlendSeconds = 0.3f;   // a state taken up or left blends over this much of the world's time
 constexpr float kBlendPace = 0.5f;      // the share of its speed a frozen world lets it pass at
 
+std::mutex g_said_mutex;   // g_film_said: written by the film's thread, read by commands (FilmNote)
+
 void FilmSaid(uintptr_t client_soldier, const std::string& cue, const std::string& error) {
-  std::string& said = g_film_said[client_soldier];
   const std::string text = cue + ": " + error;
-  if (said == text) return;
-  said = text;
+  {
+    std::lock_guard<std::mutex> lock(g_said_mutex);
+    std::string& said = g_film_said[client_soldier];
+    if (said == text) return;
+    said = text;
+  }
   log::Line("stage: the film asked %p for %s: %s", reinterpret_cast<void*>(client_soldier),
             cue.empty() ? "an end" : cue.c_str(), error.c_str());
+}
+
+// --- A clip of the browser's on the film: its label is the clip's path (core/anim_names IsClipPath) ---
+
+// The clip of that path, read again where it stands (plugin/anim_library Lookup: its key in the
+// engine's table still gives it), and the clock it plays under: its own length at its own time scale
+// (core/clip_table ClipSixtieths; the scale the level gave it where the film has cut it for a slowed
+// pose), from its start, starting over when it is an idle or a loop (core/anim_names ClipLoops).
+struct PathClip {
+  anim_library::Clip clip;
+  CueClock clock;
+};
+std::atomic<int64_t> g_library_asked{0};   // steady ms when a reading of the clips was last started from here
+
+bool ClipOfPath(const std::string& path, PathClip* out, std::string* error) {
+  anim_library::Clip clip;
+  if (!anim_library::Lookup(path, &clip)) {
+    // Not read yet, or read in a level that has gone: read again, at most every ten seconds.
+    const anim_library::Status library = anim_library::Get();
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (!library.scanning && now - g_library_asked.load() > 10000) {
+      g_library_asked = now;
+      anim_library::Scan(nullptr);
+    }
+    *error = library.done ? "no clip of that name is loaded in this level" : "the level's animations are being read";
+    return false;
+  }
+  if (!clip.loaded || !clip.animation) {
+    *error = "that clip's animation is not loaded";
+    return false;
+  }
+  float scale = clip.scale;
+  {
+    std::lock_guard<std::mutex> clocks(g_clock_mutex);
+    const auto kept = g_own_scales.find(clip.asset);
+    if (kept != g_own_scales.end()) scale = kept->second;
+  }
+  const int length = ClipSixtieths(clip.frames, scale);
+  if (length <= 0 || length > kLongestCue) {
+    *error = "that clip has no length the stage can play";
+    return false;
+  }
+  out->clock = CueClock{length, 0, ClipLoops(path)};
+  out->clip = std::move(clip);
+  return true;
+}
+
+// The cue of the level's he plays a clip of the browser's through, its host (core/clip_swap
+// ChooseHost): one his motion machine takes, in place (g_cues has only those), with a clip of its own
+// at its part's +0x28 and the level's clock begun at 0. A state whose only part is the clip player
+// comes before one with a sequence before it. The one he is at is kept while nobody else of the
+// film's is at it; else one nobody plays; else one only the level's soldiers play (they would play
+// his clip too). `self`: his server soldier.
+bool HostFor(uintptr_t client_soldier, uintptr_t self, uintptr_t machine, Cue* cue_out, uintptr_t* part_out,
+             std::string* error) {
+  std::vector<Cue> cues;
+  std::map<uintptr_t, int> others;   // state -> soldiers of the film's at it, he left out
+  uintptr_t mine = 0;
+  std::vector<uintptr_t> soldiers;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (const Cue& cue : g_cues) {
+      if (Word(cue.state + 0x78) != machine) continue;
+      if (std::none_of(cues.begin(), cues.end(), [&](const Cue& c) { return c.state == cue.state; })) cues.push_back(cue);
+    }
+    for (const auto& [soldier, role] : g_roles) {
+      if (soldier == client_soldier) {
+        mine = role.state;
+      } else {
+        ++others[role.state];
+      }
+    }
+    soldiers = g_soldiers;
+  }
+  struct Candidate {
+    Cue cue;
+    uintptr_t part = 0;
+    bool alone = false;   // the clip player is the state's only part
+  };
+  std::vector<Candidate> candidates;
+  for (const Cue& cue : cues) {
+    const uintptr_t part = ClipPartOf(cue.state);
+    const uintptr_t clip = part ? Word(part + 0x28) : 0;
+    CueClock level;
+    if (!clip || vtable_probe::TableOf(clip) != kClipController || !LevelClock(part, &level) || level.offset != 0) continue;
+    const uintptr_t parts = Word(cue.state + 0x80);
+    uint32_t count = 0;
+    candidates.push_back(Candidate{cue, part, parts && Read(parts - 4, &count) && count == 1});
+  }
+  std::stable_partition(candidates.begin(), candidates.end(), [](const Candidate& c) { return c.alone; });
+  std::vector<HostChoice> choices(candidates.size());
+  bool his = false;
+  for (size_t i = 0; i < candidates.size(); ++i) {
+    const auto other = others.find(candidates[i].cue.state);
+    choices[i].others = other == others.end() ? 0 : other->second;
+    choices[i].mine = candidates[i].cue.state == mine;
+    his = his || (choices[i].mine && choices[i].others == 0);
+  }
+  if (!his) {
+    // What the level's soldiers play now: they would play his clip too.
+    std::set<uintptr_t> played;
+    for (const uintptr_t soldier : soldiers) {
+      if (soldier == self) continue;
+      if (const uintptr_t state = StateInMailbox(PlayerOf(soldier), nullptr)) played.insert(state);
+    }
+    for (size_t i = 0; i < candidates.size(); ++i) choices[i].level_plays = played.count(candidates[i].cue.state) > 0;
+  }
+  const int chosen = ChooseHost(choices);
+  if (chosen < 0) {
+    *error = candidates.empty() ? "no cue of this level can carry a clip for him (scan the stage first)"
+                                : "every cue that could carry a clip for him carries another actor's";
+    return false;
+  }
+  *cue_out = candidates[static_cast<size_t>(chosen)].cue;
+  *part_out = candidates[static_cast<size_t>(chosen)].part;
+  return true;
+}
+
+void StartClipWatch();
+
+// Puts his clip into the host's part, under the clock `then` (core/clip_swap.h: the clock parked
+// first, the clip by compare-exchange, then `then`). What the level gave the part is written down at
+// its first swap; from here on its own clock, as far as holding and running go, is the clip's.
+bool SwapIn(uintptr_t part, const PathClip& clip, const CueClock& then, std::string* error) {
+  {
+    std::lock_guard<std::mutex> clocks(g_clock_mutex);
+    CueClock before;
+    if (!ReadClock(part, &before)) {
+      *error = "the cue that would carry his clip does not read as one";
+      return false;
+    }
+    CueClock level;
+    if (!LevelClockLocked(part, &level)) level = CueClock{};
+    const uintptr_t now = Word(part + 0x28);
+    std::vector<PartWrite> writes;
+    if (!g_swaps.Plan(part, now, level, clip.clip.asset, clip.clip.key, then, &writes)) {
+      *error = "the cue that would carry his clip plays a clip the stage did not give it";
+      return false;
+    }
+    const bool applied = ApplyWrites(part, writes);
+    const uintptr_t standing = Word(part + 0x28);
+    if (standing == clip.clip.asset) g_swaps.Done(part);   // in: written down, so that it goes back
+    if (!applied) {
+      if (standing == now) WriteClock(part, before);
+      *error = "his clip could not be written into the cue that carries it";
+      log::Line("stage: the clip %s could not be put into the part %p", clip.clip.name.c_str(), reinterpret_cast<void*>(part));
+      return false;
+    }
+    const bool swapped = g_swaps.Find(part) != nullptr;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    // The cue's own clip, asked for by its path, plays under the level's clock.
+    g_own_clocks[part] = KeptClock{swapped ? clip.clock : level, then};
+    if (now != standing) {
+      log::Line("stage: the clip %s (%d 60ths%s) is in the part %p", clip.clip.name.c_str(), clip.clock.length,
+                clip.clock.loops ? ", starting over" : "", reinterpret_cast<void*>(part));
+    }
+  }
+  StartClipWatch();
+  return true;
+}
+
+// A cue of the level's asked for by its name, at a part that still carries a clip of the browser's
+// (his own, from before): the level's clip and clock go back first.
+void UnswapForCue(uintptr_t part) {
+  std::lock_guard<std::mutex> clocks(g_clock_mutex);
+  if (!g_swaps.Find(part)) return;
+  PutBackLocked(part);
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_own_clocks.erase(part);   // what it kept as its own was the clip's
+}
+
+// Every swapped part is looked at four times a second. A clip whose key the engine's table of assets
+// no longer gives (its partition unloaded: the clip is freed, and the host's next evaluation would read
+// freed memory) is taken out at once, and the soldiers at it end it. A part that is no clip player any
+// more (its level went) is forgotten.
+std::mutex g_clip_watch_mutex;
+std::thread g_clip_watch;
+std::atomic<bool> g_clip_watch_stop{false};
+
+void ClipWatchLoop() {
+  while (!g_clip_watch_stop) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    struct Look {
+      uintptr_t part = 0;
+      uint64_t key = 0;
+      uintptr_t clip = 0;
+    };
+    std::vector<Look> looks;
+    {
+      std::lock_guard<std::mutex> clocks(g_clock_mutex);
+      for (const uint64_t part : g_swaps.Parts()) {
+        const SwapLedger::Swap* swap = g_swaps.Find(part);
+        looks.push_back(Look{static_cast<uintptr_t>(part), swap->key, static_cast<uintptr_t>(swap->clip)});
+      }
+    }
+    for (const Look& look : looks) {
+      const bool part_gone = vtable_probe::TableOf(look.part) != kClipPlayer;
+      // A clip with a key in the engine's table is asked of the table. One found in memory has none
+      // (the table holds no clips, measured 2026-12-08): it is read again, and one that no longer
+      // reads as a clip with its animation loaded (its memory freed and written over) is taken out.
+      anim_library::Clip now;
+      const bool clip_gone = !part_gone && (look.key ? anim_library::StillThere(look.key, look.clip) == anim_library::Still::No
+                                                     : !anim_library::ReadClip(look.clip, &now) || !now.loaded);
+      if (!part_gone && !clip_gone) continue;
+      std::vector<uintptr_t> at_it;
+      {
+        std::lock_guard<std::mutex> clocks(g_clock_mutex);
+        const SwapLedger::Swap* swap = g_swaps.Find(look.part);
+        if (!swap || swap->clip != look.clip) continue;   // changed meanwhile
+        if (part_gone) {
+          g_swaps.Forget(look.part);
+        } else {
+          PutBackLocked(look.part);
+          g_own_scales.erase(look.clip);   // freed with its level: no scale is written back into it
+        }
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_own_clocks.erase(look.part);
+        for (const auto& [soldier, role] : g_roles) {
+          if (role.part == look.part) at_it.push_back(soldier);
+        }
+      }
+      log::Line("stage: %s of the part %p: taken out, %zu soldiers end it",
+                part_gone ? "the cue's level went" : "the clip's level went", reinterpret_cast<void*>(look.part), at_it.size());
+      for (const uintptr_t soldier : at_it) EndPerformance(soldier);
+    }
+  }
+}
+
+void StartClipWatch() {
+  std::lock_guard<std::mutex> lock(g_clip_watch_mutex);
+  if (g_leaving || g_clip_watch.joinable()) return;
+  g_clip_watch_stop = false;
+  g_clip_watch = std::thread(ClipWatchLoop);
+}
+
+void StopClipWatch() {
+  std::thread watch;
+  {
+    std::lock_guard<std::mutex> lock(g_clip_watch_mutex);
+    g_clip_watch_stop = true;
+    watch = std::move(g_clip_watch);
+  }
+  if (watch.joinable()) watch.join();
 }
 
 // He ends what the film has him at; one it has at nothing is left alone (a cue given him by hand
@@ -1632,13 +1995,27 @@ bool PoseAt(const Asked& asked, std::string* error) {
     return false;
   }
   Cue cue;
-  if (!CopyForTheFilm(asked.client_soldier, machine, asked.cue, &cue)) {
-    *error = "this level has no cue of that name that he can play";
-    return EndRole(asked.client_soldier);
-  }
-  const uintptr_t part = ClipPartOf(cue.state);
+  uintptr_t part = 0;
   CueClock own;
-  const bool holdable = Holdable(part, &own);
+  bool holdable = false;
+  if (IsClipPath(asked.cue)) {
+    // A clip of the browser's: into its host first, held at the moment in whole 60ths.
+    PathClip clip;
+    if (!ClipOfPath(asked.cue, &clip, error) || !HostFor(asked.client_soldier, cast.soldier, machine, &cue, &part, error) ||
+        !SwapIn(part, clip, HeldAt(CuePoint(asked.sixtieths, clip.clock.length, clip.clock.loops)), error)) {
+      return EndRole(asked.client_soldier);
+    }
+    own = clip.clock;
+    holdable = true;
+  } else {
+    if (!CopyForTheFilm(asked.client_soldier, machine, asked.cue, &cue)) {
+      *error = "this level has no cue of that name that he can play";
+      return EndRole(asked.client_soldier);
+    }
+    part = ClipPartOf(cue.state);
+    UnswapForCue(part);
+    holdable = Holdable(part, &own);
+  }
   if (!holdable || CuePoint(asked.sixtieths, own.length, own.loops) <= 0) {
     *error = "that cue has no clock to hold it by: it shows when the film plays";
     return EndRole(asked.client_soldier);
@@ -1693,13 +2070,27 @@ bool PlayFrom(const Asked& asked, std::vector<Begun>* begun, std::string* error)
     return false;
   }
   Cue cue;
-  if (!CopyForTheFilm(asked.client_soldier, machine, asked.cue, &cue)) {
-    *error = "this level has no cue of that name that he can play";
-    return EndRole(asked.client_soldier);
-  }
-  const uintptr_t part = ClipPartOf(cue.state);
+  uintptr_t part = 0;
   CueClock own;
-  const bool holdable = Holdable(part, &own);
+  bool holdable = false;
+  if (IsClipPath(asked.cue)) {
+    // A clip of the browser's: into its host first, under its own clock.
+    PathClip clip;
+    if (!ClipOfPath(asked.cue, &clip, error) || !HostFor(asked.client_soldier, cast.soldier, machine, &cue, &part, error) ||
+        !SwapIn(part, clip, clip.clock, error)) {
+      return EndRole(asked.client_soldier);
+    }
+    own = clip.clock;
+    holdable = true;
+  } else {
+    if (!CopyForTheFilm(asked.client_soldier, machine, asked.cue, &cue)) {
+      *error = "this level has no cue of that name that he can play";
+      return EndRole(asked.client_soldier);
+    }
+    part = ClipPartOf(cue.state);
+    UnswapForCue(part);
+    holdable = Holdable(part, &own);
+  }
   std::lock_guard<std::mutex> mailbox(g_mailbox_mutex);
   Role before;
   {
@@ -1780,6 +2171,7 @@ void ScriptLoop() {
       if (!error.empty()) {
         FilmSaid(asked.client_soldier, asked.cue, error);
       } else {
+        std::lock_guard<std::mutex> lock(g_said_mutex);
         g_film_said.erase(asked.client_soldier);
       }
     }
@@ -1837,6 +2229,12 @@ void EndPerformance(uintptr_t client_soldier) {
   Ask(std::move(asked));
 }
 
+std::string FilmNote(uintptr_t client_soldier) {
+  std::lock_guard<std::mutex> lock(g_said_mutex);
+  const auto said = g_film_said.find(client_soldier);
+  return said == g_film_said.end() ? std::string() : said->second;
+}
+
 bool HeldByTheFilm(uintptr_t client_soldier) {
   std::lock_guard<std::mutex> lock(g_mutex);
   const auto role = g_roles.find(client_soldier);
@@ -1860,13 +2258,8 @@ struct ReadTravel {
 std::mutex g_travel_mutex;
 std::map<std::string, ReadTravel> g_travels;
 
-bool ReadTravelOf(uintptr_t state, CueTravel* out, std::string* why) {
-  const uintptr_t part = ClipPartOf(state);
-  const uintptr_t clip = part ? ClipControllerOf(part) : 0;
-  if (!clip) {
-    *why = "the cue has no clip of its own";
-    return false;
-  }
+// The trajectory of a clip's root (its ClipControllerAsset), its length from its last key.
+bool ReadClipTravel(uintptr_t clip, CueTravel* out, std::string* why) {
   const uintptr_t animation = Word(clip + 0x40);
   if (vtable_probe::TableOf(animation) != kDctAnimation) {
     *why = "the cue's clip is kept in a form the director does not read";
@@ -1908,12 +2301,32 @@ bool ReadTravelOf(uintptr_t state, CueTravel* out, std::string* why) {
     *why = "the cue's root leaves the ground (a seat, a crate)";
     return false;
   }
+  travel.length = static_cast<int>(std::lround(travel.trajectory.keys.back().frame / rate * 60.0f));
+  *out = std::move(travel);
+  return true;
+}
+
+// A cue's: the clip the level gave its part (not one of the browser's swapped in for an actor), with
+// the level's clock.
+bool ReadTravelOf(uintptr_t state, CueTravel* out, std::string* why) {
+  const uintptr_t part = ClipPartOf(state);
+  uintptr_t clip = 0;
   CueClock own;
-  if (OwnClock(part, &own)) {
+  bool clocked = false;
+  if (part) {
+    std::lock_guard<std::mutex> clocks(g_clock_mutex);
+    clip = LevelClipLocked(part);
+    clocked = LevelClockLocked(part, &own);
+  }
+  if (!clip) {
+    *why = "the cue has no clip of its own";
+    return false;
+  }
+  CueTravel travel;
+  if (!ReadClipTravel(clip, &travel, why)) return false;
+  if (clocked) {
     travel.length = own.length;
     travel.loops = own.loops;
-  } else {
-    travel.length = static_cast<int>(std::lround(travel.trajectory.keys.back().frame / rate * 60.0f));
   }
   *out = std::move(travel);
   return true;
@@ -1927,6 +2340,33 @@ bool TravelOf(const std::string& cue, CueTravel* out, std::string* why) {
   if (!g_supported) {
     *why = "not the supported build of the game";
     return false;
+  }
+  // A clip of the browser's: read from the clip itself, under its own clock (ClipOfPath).
+  if (IsClipPath(cue)) {
+    PathClip clip;
+    if (!ClipOfPath(cue, &clip, why)) return false;
+    std::lock_guard<std::mutex> lock(g_travel_mutex);
+    ReadTravel& known = g_travels[cue];
+    if (known.state != clip.clip.asset) {
+      known = ReadTravel{};
+      known.state = clip.clip.asset;
+      known.ok = ReadClipTravel(clip.clip.asset, &known.travel, &known.why);
+      if (known.ok) {
+        known.travel.length = clip.clock.length;
+        known.travel.loops = clip.clock.loops;
+        const Travel end = TravelInto(known.travel, known.travel.length / 60.0);
+        log::Line("stage: %s takes him %.2f m ahead and %.2f m to his left, turned %.1f degrees", clip.clip.name.c_str(),
+                  end.ahead, end.side, end.turn * 57.29578f);
+      } else {
+        log::Line("stage: %s: no travel (%s)", clip.clip.name.c_str(), known.why.c_str());
+      }
+    }
+    if (!known.ok) {
+      *why = known.why;
+      return false;
+    }
+    *out = known.travel;
+    return true;
   }
   uintptr_t state = 0;
   {
@@ -1962,6 +2402,79 @@ bool TravelOf(const std::string& cue, CueTravel* out, std::string* why) {
   }
   *out = known.travel;
   return true;
+}
+
+std::vector<ClipSwap> ClipSwaps() {
+  std::vector<ClipSwap> out;
+  if (!g_supported) return out;
+  {
+    std::lock_guard<std::mutex> clocks(g_clock_mutex);
+    for (const uint64_t part : g_swaps.Parts()) {
+      const SwapLedger::Swap* swap = g_swaps.Find(part);
+      ClipSwap one;
+      one.part = static_cast<uintptr_t>(part);
+      one.own_clip = static_cast<uintptr_t>(swap->own_clip);
+      one.clip = static_cast<uintptr_t>(swap->clip);
+      one.key = swap->key;
+      one.own_clock = swap->own_clock;
+      ReadClock(one.part, &one.clock);
+      out.push_back(std::move(one));
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (ClipSwap& one : out) {
+      for (const Cue& cue : g_cues) {
+        if (ClipPartOf(cue.state) == one.part) {
+          one.host = cue.name;
+          break;
+        }
+      }
+      for (const auto& [soldier, role] : g_roles) {
+        if (role.part == one.part) one.soldiers.push_back(soldier);
+      }
+    }
+  }
+  for (ClipSwap& one : out) {
+    anim_library::Clip clip;
+    if (anim_library::ReadClip(one.clip, &clip)) one.clip_name = clip.name;
+  }
+  return out;
+}
+
+ActorRig RigOf(uintptr_t client_soldier) {
+  ActorRig rig;
+  Cast cast;
+  std::string ignored;
+  if (!g_supported || !Resolve(client_soldier, &cast, &ignored)) return rig;
+  const uintptr_t player = PlayerOf(cast.soldier);
+  const uintptr_t machine = player ? Word(player + 0x210) : 0;
+  if (!machine) return rig;
+  std::vector<uintptr_t> states;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (const Cue& cue : g_cues) {
+      if (Word(cue.state + 0x78) == machine && std::find(states.begin(), states.end(), cue.state) == states.end()) {
+        states.push_back(cue.state);
+      }
+    }
+  }
+  const auto add = [](std::vector<uint64_t>* list, uintptr_t value) {
+    if (value >= 0x10000 && std::find(list->begin(), list->end(), value) == list->end()) list->push_back(value);
+  };
+  for (const uintptr_t state : states) {
+    const uintptr_t part = ClipPartOf(state);
+    uintptr_t clip = 0;
+    if (part) {
+      std::lock_guard<std::mutex> clocks(g_clock_mutex);
+      clip = LevelClipLocked(part);
+    }
+    if (!clip) continue;
+    const uintptr_t animation = Word(clip + 0x40);
+    add(&rig.rigs, Word(clip + 0x38));
+    if (animation) add(&rig.dofs, Word(animation + 0x48));
+  }
+  return rig;
 }
 
 FilmHold FilmHolds() {
@@ -3032,6 +3545,27 @@ bool UnspawnLater(const std::vector<uint64_t>& spawners) {
 
 bool ClearLevelLater(const std::vector<uintptr_t>& keep) {
   return StartWork([keep]() -> std::function<void()> {
+    // The film's soldiers that go with the level end what they play first: a clip of the browser's
+    // in a cue of the level's goes back with it.
+    std::vector<uintptr_t> going;
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      for (const auto& [soldier, role] : g_roles) {
+        if (!IsTaken(keep, soldier)) going.push_back(soldier);
+      }
+    }
+    for (const uintptr_t soldier : going) {
+      std::string ignored;
+      Stop(soldier, &ignored);
+    }
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      for (const uintptr_t soldier : going) {
+        g_roles.erase(soldier);
+        g_performing.erase(soldier);
+      }
+    }
+    TidyClocks();
     // Every soldier of the level first, as it stands now: their spawners are found through them.
     std::string ignored;
     Refresh(&ignored);
@@ -3675,7 +4209,9 @@ void Shutdown() {
   }
   g_script_wake.notify_all();
   if (script.joinable()) script.join();
-  // What the film still has soldiers at ends with it, and every cue's clock is the level's again.
+  StopClipWatch();
+  // What the film still has soldiers at ends with it, and every cue's clock is the level's again,
+  // with its own clip where a clip of the browser's was swapped in.
   if (g_supported) {
     std::vector<uintptr_t> held;
     {
