@@ -177,6 +177,9 @@ bool FaceActor(int item, float degrees, std::string* error);
 // does: a cue that goes somewhere takes him along (core/root_motion.h), and his mark is where it
 // leaves him.
 bool PerformActor(int item, size_t cue, std::string* error);
+// The animation browser's Play: a clip of the level's (its path, `anim list`) played on the actor's
+// soldier from his mark, as a cue by hand.
+bool PerformActorClip(int item, const std::string& path, std::string* error);
 // Where an actor stands now by the film and his cues (core/root_motion.h): false when no cue of
 // his goes anywhere.
 struct Whereabouts {

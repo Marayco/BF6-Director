@@ -1175,7 +1175,9 @@ void PerformClipNow(uintptr_t soldier, const std::string& path) {
   anim_library::Clip clip;
   const Item* item = ActorOf(soldier);
   if (!item || !anim_library::Lookup(path, &clip) || clip.sixtieths <= 0) return;
-  EndHandCue(item->id);   // one still going ends; this one begins from his mark
+  // One still going ends; this one begins from his mark. Not given back to the film meanwhile: with
+  // the playhead in a clip of his, the film would ask its cue again and take this one's place.
+  EndHandCue(item->id, false);
   g_turn_backs.erase(item->id);
   HandCue hand;
   hand.cue = path;
@@ -3592,6 +3594,24 @@ bool PerformActor(int item, size_t cue, std::string* error) {
     return false;
   }
   PerformNow(lease->second.soldier, cue);
+  return true;
+}
+
+bool PerformActorClip(int item, const std::string& path, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  CheckLeases();
+  const auto lease = g_leases.find(item);
+  if (!ActorItem(item) || lease == g_leases.end()) {
+    *error = "no actor " + std::to_string(item) + " with a soldier in the film";
+    return false;
+  }
+  anim_library::Clip clip;
+  if (!anim_library::Lookup(path, &clip) || clip.sixtieths <= 0) {
+    *error = "no clip of that path is loaded with a length (anim scan, then anim list)";
+    return false;
+  }
+  PerformClipNow(lease->second.soldier, path);
   return true;
 }
 

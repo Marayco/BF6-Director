@@ -2076,7 +2076,7 @@ std::string Actor(const Tokens& t) {
   const std::string usage =
       "usage: actor list | actor soldiers | actor frame <soldier id> | actor show <actor> | actor hide <actor> | "
       "actor mark <actor> <x> <y> <z> | actor face <actor> <degrees> | actor free <actor> | "
-      "actor perform <actor> <cue> | actor where <actor>";
+      "actor perform <actor> <cue number | clip path> | actor where <actor>";
   std::string error;
   if (t.size() == 3 && t[1] == "frame") {
     uint64_t id = 0;
@@ -2122,8 +2122,11 @@ std::string Actor(const Tokens& t) {
   // takes the actor along (core/root_motion.h).
   if (t.size() == 4 && t[1] == "perform") {
     uint64_t item = 0, cue = 0;
-    if (!protocol::ParseU64(t[2], &item) || item > 0x7FFFFFFF || !protocol::ParseU64(t[3], &cue)) {
-      return protocol::Error(usage);
+    if (!protocol::ParseU64(t[2], &item) || item > 0x7FFFFFFF) return protocol::Error(usage);
+    // A clip of the animation browser by its path, as its Play does.
+    if (!protocol::ParseU64(t[3], &cue)) {
+      if (!director::PerformActorClip(static_cast<int>(item), t[3], &error)) return protocol::Error(error);
+      return Reply().Bool("ok", true).Done();
     }
     if (!director::PerformActor(static_cast<int>(item), static_cast<size_t>(cue), &error)) return protocol::Error(error);
     return Reply().Bool("ok", true).Done();

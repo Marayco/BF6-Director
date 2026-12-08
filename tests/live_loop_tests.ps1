@@ -860,6 +860,9 @@ try {
   Check 'stage: a clip is named by its path' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
   $r = Tool cmd --pid $b.id stage state
   Check 'stage: no clip is swapped in outside the game' ($r.code -eq 0 -and @($r.json.swaps).Count -eq 0)
+  # The browser's Play by command: a clip path where a cue number was (not a usage error).
+  $r = Tool cmd --pid $b.id actor perform 1 Animations/3P/Stand_Idle_01
+  Check 'actor: perform takes a clip path, as the browser''s Play does' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor' -and -not $b.proc.HasExited)
   $r = Tool cmd --pid $b.id setting get Render 0x1D7 bool
   Check 'setting: only in the supported build' ($r.code -ne 0 -and "$($r.json.error)" -match 'supported build')
   $r = Tool cmd --pid $b.id setting set Render 0x1D7 bool 0
