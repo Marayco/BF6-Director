@@ -3858,7 +3858,17 @@ void PlaceMachineToo(uintptr_t client_soldier, const float position[3]) {
   float ignored[8];
   uintptr_t where = 0;
   std::string unwritten;
-  MachinePlace(client_soldier, ignored, &where, position, &unwritten);
+  if (MachinePlace(client_soldier, ignored, &where, position, &unwritten)) return;
+  // Said at most once in 2 s (2026-12-08: a walking actor's mark moved, he stayed off it and the
+  // log said nothing of why).
+  static std::mutex said_mutex;
+  static std::chrono::steady_clock::time_point said{};
+  std::lock_guard<std::mutex> lock(said_mutex);
+  const auto now = std::chrono::steady_clock::now();
+  if (said != std::chrono::steady_clock::time_point{} && now - said < std::chrono::seconds(2)) return;
+  said = now;
+  log::Line("stage: %p moved, but his motion machine's place was not (%s)", reinterpret_cast<void*>(client_soldier),
+            unwritten.empty() ? "no reason given" : unwritten.c_str());
 }
 
 // A travelling mark (Keep::travels) that jumped (core/cast Carry::Jump), or one whose soldier cannot
