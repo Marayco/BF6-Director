@@ -31,6 +31,7 @@ bool g_held = false;         // the plugin has written the scale at g_address
 uintptr_t g_address = 0;
 float g_game = 1.0f;         // what was there before the plugin's first write
 TimeControl g_time;
+float g_timescale = 1.0f;    // SetTimescale: the film's playback speed
 // Where the time scale was found last, and when, for Get. It is read there again until a read
 // fails or kLookAgain has gone by. Writes look it up afresh (Locate): an address kept from
 // before may belong to a level that has gone.
@@ -107,7 +108,7 @@ bool Apply(Change change, std::string* error) {
   const TimeControl next = change(time);
   // A world frozen in the middle of a breath stays in it until the breath is over.
   if (!IsFrozen(next)) g_breathing = false;
-  const float written = g_breathing ? g_breath_scale : next.scale;
+  const float written = g_breathing ? g_breath_scale : std::min(kSaneLimit, next.scale * g_timescale);
   if (!xhook::memory::WriteSafe(address, &written, sizeof(written))) {
     *error = "the time scale cannot be written";
     return false;
@@ -217,6 +218,27 @@ bool Step(int steps, std::string* error) {
   return Apply([steps](TimeControl time) { return StepTimeScale(time, steps); }, error);
 }
 
+bool SetTimescale(float timescale, std::string* error) {
+  if (!std::isfinite(timescale) || timescale <= 0.0f) {
+    *error = "the timescale is a number above 0";
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (timescale == g_timescale) return true;
+    g_timescale = timescale;
+    // The host's own speed while nothing is held: back to 1 leaves it be.
+    if (!g_held && timescale == 1.0f) return true;
+  }
+  // Written again with the new factor (a frozen world stays as it is).
+  return Apply([](TimeControl time) { return time; }, error);
+}
+
+float Timescale() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  return g_timescale;
+}
+
 bool Restore(std::string* error) {
   std::lock_guard<std::mutex> lock(g_mutex);
   return RestoreLocked(error);
@@ -284,6 +306,7 @@ State Get() {
   state.resume = time.resume;
   state.game = held ? g_game : state.value;
   state.breathing = g_breathing;
+  state.timescale = g_timescale;
   return state;
 }
 

@@ -402,6 +402,7 @@ std::vector<KeyBinding> MakeDefaults() {
       EditorKey("prev-key", "Go to the previous key", KeyOnly(kVkOpenBracket)),
       EditorKey("next-key", "Go to the next key", KeyOnly(kVkCloseBracket)),
       EditorKey("key", "Key the camera at the playhead", KeyOnly('K')),
+      EditorKey("camera-view", "Look through the film's camera, or fly your own", KeyOnly('V')),
       EditorKey("unkey", "Remove the key at the playhead", KeyOnly(kVkDelete)),
       EditorKey("rotate-actors", "Move or turn the picked actors in the picture", KeyOnly('R')),
       EditorKey("undo", "Undo", WithCtrl('Z')),

@@ -1706,6 +1706,18 @@ void DirectorUi::DrawTimeline() {
     x += width + px(14);
   }
 
+  // The playback speed (host_timescale): the camera's path, the actors and the world together.
+  {
+    constexpr int kCount = static_cast<int>(sizeof(kSpeeds) / sizeof(kSpeeds[0]));
+    GroupButton speeds[kCount];
+    for (int i = 0; i < kCount; ++i) {
+      speeds[i] = GroupButton{kSpeeds[i].action, Icon::Play, std::fabs(doc_->speed() - kSpeeds[i].speed) < 1e-3f};
+      speeds[i].label = kSpeeds[i].label;
+    }
+    const float cell = std::max(px(38), TextWidth(fonts_.caption, "0.25\xC3\x97") + px(12));
+    if (x + cell * kCount < area.right() - px(10)) x += ButtonGroup(ImVec2(x, by), cell, button, speeds, kCount) + px(14);
+  }
+
   const float body_top = area.y + strip;
   const float body_height = area.h - strip;
   if (body_height < px(40)) return;

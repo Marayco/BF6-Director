@@ -110,6 +110,10 @@ void HoldWithWorld(bool frozen);
 // `frozen`: what the world is afterwards. False, and nothing changed, when the world's clock is
 // out of reach.
 bool TogglePause(bool* frozen, std::string* error);
+// The film's playback speed (host_timescale): the film, its camera, its actors and the world.
+bool SetSpeed(float speed, std::string* error);
+// Whether the view is the film's camera while the film stands (Document::looking_through).
+void SetLookingThrough(bool on);
 
 // For commands and tests.
 struct State {
@@ -119,6 +123,8 @@ struct State {
   double time = 0;             // frames, with the part of one played
   bool playing = false;
   bool held = false;
+  float speed = 1.0f;          // the film's playback speed (Document::speed)
+  bool looking_through = false;   // the view is the film's camera (Document::looking_through)
   int camera = 0;              // id of the camera in use
   std::string camera_name;
   int cameras = 0;

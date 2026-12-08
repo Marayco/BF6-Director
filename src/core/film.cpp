@@ -283,8 +283,14 @@ bool Document::PlayCinematic() {
 
 void Document::Stop() { playing_ = false; }
 
+void Document::SetSpeed(float speed) {
+  if (!std::isfinite(speed)) return;
+  speed_ = std::max(kSlowest, std::min(kFastest, speed));
+}
+
 void Document::Advance(float seconds) {
   if (!playing_ || !(seconds > 0.0f)) return;
+  seconds *= speed_;
   int last = shot().length - 1;
   // A stretch ends on its own last frame, unless the playhead was moved on past it.
   if (stop_at_ >= 0 && playhead_ <= stop_at_) last = std::min(last, stop_at_);

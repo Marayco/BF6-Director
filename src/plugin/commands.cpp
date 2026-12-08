@@ -1071,6 +1071,7 @@ std::string Time(const Context& context, const Tokens& t) {
       .Raw("resume", Number(state.resume))
       .Raw("game", Number(state.game))
       .Raw("value", Number(state.value))
+      .Raw("timescale", Number(state.timescale))
       .Done();
 }
 
@@ -1265,6 +1266,8 @@ std::string FilmReply() {
       .Raw("time", Number(state.time))
       .Bool("playing", state.playing)
       .Bool("held", state.held)
+      .Raw("speed", Number(state.speed))
+      .Str("view", state.looking_through ? "camera" : "free")
       .U64("camera", static_cast<uint64_t>(state.camera))
       .Str("camera_name", state.camera_name)
       .U64("cameras", static_cast<uint64_t>(state.cameras))
@@ -1474,7 +1477,7 @@ std::string FilmCommand(const Tokens& t) {
   const std::string usage = "usage: film state | film key | film unkey [frame] | film playhead <frame> | "
                             "film play [cinematic] | film stop | film pause | film clear | film length <frames> | "
                             "film move <from> <to> | film ease <frame> <smooth|ease|ease-in|ease-out|linear|hold> | "
-                            "film clip list|add|remove";
+                            "film speed <0.05 to 4> | film view camera|free | film clip list|add|remove";
   if (t.size() < 2) return protocol::Error(usage);
   if (t[1] == "clip") return FilmClips(t);
   std::string error;
@@ -1499,6 +1502,12 @@ std::string FilmCommand(const Tokens& t) {
     done = director::PlayCinematic(&error);
   } else if (verb == "stop" && t.size() == 2) {
     director::Stop();
+  } else if (verb == "speed" && t.size() == 3) {
+    float speed = 0;
+    if (!ParseNumber(t[2], &speed)) return protocol::Error("not a speed: " + t[2]);
+    done = director::SetSpeed(speed, &error);
+  } else if (verb == "view" && t.size() == 3 && (t[2] == "camera" || t[2] == "free")) {
+    director::SetLookingThrough(t[2] == "camera");
   } else if (verb == "pause" && t.size() == 2) {
     // What N does: the world and the film stop together and go together.
     bool frozen = false;

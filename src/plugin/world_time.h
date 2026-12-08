@@ -23,6 +23,7 @@ struct State {
   float resume = 1.0f;      // what a frozen world goes back to
   float game = 1.0f;        // the host's own value, for Restore
   bool breathing = false;   // frozen, and let run a little for the stage's work (Breathe)
+  float timescale = 1.0f;   // what the scale is multiplied by when written (SetTimescale)
 };
 
 // Call once after the plugin has identified its host.
@@ -41,6 +42,11 @@ bool Toggle(std::string* error);
 bool SetScale(float scale, std::string* error);
 // One preset faster (+1) or slower (-1).
 bool Step(int steps, std::string* error);
+// The film's playback speed (core/film.h Document::speed, host_timescale): what is written is the
+// scale times it, so a world at 1 runs at the film's speed. A frozen world stays frozen, a breath
+// keeps its own pace; the scale itself (and what the World page shows) does not change.
+bool SetTimescale(float timescale, std::string* error);
+float Timescale();
 // Back to the host's own value. True when there was nothing to put back, too.
 bool Restore(std::string* error);
 // A frozen world takes a breath: for milliseconds from now it runs at a 200th of its speed, and

@@ -211,6 +211,19 @@ std::unique_ptr<Document> g_doc;
 std::unique_ptr<ui::DirectorUi> g_ui;
 bool g_held = false;               // a playing film waits for the frozen world
 bool g_was_playing = false;
+// The film is the world's clock while it plays: a frozen world runs while the film plays and is
+// frozen again when it stops, unless the person paused or unpaused meanwhile (N).
+bool g_freeze_after_play = false;
+// The director's own camera, where it was when a film began to play while the view is not the
+// film's camera (Document::looking_through): it goes back there when the film stops.
+struct FreePose {
+  bool kept = false;
+  float position[3] = {};
+  float angles[3] = {};
+  float fov = 0;
+};
+FreePose g_free_pose;
+bool g_was_looking = false;
 CameraPath g_path;                 // the camera in use's path, as last placed
 int g_path_camera = 0;
 double g_placed_time = -1;
@@ -1393,14 +1406,60 @@ bool ForcedNow() {
 
 const Item* CameraInUse();
 
+// The film begins to play: a frozen world runs with it, and the director's own camera is
+// remembered to go back to.
+void StartedPlaying(const Document& doc) {
+  g_held = false;
+  g_freeze_after_play = false;
+  if (!g_exporting.load() && world_time::Get().frozen) {
+    std::string error;
+    if (world_time::Resume(&error)) {
+      g_freeze_after_play = true;
+    } else {
+      log::Line("film: the frozen world could not be let run: %s", error.c_str());
+    }
+  }
+  g_free_pose.kept = false;
+  if (!doc.looking_through()) {
+    const fly::State camera = fly::Get();
+    if (camera.flying) {
+      g_free_pose.kept = true;
+      for (int i = 0; i < 3; ++i) g_free_pose.position[i] = camera.position[i];
+      g_free_pose.angles[0] = camera.yaw;
+      g_free_pose.angles[1] = camera.pitch;
+      g_free_pose.angles[2] = camera.roll;
+      g_free_pose.fov = camera.fov;
+    }
+  }
+}
+
+// The film stops: the world it ran is frozen again, and the director's own camera goes back.
+void StoppedPlaying(const Document& doc) {
+  if (g_freeze_after_play) {
+    g_freeze_after_play = false;
+    std::string error;
+    if (!world_time::Freeze(&error)) log::Line("film: the world could not be frozen again: %s", error.c_str());
+  }
+  if (g_free_pose.kept && !doc.looking_through() && !ForcedNow() && fly::Get().flying) {
+    fly::Place(g_free_pose.position, g_free_pose.angles, g_free_pose.fov);
+  }
+  g_free_pose.kept = false;
+}
+
 // Brings the camera to the film: when the playhead or the camera's keys changed since the
 // last time, the camera is put where its path is at the playhead. `place` false only notes
 // where things are, so that a new flight starts where it is.
 void Apply(bool place = true) {
   if (!g_doc) return;
   Document& doc = *g_doc;
-  if (!g_was_playing && doc.playing()) g_held = false;   // playing starts through a frozen world
+  if (!g_was_playing && doc.playing()) StartedPlaying(doc);
+  if (g_was_playing && !doc.playing()) StoppedPlaying(doc);
   g_was_playing = doc.playing();
+  // Looking through the camera again: the view goes to the path at once.
+  if (doc.looking_through() != g_was_looking) {
+    g_was_looking = doc.looking_through();
+    if (g_was_looking) g_placed_time = -1;
+  }
   const Item* camera = ViewCamera(doc.shot(), doc.selected_id());
   const int fps = std::max(1, doc.film().fps);
   CameraPath path = camera ? PathOf(*camera, fps) : CameraPath();
@@ -1415,6 +1474,8 @@ void Apply(bool place = true) {
   g_placed_time = time;
   if (!place || g_path.size() == 0) return;
   if (ForcedNow()) return;   // the booth or a video has the camera
+  // The director's own camera stays where it is put while the film stands.
+  if (!doc.looking_through() && !doc.playing()) return;
   FlyPose pose;
   float fov = 0;
   if (!g_path.Sample(static_cast<float>(time / fps), &pose, &fov)) return;
@@ -1771,7 +1832,9 @@ constexpr double kVideoSettleSeconds = 0.075;   // from the camera placed to the
 void WriteVideo(const std::string& path) {
   using Clock = std::chrono::steady_clock;
   int first = 0, last = 0, fps = 60;
+  double speed = 1.0;   // of the film: at 0.25 each frame of the video is a quarter of one of the film
   double time_before = 0;
+  FreePose own;         // the director's own camera, to go back to when the view is not the film's
   std::string error;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -1787,24 +1850,42 @@ void WriteVideo(const std::string& path) {
       first = camera->keys.front();
       last = camera->keys.back();
       fps = std::max(1, g_doc->film().fps);
+      speed = g_doc->speed();
       time_before = g_doc->time();
       g_doc->Stop();
       g_held = false;
       Apply(false);   // the path, as the keys are now
+      if (!g_doc->looking_through()) {
+        const fly::State view = fly::Get();
+        own.kept = true;
+        for (int i = 0; i < 3; ++i) own.position[i] = view.position[i];
+        own.angles[0] = view.yaw;
+        own.angles[1] = view.pitch;
+        own.angles[2] = view.roll;
+        own.fov = view.fov;
+      }
     }
   }
   if (!error.empty()) {
     VideoDone(false, "No video: " + error + ".");
     return;
   }
-  const int frames = last - first + 1;
+  // Frame i of the video is the film at first + i * speed: slower than 1, the video is longer.
+  const int frames = static_cast<int>(std::floor(static_cast<double>(last - first) / speed + 1e-6)) + 1;
   {
     std::lock_guard<std::mutex> lock(g_video_mutex);
     g_video.frame = 0;
     g_video.frames = frames;
   }
-  // The world: a frozen one stays frozen (a move through a still scene); a running one runs slow.
-  const world_time::State world = world_time::Get();
+  // The world runs, as it does while the film plays (a frozen one is frozen again after), slowed so
+  // that it moves on by one frame of the video in each frame's time; world_time multiplies that by
+  // the film's speed (SetTimescale), so it moves on by `speed` frames of the film.
+  world_time::State world = world_time::Get();
+  const bool was_frozen = world.found && world.frozen;
+  if (was_frozen) {
+    std::string ignored;
+    if (world_time::Resume(&ignored)) world = world_time::Get();
+  }
   const bool running = world.found && !world.frozen;
   const float speed_before = world.held ? world.scale : world.value;
   if (running) {
@@ -1824,7 +1905,7 @@ void WriteVideo(const std::string& path) {
       cancelled = true;
       break;
     }
-    const int frame = first + i;
+    const double frame = std::min(static_cast<double>(last), first + i * speed);
     {
       std::lock_guard<std::mutex> lock(g_mutex);
       if (!fly::Get().flying) {
@@ -1833,7 +1914,7 @@ void WriteVideo(const std::string& path) {
       }
       FlyPose pose;
       float fov = 0;
-      if (!g_path.Sample(static_cast<float>(frame) / static_cast<float>(fps), &pose, &fov)) {
+      if (!g_path.Sample(static_cast<float>(frame / fps), &pose, &fov)) {
         error = "the camera's path could not be read";
         break;
       }
@@ -1841,7 +1922,7 @@ void WriteVideo(const std::string& path) {
       Force(pose.position, angles, fov);
       g_doc->SetTime(frame);   // the editor's playhead shows how far it is
       Apply(false);
-      // The actors' clips, as when the film plays; a frozen world holds every actor as he is.
+      // The actors' clips, as when the film plays.
       FollowClips(frame, running ? FilmPace::Running : FilmPace::ThroughFrozen);
     }
     // A frame that took longer than its share starts the clock again from here.
@@ -1892,6 +1973,10 @@ void WriteVideo(const std::string& path) {
       world_time::Restore(&ignored);
     }
   }
+  if (was_frozen) {
+    std::string ignored;
+    world_time::Freeze(&ignored);
+  }
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_exporting.store(false);
@@ -1901,6 +1986,7 @@ void WriteVideo(const std::string& path) {
       g_doc->SetTime(time_before);
       g_placed_time = -1;
       Apply();
+      if (own.kept && fly::Get().flying) fly::Place(own.position, own.angles, own.fov);
     }
   }
   const size_t slash = path.find_last_of("\\/");
@@ -2646,6 +2732,11 @@ void Tick(float seconds) {
   if (!g_doc) return;
   // A video being written moves the film itself, frame by frame.
   if (g_exporting.load(std::memory_order_acquire)) return;
+  // The world runs at the film's speed (host_timescale).
+  if (g_doc->speed() != world_time::Timescale()) {
+    std::string error;
+    if (!world_time::SetTimescale(g_doc->speed(), &error)) log::Line("film: the world's speed: %s", error.c_str());
+  }
   if (g_doc->playing() && !g_held) g_doc->Advance(seconds);
   FollowClips(g_doc->time(), PaceNow());
   Apply();
@@ -3009,6 +3100,8 @@ bool TogglePause(bool* frozen, std::string* error) {
     return false;
   }
   g_held = step.film_held;
+  // The person says whether the world runs from here: the film no longer freezes it when it stops.
+  g_freeze_after_play = false;
   if (step.film_starts) doc.Play();
   *frozen = step.world_frozen;
   Apply();
@@ -3026,6 +3119,8 @@ State Get() {
   state.time = doc.time();
   state.playing = doc.playing();
   state.held = g_held;
+  state.speed = doc.speed();
+  state.looking_through = doc.looking_through();
   for (const Item& item : doc.shot().items) state.cameras += item.kind == ItemKind::Camera ? 1 : 0;
   if (const Item* camera = CameraInUse()) {
     state.camera = camera->id;
@@ -3034,6 +3129,24 @@ State Get() {
     for (const CameraView& view : camera->views) state.eases.push_back(view.ease);
   }
   return state;
+}
+
+bool SetSpeed(float speed, std::string* error) {
+  if (!(speed > 0.0f) || speed > Document::kFastest) {
+    *error = "the speed is a number above 0, 4 at most";
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  g_doc->SetSpeed(speed);
+  return true;
+}
+
+void SetLookingThrough(bool on) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  g_doc->SetLookingThrough(on);
+  Apply();
 }
 
 bool SetPlayhead(int frame, std::string* error) {

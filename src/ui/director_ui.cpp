@@ -100,6 +100,17 @@ void DirectorUi::BuildActions() {
       Notify("Place three keys or more on a camera, then play it as a cinematic.", 2);
     }
   });
+  add("camera-view", "Look through the film's camera, or fly your own", "Camera", ImGuiKey_V, 0, false, [this] {
+    doc_->SetLookingThrough(!doc_->looking_through());
+    Notify(doc_->looking_through() ? "Looking through the film's camera." : "Your own camera: it stays where you put it.");
+  });
+  // The playback speed, as host_timescale.
+  for (const SpeedChoice& choice : kSpeeds) {
+    add(choice.action, choice.title, "Playback", ImGuiKey_None, 0, false, [this, choice] {
+      doc_->SetSpeed(choice.speed);
+      Notify(std::string("Playback at ") + choice.label + ": the camera, the actors and the world.");
+    });
+  }
   add("step-back", "Step back one frame", "Playback", ImGuiKey_LeftArrow, 0, true, [step] { step(-1); });
   add("step-forward", "Step forward one frame", "Playback", ImGuiKey_RightArrow, 0, true, [step] { step(1); });
   add("to-start", "Go to the start", "Playback", ImGuiKey_Home, 0, false, [step] { step(-1000000); });
@@ -1617,9 +1628,16 @@ float DirectorUi::ButtonGroup(ImVec2 pos, float cell, float height, const GroupB
                          : latched       ? color::kText
                          : button.toggle ? Blend(color::kTextFaint, color::kText, lit)
                                          : Blend(Hex(0xC6C6C6), color::kText, lit);
-    // In the top bar's small cells the usual size left the panel icons as three alike boxes
-    // (review, 2026-12-07).
-    DrawIcon(list, button.icon, center, std::round(height * (shallow ? 0.8f : 0.6f)), colour);
+    if (button.label) {
+      ImFont* font = fonts_.caption;
+      const ImVec2 size = font->CalcTextSizeA(font->FontSize, FLT_MAX, 0.0f, button.label);
+      list->AddText(font, font->FontSize, ImVec2(std::round(center.x - size.x * 0.5f), std::round(center.y - size.y * 0.5f)),
+                    latched ? color::Accent() : colour, button.label);
+    } else {
+      // In the top bar's small cells the usual size left the panel icons as three alike boxes
+      // (review, 2026-12-07).
+      DrawIcon(list, button.icon, center, std::round(height * (shallow ? 0.8f : 0.6f)), colour);
+    }
     if (hovered) Tooltip(action->title, ShortcutText(*action));
     if (clicked && button.enabled) action->run();
   }
@@ -1911,18 +1929,22 @@ void DirectorUi::DrawTopBar() {
   const auto pill_width = [&](float text, const std::string& key) {
     return text + (key.empty() ? 0.0f : KeyCap(list, ImVec2(0, 0), key, false, true) + px(6)) + px(36);
   };
+  const Action* view_action = FindAction("camera-view");
+  const std::string view_key = view_action ? ShortcutText(*view_action) : std::string();
   const float record_width = pill_width(TextWidth(fonts_.body, "Record"), record_key);
   const float cine_width =
       pill_width(std::max(TextWidth(fonts_.body, "Play Cine"), TextWidth(fonts_.body, "Stop Cine")), cine_key);
+  const float view_width = pill_width(TextWidth(fonts_.body, "Camera"), view_key);
   if (search_x - gap - record_width < x + px(4)) search_x = x + px(4) + record_width + gap;
   const float record_x = search_x - gap - record_width;
   const float cine_x = search_x + search_width + gap;
-  const float cluster_right = cine_x + cine_width;
+  const float view_x = cine_x + cine_width + gap;
+  const float cluster_right = view_x + view_width;
 
-  // One of the two: a raised button with its sign, its name and its key, as Play Cine was on the
-  // timeline. Dimmed and inert while it cannot be used.
-  const auto pill = [&](const char* id, float left, float width, bool enabled, auto&& sign, const char* label,
-                        const std::string& key) {
+  // One of them: a raised button with its sign, its name and its key, as Play Cine was on the
+  // timeline. Dimmed and inert while it cannot be used; `lit` keeps a switch's face down while on.
+  const auto pill = [&](const char* id, float left, float width, bool enabled, bool lit, auto&& sign,
+                        const char* label, const std::string& key) {
     const ImVec2 min(left, y);
     const ImVec2 max(left + width, y + button);
     ImGui::SetCursorScreenPos(min);
@@ -1930,7 +1952,8 @@ void DirectorUi::DrawTopBar() {
     const bool hovered = ImGui::IsItemHovered();
     const bool held = enabled && ImGui::IsItemActive();
     SoftShadow(list, min, max, px(5), px(2), enabled ? 110u : 50u);
-    ButtonFace(list, min, max, px(5), held ? Face::Held : (hovered && enabled) ? Face::Hover : Face::Rest);
+    ButtonFace(list, min, max, px(5),
+               held ? Face::Held : lit ? Face::On : (hovered && enabled) ? Face::Hover : Face::Rest);
     const float nudge = held ? Pixel() : 0.0f;
     sign(ImVec2(min.x + px(13), min.y + button * 0.5f + nudge), enabled);
     list->AddText(fonts_.body, fonts_.body->FontSize,
@@ -1947,7 +1970,7 @@ void DirectorUi::DrawTopBar() {
   {
     const bool can = host_->CanRecord();
     const auto [clicked, hovered] = pill(
-        "##record", record_x, record_width, can,
+        "##record", record_x, record_width, can, false,
         [&](ImVec2 c, bool on) { list->AddCircleFilled(c, px(4.5f), on ? color::kRecord : WithAlpha(color::kRecord, 90), 20); },
         "Record", record_key);
     if (hovered) {
@@ -1962,7 +1985,7 @@ void DirectorUi::DrawTopBar() {
     const Item* camera = CinematicCamera(doc_->shot(), doc_->selected_id());
     const bool stop = doc_->playing() && camera != nullptr;
     const auto [clicked, hovered] = pill(
-        "##cinematic", cine_x, cine_width, camera != nullptr,
+        "##cinematic", cine_x, cine_width, camera != nullptr, false,
         [&](ImVec2 c, bool on) {
           DrawIcon(list, stop ? Icon::Stop : Icon::Play, c, px(12),
                    !on ? color::kTextFaint : stop ? color::kText : color::kGo);
@@ -1975,6 +1998,22 @@ void DirectorUi::DrawTopBar() {
               {});
     }
     if (clicked && cine_action) cine_action->run();
+  }
+  // Camera: look through the film's camera, or keep the director's own.
+  {
+    const bool on = doc_->looking_through();
+    const auto [clicked, hovered] = pill(
+        "##camera-view", view_x, view_width, true, on,
+        [&](ImVec2 c, bool) { DrawIcon(list, Icon::Camera, c, px(13), on ? color::Accent() : color::kTextDim); },
+        "Camera", view_key);
+    if (hovered) {
+      Tooltip(on ? std::string("Looking through the film's camera: the view follows its path at the playhead. "
+                               "Click to fly your own camera again")
+                 : std::string("Your own camera: moving the playhead leaves it where it is, and a playing film "
+                               "brings it back when it stops. Click to look through the film's camera"),
+              view_key);
+    }
+    if (clicked && view_action) view_action->run();
   }
 
   const float title_room = record_x - px(16) - x;

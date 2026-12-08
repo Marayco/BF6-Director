@@ -1,3 +1,4 @@
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -395,6 +396,35 @@ void TestTransport() {
   CHECK(!doc.dirty() && !doc.CanUndo());              // playing is not an edit
 }
 
+void TestPlaybackSpeed() {
+  // host_timescale: the film's clock runs at the speed, and so does all it carries.
+  Document doc(TwoShots());                           // 24 frames a second
+  CHECK(Close(doc.speed(), 1.0));
+  doc.SetSpeed(0.25f);
+  CHECK(Close(doc.speed(), 0.25));
+  doc.Play();
+  doc.Advance(1.0f);                                  // a second of the clock: a quarter of one of the film
+  CHECK(Close(doc.time(), 6.0));
+  doc.SetSpeed(2.0f);
+  doc.Advance(0.5f);
+  CHECK(Close(doc.time(), 30.0));
+  doc.SetSpeed(0.0f);                                 // never stands still by it: that is freezing
+  CHECK(doc.speed() >= Document::kSlowest - 1e-6f);
+  doc.SetSpeed(100.0f);
+  CHECK(Close(doc.speed(), Document::kFastest));
+  doc.SetSpeed(std::numeric_limits<float>::quiet_NaN());
+  CHECK(Close(doc.speed(), Document::kFastest));      // not a number: nothing changes
+  CHECK(!doc.dirty() && !doc.CanUndo());              // not an edit
+}
+
+void TestLookingThroughTheCamera() {
+  Document doc(TwoShots());
+  CHECK(!doc.looking_through());                      // the director's own camera, by default
+  doc.SetLookingThrough(true);
+  CHECK(doc.looking_through());
+  CHECK(!doc.dirty() && !doc.CanUndo());              // a way of looking, not an edit
+}
+
 void TestAKeyPastTheEndIsOneStep() {
   // The shot made longer for a key, and the key, undo together.
   Document doc(TwoShots());                           // 100 frames; the camera, id 3, has keys at 0 and 60
@@ -672,6 +702,8 @@ int main() {
   TestMovingAKey();
   TestMovingAKeyOfSomethingElse();
   TestTransport();
+  TestPlaybackSpeed();
+  TestLookingThroughTheCamera();
   TestAKeyPastTheEndIsOneStep();
   TestPlayingAStretch();
   TestTheCinematicCamera();

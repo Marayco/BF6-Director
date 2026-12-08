@@ -463,6 +463,22 @@ class DirectorUi {
     bool on = false;                   // latched: the face stays lit
     bool enabled = true;
     bool toggle = false;               // shows or hides something: dimmed while off
+    const char* label = nullptr;       // drawn in place of the icon when given
+  };
+  // The playback speeds offered on the timeline (Document::SetSpeed), as MGSV Director's render
+  // speeds and Valorant Director's playback buttons are.
+  struct SpeedChoice {
+    const char* action;
+    const char* title;
+    const char* label;
+    float speed;
+  };
+  static constexpr SpeedChoice kSpeeds[] = {
+      {"speed-0.1", "Play at a tenth of the speed", "0.1\xC3\x97", 0.1f},
+      {"speed-0.25", "Play at a quarter of the speed", "0.25\xC3\x97", 0.25f},
+      {"speed-0.5", "Play at half the speed", "0.5\xC3\x97", 0.5f},
+      {"speed-1", "Play at the film's own speed", "1\xC3\x97", 1.0f},
+      {"speed-2", "Play at twice the speed", "2\xC3\x97", 2.0f},
   };
 
   void BuildActions();

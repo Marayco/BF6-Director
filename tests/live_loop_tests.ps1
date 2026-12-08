@@ -613,6 +613,11 @@ try {
   $r = Tool cmd --pid $b.id film clear
   Check 'film: starts with one camera and no keys' ($r.code -eq 0 -and $r.json.cameras -eq 1 -and "$($r.json.keys)" -eq '' -and
     $r.json.fps -eq 60 -and $r.json.playhead -eq 0)
+  Check 'film: the view is the director''s own camera at first, at the film''s own speed' ($r.json.view -eq 'free' -and
+    [math]::Abs($r.json.speed - 1) -lt 0.001)
+  # Looking through the film's camera: the view goes where the playhead is.
+  $r = Tool cmd --pid $b.id film view camera
+  Check 'film view: looks through the film''s camera' ($r.code -eq 0 -and $r.json.view -eq 'camera')
   $null = Tool cmd --pid $b.id fly fov 40
   $s = FlyStateWhen $b.id { param($f) [math]::Abs($f.fov - 40) -lt 0.01 }
   if ([math]::Abs($s.fov - 40) -ge 0.01) { Write-Host "  film: the field of view asked for (40) reads $($s.fov)" }
@@ -688,6 +693,44 @@ try {
   if (-not ($p.playhead -eq 30 -and (Near $s.x 10) -and [math]::Abs($s.fov - 80) -lt 0.01)) { Write-Host "  cinematic: playing $($p.playing), playhead $($p.playhead), x $($s.x), fov $($s.fov)" }
   Check 'film: the cinematic ends on the last key, before the end of the film' ($p.playing -eq $false -and $p.playhead -eq 30 -and
     (Near $s.x 10) -and (Near $s.y 0) -and [math]::Abs($s.fov - 80) -lt 0.01)
+  # The director's own camera: the playhead leaves it where it is; a film that plays carries it
+  # along and brings it back where it was when it stops.
+  $r = Tool cmd --pid $b.id film view free
+  $null = Tool cmd --pid $b.id fly to 3 2 1
+  $s = FlyStateWhen $b.id { param($f) (Near $f.x 3) -and (Near $f.y 2) }
+  $null = Tool cmd --pid $b.id film playhead 15
+  Start-Sleep -Milliseconds 300
+  $s = (Tool cmd --pid $b.id fly state).json
+  Check 'film view free: moving the playhead leaves the camera where it is' ($r.json.view -eq 'free' -and (Near $s.x 3) -and
+    (Near $s.y 2) -and (Near $s.z 1))
+  $null = Tool cmd --pid $b.id film play cinematic
+  Start-Sleep -Milliseconds 200
+  $s = (Tool cmd --pid $b.id fly state).json
+  Check 'film view free: a playing film carries the camera along' ($s.x -gt 0.05 -and $s.x -lt 9.95 -and -not (Near $s.y 2))
+  $deadline = (Get-Date).AddSeconds(5)
+  do {
+    Start-Sleep -Milliseconds 50
+    $p = (Tool cmd --pid $b.id film state).json
+  } while ($p.playing -and (Get-Date) -lt $deadline)
+  $s = FlyStateWhen $b.id { param($f) (Near $f.x 3) -and (Near $f.y 2) }
+  Check 'film view free: when it stops the camera is back where it was' ($p.playing -eq $false -and (Near $s.x 3) -and
+    (Near $s.y 2) -and (Near $s.z 1))
+  # The playback speed: the film's clock runs at it.
+  $r = Tool cmd --pid $b.id film speed 0.25
+  Check 'film speed: takes a speed' ($r.code -eq 0 -and [math]::Abs($r.json.speed - 0.25) -lt 0.001)
+  $null = Tool cmd --pid $b.id film playhead 0
+  $null = Tool cmd --pid $b.id film play
+  $began = Get-Date
+  Start-Sleep -Milliseconds 400
+  $p = (Tool cmd --pid $b.id film state).json
+  $seconds = ((Get-Date) - $began).TotalSeconds
+  $null = Tool cmd --pid $b.id film stop
+  if (-not ($p.time -gt 2 -and $p.time -lt 60 * 0.25 * $seconds + 3)) { Write-Host "  speed: time $($p.time) after $seconds s" }
+  Check 'film speed: a quarter of the speed moves a quarter as far' ($p.time -gt 2 -and $p.time -lt 60 * 0.25 * $seconds + 3)
+  $r = Tool cmd --pid $b.id film speed 0
+  Check 'film speed: 0 is not a speed (freezing is N)' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  $r = Tool cmd --pid $b.id film speed 1
+  $r = Tool cmd --pid $b.id film view camera
   $r = Tool cmd --pid $b.id film unkey 15
   Check 'film: a key can be taken away by its frame' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0 30')
   $r = Tool cmd --pid $b.id film unkey
@@ -1061,6 +1104,7 @@ try {
     $r = Tool cmd --pid $g.id fly on $g.camera $g.fov
     Check 'video: the stand-in''s camera is flown' ($r.code -eq 0)
     $null = Tool cmd --pid $g.id film clear
+    $null = Tool cmd --pid $g.id film view camera
     $null = Tool cmd --pid $g.id fly to 0 0 0 0 0 0
     $null = Tool cmd --pid $g.id film key
     $null = Tool cmd --pid $g.id film playhead 9

@@ -182,7 +182,19 @@ class Document {
   // to its last. False, and nothing changes, when there is no such camera.
   bool PlayCinematic();
   void Stop();
+  // Moves the film on by `seconds` of the clock, times the playback speed.
   void Advance(float seconds);
+  // The playback speed, as host_timescale is: the film's clock runs at it, and everything the film
+  // carries with it (the camera's path, the actors, the world). Not an edit and not saved.
+  static constexpr float kSlowest = 0.05f;
+  static constexpr float kFastest = 4.0f;
+  float speed() const { return speed_; }
+  void SetSpeed(float speed);
+  // Whether the view is the film's camera: while it is, the view follows the camera's path at the
+  // playhead, standing or playing; while it is not, the director's own camera stays where it is put
+  // and only a playing film carries it along. Not saved.
+  bool looking_through() const { return looking_through_; }
+  void SetLookingThrough(bool on) { looking_through_ = on; }
   // The playhead in frames, with the part of a frame played since.
   double time() const { return static_cast<double>(playhead_) + fraction_; }
 
@@ -221,6 +233,8 @@ class Document {
   double fraction_ = 0;
   bool playing_ = false;
   int stop_at_ = -1;         // PlayRange's last frame; -1: the shot's
+  float speed_ = 1.0f;
+  bool looking_through_ = false;
   int next_id_ = 1;
   uint64_t next_revision_ = 0;
   uint64_t saved_revision_ = 0;

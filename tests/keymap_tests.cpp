@@ -534,11 +534,12 @@ void TestTheRevisionMovesOnlyWhenSomethingChanges() {
 
 void TestTheDefaultsAreMgsvDirectorsBinds() {
   const std::vector<KeyBinding>& defaults = DefaultBindings();
-  CHECK(defaults.size() == 48);
+  CHECK(defaults.size() == 49);
   if (defaults.empty()) return;
   CHECK(defaults.front().id == "free-camera" && defaults.back().id == "full-screen");
   const Keymap keymap;
   CHECK(keymap.bindings().size() == defaults.size());
+  CHECK(keymap.Get("camera-view") == Key('V'));   // look through the film's camera, or fly your own
   CHECK(keymap.Get("freeze") == Key('N') && keymap.Get("cinematic") == Key(kF3) && keymap.Get("stop") == Key(kF4));
   CHECK(keymap.Get("eyes") == Key(kF7));
   CHECK(keymap.Get("fly-down", 0) == Key(kCtrl) && keymap.Get("fly-down", 1) == Key('Q'));   // the key, no flag
