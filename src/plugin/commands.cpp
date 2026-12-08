@@ -38,6 +38,7 @@
 #include "plugin/sl_tap.h"
 #include "plugin/tweaks.h"
 #include "plugin/vtable_probe.h"
+#include "plugin/walk_commands.h"
 #include "xhook/core/memory.hpp"
 
 namespace bf6d {
@@ -1487,6 +1488,7 @@ std::string FilmCommand(const Tokens& t) {
                             "film speed <0.05 to 4> | film view camera|free | film clip list|add|remove";
   if (t.size() < 2) return protocol::Error(usage);
   if (t[1] == "clip") return FilmClips(t);
+  if (t[1] == "walk") return walk_commands::Film(t);
   std::string error;
   bool done = true;
   int a = 0;
@@ -1667,7 +1669,8 @@ std::string StageCommand(const Tokens& t) {
       "stage parts <soldier> | stage play <soldier> <cue> | stage stop <soldier> | stage hold <soldier> on|off | "
       "stage pose <soldier> <cue> <sixtieths> [parts to a 60th] | stage from <soldier> <cue> <sixtieths> | stage end <soldier> | "
       "stage kinds | stage spawn <x> <y> <z> [heading [kind]] | stage made | stage spawners | "
-      "stage unspawn <spawner> | stage clear | stage cleared";
+      "stage unspawn <spawner> | stage clear | stage cleared | stage walk|walking|halt <soldier> ...";
+  if (t.size() >= 2 && walk_commands::IsStageWalk(t[1])) return walk_commands::Stage(t);
   std::string error;
   if (t.size() == 2 && t[1] == "refresh") {
     if (!stage::Refresh(&error)) return protocol::Error(error);
@@ -1786,7 +1789,12 @@ std::string StageCommand(const Tokens& t) {
       if (!protocol::ParseU64(t[6], &index) || index >= kinds.size()) return protocol::Error("no such kind (stage kinds)");
       kind = kinds[static_cast<size_t>(index)].id;
     }
-    if (!stage::SpawnLater(position, heading, {}, kind)) return protocol::Error("the stage is at work: try again in a moment");
+    // Never an actor's own soldier (2026-12-08: one was given away, and his keeper took him back).
+    std::vector<uintptr_t> taken;
+    for (const director::Soldier& soldier : director::Soldiers()) {
+      if (soldier.actor != 0) taken.push_back(static_cast<uintptr_t>(soldier.id));
+    }
+    if (!stage::SpawnLater(position, heading, taken, kind)) return protocol::Error("the stage is at work: try again in a moment");
     return Reply().Bool("ok", true).Bool("started", true).Done();
   }
   if (t.size() == 2 && t[1] == "spawners") {

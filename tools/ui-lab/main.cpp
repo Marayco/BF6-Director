@@ -54,6 +54,7 @@
 #include "core/protocol.h"
 #include "core/settings_io.h"
 #include "core/ui_layout.h"
+#include "core/walk_plan.h"
 #include "imgui.h"
 #include "ui/director_ui.h"
 #include "ui/record_badge.h"
@@ -727,6 +728,18 @@ class LabHost : public ui::Host {
                     static_cast<double>(item.position[0]), static_cast<double>(item.position[1]),
                     static_cast<double>(item.position[2]), item.faced ? "true" : "false", static_cast<double>(item.heading));
       out += row;
+      // His walks: where each starts, its gait, how many points and how many frames it lasts.
+      out.pop_back();
+      out += ",\"walks\":[";
+      const std::vector<WalkBlock> blocks = WalkBlocksOf(item, std::max(1, film_->film().fps), MeasuredGaits());
+      for (size_t w = 0; w < item.walks.size() && w < blocks.size(); ++w) {
+        char walk[160];
+        std::snprintf(walk, sizeof(walk), "%s{\"start\":%d,\"gait\":\"%s\",\"points\":%d,\"frames\":%d}", w ? "," : "",
+                      item.walks[w].start, GaitName(item.walks[w].gait), static_cast<int>(item.walks[w].points.size()),
+                      blocks[w].frames);
+        out += walk;
+      }
+      out += "]}";
     }
     return out;
   }
@@ -1329,6 +1342,8 @@ int wmain(int argc, wchar_t** argv) {
           io.AddMousePosEvent(x, y);
         } else if (step == "down" || step == "up") {
           io.AddMouseButtonEvent(ImGuiMouseButton_Left, step == "down");
+        } else if (step == "rdown" || step == "rup") {
+          io.AddMouseButtonEvent(ImGuiMouseButton_Right, step == "rdown");
         } else if (step == "ctrl on" || step == "ctrl off") {
           io.AddKeyEvent(ImGuiKey_ModCtrl, step == "ctrl on");
         } else if (step == "shift on" || step == "shift off") {
@@ -1426,15 +1441,15 @@ int wmain(int argc, wchar_t** argv) {
             return std::string(text);
           };
           std::printf("{\"ok\":true,\"width\":%d,\"height\":%d,\"scale\":%.2f,\"state\":\"%s\",\"accent\":\"%s\","
-                      "\"camera_label\":%s,\"interface_size\":%.2f,\"playhead\":%d,\"playing\":%s,\"frozen\":%s,"
+                      "\"camera_label\":%s,\"interface_size\":%.2f,\"playhead\":%d,\"length\":%d,\"playing\":%s,\"frozen\":%s,"
                       "\"keys\":[%s],\"eases\":[%s],\"picked\":[%s],\"can_undo\":%s,\"can_redo\":%s,"
                       "\"undo\":\"%s\",\"redo\":\"%s\",\"actors\":[%s],\"placing\":%s,\"catalog\":%s,\"chosen\":%d,"
                       "\"catalog_at\":%s,\"cards_at\":%s,\"chosen_at\":%s,\"status_at\":%s,"
                       "\"booth\":%s,\"made\":%d,\"catalog_preview\":%s,"
-                      "\"clear_at\":%s,\"clears\":%d,\"level_soldiers\":%d,\"said\":\"%s\"}\n",
+                      "\"clear_at\":%s,\"clears\":%d,\"level_soldiers\":%d,\"monitor_at\":%s,\"said\":\"%s\"}\n",
                       options.width, options.height, static_cast<double>(scale), options.state.c_str(),
                       AccentText(kept.accent).c_str(), kept.camera_label ? "true" : "false",
-                      static_cast<double>(kept.interface_size), document.playhead(),
+                      static_cast<double>(kept.interface_size), document.playhead(), document.shot().length,
                       document.playing() ? "true" : "false", host.Get(ui::Knob::WorldFrozen) > 0.5f ? "true" : "false",
                       keys.c_str(), eases.c_str(), picked.c_str(), flag(document.CanUndo()), flag(document.CanRedo()),
                       document.UndoLabel().c_str(), document.RedoLabel().c_str(), host.ActorsJson().c_str(),
@@ -1443,7 +1458,7 @@ int wmain(int argc, wchar_t** argv) {
                       place(editor.catalog_chosen()).c_str(), place(editor.layout().status).c_str(), flag(host.booth_open_),
                       static_cast<int>(host.made()), flag(kept.catalog_preview),
                       place(editor.clear_button()).c_str(), host.clears_, host.level_soldiers_,
-                      protocol::Escape(editor.last_notice()).c_str());
+                      place(editor.monitor()).c_str(), protocol::Escape(editor.last_notice()).c_str());
           result = 0;
         } else {
           std::printf("{\"ok\":false,\"error\":\"cannot write the PNG\"}\n");

@@ -30,11 +30,25 @@ bool Same(const CameraView& a, const CameraView& b) {
 
 bool Same(const Clip& a, const Clip& b) { return a.start == b.start && a.length == b.length && a.label == b.label; }
 
+bool Same(const Walk& a, const Walk& b) {
+  if (a.start != b.start || a.gait != b.gait || a.points.size() != b.points.size()) return false;
+  for (size_t i = 0; i < a.points.size(); ++i) {
+    for (size_t k = 0; k < 3; ++k) {
+      if (!Exact(a.points[i][k], b.points[i][k])) return false;
+    }
+  }
+  return true;
+}
+
 bool Same(const Item& a, const Item& b) {
   if (a.id != b.id || a.kind != b.kind || a.name != b.name || a.detail != b.detail || a.tape != b.tape ||
       a.hidden != b.hidden || a.locked != b.locked || a.keys != b.keys || a.clips.size() != b.clips.size() ||
-      a.views.size() != b.views.size() || a.animation != b.animation || a.hud != b.hud || a.kit != b.kit) {
+      a.views.size() != b.views.size() || a.animation != b.animation || a.hud != b.hud || a.kit != b.kit ||
+      a.walks.size() != b.walks.size()) {
     return false;
+  }
+  for (size_t i = 0; i < a.walks.size(); ++i) {
+    if (!Same(a.walks[i], b.walks[i])) return false;
   }
   for (size_t i = 0; i < a.clips.size(); ++i) {
     if (!Same(a.clips[i], b.clips[i])) return false;
@@ -135,6 +149,15 @@ Film Sample() {
   lead.kit = "Game/GlacierSP/Kits/Mission01/Gameplay/PDAISC_Squad_Assault_M01";   // the kind of soldier he is
   lead.animation = "Animations/Glacier/Assets/3P/A_3P_Stand_Walk_01";
   lead.speed = 1.25f;
+  // His walks: the path of each, and walking or running.
+  Walk out;
+  out.start = 20;
+  out.points = {{14.5f, 0.25f, -3.0f}, {14.5f, -0.0f, 2.125f}};
+  Walk back;
+  back.start = 400;
+  back.gait = Gait::Run;
+  back.points = {{12.4f, 0.0f, -3.0f}};
+  lead.walks = {out, back};
 
   Item heli = NewItem(4, ItemKind::Vehicle, "Helicopter");
   heli.tape = 3;
@@ -477,6 +500,44 @@ void TestClipsAreKeptAsTheyAre() {
         actor.clips[1].label.empty());
 }
 
+void TestAnActorsWalksAreWrittenAndRead() {
+  Film film = GameFilm();
+  Item actor = NewItem(3, ItemKind::Actor, "Lead");
+  Walk walk;
+  walk.start = 30;
+  walk.gait = Gait::Run;
+  walk.points = {{1.5f, 0.0f, -2.0f}, {4.0f, 0.5f, 6.25f}};
+  actor.walks = {walk};
+  film.shots[0].items.push_back(actor);
+  const std::string text = FilmToText(film);
+  CHECK(Has(text, "\"walks\": [") && Has(text, "\"gait\": \"run\"") && Has(text, "\"start\": 30"));
+  const Film back = Opened(text);
+  const Item& read = ItemOf(back, 0, 1);
+  CHECK(read.walks.size() == 1 && Same(read.walks[0], walk));
+  // An item with no walks writes none: a film without them reads as it was written before walks.
+  CHECK(!Has(FilmToText(GameFilm()), "walks"));
+}
+
+void TestWalksAreReadInOrderAndWhatIsNotAWalkIsLeftOut() {
+  const Film film = Opened(OneShot(
+      "{\"id\": 2, \"kind\": \"actor\", \"walks\": ["
+      "{\"start\": 300, \"gait\": \"walk\", \"points\": [[1, 0, 1]]},"
+      "{\"start\": -20, \"gait\": \"crawl\", \"points\": [[2, 0, 2], \"far\", [3, 0], 4]},"
+      "7,"
+      "{\"start\": 100, \"points\": []}]}"));
+  const Item& actor = ItemOf(film, 0, 0);
+  CHECK(actor.walks.size() == 3);
+  if (actor.walks.size() == 3) {
+    // By their starts; none before the first frame; a gait no version knows walks.
+    CHECK(actor.walks[0].start == 0 && actor.walks[1].start == 100 && actor.walks[2].start == 300);
+    CHECK(actor.walks[0].gait == Gait::Walk && actor.walks[2].gait == Gait::Walk);
+    // A point is three numbers: one short of them is made up with 0, one that is not a list goes.
+    CHECK(actor.walks[0].points.size() == 2 && Exact(actor.walks[0].points[1][0], 3.0f) &&
+          Exact(actor.walks[0].points[1][2], 0.0f));
+    CHECK(actor.walks[1].points.empty());
+  }
+}
+
 void TestAKeysEaseIsWrittenByName() {
   Film film = GameFilm();
   Item& camera = film.shots[0].items[0];
@@ -525,6 +586,8 @@ int main() {
   TestTheRateIsHeldInRange();
   TestMissingFieldsAreDefaults();
   TestClipsAreKeptAsTheyAre();
+  TestAnActorsWalksAreWrittenAndRead();
+  TestWalksAreReadInOrderAndWhatIsNotAWalkIsLeftOut();
   TestAKeysEaseIsWrittenByName();
   TestAnEaseThatIsNoneIsSmooth();
   return test::Finish("film_io_tests");

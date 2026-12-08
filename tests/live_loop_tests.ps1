@@ -443,6 +443,13 @@ try {
   Check 'stage: refused outside the supported build' ($r.code -ne 0 -and $r.json.ok -eq $false -and -not $b.proc.HasExited)
   $r = Tool cmd --pid $b.id stage mark $b.object 0 0 0
   Check 'stage: a mark outside the supported build is refused' ($r.code -ne 0 -and $r.json.ok -eq $false -and -not $b.proc.HasExited)
+  # The walker calls the game's path follower only for a soldier the stage knows: here none.
+  $r = Tool cmd --pid $b.id stage walk $b.object walk 1 0 2
+  Check 'stage walk: refused outside the supported build, and nothing is called' ($r.code -ne 0 -and $r.json.ok -eq $false -and -not $b.proc.HasExited)
+  $r = Tool cmd --pid $b.id stage walking $b.object
+  Check 'stage walking: nothing to read outside the supported build' ($r.code -ne 0 -and $r.json.ok -eq $false -and -not $b.proc.HasExited)
+  $r = Tool cmd --pid $b.id stage halt $b.object
+  Check 'stage halt: nothing was sent, nothing to stop' ($r.code -eq 0 -and -not $b.proc.HasExited)
 
   $r = Tool cmd --pid $b.id vcall $b.object 1 $b.add 40 2
   Check 'vcall: runs at a slot and returns the value' ($r.code -eq 0 -and $r.json.ok -eq $true -and $r.json.value -eq '0x2A')
@@ -1172,6 +1179,14 @@ try {
     Check 'film clip: no performances in a film without actors' ($r.code -eq 0 -and @($r.json.clips).Count -eq 0)
     $r = Tool cmd --pid $g.id film clip add 99 0 0 Some_Cue
     Check 'film clip: no performance for an actor the film does not have' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor')
+    $r = Tool cmd --pid $g.id film walk list
+    Check 'film walk: no walks in a film without actors' ($r.code -eq 0 -and @($r.json.walks).Count -eq 0)
+    $r = Tool cmd --pid $g.id film walk add 99 0 walk 1 0 2
+    Check 'film walk: no walk for an actor the film does not have' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor')
+    $r = Tool cmd --pid $g.id film walk add 99 0 stroll 1 0 2
+    Check 'film walk: a gait it does not know is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
+    $r = Tool cmd --pid $g.id film walk at 99 10
+    Check 'film walk at: no actor, no place' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor')
     $null = Tool cmd --pid $g.id fly off
     $null = Tool cmd --pid $g.id film clear
 

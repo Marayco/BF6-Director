@@ -141,7 +141,9 @@ void DirectorUi::BuildActions() {
   // last click picked one of them, else the camera's key at the playhead.
   add("unkey", "Remove the picked keys, performance or actors, or the key at the playhead", "Camera", ImGuiKey_Delete, 0,
       false, [this] {
-    if (clip_focus_ && clip_item_ != 0) {
+    if (walk_focus_ && walk_item_ != 0) {
+      RemovePickedWalk();   // walk_tool.cpp: the picked point, else the picked walk
+    } else if (clip_focus_ && clip_item_ != 0) {
       RemovePickedClip();
     } else if (actor_focus_ && !picks_.empty()) {
       RemovePickedActors();
@@ -185,6 +187,16 @@ void DirectorUi::BuildActions() {
       false, [this] { TakeActorFromLevel(); });
   add("rotate-actors", "Move or turn the picked actors in the picture", "Actor", ImGuiKey_R, 0, false,
       [this] { ToggleTurning(); });
+  // walk_tool.cpp: the actor the Actor page shows walks where the ground is clicked.
+  add("draw-walk", "Draw a walk for the actor: click the ground for each point", "Actor", ImGuiKey_None, 0, false, [this] {
+    if (walk_actor_ != 0) {
+      EndWalkTool();
+    } else {
+      StartWalkTool(actor_);
+    }
+  });
+  add("toggle-walk-gait", "Walk or run: the walk being drawn, and the next one", "Actor", ImGuiKey_None, 0, false,
+      [this] { walk_gait_ = walk_gait_ == Gait::Run ? Gait::Walk : Gait::Run; });
 
   // N plays and pauses the timeline, never the world. In the game the key is the watcher's
   // (plugin/director.h TogglePlay).
@@ -439,6 +451,7 @@ void DirectorUi::PickedAKey() {
   key_focus_ = true;      // Delete is the keys' now
   actor_focus_ = false;
   clip_focus_ = false;
+  walk_focus_ = false;
 }
 
 void DirectorUi::PickKey(int item_id, const std::vector<int>& keys, int frame, bool toggle, bool extend) {
@@ -539,6 +552,7 @@ void DirectorUi::AddClip(int item_id, const StageCue& cue) {
   clip_item_ = item_id;
   clip_index_ = index;
   clip_focus_ = true;
+  walk_focus_ = false;
   panels_.timeline = true;
   Notify(name + " performs it from " + FormatTimecode(start, fps) + " when the film plays.", 1);
 }
@@ -959,6 +973,7 @@ const ActorInfo* DirectorUi::ActorInfoOf(int item_id) const {
 }
 
 void DirectorUi::PickActor(int item_id, bool toggle) {
+  walk_focus_ = false;   // Delete is the actors' now
   if (toggle && picks_.count(item_id)) {
     picks_.erase(item_id);
     if (actor_ == item_id && !picks_.empty()) actor_ = *picks_.begin();
@@ -1025,8 +1040,9 @@ void DirectorUi::DrawActorsInPicture() {
   if (monitor_.w <= 0 || monitor_.h <= 0 || !host_->View(&view)) {
     EndFollowing(true);
     EndPlacing(true);   // with no picture to point in, one carried stays where he stands
-    if (dragging_) doc_->EndGesture();
+    if (dragging_ || walk_dragging_) doc_->EndGesture();
     dragging_ = false;
+    walk_dragging_ = false;
     return;
   }
   const float aspect = monitor_.w / monitor_.h;
@@ -1053,6 +1069,7 @@ void DirectorUi::DrawActorsInPicture() {
     *out = ImVec2(monitor_.x + u * monitor_.w, monitor_.y + v * monitor_.h);
     return true;
   };
+  DrawWalksInPicture(list, view, aspect);   // walk_tool.cpp: under the rings
   // A ring on the ground under each actor (its mark when it has one), lit when picked, and its name
   // over the picked ones.
   for (const Item& item : doc_->shot().items) {
@@ -1110,6 +1127,7 @@ void DirectorUi::DrawActorsInPicture() {
     }
   }
 
+  DrawWalkTool(list);   // walk_tool.cpp: a chip with buttons, while a walk is drawn
   // The input: one button over the whole picture, submitted last so that the chips on it win.
   ImGui::SetCursorScreenPos(Min(monitor_));
   ImGui::InvisibleButton("##picture-input", ImVec2(monitor_.w, monitor_.h));
@@ -1122,6 +1140,9 @@ void DirectorUi::DrawActorsInPicture() {
   // R with turn_follows_mouse: the picked actors turn as the pointer goes sideways, no button
   // held, until R again; a click in the picture keeps the turn too, Esc puts them back.
   bool click_taken = false;   // the click that ended a turn picks nobody
+  // walk_tool.cpp: the walks' points, and the walk tool's clicks on the ground.
+  if (placing_) EndWalkTool();
+  if (!placing_ && !following_ && WalkInput(list, view, aspect, u, v, hovered, flying)) click_taken = true;
   // A new actor being placed. Once his soldier is there the actor himself goes where the pointer is
   // on the ground, facing the camera, and a click puts him down; before that his outline shows the
   // place, and a click is where he comes to. One put down before he came is shown where until he
@@ -1430,6 +1451,8 @@ void DirectorUi::HandleShortcuts() {
       EndPlacing(false);
     } else if (following_) {
       EndFollowing(false);
+    } else if (walk_actor_ != 0) {
+      EndWalkTool();   // walk_tool.cpp: the walk drawn so far stays
     } else if (close_question_) {
       close_question_ = false;
     } else if (unsaved_question_) {

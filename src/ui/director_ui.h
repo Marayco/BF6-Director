@@ -586,6 +586,42 @@ class DirectorUi {
   int clip_drag_ = 0;                  // 0 none, 1 the clip is moved, 2 its end is
   int clip_grab_ = 0;                  // frames from the clip's start to where it was grabbed
 
+  // walk_tool.cpp: an actor's walks (core/walk.h). As in a strategy game: with the tool on, each
+  // click on the ground adds a point to his walk, drawn on the floor as a line with dots; Esc,
+  // Enter or a right click ends it. A point is dragged along the ground and removed with Delete;
+  // Walk or Run is chosen in a small pop-up in the picture's corner. Each walk is a bar on his
+  // timeline track, as long as its path and gait make it (core/walk_plan.h), moved by a drag.
+  void StartWalkTool(int item_id);
+  void EndWalkTool();
+  // Draws every actor's walks on the ground, the picked ones' lit.
+  void DrawWalksInPicture(ImDrawList* list, const CameraView& view, float aspect);
+  // The picture's input for walks: a point added, picked or dragged. True when it took the click.
+  bool WalkInput(ImDrawList* list, const CameraView& view, float aspect, float u, float v, bool hovered, bool flying);
+  // The walk tool's pop-up in the picture's corner (Walk, Run, Done): before the picture's input, so
+  // its buttons are under the pointer rather than the picture.
+  void DrawWalkTool(ImDrawList* list);
+  void DrawWalkSection(int item_id, const std::string& name);   // the Actor page
+  // The timeline: the walks of `item` as bars in its lane (x of a frame: lane_x + lane_w * frame /
+  // span). WalkBarInput comes before the clips' input; true while a bar has the lane's drag.
+  bool WalkBarInput(const Item& item, bool clip_under, float lane_x, float lane_w, float span, bool hovered,
+                    bool activated, bool active, bool deactivated);
+  void DrawWalkBars(ImDrawList* rows, const Item& item, float top, float row, float lane_x, float lane_w, float span,
+                    bool hovered);
+  void RemovePickedWalk();
+  // Puts an actor's walks in order (SettleWalks), makes the shot long enough for them, and stores
+  // them in the edit `label`, part of `gesture`'s step when it has one.
+  void StoreWalks(int item_id, std::vector<Walk> walks, const char* label, const char* gesture);
+  int walk_actor_ = 0;                 // the actor the tool draws a walk for; 0: the tool is off
+  int walk_drawn_ = -1;                // the walk it draws, once its first point is down
+  Gait walk_gait_ = Gait::Walk;        // what the walk drawn does
+  int walk_item_ = 0;                  // the walk picked: its actor, the walk, and a point of it (-1 none)
+  int walk_index_ = -1;
+  int walk_point_ = -1;
+  bool walk_focus_ = false;            // the last click picked a walk or a point of one: Delete removes it
+  bool walk_dragging_ = false;         // a point of the picked walk follows the pointer
+  int walk_bar_item_ = 0;              // the actor whose walk bar is dragged on the timeline
+  int walk_bar_grab_ = 0;              // frames from its start to where it was grabbed
+
   // catalog.cpp: the catalog, "Select your actor". The kinds of soldier as cards with their
   // portraits, the one chosen standing in the booth in the middle, what is known of him beside
   // it; Select goes on to placing him, Back gives up.

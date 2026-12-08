@@ -42,6 +42,7 @@
 #include "plugin/overlay.h"
 #include "plugin/settings.h"
 #include "plugin/sl_tap.h"
+#include "plugin/walker.h"
 #include "plugin/world_time.h"
 #include "ui/files.h"
 #include "xhook/core/memory.hpp"
@@ -304,6 +305,8 @@ std::atomic<bool> g_exporting{false};
 
 // The actors' clips (core/performance.h): what each actor's soldier was last asked for, tick by tick.
 ClipFollower g_follower;
+// The actors' walks (core/walk_plan.h): whom the game walks now (plugin/walker.h).
+WalkFollower g_walk_follower;
 
 // The catalog's booth (core/portrait.h): a spot in front of where the director's camera was, the
 // camera looking at it, and the soldier shown standing on it.
@@ -884,6 +887,7 @@ std::map<int, Placed> g_placed;
 constexpr auto kStillTravelling = std::chrono::milliseconds(2000);
 
 bool HasTravel(const Item& item) {
+  if (!item.walks.empty()) return true;   // his walks take him from his mark (core/walk_plan.h)
   for (const Clip& clip : item.clips) {
     if (CueTravelOf(clip.label)) return true;
   }
@@ -922,6 +926,13 @@ bool PlacementOf(const Item& item, uintptr_t soldier, Placement* out) {
     }
     mark.heading = from->second;
   }
+  // Where his walks have him at the film's time; his clips take him on from there.
+  if (!item.walks.empty()) {
+    const Stand stand = StandAt(item.walks, MarkOf(item), mark.heading, g_travel_time, std::max(1, g_doc->film().fps),
+                                MeasuredGaits());
+    for (int i = 0; i < 3; ++i) mark.position[i] = stand.position[i];
+    mark.heading = stand.heading;
+  }
   Placement placed = Moved(mark, ClipTravel(item));
   const auto hand = g_hand_cues.find(item.id);
   if (hand != g_hand_cues.end() && hand->second.begun) {
@@ -956,6 +967,22 @@ void KeepMarks() {
         keep.heading = placed.heading;
         const auto last = g_placed.find(id);
         keep.travels = last != g_placed.end() && now - last->second.changed < kStillTravelling;
+        // The game walks him: his mark is where this walk of his ends, and he is the game's till then.
+        // Where it has no path for him (off the navmesh), the walk is the plan's: he is glided along it.
+        if (g_walk_follower.Walking(id) && walker::GaveUp(lease.soldier)) g_walk_follower.Refuse(id);
+        if (g_walk_follower.Walking(id)) {
+          const int fps = std::max(1, g_doc->film().fps);
+          const std::vector<WalkBlock> blocks = WalkBlocksOf(*item, fps, MeasuredGaits());
+          const int walk = WalkAt(blocks, g_travel_time);
+          const double end = walk < 0 ? g_travel_time : static_cast<double>(blocks[walk].start + blocks[walk].frames);
+          const auto from = g_travel_from.find(id);
+          const float facing = item->faced || from == g_travel_from.end() ? item->heading * kRadians : from->second;
+          const Stand stand = StandAt(item->walks, MarkOf(*item), facing, end, fps, MeasuredGaits());
+          for (int i = 0; i < 3; ++i) keep.position[i] = stand.position[i];
+          keep.heading = stand.heading;
+          keep.travels = false;
+          keep.walking = true;
+        }
       } else if (const auto back = g_turn_backs.find(id); back != g_turn_backs.end()) {
         if (now < back->second.until) {
           keep.faced = true;
@@ -1579,6 +1606,30 @@ FilmPace PaceNow() {
   return RunningPace(world_time::Get());
 }
 
+// What the walks ask of the actors' soldiers is passed on to the walker (it never waits). One sent
+// off part-way into a walk is first put where the plan has him then, if he stands elsewhere.
+void CarryWalks(const std::vector<WalkOrder>& orders) {
+  for (const WalkOrder& order : orders) {
+    const uintptr_t soldier = static_cast<uintptr_t>(order.soldier);
+    if (!soldier) continue;
+    if (order.what == WalkOrder::What::Halt) {
+      walker::HaltLater(soldier);
+    } else {
+      walker::GoLater(soldier, order.points, order.gait, order.from, order.heading);
+    }
+  }
+  if (!orders.empty()) KeepMarks();   // the keeper leaves a walking soldier to the game, and takes him back
+}
+
+// The film's walks, tick by tick (core/walk_plan.h WalkFollower): the game walks an actor while the
+// film plays at a pace its walk keeps; otherwise he stands where the plan has him (PlacementOf).
+void FollowWalks(double time, FilmPace pace) {
+  const Document& doc = *g_doc;
+  const bool game_walks = g_supported && fly::Get().flying && pace == FilmPace::Running;
+  CarryWalks(g_walk_follower.Tick(doc.shot(), time, std::max(1, doc.film().fps), game_walks,
+                                  [](int item) { return static_cast<uint64_t>(SoldierOf(item)); }, MeasuredGaits()));
+}
+
 // The film's clips, tick by tick: an actor inside a clip stands at the moment of its cue the
 // playhead is at while the film's time stands, and plays it while the film runs. `time` in frames.
 void FollowClips(double time, FilmPace pace) {
@@ -1604,10 +1655,14 @@ void FollowClips(double time, FilmPace pace) {
     g_hand_cues.erase(hand);
   }
   Carry(orders);
+  FollowWalks(time, pace);
 }
 
 // The film lets its actors go (the free camera is left, the plugin goes): what it had them at ends.
-void LeaveClips() { Carry(g_follower.Leave()); }
+void LeaveClips() {
+  Carry(g_follower.Leave());
+  CarryWalks(g_walk_follower.Leave());
+}
 
 // --- the catalog's booth ---
 
@@ -3576,6 +3631,123 @@ std::vector<ClipState> Clips() {
     }
   }
   return out;
+}
+
+namespace {
+
+// An actor's walks put in order and apart (core/walk_plan.h SettleWalks), and the shot made long
+// enough for the last, in the edit `label`. False when there is no such actor or he has no mark.
+bool StoreWalks(int item, std::vector<Walk> walks, const char* label, std::string* error) {
+  const Item* actor = ActorItem(item);
+  if (!actor) {
+    *error = "no actor " + std::to_string(item) + " in the film";
+    return false;
+  }
+  if (!actor->marked) {
+    *error = "place him first: a walk sets off from his mark";
+    return false;
+  }
+  const int fps = std::max(1, g_doc->film().fps);
+  SettleWalks(&walks, MarkOf(*actor), MarkHeading(*actor), fps, MeasuredGaits());
+  Item copy = *actor;
+  copy.walks = walks;
+  const int end = WalksEnd(WalkBlocksOf(copy, fps, MeasuredGaits()));
+  // One undo step for both.
+  g_doc->EditItem(item, label, "director-walk")->walks = std::move(walks);
+  if (end > g_doc->shot().length) g_doc->EditShot(label, "director-walk")->length = end;
+  g_doc->EndGesture();
+  KeepMarks();
+  return true;
+}
+
+}  // namespace
+
+int AddWalk(int item, int start, Gait gait, const std::vector<WalkPoint>& points, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* actor = ActorItem(item);
+  if (!actor) {
+    *error = "no actor " + std::to_string(item) + " in the film";
+    return -1;
+  }
+  if (points.empty() || points.size() > kMostMovePoints) {
+    *error = "a walk has 1 to " + std::to_string(kMostMovePoints) + " points";
+    return -1;
+  }
+  std::vector<Walk> walks = actor->walks;
+  Walk walk;
+  walk.start = std::max(0, start);
+  walk.gait = gait;
+  walk.points = points;
+  const int fps = std::max(1, g_doc->film().fps);
+  const int index = PlaceWalk(&walks, walk, MarkOf(*actor), MarkHeading(*actor), fps, MeasuredGaits());
+  if (!StoreWalks(item, std::move(walks), "Add walk", error)) return -1;
+  return index;
+}
+
+bool EditWalk(int item, int index, const Walk& walk, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* actor = ActorItem(item);
+  if (!actor || index < 0 || index >= static_cast<int>(actor->walks.size())) {
+    *error = "no such walk";
+    return false;
+  }
+  if (walk.points.empty() || walk.points.size() > kMostMovePoints) {
+    *error = "a walk has 1 to " + std::to_string(kMostMovePoints) + " points";
+    return false;
+  }
+  std::vector<Walk> walks = actor->walks;
+  walks[static_cast<size_t>(index)] = walk;
+  walks[static_cast<size_t>(index)].start = std::max(0, walk.start);
+  return StoreWalks(item, std::move(walks), "Edit walk", error);
+}
+
+bool RemoveWalk(int item, int index, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* actor = ActorItem(item);
+  if (!actor || index < 0 || index >= static_cast<int>(actor->walks.size())) {
+    *error = "no such walk";
+    return false;
+  }
+  Item* edit = g_doc->EditItem(item, "Remove walk");
+  edit->walks.erase(edit->walks.begin() + index);
+  KeepMarks();
+  return true;
+}
+
+std::vector<WalkState> Walks() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const int fps = std::max(1, g_doc->film().fps);
+  std::vector<WalkState> out;
+  for (const Item& item : g_doc->shot().items) {
+    if (item.kind != ItemKind::Actor || item.walks.empty()) continue;
+    const std::vector<WalkBlock> blocks = WalkBlocksOf(item, fps, MeasuredGaits());
+    const int walking = g_walk_follower.Walking(item.id) ? WalkAt(blocks, g_travel_time) : -1;
+    for (size_t i = 0; i < item.walks.size(); ++i) {
+      WalkState state;
+      state.item = item.id;
+      state.index = static_cast<int>(i);
+      state.walk = item.walks[i];
+      state.frames = blocks[i].frames;
+      state.metres = blocks[i].metres;
+      state.seconds = blocks[i].seconds;
+      state.walking = walking == static_cast<int>(i);
+      out.push_back(std::move(state));
+    }
+  }
+  return out;
+}
+
+bool WalkStand(int item, double frame, Stand* out) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* actor = ActorItem(item);
+  if (!actor) return false;
+  *out = StandOf(*actor, frame, std::max(1, g_doc->film().fps), MeasuredGaits());
+  return true;
 }
 
 bool ExportVideo(const std::string& path, std::string* error) {

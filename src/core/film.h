@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "core/key_ease.h"
+#include "core/walk.h"
 
 namespace bf6d {
 
@@ -62,6 +63,9 @@ struct Item {
   // of that kind for an actor that has none (core/cast.h PlanCast), so a film brings its actors.
   // Empty for one of the level's own soldiers taken into the film: he is never made.
   std::string kit;
+  // An actor's walks, in the order of their starts and never overlapping (core/walk_plan.h
+  // SettleWalks). Where he stands at any time follows from them and his mark (StandAt).
+  std::vector<Walk> walks;
   std::string animation;
   float speed = 1.0f;
 

@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "core/take.h"
+#include "core/walk_plan.h"
 #include "ui/director_ui.h"
 
 namespace bf6d::director {
@@ -198,6 +199,27 @@ struct ClipState {
   std::string cue;
 };
 std::vector<ClipState> Clips();
+
+// The actors' walks (core/walk.h): a path from where the last left him (his mark for the first),
+// walked or run, from a frame on, as long as the path and the gait make it (core/walk_plan.h). For
+// commands; the editor edits them in the film itself. Each settles the actor's walks (SettleWalks)
+// and makes the shot long enough for the last. AddWalk returns the walk's index, -1 with the reason.
+int AddWalk(int item, int start, Gait gait, const std::vector<WalkPoint>& points, std::string* error);
+// Its path, gait or start anew (`walk` whole).
+bool EditWalk(int item, int index, const Walk& walk, std::string* error);
+bool RemoveWalk(int item, int index, std::string* error);
+struct WalkState {
+  int item = 0;
+  int index = 0;
+  Walk walk;
+  int frames = 0;          // on the timeline
+  double metres = 0;
+  double seconds = 0;
+  bool walking = false;    // the game walks his soldier along it now
+};
+std::vector<WalkState> Walks();
+// Where the plan has the actor at `frame` (core/walk_plan.h StandAt). False for no such actor.
+bool WalkStand(int item, double frame, Stand* out);
 
 // A video of the camera's path, first key to last (ui::Host::ExportVideo). With no path it goes to
 // Documents\BF6 Director\Videos under the film's time. False when one is being written.

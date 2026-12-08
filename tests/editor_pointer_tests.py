@@ -524,6 +524,87 @@ def test_removing_the_levels_soldiers() -> None:
           refused.get("level_soldiers") == 12 and "try again" in refused.get("said", ""))
 
 
+def in_picture(result: dict, u: float, v: float) -> str:
+    """A point of the picture, by how far across and down it is (0 to 1)."""
+    left, top, right, bottom = box(result, "monitor_at")
+    return f"{left + (right - left) * u:.0f},{top + (bottom - top) * v:.0f}"
+
+
+def walks(result: dict) -> list:
+    """The first actor's walks: start, gait, points and frames of each."""
+    found = actors(result)
+    return (found[0].get("walks") or []) if found else []
+
+
+def test_the_walk_tool() -> None:
+    # "actor-mark": Actor 1 stands on a mark a few metres in front of the camera; the Actor page shows him.
+    start = lab("wait", state="actor-mark")
+    check("the actor has no walk to begin with", walks(start) == [])
+    check("the lab says where the picture is", box(start, "monitor_at")[2] > 0)
+    a, b, c = in_picture(start, 0.55, 0.80), in_picture(start, 0.72, 0.76), in_picture(start, 0.85, 0.88)
+    draw_two = f"run draw-walk; wait; move {a}; down; up; wait; move {b}; down; up; wait"
+
+    plain = lab(f"move {a}; down; up; wait", state="actor-mark")
+    check("without the walk tool a click on the ground makes no walk", walks(plain) == [])
+
+    two = lab(draw_two, state="actor-mark")
+    drawn = walks(two)
+    check("each click on the ground with the walk tool adds a point to one walk",
+          len(drawn) == 1 and drawn[0].get("points") == 2 and drawn[0].get("gait") == "walk")
+    check("the walk sets off at the playhead", bool(drawn) and drawn[0].get("start") == start.get("playhead"))
+    check("and lasts as long as its path takes", bool(drawn) and drawn[0].get("frames", 0) > 1)
+    check("the walk is one undo step", two.get("undo") == "Draw walk")
+    check("the actor keeps his mark", feet(actors(two)[0]) == feet(actors(start)[0]) if actors(two) else False)
+
+    three = lab(f"{draw_two}; move {c}; down; up; wait", state="actor-mark")
+    check("a longer path makes a longer walk",
+          bool(drawn) and len(walks(three)) == 1 and walks(three)[0].get("frames", 0) > drawn[0].get("frames", 0))
+
+    run = lab(f"run draw-walk; wait; run toggle-walk-gait; wait; move {a}; down; up; wait; move {b}; down; up; wait",
+              state="actor-mark")
+    ran = walks(run)
+    check("Run makes the walk a run", len(ran) == 1 and ran[0].get("gait") == "run")
+    check("a run of the same path is shorter on the timeline",
+          bool(drawn) and len(ran) == 1 and 1 <= ran[0].get("frames", 0) < drawn[0].get("frames", 0))
+    switched = lab(f"{draw_two}; run toggle-walk-gait; wait", state="actor-mark")
+    check("choosing Run while drawing changes the walk drawn",
+          len(walks(switched)) == 1 and walks(switched)[0].get("gait") == "run")
+
+    ended = lab(f"run draw-walk; wait; move {a}; down; up; wait; esc; esc up; wait; move {b}; down; up; wait",
+                state="actor-mark")
+    check("Esc ends the tool, the walk drawn stays, and a click after it adds nothing",
+          len(walks(ended)) == 1 and walks(ended)[0].get("points") == 1)
+    right = lab(f"run draw-walk; wait; move {a}; down; up; wait; rdown; rup; wait; move {b}; down; up; wait",
+                state="actor-mark")
+    check("a right click ends it too", len(walks(right)) == 1 and walks(right)[0].get("points") == 1)
+    entered = lab(f"run draw-walk; wait; move {a}; down; up; wait; enter; enter up; wait; move {b}; down; up; wait",
+                  state="actor-mark")
+    check("and Enter", len(walks(entered)) == 1 and walks(entered)[0].get("points") == 1)
+    again = lab(f"{draw_two}; esc; esc up; wait; run draw-walk; wait; move {c}; down; up; wait", state="actor-mark")
+    check("the tool again draws a second walk, after the first",
+          len(walks(again)) == 2 and walks(again)[1].get("start", 0) >= walks(again)[0].get("start", 0) + walks(again)[0].get("frames", 0))
+
+    undone = lab(f"{draw_two}; esc; esc up; wait; run undo; wait", state="actor-mark")
+    check("one undo takes the whole walk drawn away", walks(undone) == [])
+    deleted = lab(f"{draw_two}; run unkey; wait", state="actor-mark")
+    check("Delete while drawing takes the last point back", len(walks(deleted)) == 1 and walks(deleted)[0].get("points") == 1)
+    gone = lab(f"{draw_two}; run unkey; wait; run unkey; wait", state="actor-mark")
+    check("and again the point before; the last one takes the walk", walks(gone) == [])
+
+    dragged = lab(f"{draw_two}; esc; esc up; wait; move {b}; down; wait; move {c}; wait; up; wait", state="actor-mark")
+    check("a point of the picked actor's walk is dragged along the ground",
+          len(walks(dragged)) == 1 and walks(dragged)[0].get("points") == 2 and bool(drawn) and
+          walks(dragged)[0].get("frames") != drawn[0].get("frames"))
+    check("in one undo step", dragged.get("undo") == "Move walk point")
+
+    # From the end of the film the walk makes the film longer: the timeline grows with the path.
+    late = lab(f"run to-end; wait; {draw_two}", state="actor-mark")
+    late_walks = walks(late)
+    check("a walk past the end of the film makes the film long enough for it",
+          len(late_walks) == 1 and late.get("length") == late_walks[0].get("start", 0) + late_walks[0].get("frames", 0) and
+          late.get("length", 0) > start.get("length", 0))
+
+
 def main() -> int:
     if not os.path.exists(LAB):
         print("SKIP editor_pointer_tests: the UI lab is not built (bf6 build, or scripts/build.ps1 -Target ui)")
@@ -542,6 +623,7 @@ def main() -> int:
     test_selecting_while_the_game_is_busy()
     test_the_catalogs_cards()
     test_removing_the_levels_soldiers()
+    test_the_walk_tool()
     print(f"{'PASS' if failures == 0 else 'FAIL'} editor_pointer_tests ({checks} checks, {failures} failed)")
     return 1 if failures else 0
 
