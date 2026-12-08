@@ -139,4 +139,36 @@ bool ReadCarryText(std::string_view text, int64_t* written, std::vector<CarriedL
   return true;
 }
 
+namespace {
+constexpr std::string_view kGame = "game ";
+}  // namespace
+
+std::string KeptText(int64_t written, uint32_t game, std::string_view film_text) {
+  std::string text = std::string(kWritten) + std::to_string(written) + "\n" + std::string(kGame) + std::to_string(game) + "\n";
+  text += film_text;
+  return text;
+}
+
+bool ReadKeptText(std::string_view text, int64_t* written, uint32_t* game, std::string_view* film_text) {
+  size_t at = 0;
+  std::string_view line;
+  if (!NextLine(text, &at, &line) || line.substr(0, kWritten.size()) != kWritten ||
+      !Number(line.substr(kWritten.size()), 10, written)) {
+    return false;
+  }
+  if (!NextLine(text, &at, &line) || line.substr(0, kGame.size()) != kGame || !Number(line.substr(kGame.size()), 10, game)) {
+    return false;
+  }
+  *film_text = text.substr(at);
+  return true;
+}
+
+bool OpenKeptFilm(const KeptFilmFound& found) {
+  if (!found.film_empty || !found.worth) return false;
+  if (found.writer == found.self || found.writer_running) return false;
+  return found.written > 0 && found.now >= found.written && found.now - found.written <= kKeptFreshSeconds;
+}
+
+bool KeepFilmNow(bool changed, double seconds_since_write) { return changed && seconds_since_write >= kKeepEverySeconds; }
+
 }  // namespace bf6d

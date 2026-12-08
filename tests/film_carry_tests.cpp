@@ -130,9 +130,67 @@ void ASoldierTheDirectorMadeGoesAlongAsHis() {
         leases.size() == 1 && !leases[0].Made() && film == "{}");
 }
 
+// Regression (2026-12-08): the game crashed and the person's film (two walking actors, four camera
+// keys) was lost: it lived only in the plugin, written out only on a clean swap. The film is kept on
+// disk as one works, and the plugin that comes into the next game brings it back.
+void AFilmKeptOnDiskComesBackAfterACrash() {
+  CHECK(std::string(kKeptFilmName).find(".bf6film") == std::string::npos);   // never among the person's films
+  // The file: when it was written, which game wrote it, the film.
+  const std::string text = KeptText(1700, 48268, "{\"film\": 1}");
+  int64_t written = 0;
+  uint32_t game = 0;
+  std::string_view film;
+  CHECK(ReadKeptText(text, &written, &game, &film) && written == 1700 && game == 48268 && film == "{\"film\": 1}");
+  CHECK(ReadKeptText("written 5\r\ngame 7\r\n{}", &written, &game, &film) && written == 5 && game == 7 && film == "{}");
+  CHECK(!ReadKeptText("{}", &written, &game, &film));
+  CHECK(!ReadKeptText("written 5\n{}", &written, &game, &film));   // no game: not one of these
+  CHECK(!ReadKeptText("written 5\ngame x\n{}", &written, &game, &film));
+
+  KeptFilmFound found;
+  found.film_empty = true;
+  found.writer = 48268;
+  found.self = 72048;
+  found.writer_running = false;
+  found.written = 1000;
+  found.now = 1000 + 60;
+  found.worth = true;
+  CHECK(OpenKeptFilm(found));   // the game that wrote it crashed a minute ago: it comes back
+  KeptFilmFound other = found;
+  other.film_empty = false;     // the person has a film in hand already (or a swap carried one)
+  CHECK(!OpenKeptFilm(other));
+  other = found;
+  other.writer = other.self;    // this game wrote it: a swap, which the carry answers
+  CHECK(!OpenKeptFilm(other));
+  other = found;
+  other.writer_running = true;  // its game still runs
+  CHECK(!OpenKeptFilm(other));
+  other = found;
+  other.worth = false;          // an empty film kept (File > New, then the game closed)
+  CHECK(!OpenKeptFilm(other));
+  other = found;
+  other.now = found.written + kKeptFreshSeconds;
+  CHECK(OpenKeptFilm(other));   // the next day still
+  other.now = found.written + kKeptFreshSeconds + 1;
+  CHECK(!OpenKeptFilm(other));
+  other = found;
+  other.now = found.written - 1;   // written after now: a clock that went back
+  CHECK(!OpenKeptFilm(other));
+}
+
+// It is written a moment after a change, not on every frame of a drag, and only once the film changed
+// in this plugin's hands (a plugin just come in does not write its empty film over the kept one).
+void AFilmIsKeptAMomentAfterAChange() {
+  CHECK(!KeepFilmNow(false, 100.0));
+  CHECK(!KeepFilmNow(true, kKeepEverySeconds - 0.01));
+  CHECK(KeepFilmNow(true, kKeepEverySeconds));
+  CHECK(kKeepEverySeconds <= 3.0);   // a crash loses at most a few seconds of work
+}
+
 }  // namespace
 
 int main() {
+  AFilmKeptOnDiskComesBackAfterACrash();
+  AFilmIsKeptAMomentAfterAChange();
   AFilmWithAnythingInItIsCarried();
   ItIsTheGamesOwnAndOnlyWhileFresh();
   WhoPlayedWhomGoesAlong();

@@ -1765,6 +1765,83 @@ void CarryFilmLater() {
   if (!path.empty() && ui::FileExists(path)) CarryFilmIn();
 }
 
+// --- the film kept on disk for after a crash (core/film_carry.h KeptText) ---
+
+// Documents\BF6 Director\kept-film.json; empty when there is no such folder.
+std::string KeptPath() {
+  const std::string home = ui::HomeFolder();
+  return home.empty() ? std::string() : home + "\\" + std::string(kKeptFilmName);
+}
+
+// The document and its revision as last written (or as found when this plugin came), when that was,
+// and the thread writing it.
+uint64_t g_kept_serial = 0, g_kept_revision = 0;
+std::chrono::steady_clock::time_point g_kept_at{};
+std::thread g_kept_thread;
+std::atomic<bool> g_kept_busy{false};
+// Said by the editor once it is up (the film may come back before the editor is made).
+std::string g_kept_notice;
+
+// The plugin comes into the game: a film kept by a game that has gone since (it crashed, or was
+// closed with the plugin in) is the film, when this one has nothing and no swap carried one. Only in
+// the game: the stand-in the tests run never reads or writes the person's kept film. With g_mutex
+// held, g_doc made.
+void KeptFilmIn() {
+  const uint32_t self = static_cast<uint32_t>(_getpid());
+  const std::string path = KeptPath();
+  if (g_supported && !path.empty() && ui::FileExists(path)) {
+    std::string text, error;
+    int64_t written = 0;
+    uint32_t writer = 0;
+    std::string_view film_text;
+    Film film;
+    if (ui::ReadText(path, &text, &error) && ReadKeptText(text, &written, &writer, &film_text) &&
+        FilmFromText(film_text, &film, &error)) {
+      KeptFilmFound found;
+      found.film_empty = !FilmWorthCarrying(g_doc->film()) && g_carry_taken == 0;
+      found.writer = writer;
+      found.self = self;
+      found.writer_running = writer != self && ui::ProcessRunning(writer);
+      found.written = written;
+      found.now = NowSeconds();
+      found.worth = FilmWorthCarrying(film);
+      if (OpenKeptFilm(found)) {
+        *g_doc = Document(std::move(film));
+        CheckLeases();
+        log::Line("film: opened the one kept on disk by game %u, which has gone (%lld s old)", writer,
+                  static_cast<long long>(found.now - written));
+        g_kept_notice = "The film is back as it was when the game closed.";
+        g_kept_serial = 0;   // written again as this game's
+        return;
+      }
+    }
+  }
+  g_kept_serial = g_doc->serial();
+  g_kept_revision = g_doc->revision();
+}
+
+// A moment after each change the film is written for after a crash, on a thread of its own (a write
+// waits for the disk). With g_mutex held.
+void KeepFilm() {
+  if (!g_supported || !g_doc || g_kept_busy.load()) return;
+  const auto now = std::chrono::steady_clock::now();
+  const bool changed = g_doc->serial() != g_kept_serial || g_doc->revision() != g_kept_revision;
+  if (!KeepFilmNow(changed, std::chrono::duration<double>(now - g_kept_at).count())) return;
+  const std::string path = KeptPath();
+  if (path.empty()) return;
+  g_kept_serial = g_doc->serial();
+  g_kept_revision = g_doc->revision();
+  g_kept_at = now;
+  std::string text = KeptText(NowSeconds(), static_cast<uint32_t>(_getpid()), FilmToText(g_doc->film()));
+  if (g_kept_thread.joinable()) g_kept_thread.join();   // done: it was not busy
+  g_kept_busy.store(true);
+  g_kept_thread = std::thread([path, text = std::move(text)]() {
+    std::string error;
+    if (!ui::WriteText(path, text, &error)) log::Line("film: not kept on disk: %s", error.c_str());
+    g_kept_busy.store(false);
+  });
+}
+
 // The film's count of actors as last seen: a drop is written to the log with the step that made it
 // (2026-12-08: a film lost both its actors with no word of how).
 size_t g_actors_seen = 0;
@@ -1783,11 +1860,13 @@ void Ensure() {
   if (g_doc) {
     CarryFilmLater();
     NoteActorCount();
+    KeepFilm();
     return;
   }
   g_doc = std::make_unique<Document>(GameFilm());
   g_carry_since = g_carry_looked = std::chrono::steady_clock::now();
   CarryFilmIn();
+  KeptFilmIn();
 }
 
 // --- the actors' clips ---
@@ -3579,6 +3658,13 @@ void Shutdown() {
       portrait = std::move(g_portrait_thread);
     }
     if (portrait.joinable()) portrait.join();
+    // The film being kept on disk: one small file.
+    std::thread kept;
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      kept = std::move(g_kept_thread);
+    }
+    if (kept.joinable()) kept.join();
   }
   RestoreLook();
   std::lock_guard<std::mutex> lock(g_mutex);
@@ -3628,6 +3714,10 @@ void Frame(const ui::Fonts& fonts, const FrameArgs& args) {
   std::lock_guard<std::mutex> lock(g_mutex);
   Ensure();
   if (!g_ui) g_ui = std::make_unique<ui::DirectorUi>(g_doc.get(), &g_host);
+  if (!g_kept_notice.empty()) {
+    g_ui->Notify(g_kept_notice, 1);
+    g_kept_notice.clear();
+  }
   // The game's values are read once for the whole frame, and the editor is answered from them.
   const int64_t reading = overlay::Now();
   ReadGame();

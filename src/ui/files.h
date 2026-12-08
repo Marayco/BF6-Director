@@ -43,4 +43,7 @@ std::string WhenText(int64_t seconds);
 // waits on it.
 bool ShowFolder(const std::string& folder, std::string* error);
 
+// Whether the process `pid` still runs (the game that kept a film on disk).
+bool ProcessRunning(uint32_t pid);
+
 }  // namespace bf6d::ui

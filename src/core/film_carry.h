@@ -62,4 +62,36 @@ bool TakeCarry(bool film_empty, int64_t taken, bool untouched, int64_t written);
 // there all along).
 std::vector<CarriedLease> GiveLeases(const std::vector<CarriedLease>& leases, const std::function<bool(const CarriedLease&)>& give);
 
+// A film kept on disk while one works, for after a crash (regression, 2026-12-08: the game crashed and
+// the person's film was lost; it lived only in the plugin). The game's plugin writes it a moment after
+// each change, in Documents\BF6 Director (not among the films); the plugin that comes into the next
+// game opens it when the game that wrote it is gone. A swap is the carry's (above), not this.
+inline constexpr std::string_view kKeptFilmName = "kept-film.json";
+// A day: a game that crashed in the evening and is started the next morning brings the film back.
+inline constexpr int64_t kKeptFreshSeconds = 24 * 60 * 60;
+// Seconds between a change and its writing: a drag that changes the film every frame is written
+// every few seconds, and a crash loses at most that.
+inline constexpr double kKeepEverySeconds = 2.0;
+
+// "written <seconds>", "game <pid>", then the film's own text.
+std::string KeptText(int64_t written, uint32_t game, std::string_view film_text);
+// False when `text` is no such file.
+bool ReadKeptText(std::string_view text, int64_t* written, uint32_t* game, std::string_view* film_text);
+
+struct KeptFilmFound {
+  bool film_empty = false;       // the film in hand has nothing in it (and no swap carried one)
+  uint32_t writer = 0;           // the game that wrote the kept film
+  uint32_t self = 0;             // this game
+  bool writer_running = false;   // that game still runs
+  int64_t written = 0, now = 0;
+  bool worth = false;            // the kept film has anything in it
+};
+// Whether the kept film becomes the film.
+bool OpenKeptFilm(const KeptFilmFound& found);
+
+// Whether the film is written now: it changed since it was last written (or since this plugin came,
+// so a plugin just come in does not write its empty film over the kept one), and the last write was
+// at least kKeepEverySeconds ago.
+bool KeepFilmNow(bool changed, double seconds_since_write);
+
 }  // namespace bf6d

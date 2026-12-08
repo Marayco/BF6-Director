@@ -227,6 +227,8 @@ class Document {
   bool Redo();
 
   bool dirty() const { return state_.revision != saved_revision_; }
+  // Changes with every edit, undo and redo of the film (not with the playhead).
+  uint64_t revision() const { return state_.revision; }
   void MarkSaved() { saved_revision_ = state_.revision; }
 
   // Different for every document made, and kept through its edits: a document that takes the

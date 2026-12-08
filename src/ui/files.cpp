@@ -214,4 +214,12 @@ bool ShowFolder(const std::string& folder, std::string* error) {
   return true;
 }
 
+bool ProcessRunning(uint32_t pid) {
+  const HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+  if (!process) return false;
+  const bool running = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+  CloseHandle(process);
+  return running;
+}
+
 }  // namespace bf6d::ui

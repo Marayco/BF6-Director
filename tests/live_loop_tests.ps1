@@ -191,6 +191,13 @@ $layerSet = $false
 $layersKey = 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers'
 # A run that was killed before its cleanup can leave the stand-in's own flag behind.
 if (Test-Path $layersKey) { Remove-ItemProperty -Path $layersKey -Name $stub -ErrorAction SilentlyContinue }
+# The person's film kept on disk for after a crash (core/film_carry.h kKeptFilmName) belongs to the game:
+# a stand-in's plugin never reads or writes it.
+$keptFilm = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'BF6 Director\kept-film.json'
+function KeptFilmStamp {
+  if (Test-Path -LiteralPath $keptFilm) { (Get-Item -LiteralPath $keptFilm).LastWriteTimeUtc.Ticks } else { 0 }
+}
+$keptBefore = KeptFilmStamp
 try {
   # 1. A process that is not the supported build is refused: the plugin unloads itself.
   $a = Start-Stub $false
@@ -1518,6 +1525,15 @@ try {
     }
   }
 }
+# The game's own plugin may write it meanwhile (a game running beside the gate), so the file names the
+# game that wrote it: never a stand-in.
+$keptBy = 0
+if ((KeptFilmStamp) -ne $keptBefore) {
+  $line = @(Get-Content -LiteralPath $keptFilm -TotalCount 2 -ErrorAction SilentlyContinue)
+  if ($line.Count -ge 2 -and $line[1] -match '^game (\d+)') { $keptBy = [int]$Matches[1] }
+}
+$standIns = @(@($a, $b, $g) | Where-Object { $_ -and $_.id } | ForEach-Object { [int]$_.id })
+Check 'the film kept for after a crash is not a stand-in''s to write' (-not ($standIns -contains $keptBy))
 
 if ($script:failures -eq 0) {
   Write-Host "PASS live_loop_tests ($($script:checks) checks)"
