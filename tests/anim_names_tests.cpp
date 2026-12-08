@@ -154,6 +154,79 @@ void TestClipsOutsideAnyFolderMakeNoFolder() {
   CHECK(ClipFolders({"Loose_Clip_01", "Animations/Loose_Clip_02"}).empty());
 }
 
+// A film's clip names a cue of the level, or a clip of the game by its path (core/film.h Clip::label).
+// Every clip of the game has a path with a '/' in it; no cue's name has one (sequence names such as
+// AI_3P_SP_Rifle_..., MM.ActionStationIdleSitting.WarpClip).
+void TestAClipIsNamedByItsPathACueByItsName() {
+  CHECK(IsClipPath("Animations/Glacier/Assets/3P/Weapons/Rifles/HK433/A_3P_HK433_Stand_ReloadEmpty_01"));
+  CHECK(IsClipPath("Props/Door/Open"));
+  CHECK(!IsClipPath("AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Front_01"));
+  CHECK(!IsClipPath("MM.ActionStationIdleSitting.WarpClip"));
+  CHECK(!IsClipPath(""));
+}
+
+// The length of a clip as the browser shows it, from the engine's own length in 60ths.
+void TestALengthInSixtiethsIsShownInSeconds() {
+  CHECK(ClipLengthText(188) == "3.1 s");
+  CHECK(ClipLengthText(90) == "1.5 s");
+  CHECK(ClipLengthText(1380) == "23 s");
+  CHECK(ClipLengthText(0).empty());
+  CHECK(ClipLengthText(-4).empty());
+}
+
+// The browser's sections, before its folders.
+void TestEachClipFallsInOneSection() {
+  CHECK(SectionOf("Animations/Glacier/Assets/1P/Common/Loco/A_1P_Run_Fwd") == ClipSection::FirstPerson);
+  CHECK(SectionOf("Animations/Glacier/Assets/Campaign/Cinematics/m01/C_m01_0310_Soldier") == ClipSection::Cinematics);
+  CHECK(SectionOf("Animations/Kingston/Assets/Cinematic/RTC/Conquest/RTC_Insertion_01") == ClipSection::Cinematics);
+  CHECK(SectionOf("Animations/Glacier/Assets/3P/Campaign/AI/AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Back_01") ==
+        ClipSection::AiCues);
+  CHECK(SectionOf("Animations/Glacier/Assets/3P/Weapons/Rifles/HK433/A_3P_HK433_Stand_ReloadEmpty_01") == ClipSection::Weapons);
+  CHECK(SectionOf("Animations/Glacier/Assets/3P/Locomotion/Stand/A_3P_Stand_Idle_01") == ClipSection::Body);
+  CHECK(SectionOf("Animations/Glacier/Assets/Vehicles/Tank/Turret_Turn") == ClipSection::Other);
+  CHECK(SectionOf("Loose_Clip_01") == ClipSection::Other);
+}
+
+void TestEachSectionHasAName() {
+  CHECK(std::string(SectionLabel(ClipSection::Body)) == "Body");
+  CHECK(std::string(SectionLabel(ClipSection::Cinematics)) == "Cinematics");
+  CHECK(std::string(SectionLabel(ClipSection::AiCues)) == "AI cues");
+  CHECK(std::string(SectionLabel(ClipSection::Weapons)) == "Weapons");
+  CHECK(std::string(SectionLabel(ClipSection::FirstPerson)) == "First person");
+  CHECK(std::string(SectionLabel(ClipSection::Other)) == "Other");
+}
+
+// Names with numbers in order (_2 before _10), whatever the case, so a clip's variants stay together.
+void TestNamesAreSortedWithTheirNumbersInOrder() {
+  CHECK(ClipNameLess("Idle_2", "Idle_10"));
+  CHECK(!ClipNameLess("Idle_10", "Idle_2"));
+  CHECK(ClipNameLess("Idle_01", "Idle_02"));
+  CHECK(ClipNameLess("idle_01", "Idle_02"));
+  CHECK(ClipNameLess("Idle_02", "idle_03"));
+  CHECK(ClipNameLess("A/Run_9", "A/Run_10"));
+  CHECK(ClipNameLess("Run", "Run_01"));
+  CHECK(!ClipNameLess("Run_01", "Run_01"));
+  CHECK(ClipNameLess("Run_01", "run_01") != ClipNameLess("run_01", "Run_01"));   // a strict order: case breaks ties
+}
+
+// The word chips combine with the search: each one chosen is another word every name must have.
+void TestChipsAreWordsOfTheSearch() {
+  const std::vector<std::string>& chips = ClipChips();
+  CHECK(chips.size() >= 12);
+  const auto has = [&](const char* word) {
+    for (const std::string& chip : chips) {
+      if (chip == word) return true;
+    }
+    return false;
+  };
+  CHECK(has("Stand") && has("Crouch") && has("Prone") && has("Idle") && has("Walk") && has("Run") && has("React") && has("Fwd"));
+  CHECK(FilterWithChips("reload", {"Stand"}) == "reload Stand");
+  CHECK(FilterWithChips("", {"Crouch", "Idle"}) == "Crouch Idle");
+  CHECK(FilterWithChips("  ", {}) == "  ");
+  CHECK(ClipMatches("A_3P_Crouch_Idle_01", FilterWithChips("", {"Crouch", "Idle"})));
+  CHECK(!ClipMatches("A_3P_Stand_Idle_01", FilterWithChips("", {"Crouch", "Idle"})));
+}
+
 }  // namespace
 
 int main() {
@@ -173,5 +246,11 @@ int main() {
   TestFoldersSideBySideAreInNameOrderWhateverTheirCase();
   TestFoldersOfOneNameInDifferentPlacesAreDifferentFolders();
   TestClipsOutsideAnyFolderMakeNoFolder();
+  TestAClipIsNamedByItsPathACueByItsName();
+  TestALengthInSixtiethsIsShownInSeconds();
+  TestEachClipFallsInOneSection();
+  TestEachSectionHasAName();
+  TestNamesAreSortedWithTheirNumbersInOrder();
+  TestChipsAreWordsOfTheSearch();
   return test::Finish("anim_names_tests");
 }

@@ -27,6 +27,31 @@ std::string ClipLength(float frames, float fps);
 // them. Every clip is in the empty folder: the top of the tree.
 bool ClipInFolder(const std::string& name, const std::string& folder);
 
+// Whether a film's clip names a clip of the game by its path rather than a cue of the level by its
+// name (core/film.h Clip::label): a path has a '/', a cue's name (a sequence's) none.
+bool IsClipPath(const std::string& label);
+// A clip's length as the browser shows it, from the engine's own length in 60ths of a second
+// (core/clip_table.h ClipSixtieths): "3.1 s", "23 s"; nothing when it is not known.
+std::string ClipLengthText(int sixtieths);
+
+// The browser's sections, before its folders: a person looks for a body's motion, a cinematic's, a
+// cue's, before a folder.
+enum class ClipSection { Body, Cinematics, AiCues, Weapons, FirstPerson, Other };
+inline constexpr int kClipSections = 6;
+// By its path: first person (1P), the cinematics (Campaign/Cinematics, Cinematic), the campaign's AI
+// cues (AI_3P_...), the body holding a weapon (3P/Weapons), the body (3P), everything else.
+ClipSection SectionOf(const std::string& name);
+const char* SectionLabel(ClipSection section);
+
+// The order the browser lists names in: as a person reads them, numbers by their value (_2 before
+// _10), letters in any case (the case only breaks a tie), so a clip's variants stay together.
+bool ClipNameLess(const std::string& a, const std::string& b);
+
+// The words the browser offers as chips under its search: stance, action and direction words of the
+// game's names. A chip chosen is another word every name must have (ClipMatches).
+const std::vector<std::string>& ClipChips();
+std::string FilterWithChips(const std::string& filter, const std::vector<std::string>& chips);
+
 // A folder of the animation browser's tree.
 struct ClipFolderNode {
   std::string path;     // as ClipFolder gives it: "3P/Weapons/Rifles"

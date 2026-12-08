@@ -477,6 +477,26 @@ void TestClipsAreKeptAsTheyAre() {
         actor.clips[1].label.empty());
 }
 
+// A clip of the animation browser is kept by the clip's path, never by where the game holds it: a
+// film opened again (or in another session of the game) looks the path up afresh.
+void TestAnAnimationClipIsKeptByItsPath() {
+  Film film = GameFilm();
+  Item actor;
+  actor.id = 7;
+  actor.kind = ItemKind::Actor;
+  actor.name = "Actor 1";
+  const std::string path = "Animations/Glacier/Assets/3P/Locomotion/Stand/A_3P_Stand_Idle_01";
+  actor.clips = {{30, 188, path}, {218, 90, "AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Back_01"}};
+  film.shots[0].items.push_back(actor);
+  const std::string text = FilmToText(film);
+  CHECK(Has(text, "\"label\": \"" + path + "\""));
+  CHECK(!Has(text, "0x"));   // no address of the game's
+  const Film back = Opened(text);
+  const Item& again = ItemOf(back, 0, 1);
+  CHECK(again.clips.size() == 2 && again.clips[0].label == path && again.clips[0].start == 30 && again.clips[0].length == 188);
+  CHECK(again.clips.size() == 2 && again.clips[1].label == "AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Back_01");
+}
+
 void TestAKeysEaseIsWrittenByName() {
   Film film = GameFilm();
   Item& camera = film.shots[0].items[0];
@@ -525,6 +545,7 @@ int main() {
   TestTheRateIsHeldInRange();
   TestMissingFieldsAreDefaults();
   TestClipsAreKeptAsTheyAre();
+  TestAnAnimationClipIsKeptByItsPath();
   TestAKeysEaseIsWrittenByName();
   TestAnEaseThatIsNoneIsSmooth();
   return test::Finish("film_io_tests");

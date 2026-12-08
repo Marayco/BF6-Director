@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <vector>
 
@@ -105,6 +106,85 @@ std::string ClipLength(float frames, float fps) {
   const float whole = std::round(frames);
   std::snprintf(text, sizeof(text), whole == 1.0f ? "%.0f frame" : "%.0f frames", whole);
   return text;
+}
+
+bool IsClipPath(const std::string& label) { return label.find('/') != std::string::npos; }
+
+std::string ClipLengthText(int sixtieths) {
+  if (sixtieths <= 0) return {};
+  return ClipLength(static_cast<float>(sixtieths), 60.0f);
+}
+
+ClipSection SectionOf(const std::string& name) {
+  const std::string folder = ClipFolder(name) + "/";
+  const std::string clip = ClipShortName(name);
+  const auto starts = [](const std::string& text, const char* with) { return text.compare(0, std::strlen(with), with) == 0; };
+  const auto has = [](const std::string& text, const char* part) { return text.find(part) != std::string::npos; };
+  if (starts(folder, "1P/") || has(folder, "/1P/")) return ClipSection::FirstPerson;
+  if (has(folder, "Cinematics/") || has(folder, "Cinematic/")) return ClipSection::Cinematics;
+  if (starts(clip, "AI_3P_") || starts(clip, "AISE_")) return ClipSection::AiCues;
+  if (starts(folder, "3P/Weapons/")) return ClipSection::Weapons;
+  if (starts(folder, "3P/")) return ClipSection::Body;
+  return ClipSection::Other;
+}
+
+const char* SectionLabel(ClipSection section) {
+  switch (section) {
+    case ClipSection::Body: return "Body";
+    case ClipSection::Cinematics: return "Cinematics";
+    case ClipSection::AiCues: return "AI cues";
+    case ClipSection::Weapons: return "Weapons";
+    case ClipSection::FirstPerson: return "First person";
+    case ClipSection::Other: break;
+  }
+  return "Other";
+}
+
+bool ClipNameLess(const std::string& a, const std::string& b) {
+  const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+  size_t i = 0, j = 0;
+  while (i < a.size() && j < b.size()) {
+    if (digit(a[i]) && digit(b[j])) {
+      // A number against a number: by value, leading zeros left out (and fewer of them first on a tie).
+      size_t ei = i, ej = j;
+      while (ei < a.size() && digit(a[ei])) ++ei;
+      while (ej < b.size() && digit(b[ej])) ++ej;
+      size_t si = i, sj = j;
+      while (si + 1 < ei && a[si] == '0') ++si;
+      while (sj + 1 < ej && b[sj] == '0') ++sj;
+      if (ei - si != ej - sj) return ei - si < ej - sj;
+      const int order = a.compare(si, ei - si, b, sj, ej - sj);
+      if (order != 0) return order < 0;
+      i = ei;
+      j = ej;
+      continue;
+    }
+    const char la = Lower(a[i]), lb = Lower(b[j]);
+    if (la != lb) return la < lb;
+    ++i;
+    ++j;
+  }
+  if (i < a.size() || j < b.size()) return j < b.size() && i >= a.size();   // a prefix comes first
+  return a < b;   // the same to a reader: the case (and the zeros) break the tie
+}
+
+const std::vector<std::string>& ClipChips() {
+  static const std::vector<std::string> chips = {
+      "Stand", "Crouch", "Prone",                                                            // stance
+      "Idle", "Walk", "Run", "Sprint", "Reload", "React", "Explosion", "Fire", "Gesture",     // action
+      "Fwd", "Bwd", "Left", "Right", "From_Front", "From_Back"};                             // direction
+  return chips;
+}
+
+std::string FilterWithChips(const std::string& filter, const std::vector<std::string>& chips) {
+  if (chips.empty()) return filter;
+  std::string out;
+  for (const char c : filter) {
+    if (c != ' ' || (!out.empty() && out.back() != ' ')) out.push_back(c);
+  }
+  while (!out.empty() && out.back() == ' ') out.pop_back();
+  for (const std::string& chip : chips) out += (out.empty() ? "" : " ") + chip;
+  return out;
 }
 
 bool ClipInFolder(const std::string& name, const std::string& folder) {
