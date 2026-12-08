@@ -7,6 +7,8 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "core/film.h"
 
@@ -23,5 +25,25 @@ std::string CarriedFilmName(uint32_t pid);
 // found the next time it is started is not opened.
 inline constexpr int64_t kCarryFreshSeconds = 15 * 60;
 bool CarryIsFresh(int64_t written, int64_t now);
+
+// Which soldier of the game each actor had: the film names none for one of the level's own soldiers
+// (Item::kit empty), and the game keeps its soldiers across a swap, so the next plugin gives them back.
+struct CarriedLease {
+  int item = 0;
+  uint64_t soldier = 0;
+};
+
+// The file: "written <seconds>", then "leases <item>=0x<soldier> ..." when there are any, a line each,
+// then the film's own text.
+std::string CarryText(int64_t written, const std::vector<CarriedLease>& leases, std::string_view film_text);
+// False when `text` is no such file. A lease that cannot be read is passed over.
+bool ReadCarryText(std::string_view text, int64_t* written, std::vector<CarriedLease>* leases, std::string_view* film_text);
+
+// Whether a kept film found now becomes the film. Always when the film in hand is empty; and when the
+// film in hand is one kept earlier (`taken` its written time, 0 when none was) that nobody has changed
+// since, a film kept as late or later replaces it (regression, 2026-12-08: two swaps close together, the
+// new copy opened the file the swap before had left, then passed over the one written as the old copy
+// left).
+bool TakeCarry(bool film_empty, int64_t taken, bool untouched, int64_t written);
 
 }  // namespace bf6d

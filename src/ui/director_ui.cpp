@@ -319,8 +319,9 @@ void DirectorUi::BuildActions() {
     std::string error;
     if (folder.empty() || !ShowFolder(folder, &error)) Notify("The stills folder cannot be shown: " + error, 2);
   });
-  // A video of the camera's path, into Documents\BF6 Director\Videos.
-  add("export-video", "Export a video of the camera's path", "File", ImGuiKey_None, 0, false, [this] { ExportVideo(); });
+  // A video of the film, into Documents\BF6 Director\Videos, as the Export video window says
+  // (export_dialog.cpp).
+  add("export-video", "Export video", "File", ImGuiKey_None, 0, false, [this] { OpenExportDialog(); });
   add("show-videos", "Show the videos folder", "File", ImGuiKey_None, 0, false, [this] {
     const std::string folder = VideosFolder();
     std::string error;
@@ -1367,36 +1368,6 @@ void DirectorUi::ExportStill() {
   Notify("Taking a still...");
 }
 
-// The camera's path as a video: from its first key to its last, at the film's rate.
-void DirectorUi::ExportVideo() {
-  const VideoNow video = host_->VideoState();
-  if (!video.can) {
-    Notify("A video can only be made in the game.", 2);
-    return;
-  }
-  if (video.busy) return;
-  const Item* camera = Camera();
-  if (!camera || camera->keys.size() < 2) {
-    Notify("Place two keys or more on the camera first: the video is its path from the first key to the last.", 2);
-    return;
-  }
-  const std::string folder = VideosFolder();
-  if (folder.empty()) {
-    Notify("Windows did not say where Documents is: the video has nowhere to go.", 2);
-    return;
-  }
-  const std::time_t seconds = std::time(nullptr);
-  std::tm now = {};
-  localtime_s(&now, &seconds);
-  char stamp[32];
-  std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H-%M-%S", &now);
-  const std::string name = SafeFileName(FilmName());
-  StopPlayback();
-  if (catalog_open_) CloseCatalog();
-  EndPlacing(true);   // one carried stays where he stands; one not there yet is not added
-  host_->ExportVideo(folder + "\\" + (name.empty() ? std::string("Video") : name) + " " + stamp + ".mp4");
-}
-
 // While a video is written the editor waits behind a panel that says how far it is: the camera is
 // the exporter's, frame after frame.
 void DirectorUi::DrawVideoProgress() {
@@ -1410,11 +1381,15 @@ void DirectorUi::DrawVideoProgress() {
   ImDrawList* list = ImGui::GetWindowDrawList();
   const float x = panel.x + px(22);
   const float width = panel.w - px(44);
-  list->AddText(fonts_.title, fonts_.title->FontSize, ImVec2(x, panel.y + px(18)), color::kText, "Exporting the video");
-  const int fps = std::max(1, doc_->film().fps);
-  const std::string count = video.frames > 0 ? "Frame " + std::to_string(video.frame) + " of " + std::to_string(video.frames) +
-                                                   ", " + Format("%.1f s", static_cast<double>(video.frames) / fps) + " of film"
-                                             : std::string("Getting ready...");
+  list->AddText(fonts_.title, fonts_.title->FontSize, ImVec2(x, panel.y + px(18)), color::kText,
+                video.png ? "Exporting the frames" : "Exporting the video");
+  const int fps = std::max(1, video.fps > 0 ? video.fps : doc_->film().fps);
+  std::string count = std::string("Getting ready...");
+  if (video.frames > 0) {
+    count = "Frame " + std::to_string(video.frame) + " of " + std::to_string(video.frames) + ", " +
+            Format("%.1f s", static_cast<double>(video.frames) / fps) + " of video";
+    if (video.frame > 0) count += ", about " + Format("%.0f s", std::max(1.0, video.seconds_left)) + " left";
+  }
   list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(x, panel.y + px(50)), color::kTextDim, count.c_str());
   // How far it is: a well that fills in the accent.
   const ImVec2 bar_min(x, panel.y + px(76));
@@ -1749,6 +1724,7 @@ void DirectorUi::Frame(const FrameInput& input) {
   }
   DrawCatalog();
   DrawSettingsWindow();
+  DrawExportDialog();
   DrawVideoProgress();
   DrawToasts();
   DrawPalette();

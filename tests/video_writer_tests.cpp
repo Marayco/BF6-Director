@@ -161,6 +161,50 @@ void AnOddSizeReadsBackUpright() {
   DeleteFileW(path.c_str());
 }
 
+// The export's way (2026-12-08): the graphics card's encoder when there is one (the processor's
+// otherwise), a whole picture every half second. The file reads back the same either way.
+void TheCardsEncoderWithKeyframes() {
+  const std::wstring path = TempFile(L"bf6d-video-writer-hardware.mp4");
+  DeleteFileW(path.c_str());
+  std::string error;
+  const uint32_t w = 640, h = 360;
+  bool hardware = false;
+  {
+    VideoWriter writer;
+    VideoOptions options;
+    options.bits_per_second = VideoBitrate(w, h, 30, 2);
+    options.hardware = true;
+    options.keyframe_every = 15;
+    const bool opened = writer.Open(path, w, h, 30, options, &error);
+    CHECK(opened);
+    if (!opened) {
+      std::printf("  %s\n", error.c_str());
+      return;
+    }
+    hardware = writer.hardware();
+    bool wrote = true;
+    for (int i = 0; i < 30 && wrote; ++i) wrote = writer.Write(Picture(w, h, i).data(), w, &error);
+    CHECK(wrote);
+    if (!wrote) std::printf("  %s\n", error.c_str());
+    CHECK(writer.Close(&error));
+    CHECK(!writer.hardware());   // nothing open
+  }
+  std::printf("  encoder: %s\n", hardware ? "the graphics card's" : "the processor's");
+  VideoInfo info;
+  CHECK(ReadVideoInfo(path, &info, &error));
+  CHECK_EQ(info.frames, uint64_t{30});
+  CHECK(info.width == w && info.height == h);
+  uint32_t width = 0, height = 0;
+  std::vector<uint8_t> rgb;
+  const bool got = ReadVideoFrame(path, 20, &width, &height, &rgb, &error);
+  CHECK(got);
+  if (got && width == w && height == h) {
+    const uint8_t* right = rgb.data() + (static_cast<size_t>(180) * w + 500) * 3;
+    CHECK(right[2] > 160 && right[0] < 40 && right[1] < 40);   // frame 20: 200
+  }
+  DeleteFileW(path.c_str());
+}
+
 void BadRequestsAreRefused() {
   VideoWriter writer;
   std::string error;
@@ -180,6 +224,7 @@ int main() {
   BitrateGrowsWithThePicture();
   AVideoIsWrittenAndReadsBack();
   AnOddSizeReadsBackUpright();
+  TheCardsEncoderWithKeyframes();
   BadRequestsAreRefused();
   return test::Finish("video_writer_tests");
 }

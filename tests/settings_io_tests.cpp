@@ -195,6 +195,29 @@ void TestTheCatalogsPreviewComesBack() {
   CHECK(!Read(R"({"format": "bf6-director-settings", "catalog_preview": "yes"})").catalog_preview);
 }
 
+// File > Export video keeps its last choices (2026-12-08): they come back as they were left; a file
+// without them (every file before) gives the Quick preset of the camera's path.
+void TestTheExportsChoicesComeBack() {
+  bool ok = false;
+  const Settings old = Read(R"({"format": "bf6-director-settings", "version": 2})", &ok);
+  CHECK(ok);
+  ExportPreset preset = ExportPreset::Best;
+  CHECK(PresetOf(old.video, &preset) && preset == ExportPreset::Quick);
+  CHECK(old.video.range == ExportRange::CameraKeys && old.video.fps == 0 && old.video.height == 0);
+  Settings chosen;
+  ApplyPreset(ExportPreset::Editing, &chosen.video);
+  chosen.video.range = ExportRange::Custom;
+  chosen.video.in = 30;
+  chosen.video.out = 240;
+  chosen.video.fps = 24;
+  chosen.video.height = 720;
+  const Settings back = Read(SettingsToText(chosen), &ok);
+  CHECK(ok);
+  CHECK(back.video.format == ExportFormat::PngSequence && back.video.range == ExportRange::Custom);
+  CHECK(back.video.in == 30 && back.video.out == 240 && back.video.fps == 24 && back.video.height == 720);
+  CHECK(PresetOf(back.video, &preset) && preset == ExportPreset::Editing);
+}
+
 // The accent (Settings > Editor) is amber until another is chosen, is kept as #RRGGBB, and comes
 // back as it was left. A file that names a colour some other way, or not at all, leaves it be.
 void TestTheAccentComesBack() {
@@ -311,5 +334,6 @@ int main() {
   TestTheAccentComesBack();
   TestHowRTurnsActorsComesBack();
   TestTheCatalogsPreviewComesBack();
+  TestTheExportsChoicesComeBack();
   return test::Finish("settings_io_tests");
 }

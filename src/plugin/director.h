@@ -223,9 +223,10 @@ std::vector<WalkState> Walks();
 // Where the plan has the actor at `frame` (core/walk_plan.h StandAt). False for no such actor.
 bool WalkStand(int item, double frame, Stand* out);
 
-// A video of the camera's path, first key to last (ui::Host::ExportVideo). With no path it goes to
-// Documents\BF6 Director\Videos under the film's time. False when one is being written.
-bool ExportVideo(const std::string& path, std::string* error);
+// A video of the film as `settings` say (ui::Host::ExportVideo; core/export_settings.h). With no path
+// it goes to Documents\BF6 Director\Videos under the time: an MP4, or a folder of PNG frames. False
+// when one is being written; why the plan cannot be made is the outcome (VideoState).
+bool ExportVideo(const std::string& path, const ExportSettings& settings, std::string* error);
 ui::VideoNow VideoState();
 void CancelVideo();
 

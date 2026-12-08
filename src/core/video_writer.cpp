@@ -122,6 +122,7 @@ struct VideoWriter::Impl {
   uint32_t height = 0;
   uint32_t fps = 0;
   uint64_t frames = 0;
+  bool hardware = false;
   std::vector<uint8_t> packed;   // a frame without the odd column, when its picture has one
   std::vector<uint8_t> nv12;
 };
@@ -138,7 +139,17 @@ uint32_t VideoWriter::width() const { return impl_->width; }
 uint32_t VideoWriter::height() const { return impl_->height; }
 uint64_t VideoWriter::frames() const { return impl_->frames; }
 
+bool VideoWriter::hardware() const { return impl_->writer && impl_->hardware; }
+
 bool VideoWriter::Open(const std::wstring& path, uint32_t width, uint32_t height, uint32_t fps, uint32_t bits_per_second,
+                       std::string* error) {
+  VideoOptions options;
+  options.bits_per_second = bits_per_second;
+  options.hardware = false;
+  return Open(path, width, height, fps, options, error);
+}
+
+bool VideoWriter::Open(const std::wstring& path, uint32_t width, uint32_t height, uint32_t fps, const VideoOptions& options,
                        std::string* error) {
   if (impl_->writer) {
     *error = "a video is being written already";
@@ -155,33 +166,55 @@ bool VideoWriter::Open(const std::wstring& path, uint32_t width, uint32_t height
     *error = "Windows' Media Foundation did not start";
     return false;
   }
-  IMFMediaType* out = nullptr;
-  IMFMediaType* in = nullptr;
+  const uint32_t bits = options.bits_per_second ? options.bits_per_second : VideoBitrate(w, h, fps, 1);
+  // The graphics card's encoder first when it is wanted; the processor's when it is not there or
+  // will not take this picture.
   IMFSinkWriter* writer = nullptr;
-  HRESULT hr = MFCreateSinkWriterFromURL(path.c_str(), nullptr, nullptr, &writer);
-  if (FAILED(hr)) {
-    *error = Failure("the file could not be made", hr);
-    return false;
-  }
-  bool ok = VideoType(MFVideoFormat_H264, w, h, fps, &out) && VideoType(MFVideoFormat_NV12, w, h, fps, &in);
-  if (ok) {
-    out->SetUINT32(MF_MT_AVG_BITRATE, bits_per_second);
-    out->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
-    hr = writer->AddStream(out, &impl_->stream);
-    if (SUCCEEDED(hr)) hr = writer->SetInputMediaType(impl_->stream, in, nullptr);
-    if (SUCCEEDED(hr)) hr = writer->BeginWriting();
-    ok = SUCCEEDED(hr);
-    if (!ok) *error = Failure("Windows has no H.264 encoder for this picture", hr);
-  } else {
-    *error = "the video's format could not be described";
-  }
-  Release(out);
-  Release(in);
-  if (!ok) {
+  bool hardware = false;
+  for (const bool try_hardware : {true, false}) {
+    if (try_hardware && !options.hardware) continue;
+    IMFAttributes* attributes = nullptr;
+    IMFAttributes* encoding = nullptr;
+    IMFMediaType* out = nullptr;
+    IMFMediaType* in = nullptr;
+    HRESULT hr = MFCreateAttributes(&attributes, 1);
+    if (SUCCEEDED(hr)) hr = attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, try_hardware ? TRUE : FALSE);
+    if (SUCCEEDED(hr)) hr = MFCreateSinkWriterFromURL(path.c_str(), nullptr, attributes, &writer);
+    if (FAILED(hr)) {
+      Release(attributes);
+      *error = Failure("the file could not be made", hr);
+      writer = nullptr;
+      continue;
+    }
+    bool ok = VideoType(MFVideoFormat_H264, w, h, fps, &out) && VideoType(MFVideoFormat_NV12, w, h, fps, &in);
+    if (ok) {
+      out->SetUINT32(MF_MT_AVG_BITRATE, bits);
+      out->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+      hr = writer->AddStream(out, &impl_->stream);
+      if (SUCCEEDED(hr) && options.keyframe_every && SUCCEEDED(MFCreateAttributes(&encoding, 1))) {
+        encoding->SetUINT32(CODECAPI_AVEncMPVGOPSize, options.keyframe_every);
+      }
+      if (SUCCEEDED(hr)) hr = writer->SetInputMediaType(impl_->stream, in, encoding);
+      if (SUCCEEDED(hr)) hr = writer->BeginWriting();
+      ok = SUCCEEDED(hr);
+      if (!ok) *error = Failure("Windows has no H.264 encoder for this picture", hr);
+    } else {
+      *error = "the video's format could not be described";
+    }
+    Release(out);
+    Release(in);
+    Release(encoding);
+    Release(attributes);
+    if (ok) {
+      hardware = try_hardware;
+      break;
+    }
     Release(writer);
     DeleteFileW(path.c_str());
-    return false;
   }
+  if (!writer) return false;
+  error->clear();
+  impl_->hardware = hardware;
   impl_->writer = writer;
   impl_->width = w;
   impl_->height = h;

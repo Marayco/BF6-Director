@@ -1,5 +1,8 @@
 #include "core/film_carry.h"
 
+#include <charconv>
+#include <cstdio>
+
 namespace bf6d {
 
 bool FilmWorthCarrying(const Film& film) {
@@ -14,5 +17,80 @@ bool FilmWorthCarrying(const Film& film) {
 std::string CarriedFilmName(uint32_t pid) { return "carried-film-" + std::to_string(pid) + ".json"; }
 
 bool CarryIsFresh(int64_t written, int64_t now) { return written > 0 && now >= written && now - written <= kCarryFreshSeconds; }
+
+bool TakeCarry(bool film_empty, int64_t taken, bool untouched, int64_t written) {
+  if (film_empty) return true;
+  return taken > 0 && untouched && written >= taken;
+}
+
+namespace {
+
+constexpr std::string_view kWritten = "written ";
+constexpr std::string_view kLeases = "leases ";
+
+// The line at `*at` (without its end), and `*at` moved past it. False at the end of the text.
+bool NextLine(std::string_view text, size_t* at, std::string_view* line) {
+  if (*at >= text.size()) return false;
+  const size_t end = text.find('\n', *at);
+  if (end == std::string_view::npos) return false;
+  *line = text.substr(*at, end - *at);
+  if (!line->empty() && line->back() == '\r') line->remove_suffix(1);
+  *at = end + 1;
+  return true;
+}
+
+template <typename T>
+bool Number(std::string_view text, int base, T* out) {
+  if (text.empty()) return false;
+  const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), *out, base);
+  return error == std::errc() && end == text.data() + text.size();
+}
+
+}  // namespace
+
+std::string CarryText(int64_t written, const std::vector<CarriedLease>& leases, std::string_view film_text) {
+  std::string text = std::string(kWritten) + std::to_string(written) + "\n";
+  if (!leases.empty()) {
+    text += kLeases;
+    char one[48];
+    for (size_t i = 0; i < leases.size(); ++i) {
+      std::snprintf(one, sizeof(one), "%s%d=0x%llX", i ? " " : "", leases[i].item,
+                    static_cast<unsigned long long>(leases[i].soldier));
+      text += one;
+    }
+    text += "\n";
+  }
+  text += film_text;
+  return text;
+}
+
+bool ReadCarryText(std::string_view text, int64_t* written, std::vector<CarriedLease>* leases, std::string_view* film_text) {
+  leases->clear();
+  size_t at = 0;
+  std::string_view line;
+  if (!NextLine(text, &at, &line) || line.substr(0, kWritten.size()) != kWritten ||
+      !Number(line.substr(kWritten.size()), 10, written)) {
+    return false;
+  }
+  const size_t after_written = at;
+  if (NextLine(text, &at, &line) && line.substr(0, kLeases.size()) == kLeases) {
+    std::string_view rest = line.substr(kLeases.size());
+    while (!rest.empty()) {
+      const size_t space = rest.find(' ');
+      const std::string_view word = rest.substr(0, space);
+      rest = space == std::string_view::npos ? std::string_view() : rest.substr(space + 1);
+      const size_t equals = word.find('=');
+      if (equals == std::string_view::npos) continue;
+      CarriedLease lease;
+      std::string_view soldier = word.substr(equals + 1);
+      if (soldier.substr(0, 2) == "0x" || soldier.substr(0, 2) == "0X") soldier.remove_prefix(2);
+      if (Number(word.substr(0, equals), 10, &lease.item) && Number(soldier, 16, &lease.soldier)) leases->push_back(lease);
+    }
+  } else {
+    at = after_written;
+  }
+  *film_text = text.substr(at);
+  return true;
+}
 
 }  // namespace bf6d

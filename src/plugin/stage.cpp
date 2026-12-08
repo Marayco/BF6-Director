@@ -3849,6 +3849,18 @@ float Apart(const float a[3], const float b[3]) {
   return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
+// After a teleport by the keeper, his motion machine's own place goes with him: while a cue is posed
+// on him (the stride of a glided walk) the machine keeps the place a glide last wrote and takes him
+// back to it after any teleport (measured live 2026-12-08: a walk scrubbed 4 m back, 78 moves, he
+// never left the spot; the place written by hand moved him at once). Where he has no such place
+// (no motion machine found), the teleport alone.
+void PlaceMachineToo(uintptr_t client_soldier, const float position[3]) {
+  float ignored[8];
+  uintptr_t where = 0;
+  std::string unwritten;
+  MachinePlace(client_soldier, ignored, &where, position, &unwritten);
+}
+
 // A travelling mark (Keep::travels) that jumped (core/cast Carry::Jump), or one whose soldier cannot
 // glide: he is teleported to where it has gone, and turned to its heading.
 void TravelOn(const Keep& mark, float lift, Held* h) {
@@ -3875,6 +3887,7 @@ void TravelOn(const Keep& mark, float lift, Held* h) {
     } else {
       ok = MarkAt(mark.client_soldier, lifted, &error, false);
     }
+    if (ok) PlaceMachineToo(mark.client_soldier, mark.position);
     for (int i = 0; i < 3; ++i) h->sent[i] = mark.position[i];
     h->lift = lift;
     h->at = std::chrono::steady_clock::now();
@@ -4153,6 +4166,7 @@ void KeepLoop() {
         }
         std::string error;
         const bool ok = MarkAt(mark.client_soldier, lifted, &error, false);
+        if (ok && performing) PlaceMachineToo(mark.client_soldier, mark.position);
         for (int i = 0; i < 3; ++i) h.sent[i] = mark.position[i];
         h.lift = lift;
         h.ever = true;

@@ -18,6 +18,15 @@ void RgbToNv12(const uint8_t* rgb, uint32_t width, uint32_t height, std::vector<
 // clean as the encoder gets it); anything else counts as 1.
 uint32_t VideoBitrate(uint32_t width, uint32_t height, uint32_t fps, int quality);
 
+// How a video is encoded.
+struct VideoOptions {
+  uint32_t bits_per_second = 0;   // 0: VideoBitrate at quality 1
+  // The graphics card's encoder when Windows offers one for this picture (it leaves the processor
+  // to the game); the processor's when it does not, or when this is false.
+  bool hardware = true;
+  uint32_t keyframe_every = 0;    // frames from one whole picture to the next (an editor scrubs by them); 0: the encoder's own
+};
+
 class VideoWriter {
  public:
   VideoWriter();
@@ -28,6 +37,8 @@ class VideoWriter {
   // Starts a file. The encoder takes even sizes only: an odd width or height loses its last
   // column or row. Open, Write and Close are called on one thread.
   bool Open(const std::wstring& path, uint32_t width, uint32_t height, uint32_t fps, uint32_t bits_per_second,
+            std::string* error);   // on the processor
+  bool Open(const std::wstring& path, uint32_t width, uint32_t height, uint32_t fps, const VideoOptions& options,
             std::string* error);
   // The next frame: `rgb` is a picture of the size given to Open (8 bits a channel, rows top to
   // bottom, `stride_width` pixels to a row: the picture's own width, which may be the odd one).
@@ -38,6 +49,7 @@ class VideoWriter {
   uint32_t width() const;
   uint32_t height() const;
   uint64_t frames() const;
+  bool hardware() const;   // the open file goes through the graphics card's encoder
 
  private:
   struct Impl;

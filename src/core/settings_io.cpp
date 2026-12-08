@@ -48,6 +48,7 @@ std::string SettingsToText(const Settings& settings) {
   root.Set("accent", json::Value::String(AccentText(settings.accent)));
   root.Set("turn_follows_mouse", json::Value::Bool(settings.turn_follows_mouse));
   root.Set("catalog_preview", json::Value::Bool(settings.catalog_preview));
+  root.Set("export", ExportSettingsValue(settings.video));
   json::Value keys = json::Value::Object();
   for (const KeyBinding& binding : settings.keys.bindings()) {
     json::Value chords = json::Value::Array();
@@ -87,6 +88,7 @@ bool SettingsFromText(std::string_view text, Settings* settings, std::string* er
   if (const json::Value* preview = root.Find("catalog_preview"); preview && preview->is_bool()) {
     read.catalog_preview = preview->as_bool();
   }
+  if (const json::Value* video = root.Find("export")) ReadExportSettings(*video, &read.video);
   if (const json::Value* accent = root.Find("accent"); accent && accent->is_string()) {
     uint32_t rgb = 0;
     if (ParseAccent(accent->as_string(), &rgb)) read.accent = rgb;

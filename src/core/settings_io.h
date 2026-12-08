@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include "core/accent.h"
+#include "core/export_settings.h"
 #include "core/keymap.h"
 
 namespace bf6d {
@@ -31,6 +32,8 @@ struct Settings {
   // "Select your actor": the soldier chosen also stands in the game's picture, in front of the
   // camera, before he is placed (the eye in its window). Off: the cards' pictures are enough.
   bool catalog_preview = false;
+  // The last choices of File > Export video (core/export_settings.h), "export" in the file.
+  ExportSettings video;
 };
 
 // The editor's scale: the one it takes by itself at the window's size (core/ui_layout.h

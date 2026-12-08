@@ -199,6 +199,13 @@ struct VideoNow {
   uint64_t serial = 0;        // counts finished videos, so the editor sees a new outcome
   bool failed = false;
   std::string note;           // the outcome, as a sentence
+  int fps = 0;                // the video's rate
+  bool png = false;           // a folder of frames, not an MP4
+  bool hardware = false;      // the graphics card encodes it
+  double seconds_left = 0;    // about, from the frames so far
+  // How a frame's time went, in milliseconds on average: waiting for the game to draw it, reading
+  // it, making it smaller, writing it.
+  double ms_wait = 0, ms_read = 0, ms_resize = 0, ms_write = 0;
 };
 
 // How the last new soldier went (Host::NewSoldierState).
@@ -336,12 +343,12 @@ class Host {
   // StillNow says how it went.
   virtual StillNow StillState() const { return {}; }
   virtual void ExportStill(const std::string& path) {}
-  // A video of the camera's path: the film from the camera's first key to its last, frame by frame
-  // at the film's rate, without the editor, written as an MP4 to `path`. Only a request: it takes
-  // far longer than the film is, VideoNow says how far it is, and CancelVideo ends it (what was
-  // written so far stays a film that plays).
+  // A video of the film: the stretch, rate, size and file `settings` say (core/export_settings.h),
+  // frame by frame, without the editor, written to `path` (an MP4, or a folder of PNG frames). Only
+  // a request: it takes far longer than the film is, VideoNow says how far it is, and CancelVideo
+  // ends it (what was written so far stays a film that plays).
   virtual VideoNow VideoState() const { return {}; }
-  virtual void ExportVideo(const std::string& path) {}
+  virtual void ExportVideo(const std::string& path, const ExportSettings& settings) {}
   virtual void CancelVideo() {}
   // The catalog's booth: OpenBooth brings the camera to a spot in front of where it is; ShowInBooth
   // stands a soldier of that kind there, facing the camera (a request: BoothNow says when he
@@ -589,8 +596,12 @@ class DirectorUi {
   // The heading an actor is drawn and kept with: its facing once set, else its soldier's. Radians.
   bool ActorHeading(const Item& item, float* out) const;
   void ExportStill();
-  void ExportVideo();
   void DrawVideoProgress();            // over the workspace while a video is written
+  // export_dialog.cpp: File > Export video, a small window of its own (core/export_settings.h).
+  void OpenExportDialog();
+  void DrawExportDialog();
+  void StartExport();                  // as the window's choices (settings_.video) say
+  ExportSource ExportSourceNow() const;
   uint64_t video_serial_ = 0;          // the last video whose outcome has been shown
 
   // An actor's performances on the timeline (core/performance.h): a cue put there is a clip of the
@@ -872,6 +883,8 @@ class DirectorUi {
   std::string open_path_;              // the film to open once the question is answered
 
   Settings settings_;                  // the person's, as the host last gave them
+  bool export_open_ = false;           // File > Export video's window
+  bool export_focus_ = false;          // brought to the front on its next frame
   uint64_t settings_revision_ = ~0ull; // the host's revision of them; ~0 before the first frame
   bool settings_window_open_ = false;
   bool settings_window_focus_ = false; // it comes to the front in its next frame

@@ -11,6 +11,7 @@
 
 #include "core/anim_names.h"
 #include "core/clip_fit.h"
+#include "core/export_settings.h"
 #include "core/performance.h"
 #include "core/png_writer.h"
 #include "core/pointer_census.h"
@@ -1335,17 +1336,28 @@ std::string Rest(const Tokens& t, size_t from) {
   return out;
 }
 
-// video export [path] | video state | video cancel | video info <path> | video frame <n> <path> |
+// video export [key=value ...] [path] | video state | video cancel | video info <path> | video frame <n> <path> |
 // video diff <a> <b> <path>: a video of the camera's path (director.h ExportVideo), and a look
 // into a video file: its size, rate and frames counted by decoding them; one of its frames as a
 // PNG beside it; how much two of its frames differ (the mean over every pixel and channel, 0 to 1).
 std::string VideoCommand(const Tokens& t) {
-  const std::string usage = "usage: video export [path] | video state | video cancel | video info <path> | "
+  const std::string usage = "usage: video export [preset|range|in|out|fps|height|format|quality|interface|settle=<value> ...] [path] | video state | video cancel | video info <path> | "
                             "video frame <n> <path> | video diff <a> <b> <path>";
   if (t.size() < 2) return protocol::Error(usage);
   std::string error;
   if (t[1] == "export") {
-    if (!director::ExportVideo(Rest(t, 2), &error)) return protocol::Error(error);
+    // Options first (core/export_settings.h ApplyExportOption: key=value), then the path, if any.
+    ExportSettings settings;
+    size_t at = 2;
+    for (; at < t.size(); ++at) {
+      const size_t equals = t[at].find('=');
+      if (equals == std::string::npos) break;
+      if (!ApplyExportOption(std::string_view(t[at]).substr(0, equals), std::string_view(t[at]).substr(equals + 1), &settings,
+                             &error)) {
+        return protocol::Error(error);
+      }
+    }
+    if (!director::ExportVideo(Rest(t, at), settings, &error)) return protocol::Error(error);
   } else if (t[1] == "cancel" && t.size() == 2) {
     director::CancelVideo();
   } else if (t[1] == "info" && t.size() >= 3) {
@@ -1413,6 +1425,14 @@ std::string VideoCommand(const Tokens& t) {
       .U64("serial", video.serial)
       .Bool("failed", video.failed)
       .Str("note", video.note)
+      .U64("fps", static_cast<uint64_t>(video.fps))
+      .Bool("png", video.png)
+      .Bool("hardware", video.hardware)
+      .Raw("seconds_left", Number(static_cast<float>(video.seconds_left)))
+      .Raw("ms_wait", Number(static_cast<float>(video.ms_wait)))
+      .Raw("ms_read", Number(static_cast<float>(video.ms_read)))
+      .Raw("ms_resize", Number(static_cast<float>(video.ms_resize)))
+      .Raw("ms_write", Number(static_cast<float>(video.ms_write)))
       .Done();
 }
 

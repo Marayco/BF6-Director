@@ -112,8 +112,7 @@ void DirectorUi::DrawMenu(int menu) {
       MenuAction("export-still", still.busy ? "Taking a still..." : "Export a still", false, still.can && !still.busy);
       MenuAction("show-stills");
       const VideoNow video = host_->VideoState();
-      MenuAction("export-video", video.busy ? "Exporting a video..." : "Export a video of the camera's path", false,
-                 video.can && !video.busy);
+      MenuAction("export-video", video.busy ? "Exporting a video..." : "Export video...", false, video.can && !video.busy);
       MenuAction("show-videos");
       if (host_->HasWindow()) {
         ImGui::Separator();

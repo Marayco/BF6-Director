@@ -987,6 +987,7 @@ try {
   # leaving must take them out and give the input back first.
   $r = Tool eject --pid $b.id
   Check 'eject: the film is kept for the next plugin' (Test-Path -LiteralPath $carried)
+  $leftover = if (Test-Path -LiteralPath $carried) { [IO.File]::ReadAllText($carried) } else { '' }
   Check 'eject succeeds' ($r.code -eq 0 -and $r.json.ok -eq $true)
   $s = Tool status --pid $b.id
   Check 'after eject: process alive, plugin gone' ($s.json.running -eq $true -and $s.json.loaded -eq $false -and -not $b.proc.HasExited)
@@ -1020,6 +1021,14 @@ try {
   # process from outside (which, for a game started as administrator, would need a prompt).
   $second = Join-Path (Split-Path -Parent $r0module) ("bf6director-swap-{0}.dll" -f $b.id)
   Copy-Item -LiteralPath $dll -Destination $second -Force
+  # The film goes along this way too, though the new copy makes its own film before the old one
+  # leaves (regression, 2026-12-08: the first live swap with the carry left the film empty).
+  $null = Tool cmd --pid $b.id film key
+  $filmSwapped = (Tool cmd --pid $b.id film state).json
+  # A file the swap before left lying (its film one key short) is found first by the new copy; the
+  # one the old copy writes as it leaves must still win (regression, 2026-12-08: two swaps close
+  # together lost an actor's soldier).
+  if ($leftover) { [IO.File]::WriteAllText($carried, $leftover, (New-Object Text.UTF8Encoding $false)) }
   $r = Tool cmd --pid $b.id load $second
   Check 'load: brings in a second copy from the plugin''s own folder' ($r.code -eq 0 -and $r.json.ok -eq $true)
   $r = Tool cmd --pid $b.id load (Join-Path $env:WINDIR 'System32\version.dll')
@@ -1029,6 +1038,15 @@ try {
   $r = Tool cmd --pid $b.id mods
   $names = @($r.json.modules | Where-Object { $_.name -like 'bf6director*' } | ForEach-Object { $_.name })
   Check 'load: after the old copy leaves, the new one answers alone' ($r.code -eq 0 -and $names.Count -eq 1 -and $names[0] -eq (Split-Path -Leaf $second))
+  $deadline = (Get-Date).AddSeconds(3)
+  do {
+    $r = Tool cmd --pid $b.id film state
+    if ("$($r.json.keys)" -eq "$($filmSwapped.keys)") { break }
+    Start-Sleep -Milliseconds 200
+  } while ((Get-Date) -lt $deadline)
+  if ("$($r.json.keys)" -ne "$($filmSwapped.keys)") { Write-Host "  swapped film: keys $($r.json.keys), before $($filmSwapped.keys)" }
+  Check 'load: the film goes to the new copy' ($r.code -eq 0 -and "$($r.json.keys)" -ne '' -and "$($r.json.keys)" -eq "$($filmSwapped.keys)")
+  Check 'load: the kept film is taken, not left lying' (-not (Test-Path -LiteralPath $carried))
 
   # 4. A write lands in the target: the stand-in exits with 42 once its value becomes 0.5f.
   $r = Tool cmd --pid $b.id w $b.value 0000003f

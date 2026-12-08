@@ -1,6 +1,8 @@
 #include "core/film_carry.h"
 
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "check.h"
 
@@ -40,10 +42,49 @@ void ItIsTheGamesOwnAndOnlyWhileFresh() {
   CHECK(!CarryIsFresh(0, 10));
 }
 
+// Regression (2026-12-08): after a swap the film came back but an actor played by one of the level's
+// own soldiers had none: the film names no soldier for him (a soldier lives only as long as the
+// game). The plugin that goes writes which soldier each actor had, beside the film.
+void WhoPlayedWhomGoesAlong() {
+  const std::string text = CarryText(1700, {{3, 0xD03869160ull}, {7, 0x1234ull}}, "{\"film\": 1}");
+  int64_t written = 0;
+  std::vector<CarriedLease> leases;
+  std::string_view film;
+  CHECK(ReadCarryText(text, &written, &leases, &film));
+  CHECK(written == 1700);
+  CHECK(leases.size() == 2 && leases[0].item == 3 && leases[0].soldier == 0xD03869160ull && leases[1].item == 7 &&
+        leases[1].soldier == 0x1234ull);
+  CHECK(film == "{\"film\": 1}");
+  // Without actors there is no line of them; a file written before there was one still reads.
+  CHECK(ReadCarryText(CarryText(1800, {}, "{}"), &written, &leases, &film) && written == 1800 && leases.empty() && film == "{}");
+  CHECK(ReadCarryText("written 1900\n{\"old\": 1}", &written, &leases, &film) && written == 1900 && leases.empty() &&
+        film == "{\"old\": 1}");
+  // What is no carried film is refused.
+  CHECK(!ReadCarryText("{\"film\": 1}", &written, &leases, &film));
+  CHECK(!ReadCarryText("written soon\n{}", &written, &leases, &film));
+  CHECK(!ReadCarryText("", &written, &leases, &film));
+  // A line of actors that cannot be read loses its actors, not the film.
+  CHECK(ReadCarryText("written 5\nleases 3=zz 4=0x10\n{}", &written, &leases, &film) && leases.size() == 1 &&
+        leases[0].item == 4 && leases[0].soldier == 0x10 && film == "{}");
+}
+
+// Regression (2026-12-08): two swaps close together. The new copy opened the file the swap before had
+// left lying, then passed over the one the old copy wrote as it left, so the actor it had cast was lost.
+void TheLatestKeptFilmWins() {
+  CHECK(TakeCarry(true, 0, true, 100));        // nothing in hand: any kept film
+  CHECK(!TakeCarry(false, 0, true, 100));      // the person's own film is never replaced
+  CHECK(TakeCarry(false, 100, true, 120));     // a kept one, untouched, and a later one comes
+  CHECK(TakeCarry(false, 100, true, 100));     // written in the same second: still the later file
+  CHECK(!TakeCarry(false, 120, true, 100));    // an older one does not replace it
+  CHECK(!TakeCarry(false, 100, false, 120));   // changed since it was opened: it is the person's now
+}
+
 }  // namespace
 
 int main() {
   AFilmWithAnythingInItIsCarried();
   ItIsTheGamesOwnAndOnlyWhileFresh();
+  WhoPlayedWhomGoesAlong();
+  TheLatestKeptFilmWins();
   return test::Finish("film_carry_tests");
 }
