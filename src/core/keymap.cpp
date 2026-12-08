@@ -369,7 +369,10 @@ std::vector<KeyBinding> MakeDefaults() {
   return {
       // The director's: anywhere while the free camera is on.
       DirectorKey("free-camera", "Free camera and editor", KeyOnly(kVkF8), KeyOnly(kVkF2)),
-      DirectorKey("freeze", "Freeze or unfreeze the world", KeyOnly('N')),
+      // N plays and pauses the timeline. Freezing the world keeps a binding with no key, for the
+      // person to give one.
+      DirectorKey("pause", "Play or pause the timeline", KeyOnly('N')),
+      DirectorKey("freeze", "Freeze or unfreeze the world", Chord()),
       DirectorKey("cinematic", "Play cinematic", KeyOnly(kVkF3)),
       DirectorKey("stop", "Stop playing", KeyOnly(kVkF4)),
       DirectorKey("eyes", "Whose eyes the game uses for the player's", KeyOnly(kVkF7)),

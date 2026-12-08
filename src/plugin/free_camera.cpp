@@ -281,12 +281,17 @@ void Act(DirectorAction action) {
   if (!DirectorKeyActs(action, editor, editor && director::Typing(), right)) return;
   bool done = true;
   switch (action) {
-    case DirectorAction::TogglePause: {
-      // The world and the film stop together and go together (core/time_control.h). N never
-      // starts a stopped film: that is Play's (Space) or the cinematic's (F3).
-      bool frozen = false;
-      done = director::TogglePause(&frozen, &error);
-      if (done) fly::PathPause(frozen);
+    case DirectorAction::PlayPause: {
+      // N plays and pauses the timeline, never the world; the director's camera stays where it is.
+      const bool playing = director::TogglePlay();
+      log::Line("key: film %s", playing ? "playing" : "paused");
+      break;
+    }
+    case DirectorAction::FreezeWorld: {
+      // The world's clock alone: a key only the person gives (Settings > Keys), and the World page.
+      const bool freeze = !world_time::Get().frozen;
+      done = freeze ? world_time::Freeze(&error) : world_time::Resume(&error);
+      if (done) log::Line("key: world %s", freeze ? "frozen" : "running");
       break;
     }
     case DirectorAction::Slower:
@@ -554,7 +559,6 @@ bool StartRecording(std::string* error) {
   ApplyEyes();
   std::string time_error;
   if (!world_time::Restore(&time_error)) log::Line("take: %s", time_error.c_str());
-  director::HoldWithWorld(false);
   director::RecordingStarted();
   if (objects.mode != kModeGame && !SetMode(objects, kModeGame, error)) {
     // Back into the flight, as if nothing had been asked.

@@ -95,6 +95,9 @@ struct Parts {
   uintptr_t player = 0;
 };
 Parts PartsOf(uintptr_t client_soldier);
+// For the walker (walker.h): runs function(args) on his brain's own update, on the server's AI
+// thread, one call into the game at a time with the stage's own, and gives what it returned (rax).
+bool CallOnBrain(uintptr_t client_soldier, uintptr_t function, const uint64_t args[4], uint64_t* result, std::string* error);
 // For research: his motion machine's own transform (position, then rotation; see Face) and where it
 // is; with `write`, its position is set to that first.
 bool MachinePlace(uintptr_t client_soldier, float out[8], uintptr_t* where, const float* write, std::string* error);
@@ -215,6 +218,10 @@ struct Keep {
   // millimetre or turned a tenth of a degree, and is teleported only when it jumps (core/cast
   // CarryTravel).
   bool travels = false;
+  // The game walks him along a walk of his film's (walker.h): his mark is where the walk ends, and
+  // until it does he is the game's. He is not put back, turned or released meanwhile (each would end
+  // the walk: a soldier of the director's own who strayed is settled, which stops what his AI is at).
+  bool walking = false;
 };
 void KeepMarks(const std::vector<Keep>& marks);
 // Every kept soldier is put on his mark once more, strayed or not (others may have pushed him).

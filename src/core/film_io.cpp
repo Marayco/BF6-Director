@@ -59,6 +59,21 @@ Value ViewValue(const CameraView& view) {
   return out;
 }
 
+// An actor's walks: [{"start": frame, "gait": "walk" | "run", "points": [[x, y, z], ...]}, ...].
+Value WalksValue(const std::vector<Walk>& walks) {
+  Value list = Value::Array();
+  for (const Walk& walk : walks) {
+    Value entry = Value::Object();
+    entry.Set("start", Value::Number(walk.start));
+    entry.Set("gait", Value::String(GaitName(walk.gait)));
+    Value points = Value::Array();
+    for (const WalkPoint& point : walk.points) points.Push(Numbers(point.data(), point.size()));
+    entry.Set("points", std::move(points));
+    list.Push(std::move(entry));
+  }
+  return list;
+}
+
 Value ItemValue(const Item& item) {
   Value out = Value::Object();
   out.Set("id", Value::Number(item.id));
@@ -88,6 +103,8 @@ Value ItemValue(const Item& item) {
   out.Set("heading", Value::Number(item.heading));
   out.Set("faced", Value::Bool(item.faced));
   out.Set("kit", Value::String(item.kit));
+  // Only an item that has walks writes them: a film without any is written as before walks were.
+  if (!item.walks.empty()) out.Set("walks", WalksValue(item.walks));
   out.Set("animation", Value::String(item.animation));
   out.Set("speed", Value::Number(item.speed));
   out.Set("focal_mm", Value::Number(item.focal_mm));
@@ -184,6 +201,27 @@ Clip ReadClip(const Value& object) {
   return clip;
 }
 
+// An actor's walks, by their starts (none before frame 0), each walking unless it says it runs. What
+// is not a walk is left out, and of a walk's points what is not a list; a point short of three numbers
+// is made up with 0. Walks that overlap are kept as they are: the editor settles them (walk_plan.h).
+void ReadWalks(const Value& object, Item* item) {
+  for (const Value& entry : ListField(object, "walks")) {
+    if (!entry.is_object()) continue;
+    Walk walk;
+    walk.start = std::max(0, IntField(entry, "start", 0));
+    if (const Value* gait = entry.Find("gait"); gait && gait->is_string()) GaitFromName(gait->as_string(), &walk.gait);
+    for (const Value& point : ListField(entry, "points")) {
+      if (!point.is_array()) continue;
+      const std::vector<Value>& parts = point.items();
+      WalkPoint xyz{};
+      for (size_t i = 0; i < xyz.size(); ++i) xyz[i] = i < parts.size() ? ToFloat(&parts[i], 0.0f) : 0.0f;
+      walk.points.push_back(xyz);
+    }
+    item->walks.push_back(std::move(walk));
+  }
+  std::stable_sort(item->walks.begin(), item->walks.end(), [](const Walk& a, const Walk& b) { return a.start < b.start; });
+}
+
 // An item's keys: in order of frame, one a frame, none before frame 0. A camera's keys keep the
 // views they came with, the n-th view of the file with the n-th key; a key without a view gets a
 // default one, and a view without a key goes. Of two keys on one frame, the later in the file wins.
@@ -236,6 +274,7 @@ void ReadItem(const Value& object, Item* item) {
   item->heading = FloatField(object, "heading", defaults.heading);
   item->faced = BoolField(object, "faced", defaults.faced);
   item->kit = TextField(object, "kit");
+  ReadWalks(object, item);
   item->animation = TextField(object, "animation");
   item->speed = FloatField(object, "speed", defaults.speed);
   item->focal_mm = FloatField(object, "focal_mm", defaults.focal_mm);

@@ -1,0 +1,487 @@
+// An actor's walks in the editor (core/walk.h, core/walk_plan.h): drawn on the ground in the
+// picture, put down point by point with the walk tool, and shown as bars on his timeline track.
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include "core/cast.h"
+#include "core/walk_plan.h"
+#include "ui/director_ui.h"
+
+namespace bf6d::ui {
+namespace {
+
+constexpr const char* kDrawGesture = "draw-walk";
+constexpr const char* kPointGesture = "drag-walk-point";
+constexpr const char* kBarGesture = "drag-walk";
+constexpr float kPointReach = 0.014f;   // of the picture's height, around a point's dot
+
+const char* GaitTitle(Gait gait) { return gait == Gait::Run ? "Run" : "Walk"; }
+
+// "Walk 12.0 m, 7.1 s"
+std::string WalkText(Gait gait, const WalkBlock& block) {
+  char text[64];
+  std::snprintf(text, sizeof(text), "%s %.1f m, %.1f s", GaitTitle(gait), block.metres, block.seconds);
+  return text;
+}
+
+// Where `walk` (by its path and gait) is among `walks` once they were settled; `was` when it is
+// not found.
+int IndexOfWalk(const std::vector<Walk>& walks, const Walk& walk, int was) {
+  for (size_t i = 0; i < walks.size(); ++i) {
+    if (walks[i].gait == walk.gait && walks[i].points == walk.points) return static_cast<int>(i);
+  }
+  return was;
+}
+
+}  // namespace
+
+void DirectorUi::StoreWalks(int item_id, std::vector<Walk> walks, const char* label, const char* gesture) {
+  const Item* actor = nullptr;
+  for (const Item& item : doc_->shot().items) {
+    if (item.id == item_id && item.kind == ItemKind::Actor) actor = &item;
+  }
+  if (!actor) return;
+  const int fps = std::max(1, doc_->film().fps);
+  SettleWalks(&walks, MarkOf(*actor), MarkHeading(*actor), fps, MeasuredGaits());
+  Item copy = *actor;
+  copy.walks = walks;
+  const int end = WalksEnd(WalkBlocksOf(copy, fps, MeasuredGaits()));
+  // The walks and the shot's length in one undo step: a gesture of its own when none was given.
+  const char* step = gesture && *gesture ? gesture : "store-walks";
+  if (Item* edit = doc_->EditItem(item_id, label, step)) edit->walks = std::move(walks);
+  // The shot grows with the walks ("it shows on the timeline as the path gets longer").
+  if (end > doc_->shot().length) {
+    if (Shot* shot = doc_->EditShot(label, step)) shot->length = end;
+  }
+  if (step != gesture) doc_->EndGesture();
+  host_->MarksChanged();
+}
+
+void DirectorUi::StartWalkTool(int item_id) {
+  const Item* actor = nullptr;
+  for (const Item& item : doc_->shot().items) {
+    if (item.id == item_id && item.kind == ItemKind::Actor) actor = &item;
+  }
+  if (!actor) return;
+  if (!actor->marked) {
+    Notify("Place " + actor->name + " first: a walk sets off from his mark.", 2);
+    return;
+  }
+  if (placing_) return;
+  EndWalkTool();
+  StopPlayback();
+  PickActor(item_id, false);
+  walk_actor_ = item_id;
+  walk_drawn_ = -1;
+  Notify("Click the ground for each point of " + actor->name + "'s walk. Esc, Enter or a right click ends it.");
+}
+
+void DirectorUi::EndWalkTool() {
+  if (walk_actor_ != 0 && walk_drawn_ >= 0) doc_->EndGesture();
+  walk_actor_ = 0;
+  walk_drawn_ = -1;
+}
+
+void DirectorUi::RemovePickedWalk() {
+  const Item* actor = nullptr;
+  for (const Item& item : doc_->shot().items) {
+    if (item.id == walk_item_ && item.kind == ItemKind::Actor) actor = &item;
+  }
+  walk_focus_ = false;
+  if (!actor || walk_index_ < 0 || walk_index_ >= static_cast<int>(actor->walks.size())) return;
+  std::vector<Walk> walks = actor->walks;
+  Walk& walk = walks[static_cast<size_t>(walk_index_)];
+  if (walk_point_ >= 0 && walk_point_ < static_cast<int>(walk.points.size()) && walk.points.size() > 1) {
+    walk.points.erase(walk.points.begin() + walk_point_);
+    const int left = static_cast<int>(walk.points.size());
+    StoreWalks(walk_item_, std::move(walks), "Remove walk point", "");
+    // While the walk is being drawn, Delete again takes back the point before.
+    const bool drawn = walk_actor_ == walk_item_ && walk_drawn_ == walk_index_;
+    walk_point_ = drawn ? left - 1 : -1;
+    walk_focus_ = drawn;
+    return;
+  }
+  walks.erase(walks.begin() + walk_index_);
+  StoreWalks(walk_item_, std::move(walks), "Remove walk", "");
+  if (walk_actor_ == walk_item_) {
+    if (walk_drawn_ == walk_index_) {
+      walk_drawn_ = -1;
+    } else if (walk_drawn_ > walk_index_) {
+      --walk_drawn_;
+    }
+  }
+  walk_index_ = -1;
+  walk_point_ = -1;
+}
+
+void DirectorUi::DrawWalksInPicture(ImDrawList* list, const CameraView& view, float aspect) {
+  const auto at = [&](const WalkPoint& world, ImVec2* out) {
+    float u = 0, v = 0;
+    if (!PictureOf(view, aspect, world.data(), &u, &v)) return false;
+    *out = ImVec2(monitor_.x + u * monitor_.w, monitor_.y + v * monitor_.h);
+    return true;
+  };
+  const int fps = std::max(1, doc_->film().fps);
+  for (const Item& item : doc_->shot().items) {
+    if (item.kind != ItemKind::Actor || item.hidden || item.walks.empty() || !item.marked) continue;
+    const bool lit = picks_.count(item.id) > 0 || item.id == walk_actor_;
+    const std::vector<WalkBlock> blocks = WalkBlocksOf(item, fps, MeasuredGaits());
+    for (size_t w = 0; w < item.walks.size(); ++w) {
+      const Walk& walk = item.walks[w];
+      const bool picked = item.id == walk_item_ && static_cast<int>(w) == walk_index_;
+      // A run is drawn bolder than a walk.
+      const float width = px(walk.gait == Gait::Run ? 3.0f : 2.0f);
+      const ImU32 line = lit ? (picked ? color::Accent() : WithAlpha(color::Accent(), 200)) : IM_COL32(255, 255, 255, 110);
+      ImVec2 last;
+      bool have_last = at(blocks[w].from, &last);
+      for (size_t p = 0; p < walk.points.size(); ++p) {
+        ImVec2 here;
+        const bool seen = at(walk.points[p], &here);
+        if (seen && have_last) {
+          list->AddLine(last, here, IM_COL32(0, 0, 0, 120), width + px(2));
+          list->AddLine(last, here, line, width);
+        }
+        last = here;
+        have_last = seen;
+      }
+      // The dots: where he goes through, the last one larger (where the walk ends).
+      for (size_t p = 0; p < walk.points.size(); ++p) {
+        ImVec2 here;
+        if (!at(walk.points[p], &here)) continue;
+        const bool end = p + 1 == walk.points.size();
+        const bool chosen = picked && static_cast<int>(p) == walk_point_;
+        const float r = px(end ? 5.0f : 3.5f) + (chosen ? px(1.5f) : 0.0f);
+        list->AddCircleFilled(here, r + px(1.5f), IM_COL32(0, 0, 0, 140), 16);
+        list->AddCircleFilled(here, r, chosen ? IM_COL32(255, 255, 255, 255) : line, 16);
+      }
+    }
+  }
+}
+
+bool DirectorUi::WalkInput(ImDrawList* list, const CameraView& view, float aspect, float u, float v, bool hovered,
+                           bool flying) {
+  const ImGuiIO& io = ImGui::GetIO();
+  const int fps = std::max(1, doc_->film().fps);
+  // The walk tool's actor gone (removed, undone) or no longer placed: the tool is off.
+  const Item* drawing = nullptr;
+  for (const Item& item : doc_->shot().items) {
+    if (item.id == walk_actor_ && item.kind == ItemKind::Actor && item.marked) drawing = &item;
+  }
+  if (walk_actor_ != 0 && !drawing) EndWalkTool();
+  if (walk_drawn_ >= 0 && drawing && walk_drawn_ >= static_cast<int>(drawing->walks.size())) walk_drawn_ = -1;
+
+  // A point of a picked actor's walk under the pointer: picked, and dragged along the ground.
+  const auto point_under = [&](int* item_id, WalkPick* pick) {
+    for (const Item& item : doc_->shot().items) {
+      if (item.kind != ItemKind::Actor || item.hidden || item.walks.empty()) continue;
+      if (!picks_.count(item.id) && item.id != walk_actor_) continue;
+      const WalkPick found = WalkPointAt(item.walks, view, aspect, u, v, kPointReach);
+      if (found.walk >= 0) {
+        *item_id = item.id;
+        *pick = found;
+        return true;
+      }
+    }
+    return false;
+  };
+  bool took = false;
+  if (ImGui::IsItemActivated() && !flying) {
+    int item_id = 0;
+    WalkPick pick;
+    if (point_under(&item_id, &pick)) {
+      walk_item_ = item_id;
+      walk_index_ = pick.walk;
+      walk_point_ = pick.point;
+      walk_focus_ = true;
+      walk_dragging_ = true;
+      took = true;
+    } else if (drawing) {
+      // A point added where the pointer is on the ground: the first one makes the walk, from the
+      // playhead (or where the walk before it ends).
+      float place[3];
+      bool grounded = false;
+      if (hovered && PlaceAt(view, aspect, u, v, drawing->position[1], place, &grounded)) {
+        const WalkPoint point{place[0], place[1], place[2]};
+        std::vector<Walk> walks = drawing->walks;
+        if (walk_drawn_ < 0) {
+          Walk walk;
+          walk.start = doc_->playhead();
+          walk.gait = walk_gait_;
+          walk.points = {point};
+          walk_drawn_ = PlaceWalk(&walks, walk, MarkOf(*drawing), MarkHeading(*drawing), fps, MeasuredGaits());
+        } else {
+          walks[static_cast<size_t>(walk_drawn_)].points.push_back(point);
+        }
+        StoreWalks(drawing->id, std::move(walks), "Draw walk", kDrawGesture);
+        // The point just put down is the one picked: Delete takes it back.
+        walk_item_ = drawing->id;
+        walk_index_ = walk_drawn_;
+        walk_point_ = static_cast<int>(drawing->walks[static_cast<size_t>(walk_drawn_)].points.size()) - 1;
+        walk_focus_ = true;
+      }
+      took = true;
+    }
+  }
+  if (walk_dragging_ && ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, px(3))) {
+    for (const Item& item : doc_->shot().items) {
+      if (item.id != walk_item_ || walk_index_ < 0 || walk_index_ >= static_cast<int>(item.walks.size())) continue;
+      const Walk& walk = item.walks[static_cast<size_t>(walk_index_)];
+      if (walk_point_ < 0 || walk_point_ >= static_cast<int>(walk.points.size())) continue;
+      float place[3];
+      bool grounded = false;
+      const WalkPoint& was = walk.points[static_cast<size_t>(walk_point_)];
+      if (PlaceAt(view, aspect, u, v, was[1], place, &grounded)) {
+        std::vector<Walk> walks = item.walks;
+        walks[static_cast<size_t>(walk_index_)].points[static_cast<size_t>(walk_point_)] = {place[0], place[1], place[2]};
+        StoreWalks(item.id, std::move(walks), "Move walk point", kPointGesture);
+      }
+      break;
+    }
+  }
+  if (walk_dragging_ && !ImGui::IsItemActive()) {
+    walk_dragging_ = false;
+    doc_->EndGesture();
+    took = true;
+  }
+  if (walk_dragging_) took = true;
+
+  // Hover: the hand over a point; with the tool on, the next leg drawn faint to the pointer.
+  if (hovered && !flying && !walk_dragging_) {
+    int item_id = 0;
+    WalkPick pick;
+    if (point_under(&item_id, &pick)) {
+      ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+      Tooltip("Walk point: drag to move it, Delete removes it", {});
+    } else if (drawing) {
+      float place[3];
+      bool grounded = false;
+      if (PlaceAt(view, aspect, u, v, drawing->position[1], place, &grounded)) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        // From the end of the walk drawn, or where a walk from the playhead would set off.
+        WalkPoint from = MarkOf(*drawing);
+        if (walk_drawn_ >= 0) {
+          from = drawing->walks[static_cast<size_t>(walk_drawn_)].points.back();
+        } else {
+          const std::vector<WalkBlock> blocks = WalkBlocksOf(*drawing, fps, MeasuredGaits());
+          for (size_t i = 0; i < blocks.size(); ++i) {
+            if (drawing->walks[i].start <= doc_->playhead() && !drawing->walks[i].points.empty()) from = drawing->walks[i].points.back();
+          }
+        }
+        float fu = 0, fv = 0, tu = 0, tv = 0;
+        if (PictureOf(view, aspect, from.data(), &fu, &fv) && PictureOf(view, aspect, place, &tu, &tv)) {
+          const ImVec2 a(monitor_.x + fu * monitor_.w, monitor_.y + fv * monitor_.h);
+          const ImVec2 b(monitor_.x + tu * monitor_.w, monitor_.y + tv * monitor_.h);
+          list->AddLine(a, b, WithAlpha(color::Accent(), 110), px(1.5f));
+          list->AddCircle(b, px(5), color::Accent(), 16, px(1.5f));
+        }
+      }
+    }
+  }
+
+  if (drawing) {
+    took = true;   // nobody is picked or dragged while a walk is drawn
+    // A right click (not a drag of the camera) ends it, as in a strategy game.
+    const bool right_click = hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right) &&
+                             io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Right] < px(4) * px(4);
+    if (right_click) EndWalkTool();
+  }
+  return took;
+}
+
+void DirectorUi::DrawWalkTool(ImDrawList* list) {
+  const Item* drawing = nullptr;
+  for (const Item& item : doc_->shot().items) {
+    if (item.id == walk_actor_ && item.kind == ItemKind::Actor && item.marked) drawing = &item;
+  }
+  // The tool's small pop-up in the picture's corner: whose walk, Walk or Run, and Done.
+  if (drawing) {
+    const float h = px(30);
+    const float pad = px(8);
+    const std::string title = drawing->name + "'s walk";
+    const float title_w = TextWidth(fonts_.caption, title);
+    const float button_w = px(52);
+    const float width = pad + title_w + pad + button_w * 3 + px(4) * 2 + pad;
+    const ImVec2 box_min(monitor_.x + px(10), monitor_.y + monitor_.h - h - pad * 2 - px(8));
+    const ImVec2 box_max(box_min.x + width, box_min.y + h + pad * 2);
+    Glass(list, box_min, box_max, px(6), 215);
+    list->AddText(fonts_.caption, fonts_.caption->FontSize,
+                  ImVec2(box_min.x + pad, std::round(box_min.y + pad + (h - fonts_.caption->FontSize) * 0.5f)), color::kText,
+                  title.c_str());
+    float x = box_min.x + pad + title_w + pad;
+    const auto choice = [&](const char* id, const char* label, bool lit) {
+      const ImVec2 min(x, box_min.y + pad), max(x + button_w, box_min.y + pad + h);
+      x += button_w + px(4);
+      if (lit) list->AddRectFilled(min, max, WithAlpha(color::Accent(), 90), px(4));
+      return TextButton(id, label, min, max, {});
+    };
+    if (choice("##walk-gait-walk", "Walk", walk_gait_ == Gait::Walk)) walk_gait_ = Gait::Walk;
+    if (choice("##walk-gait-run", "Run", walk_gait_ == Gait::Run)) walk_gait_ = Gait::Run;
+    const bool done = choice("##walk-done", "Done", false);
+    // The gait of the walk being drawn follows the choice.
+    if (walk_drawn_ >= 0 && drawing->walks[static_cast<size_t>(walk_drawn_)].gait != walk_gait_) {
+      std::vector<Walk> walks = drawing->walks;
+      walks[static_cast<size_t>(walk_drawn_)].gait = walk_gait_;
+      StoreWalks(drawing->id, std::move(walks), "Draw walk", kDrawGesture);
+    }
+    const bool enter = !ImGui::GetIO().WantTextInput &&
+                       (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false));
+    if (done || enter) EndWalkTool();
+  }
+}
+
+void DirectorUi::DrawWalkSection(int item_id, const std::string& name) {
+  const Item* actor = nullptr;
+  for (const Item& item : doc_->shot().items) {
+    if (item.id == item_id && item.kind == ItemKind::Actor) actor = &item;
+  }
+  if (!actor) return;
+  Section("Walk", false);
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  const int fps = std::max(1, doc_->film().fps);
+  ImVec2 at = ImGui::GetCursorScreenPos();
+  const bool drawing = walk_actor_ == item_id;
+  if (TextButton("##walk-tool", drawing ? "Done drawing" : "Draw a walk", ImVec2(at.x, at.y + px(4)),
+                 ImVec2(at.x + row_width_, at.y + px(34)),
+                 drawing ? std::string("Ends the walk being drawn")
+                         : "Click the ground for each point of " + name + "'s walk, from the playhead")) {
+    if (drawing) {
+      EndWalkTool();
+    } else {
+      StartWalkTool(item_id);
+    }
+  }
+  at.y += px(42);
+  const std::vector<WalkBlock> blocks = WalkBlocksOf(*actor, fps, MeasuredGaits());
+  const float row = px(28);
+  for (size_t i = 0; i < actor->walks.size() && i < blocks.size(); ++i) {
+    const Walk& walk = actor->walks[i];
+    ImGui::PushID(static_cast<int>(i));
+    const bool picked = walk_item_ == item_id && walk_index_ == static_cast<int>(i);
+    const float button = px(24);
+    const float right = at.x + row_width_;
+    // Walk or run: one button that says which, the other on a click.
+    if (TextButton("##gait", GaitTitle(walk.gait), ImVec2(at.x, at.y), ImVec2(at.x + px(52), at.y + row - px(2)),
+                   walk.gait == Gait::Run ? "Runs: click to walk it" : "Walks: click to run it")) {
+      std::vector<Walk> walks = actor->walks;
+      walks[i].gait = walk.gait == Gait::Run ? Gait::Walk : Gait::Run;
+      // The walk being drawn: the tool's choice follows (it would put the old gait back).
+      if (walk_actor_ == item_id && walk_drawn_ == static_cast<int>(i)) walk_gait_ = walks[i].gait;
+      StoreWalks(item_id, std::move(walks), "Change walk", "");
+    }
+    char text[96];
+    std::snprintf(text, sizeof(text), "%.1f m, %.1f s, from %d", blocks[i].metres, blocks[i].seconds, walk.start);
+    DrawTextFit(list, fonts_.caption, ImVec2(at.x + px(60), at.y + std::round((row - px(2) - fonts_.caption->FontSize) * 0.5f)),
+                right - button - at.x - px(66), picked ? color::kText : color::kTextFaint, text);
+    if (IconButton("##remove-walk", Icon::Close, ImVec2(right - button, at.y + std::round((row - px(2) - button) * 0.5f)), button,
+                   "Remove this walk", {})) {
+      walk_item_ = item_id;
+      walk_index_ = static_cast<int>(i);
+      walk_point_ = -1;
+      RemovePickedWalk();
+      ImGui::PopID();
+      break;
+    }
+    ImGui::PopID();
+    at.y += row;
+  }
+  ImGui::SetCursorScreenPos(at);
+  ImGui::Dummy(ImVec2(row_width_, px(6)));
+}
+
+bool DirectorUi::WalkBarInput(const Item& item, bool clip_under, float lane_x, float lane_w, float span, bool hovered,
+                              bool activated, bool active, bool deactivated) {
+  const ImVec2 mouse = ImGui::GetIO().MousePos;
+  const int fps = std::max(1, doc_->film().fps);
+  const auto frame_of = [&](float x) { return static_cast<int>(std::round((x - lane_x) / lane_w * span)); };
+  const auto x_of = [&](double frame) { return lane_x + lane_w * static_cast<float>(frame) / span; };
+  if (activated && !clip_under && !item.walks.empty()) {
+    const std::vector<WalkBlock> blocks = WalkBlocksOf(item, fps, MeasuredGaits());
+    for (size_t i = 0; i < blocks.size(); ++i) {
+      const float x0 = x_of(blocks[i].start), x1 = std::max(x0 + px(3), x_of(blocks[i].start + blocks[i].frames));
+      if (mouse.x < x0 - Pixel() || mouse.x > x1) continue;
+      PickActor(item.id, false);
+      StopPlayback();
+      walk_item_ = item.id;
+      walk_index_ = static_cast<int>(i);
+      walk_point_ = -1;
+      walk_focus_ = true;   // Delete is the walk's now
+      clip_focus_ = false;
+      actor_focus_ = false;
+      key_focus_ = false;
+      walk_bar_item_ = item.id;
+      walk_bar_grab_ = frame_of(mouse.x) - blocks[i].start;
+      break;
+    }
+  }
+  const bool mine = walk_bar_item_ == item.id && walk_index_ >= 0 && walk_index_ < static_cast<int>(item.walks.size());
+  if (mine && active) {
+    std::vector<Walk> walks = item.walks;
+    // Kept inside the shot as it is: a bar dragged past its end would make it longer, and the
+    // timeline under the pointer with it, without end.
+    const std::vector<WalkBlock> blocks = WalkBlocksOf(item, fps, MeasuredGaits());
+    const int frames = blocks[static_cast<size_t>(walk_index_)].frames;
+    const int start = std::clamp(frame_of(mouse.x) - walk_bar_grab_, 0, std::max(0, doc_->shot().length - frames));
+    if (start != walks[static_cast<size_t>(walk_index_)].start) {
+      const Walk moved = walks[static_cast<size_t>(walk_index_)];
+      walks[static_cast<size_t>(walk_index_)].start = start;
+      StoreWalks(item.id, std::move(walks), "Move walk", kBarGesture);
+      // Settled, it may have gone before or after another: it stays the one picked.
+      for (const Item& now : doc_->shot().items) {
+        if (now.id == item.id) walk_index_ = IndexOfWalk(now.walks, moved, walk_index_);
+      }
+    }
+    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+  }
+  if (walk_bar_item_ == item.id && (deactivated || !active)) {
+    if (deactivated) doc_->EndGesture();
+    walk_bar_item_ = 0;
+  }
+  if (hovered && !clip_under && walk_bar_item_ == 0 && !item.walks.empty()) {
+    const std::vector<WalkBlock> blocks = WalkBlocksOf(item, fps, MeasuredGaits());
+    for (size_t i = 0; i < blocks.size(); ++i) {
+      const float x0 = x_of(blocks[i].start), x1 = x_of(blocks[i].start + blocks[i].frames);
+      if (mouse.x < x0 - Pixel() || mouse.x > x1) continue;
+      ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+      Tooltip(WalkText(item.walks[i].gait, blocks[i]) + ". Drag to move it, Delete removes it.", {});
+    }
+  }
+  return walk_bar_item_ == item.id;
+}
+
+void DirectorUi::DrawWalkBars(ImDrawList* rows, const Item& item, float top, float row, float lane_x, float lane_w, float span,
+                              bool hovered) {
+  if (item.walks.empty()) return;
+  const int fps = std::max(1, doc_->film().fps);
+  const ImVec2 mouse = ImGui::GetIO().MousePos;
+  const auto x_of = [&](double frame) { return std::round(lane_x + lane_w * static_cast<float>(frame) / span); };
+  const std::vector<WalkBlock> blocks = WalkBlocksOf(item, fps, MeasuredGaits());
+  const ImU32 tape = Tape(item.tape);
+  for (size_t i = 0; i < blocks.size(); ++i) {
+    const bool picked = walk_item_ == item.id && walk_index_ == static_cast<int>(i);
+    const ImVec2 min(x_of(blocks[i].start), top + px(4));
+    const ImVec2 max(std::max(min.x + px(3), x_of(blocks[i].start + blocks[i].frames)), top + row - px(5));
+    const bool lit = picked || (hovered && mouse.x >= min.x && mouse.x <= max.x);
+    // Set apart from a performance: darker, ringed in the actor's tape, with a line along it for the path.
+    SoftShadow(rows, min, max, px(4), px(3), 90);
+    FillV(rows, min, max, Blend(Hex(0x1E1E1E), tape, lit ? 0.30f : 0.18f), Blend(Hex(0x161616), tape, lit ? 0.22f : 0.12f), px(4));
+    rows->AddRect(min, max, picked ? color::Accent() : Blend(Hex(0x080808), tape, 0.55f), px(4), 0,
+                  picked ? std::max(1.0f, px(1.5f)) : Pixel());
+    const float mid = std::round((min.y + max.y) * 0.5f);
+    if (max.x - min.x > px(8)) {
+      const float thickness = px(item.walks[i].gait == Gait::Run ? 2.5f : 1.5f);
+      rows->AddLine(ImVec2(min.x + px(4), mid + px(5)), ImVec2(max.x - px(4), mid + px(5)), WithAlpha(tape, lit ? 230u : 170u), thickness);
+    }
+    if (max.x - min.x > px(30)) {
+      rows->PushClipRect(ImVec2(min.x + px(2), min.y), ImVec2(max.x - px(3), max.y), true);
+      rows->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(min.x + px(7), std::round(mid - fonts_.caption->FontSize * 0.5f - px(2))),
+                    lit ? color::kText : Hex(0xDADADA), WalkText(item.walks[i].gait, blocks[i]).c_str());
+      rows->PopClipRect();
+    }
+  }
+}
+
+}  // namespace bf6d::ui

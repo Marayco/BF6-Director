@@ -1,0 +1,495 @@
+#include "core/walk_plan.h"
+
+#include <cmath>
+#include <string>
+#include <vector>
+
+#include "check.h"
+#include "core/cast.h"
+
+#define CHECK_EQ(a, b) CHECK((a) == (b))
+#define CHECK_NEAR(a, b, e) CHECK(std::fabs(static_cast<double>(a) - static_cast<double>(b)) <= (e))
+
+using namespace bf6d;
+
+namespace {
+
+constexpr float kPi = 3.14159265f;
+
+GaitTiming Timing(float speed, float delay, float up, float down) {
+  GaitTiming t;
+  t.speed = speed;
+  t.delay = delay;
+  t.speed_up = up;
+  t.slow_down = down;
+  return t;
+}
+
+GaitTable Table() {
+  GaitTable table;
+  table.walk = Timing(1.5f, 0.2f, 0.6f, 0.4f);
+  table.run = Timing(4.5f, 0.2f, 0.8f, 0.6f);
+  return table;
+}
+
+Walk MakeWalk(int start, Gait gait, std::vector<WalkPoint> points) {
+  Walk walk;
+  walk.start = start;
+  walk.gait = gait;
+  walk.points = std::move(points);
+  return walk;
+}
+
+float Wrap(float a) { return std::remainder(a, 2 * kPi); }
+
+void GaitsHaveNamesAndTheGamesSpeeds() {
+  Gait gait = Gait::Run;
+  CHECK(GaitFromName("walk", &gait));
+  CHECK(gait == Gait::Walk);
+  CHECK(GaitFromName("run", &gait));
+  CHECK(gait == Gait::Run);
+  CHECK(!GaitFromName("crawl", &gait));
+  CHECK(std::string(GaitName(Gait::Walk)) == "walk");
+  CHECK(std::string(GaitName(Gait::Run)) == "run");
+  // The path follower's DesiredMoveSpeed.
+  CHECK_EQ(GaitMoveSpeed(Gait::Walk), 3);
+  CHECK_EQ(GaitMoveSpeed(Gait::Run), 4);
+}
+
+void APathIsMeasuredAlongTheGround() {
+  const WalkPoint from{0, 0, 0};
+  CHECK_NEAR(PathLength(from, {{3, 0, 4}}), 5.0, 1e-5);
+  // Heights do not count: the speed is measured along the ground.
+  CHECK_NEAR(PathLength(from, {{3, 10, 4}}), 5.0, 1e-5);
+  CHECK_NEAR(PathLength(from, {{3, 0, 4}, {3, 0, 10}}), 11.0, 1e-5);
+  CHECK_NEAR(PathLength(from, {}), 0.0, 1e-9);
+}
+
+void AWalkLastsItsStartItsCruiseAndItsStop() {
+  // T(L) = delay + speed_up / 2 + L / v + slow_down / 2.
+  const GaitTiming t = Timing(2.0f, 0.2f, 0.6f, 0.4f);
+  CHECK_NEAR(WalkSeconds(10.0, t), 0.2 + 0.3 + 5.0 + 0.2, 1e-6);
+  CHECK_NEAR(WalkSeconds(20.0, t), 0.2 + 0.3 + 10.0 + 0.2, 1e-6);
+  CHECK_NEAR(WalkSeconds(0.0, t), 0.0, 1e-9);
+  // The longer the path, the longer the walk ("it shows on the timeline as the path gets longer").
+  double last = 0;
+  for (double metres = 0.05; metres < 30; metres += 0.37) {
+    const double seconds = WalkSeconds(metres, t);
+    CHECK(seconds > last);
+    last = seconds;
+  }
+  // A run of the same path is shorter ("each walking or running animation changes how long").
+  const GaitTable table = Table();
+  CHECK(WalkSeconds(12.0, table[Gait::Run]) < WalkSeconds(12.0, table[Gait::Walk]));
+}
+
+void HeGathersSpeedCruisesAndComesToAStand() {
+  const GaitTiming t = Timing(2.0f, 0.2f, 0.6f, 0.4f);
+  const double metres = 10.0;
+  const double total = WalkSeconds(metres, t);
+  CHECK_NEAR(DistanceAt(0.0, metres, t), 0.0, 1e-9);
+  CHECK_NEAR(DistanceAt(0.1, metres, t), 0.0, 1e-9);   // still standing
+  CHECK_NEAR(DistanceAt(total, metres, t), metres, 1e-6);
+  CHECK_NEAR(DistanceAt(total + 5, metres, t), metres, 1e-9);
+  CHECK_NEAR(DistanceAt(-1.0, metres, t), 0.0, 1e-9);
+  // Never back, and at full speed in the middle.
+  double last = 0;
+  for (double s = 0; s <= total + 0.5; s += 0.01) {
+    const double d = DistanceAt(s, metres, t);
+    CHECK(d >= last - 1e-9);
+    CHECK(d <= metres + 1e-9);
+    last = d;
+  }
+  const double mid = total * 0.5;
+  CHECK_NEAR((DistanceAt(mid + 0.05, metres, t) - DistanceAt(mid - 0.05, metres, t)) / 0.1, 2.0, 1e-4);
+  // A step too short to reach full speed still ends where it should, when it should.
+  const double short_walk = 0.3;
+  const double short_total = WalkSeconds(short_walk, t);
+  CHECK(short_total > t.delay);
+  CHECK_NEAR(DistanceAt(short_total, short_walk, t), short_walk, 1e-6);
+  CHECK(DistanceAt(short_total * 0.6, short_walk, t) > 0);
+  CHECK(DistanceAt(short_total * 0.6, short_walk, t) < short_walk);
+  // Where a walk is just long enough to reach full speed, short and long agree.
+  const double edge = 2.0 * (0.6 + 0.4) / 2.0;
+  CHECK_NEAR(WalkSeconds(edge - 1e-4, t), WalkSeconds(edge + 1e-4, t), 1e-3);
+  // A gait with no start or stop of its own is distance over speed.
+  const GaitTiming flat = Timing(3.0f, 0, 0, 0);
+  CHECK_NEAR(WalkSeconds(9.0, flat), 3.0, 1e-6);
+  CHECK_NEAR(DistanceAt(1.0, 9.0, flat), 3.0, 1e-6);
+}
+
+void APlaceAlongThePathFacesTheWayHeGoes() {
+  const WalkPoint from{0, 1, 0};
+  const std::vector<WalkPoint> points = {{10, 1, 0}, {10, 3, 10}};
+  OnPath at = AlongPath(from, points, 0.0);
+  CHECK_NEAR(at.position[0], 0, 1e-5);
+  CHECK_NEAR(at.position[1], 1, 1e-5);
+  // Going along +x: forward is (-sin h, 0, -cos h), so h = -pi/2.
+  at = AlongPath(from, points, 4.0);
+  CHECK_NEAR(at.position[0], 4, 1e-5);
+  CHECK_NEAR(at.position[2], 0, 1e-5);
+  CHECK_NEAR(Wrap(at.heading - (-kPi / 2)), 0, 1e-4);
+  // Along +z, the height following the points: h = pi.
+  at = AlongPath(from, points, 15.0);
+  CHECK_NEAR(at.position[0], 10, 1e-5);
+  CHECK_NEAR(at.position[1], 2, 1e-5);
+  CHECK_NEAR(at.position[2], 5, 1e-5);
+  CHECK_NEAR(Wrap(at.heading - kPi), 0, 1e-4);
+  // At the end, and past it: the last point, facing the last way.
+  at = AlongPath(from, points, 25.0);
+  CHECK_NEAR(at.position[0], 10, 1e-5);
+  CHECK_NEAR(at.position[2], 10, 1e-5);
+  CHECK_NEAR(Wrap(at.heading - kPi), 0, 1e-4);
+  // He turns round a corner, not on it: halfway at the corner itself, and without a jump.
+  // From -pi/2 (+x) to pi (+z) the short way round: halfway is -3pi/4, along (1, 0, 1).
+  at = AlongPath(from, points, 10.0);
+  CHECK_NEAR(Wrap(at.heading - (-3 * kPi / 4)), 0, 0.05);
+  float last = AlongPath(from, points, 9.0).heading;
+  for (double m = 9.0; m <= 11.0; m += 0.02) {
+    const float h = AlongPath(from, points, m).heading;
+    CHECK(std::fabs(Wrap(h - last)) < 0.1f);
+    last = h;
+  }
+  // A path of no points: where he stands, the way he faced is not known here (0).
+  at = AlongPath(from, {}, 3.0);
+  CHECK_NEAR(at.position[0], 0, 1e-6);
+  CHECK_NEAR(at.position[1], 1, 1e-6);
+}
+
+void ThePointsStillAhead() {
+  const WalkPoint from{0, 0, 0};
+  const std::vector<WalkPoint> points = {{5, 0, 0}, {5, 0, 5}, {10, 0, 5}};
+  CHECK_EQ(PointsAhead(from, points, 0.0).size(), size_t{3});
+  CHECK_EQ(PointsAhead(from, points, 4.0).size(), size_t{3});
+  const std::vector<WalkPoint> on = PointsAhead(from, points, 6.0);
+  CHECK_EQ(on.size(), size_t{2});
+  CHECK_NEAR(on[0][2], 5, 1e-6);
+  CHECK_EQ(PointsAhead(from, points, 14.0).size(), size_t{1});
+  CHECK_EQ(PointsAhead(from, points, 15.0).size(), size_t{0});
+  CHECK_EQ(PointsAhead(from, points, 99.0).size(), size_t{0});
+}
+
+void WalksAreBlocksOnTheTimelineEachFromWhereTheLastEnded() {
+  const GaitTable table = Table();
+  const WalkPoint mark{0, 0, 0};
+  std::vector<Walk> walks = {MakeWalk(60, Gait::Walk, {{9, 0, 0}}), MakeWalk(600, Gait::Run, {{9, 0, 9}})};
+  const std::vector<WalkBlock> blocks = WalkBlocks(walks, mark, 0.0f, 60, table);
+  CHECK_EQ(blocks.size(), size_t{2});
+  CHECK_EQ(blocks[0].start, 60);
+  CHECK_NEAR(blocks[0].metres, 9.0, 1e-5);
+  CHECK_NEAR(blocks[0].seconds, WalkSeconds(9.0, table.walk), 1e-6);
+  CHECK_EQ(blocks[0].frames, static_cast<int>(std::ceil(blocks[0].seconds * 60 - 1e-9)));
+  // The second sets off where the first left him, facing the way he went.
+  CHECK_NEAR(blocks[1].from[0], 9, 1e-6);
+  CHECK_NEAR(blocks[1].from[2], 0, 1e-6);
+  CHECK_NEAR(Wrap(blocks[1].from_heading - (-kPi / 2)), 0, 1e-4);
+  CHECK_NEAR(blocks[1].metres, 9.0, 1e-5);
+  CHECK_NEAR(blocks[1].seconds, WalkSeconds(9.0, table.run), 1e-6);
+  // Where the time is.
+  CHECK_EQ(WalkAt(blocks, 59.9), -1);
+  CHECK_EQ(WalkAt(blocks, 60.0), 0);
+  CHECK_EQ(WalkAt(blocks, 60.0 + blocks[0].frames - 0.01), 0);
+  CHECK_EQ(WalkAt(blocks, 60.0 + blocks[0].frames), -1);
+  CHECK_EQ(WalkAt(blocks, 600.5), 1);
+  // A walk with no points yet is a frame long and goes nowhere.
+  const std::vector<WalkBlock> empty = WalkBlocks({MakeWalk(10, Gait::Walk, {})}, mark, 0.0f, 60, table);
+  CHECK_EQ(empty[0].frames, 1);
+  CHECK_NEAR(empty[0].metres, 0, 1e-9);
+}
+
+void WhereHeStandsAtAnyTime() {
+  const GaitTable table = Table();
+  const WalkPoint mark{1, 0, 1};
+  const float facing = 0.7f;
+  std::vector<Walk> walks = {MakeWalk(60, Gait::Walk, {{11, 0, 1}}), MakeWalk(1200, Gait::Run, {{11, 0, 11}})};
+  const std::vector<WalkBlock> blocks = WalkBlocks(walks, mark, facing, 60, table);
+  // On his mark, the way he faces, until he sets off.
+  Stand s = StandAt(walks, mark, facing, 0.0, 60, table);
+  CHECK_EQ(s.walk, -1);
+  CHECK_NEAR(s.position[0], 1, 1e-6);
+  CHECK_NEAR(s.heading, facing, 1e-6);
+  s = StandAt(walks, mark, facing, 60.0, 60, table);   // setting off: not moved yet
+  CHECK_EQ(s.walk, 0);
+  CHECK_NEAR(s.position[0], 1, 1e-6);
+  // Halfway through the walk's time, past halfway along it (he started slow, stops slower).
+  const double half = 60.0 + blocks[0].seconds * 60 * 0.5;
+  s = StandAt(walks, mark, facing, half, 60, table);
+  CHECK_EQ(s.walk, 0);
+  CHECK(s.position[0] > 1 && s.position[0] < 11);
+  CHECK_NEAR(s.metres, DistanceAt(blocks[0].seconds * 0.5, 10.0, table.walk), 1e-4);
+  CHECK_NEAR(Wrap(s.heading - (-kPi / 2)), 0, 1e-4);
+  // At its end, and until the next: the last point, facing the way he went.
+  s = StandAt(walks, mark, facing, 60.0 + blocks[0].frames + 5, 60, table);
+  CHECK_EQ(s.walk, -1);
+  CHECK_NEAR(s.position[0], 11, 1e-5);
+  CHECK_NEAR(Wrap(s.heading - (-kPi / 2)), 0, 1e-4);
+  // The second walk from there; after it, at its end.
+  s = StandAt(walks, mark, facing, 1200.0 + blocks[1].frames * 0.5, 60, table);
+  CHECK_EQ(s.walk, 1);
+  CHECK_NEAR(s.position[0], 11, 1e-5);
+  CHECK(s.position[2] > 1 && s.position[2] < 11);
+  s = StandAt(walks, mark, facing, 99999.0, 60, table);
+  CHECK_NEAR(s.position[2], 11, 1e-5);
+  CHECK_NEAR(Wrap(s.heading - kPi), 0, 1e-4);
+  // No walks: his mark.
+  s = StandAt({}, mark, facing, 500.0, 60, table);
+  CHECK_NEAR(s.position[0], 1, 1e-6);
+  CHECK_NEAR(s.heading, facing, 1e-6);
+}
+
+void WalksStayInOrderAndApart() {
+  const GaitTable table = Table();
+  const WalkPoint mark{0, 0, 0};
+  std::vector<Walk> walks;
+  CHECK_EQ(PlaceWalk(&walks, MakeWalk(300, Gait::Walk, {{0, 0, 3}}), mark, 0.0f, 60, table), 0);
+  CHECK_EQ(PlaceWalk(&walks, MakeWalk(0, Gait::Walk, {{6, 0, 0}}), mark, 0.0f, 60, table), 0);
+  CHECK_EQ(walks[0].start, 0);
+  CHECK_EQ(walks[1].start, 300);
+  // A walk that would set off before the last has ended sets off where it ends.
+  const int index = PlaceWalk(&walks, MakeWalk(100, Gait::Walk, {{0, 0, 0}}), mark, 0.0f, 60, table);
+  CHECK_EQ(index, 1);
+  std::vector<WalkBlock> blocks = WalkBlocks(walks, mark, 0.0f, 60, table);
+  CHECK_EQ(blocks[1].start, std::max(100, blocks[0].start + blocks[0].frames));
+  for (size_t i = 1; i < blocks.size(); ++i) CHECK(blocks[i].start >= blocks[i - 1].start + blocks[i - 1].frames);
+  // The path of the first grows: it lasts longer, and the walks after it move on with it.
+  walks[0].points.push_back({6, 0, 30});
+  SettleWalks(&walks, mark, 0.0f, 60, table);
+  blocks = WalkBlocks(walks, mark, 0.0f, 60, table);
+  CHECK(blocks[0].frames > 300);
+  for (size_t i = 1; i < blocks.size(); ++i) CHECK(blocks[i].start >= blocks[i - 1].start + blocks[i - 1].frames);
+  // A run of it is shorter, and the walks after it keep their places then.
+  const int before = blocks[1].start;
+  const int walked = blocks[0].frames;
+  walks[0].gait = Gait::Run;
+  SettleWalks(&walks, mark, 0.0f, 60, table);
+  blocks = WalkBlocks(walks, mark, 0.0f, 60, table);
+  CHECK(blocks[1].start == before);
+  CHECK(blocks[0].frames < walked);
+  CHECK_EQ(PlaceWalk(nullptr, MakeWalk(0, Gait::Walk, {}), mark, 0.0f, 60, table), -1);
+}
+
+void AnActorsWalksGoFromHisMark() {
+  const GaitTable table = Table();
+  Item item;
+  item.kind = ItemKind::Actor;
+  item.position[0] = 2;
+  item.position[1] = 0.5f;
+  item.position[2] = -1;
+  item.marked = true;
+  item.heading = 90;   // degrees, as the film keeps it
+  item.walks = {MakeWalk(30, Gait::Walk, {{2, 0.5f, 5}}), MakeWalk(600, Gait::Run, {{8, 0.5f, 5}})};
+  CHECK_NEAR(MarkOf(item)[0], 2, 1e-6);
+  CHECK_NEAR(MarkOf(item)[1], 0.5, 1e-6);
+  CHECK_NEAR(MarkHeading(item), kPi / 2, 1e-5);
+  const std::vector<WalkBlock> blocks = WalkBlocksOf(item, 60, table);
+  CHECK_EQ(blocks.size(), size_t{2});
+  CHECK_NEAR(blocks[0].metres, 6.0, 1e-5);
+  // The shot must reach the end of the last.
+  CHECK_EQ(WalksEnd(blocks), blocks[1].start + blocks[1].frames);
+  CHECK_EQ(WalksEnd({}), 0);
+  const Stand at = StandOf(item, 30 + blocks[0].frames + 1, 60, table);
+  CHECK_NEAR(at.position[2], 5, 1e-5);
+}
+
+void APointIsPickedWhereItIsSeen() {
+  CameraView view;
+  view.position[0] = 0;
+  view.position[1] = 2;
+  view.position[2] = 0;
+  view.fov = 60;
+  const float aspect = 16.0f / 9.0f;
+  const std::vector<Walk> walks = {MakeWalk(0, Gait::Walk, {{1, 0, -8}, {-2, 0, -12}}), MakeWalk(300, Gait::Run, {{3, 0, -6}})};
+  // Where each point is in the picture, as the editor draws it.
+  for (size_t w = 0; w < walks.size(); ++w) {
+    for (size_t p = 0; p < walks[w].points.size(); ++p) {
+      float u = 0, v = 0;
+      CHECK(PictureOf(view, aspect, walks[w].points[p].data(), &u, &v));
+      const WalkPick pick = WalkPointAt(walks, view, aspect, u + 0.004f, v - 0.003f, 0.012f);
+      CHECK_EQ(pick.walk, static_cast<int>(w));
+      CHECK_EQ(pick.point, static_cast<int>(p));
+    }
+  }
+  // Nowhere near one: none.
+  const WalkPick none = WalkPointAt(walks, view, aspect, 0.02f, 0.02f, 0.012f);
+  CHECK_EQ(none.walk, -1);
+  CHECK_EQ(none.point, -1);
+}
+
+// --- the game walking him, as the film goes ---
+
+Shot ShotWith(std::vector<Walk> walks, int id = 7) {
+  Shot shot;
+  shot.length = 6000;
+  Item item;
+  item.id = id;
+  item.kind = ItemKind::Actor;
+  item.marked = true;
+  item.walks = std::move(walks);
+  shot.items.push_back(item);
+  return shot;
+}
+
+uint64_t Soldier(int item) { return item == 7 ? 0xABC : 0; }
+
+void ThePlayingFilmSendsHimOffOnceAtTheStart() {
+  const GaitTable table = Table();
+  const Shot shot = ShotWith({MakeWalk(60, Gait::Run, {{10, 0, 0}, {10, 0, 10}})});
+  WalkFollower follower;
+  CHECK(follower.Tick(shot, 0, 60, true, Soldier, table).empty());
+  CHECK(!follower.Walking(7));
+  std::vector<WalkOrder> orders = follower.Tick(shot, 61, 60, true, Soldier, table);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(orders[0].what == WalkOrder::What::Go);
+  CHECK_EQ(orders[0].item, 7);
+  CHECK_EQ(orders[0].soldier, uint64_t{0xABC});
+  CHECK(orders[0].gait == Gait::Run);
+  CHECK_EQ(orders[0].points.size(), size_t{2});
+  CHECK(follower.Walking(7));
+  // Asked once: the game walks him from there, as the film plays on frame by frame.
+  for (double t = 62; t < 400; t += 1.0) CHECK(follower.Tick(shot, t, 60, true, Soldier, table).empty());
+  CHECK(follower.Walking(7));
+}
+
+void AFilmThatStopsOrAWorldTooSlowHaltsHim() {
+  const GaitTable table = Table();
+  const Shot shot = ShotWith({MakeWalk(0, Gait::Walk, {{10, 0, 0}})});
+  WalkFollower follower;
+  CHECK_EQ(follower.Tick(shot, 10, 60, true, Soldier, table).size(), size_t{1});
+  std::vector<WalkOrder> orders = follower.Tick(shot, 20, 60, false, Soldier, table);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(orders[0].what == WalkOrder::What::Halt);
+  CHECK(!follower.Walking(7));
+  // Standing, nothing more is asked: he stands where the plan has him (the keeper's).
+  CHECK(follower.Tick(shot, 20, 60, false, Soldier, table).empty());
+  // Played on from inside the walk: sent off from there, with the points still ahead.
+  orders = follower.Tick(shot, 300, 60, true, Soldier, table);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(orders[0].what == WalkOrder::What::Go);
+  const Stand at = StandAt(shot.items[0].walks, {0, 0, 0}, 0.0f, 300, 60, table);
+  CHECK_NEAR(orders[0].from[0], at.position[0], 1e-4);
+}
+
+void AtTheWalksEndHeIsLetGoAfterAMoment() {
+  const GaitTable table = Table();
+  const Shot shot = ShotWith({MakeWalk(0, Gait::Walk, {{3, 0, 0}})});
+  const std::vector<WalkBlock> blocks = WalkBlocks(shot.items[0].walks, {0, 0, 0}, 0.0f, 60, table);
+  const int end = blocks[0].start + blocks[0].frames;
+  WalkFollower follower;
+  follower.Tick(shot, 1, 60, true, Soldier, table);
+  // A moment past the end he may still be arriving: still the game's.
+  CHECK(follower.Tick(shot, end + 5, 60, true, Soldier, table).empty());
+  CHECK(follower.Walking(7));
+  std::vector<WalkOrder> orders = follower.Tick(shot, end + 60, 60, true, Soldier, table);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(orders[0].what == WalkOrder::What::Halt);
+  CHECK(!follower.Walking(7));
+}
+
+void ATimeMovedByHandSendsHimAgain() {
+  const GaitTable table = Table();
+  const Shot shot = ShotWith({MakeWalk(0, Gait::Walk, {{30, 0, 0}})});
+  WalkFollower follower;
+  CHECK_EQ(follower.Tick(shot, 1, 60, true, Soldier, table).size(), size_t{1});
+  CHECK(follower.Tick(shot, 2, 60, true, Soldier, table).empty());
+  // The playhead taken back (or far ahead) while it plays: he goes from where the plan has him then.
+  std::vector<WalkOrder> orders = follower.Tick(shot, 600, 60, true, Soldier, table);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(orders[0].what == WalkOrder::What::Go);
+  orders = follower.Tick(shot, 100, 60, true, Soldier, table);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(orders[0].what == WalkOrder::What::Go);
+}
+
+void TheNextWalkTakesOverAndLeavingLetsGo() {
+  const GaitTable table = Table();
+  std::vector<Walk> walks = {MakeWalk(0, Gait::Walk, {{3, 0, 0}}), MakeWalk(0, Gait::Run, {{3, 0, 9}})};
+  SettleWalks(&walks, {0, 0, 0}, 0.0f, 60, table);
+  const Shot shot = ShotWith(walks);
+  const std::vector<WalkBlock> blocks = WalkBlocks(walks, {0, 0, 0}, 0.0f, 60, table);
+  WalkFollower follower;
+  CHECK_EQ(follower.Tick(shot, 1, 60, true, Soldier, table).size(), size_t{1});
+  double t = 1;
+  int goes = 0;
+  for (; t < blocks[1].start + 10; t += 1) {
+    for (const WalkOrder& order : follower.Tick(shot, t, 60, true, Soldier, table)) {
+      if (order.what == WalkOrder::What::Go) {
+        ++goes;
+        CHECK_EQ(order.walk, 1);
+        CHECK(order.gait == Gait::Run);
+      }
+    }
+  }
+  CHECK_EQ(goes, 1);
+  std::vector<WalkOrder> left = follower.Leave();
+  CHECK_EQ(left.size(), size_t{1});
+  CHECK(left[0].what == WalkOrder::What::Halt);
+  CHECK(!follower.Walking(7));
+  // An actor without a soldier is asked nothing.
+  const Shot other = ShotWith({MakeWalk(0, Gait::Walk, {{3, 0, 0}})}, 8);
+  WalkFollower none;
+  CHECK(none.Tick(other, 5, 60, true, Soldier, table).empty());
+}
+
+// Where the game has no path for him (no navmesh under the actors' marks, measured 2026-12-08: the
+// follower gave status 4 within two of its updates), the walk is the plan's: the keeper glides him
+// along it, and it is not asked of the game again on every tick.
+void AWalkTheGameGivesUpIsGlided() {
+  const GaitTable table = Table();
+  const Shot shot = ShotWith({MakeWalk(0, Gait::Walk, {{30, 0, 0}})});
+  WalkFollower follower;
+  CHECK_EQ(follower.Tick(shot, 1, 60, true, Soldier, table).size(), size_t{1});
+  CHECK(follower.Walking(7));
+  follower.Refuse(7);
+  CHECK(!follower.Walking(7));
+  for (double t = 2; t < 300; t += 1) CHECK(follower.Tick(shot, t, 60, true, Soldier, table).empty());
+  CHECK(!follower.Walking(7));
+  // The time moved by hand: asked again (the game may have a path from there).
+  std::vector<WalkOrder> orders = follower.Tick(shot, 900, 60, true, Soldier, table);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(orders[0].what == WalkOrder::What::Go);
+  CHECK(follower.Walking(7));
+  // Refusing one who is not walking changes nothing.
+  WalkFollower idle;
+  idle.Refuse(7);
+  CHECK(!idle.Walking(7));
+  CHECK_EQ(idle.Tick(shot, 1, 60, true, Soldier, table).size(), size_t{1});
+  CHECK(idle.Walking(7));
+}
+
+// The plan's gaits as the game's soldiers went (W4, 2026-12-08, a made Friendlies Assault US on the
+// navmesh, his AI order's speed set to the gait, arrival radius 0.1 m): straight walks of 5, 10 and
+// 15 m took 2.6, 4.93 and 7.3 s walking (2.16 m/s), 2.2, 3.90 and 5.5 s running (3.06 m/s).
+void TheMeasuredGaitsTakeTheTimesMeasured() {
+  const GaitTable gaits = MeasuredGaits();
+  CHECK_NEAR(WalkSeconds(10, gaits.walk), 4.93, 0.1);
+  CHECK_NEAR(WalkSeconds(5, gaits.walk), 2.6, 0.15);
+  CHECK_NEAR(WalkSeconds(15, gaits.walk), 7.3, 0.15);
+  CHECK_NEAR(WalkSeconds(10, gaits.run), 3.90, 0.1);
+  CHECK_NEAR(WalkSeconds(5, gaits.run), 2.2, 0.15);
+  CHECK_NEAR(WalkSeconds(15, gaits.run), 5.5, 0.15);
+  CHECK(gaits.run.speed > gaits.walk.speed);
+}
+
+}  // namespace
+
+int main() {
+  GaitsHaveNamesAndTheGamesSpeeds();
+  APathIsMeasuredAlongTheGround();
+  AWalkLastsItsStartItsCruiseAndItsStop();
+  HeGathersSpeedCruisesAndComesToAStand();
+  APlaceAlongThePathFacesTheWayHeGoes();
+  ThePointsStillAhead();
+  WalksAreBlocksOnTheTimelineEachFromWhereTheLastEnded();
+  WhereHeStandsAtAnyTime();
+  WalksStayInOrderAndApart();
+  AnActorsWalksGoFromHisMark();
+  APointIsPickedWhereItIsSeen();
+  ThePlayingFilmSendsHimOffOnceAtTheStart();
+  AFilmThatStopsOrAWorldTooSlowHaltsHim();
+  AtTheWalksEndHeIsLetGoAfterAMoment();
+  ATimeMovedByHandSendsHimAgain();
+  TheNextWalkTakesOverAndLeavingLetsGo();
+  AWalkTheGameGivesUpIsGlided();
+  TheMeasuredGaitsTakeTheTimesMeasured();
+  return test::Finish("walk_plan_tests");
+}

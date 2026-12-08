@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "core/key_ease.h"
+#include "core/walk.h"
 
 namespace bf6d {
 
@@ -62,6 +63,9 @@ struct Item {
   // of that kind for an actor that has none (core/cast.h PlanCast), so a film brings its actors.
   // Empty for one of the level's own soldiers taken into the film: he is never made.
   std::string kit;
+  // An actor's walks, in the order of their starts and never overlapping (core/walk_plan.h
+  // SettleWalks). Where he stands at any time follows from them and his mark (StandAt).
+  std::vector<Walk> walks;
   std::string animation;
   float speed = 1.0f;
 
@@ -181,6 +185,16 @@ class Document {
   // The cinematic: looks through CinematicCamera and plays its path once, from its first key
   // to its last. False, and nothing changes, when there is no such camera.
   bool PlayCinematic();
+  // Whether the film plays, or stands paused, as the cinematic: the view flies its camera's path
+  // while it plays, whichever view the person looks through. Over when it ends, is stopped, or a
+  // plain Play takes its place.
+  bool cinematic() const { return cinematic_; }
+  // Stopped by TogglePlay, to go on from there.
+  bool paused() const { return paused_; }
+  // The pause key (N) and the Play/Pause button: a playing film pauses where it is; a paused one
+  // goes on from there as it was playing (a cinematic as the cinematic); one stopped plays (Play).
+  // Never an edit, and never anything to the world.
+  void TogglePlay();
   void Stop();
   // Moves the film on by `seconds` of the clock, times the playback speed.
   void Advance(float seconds);
@@ -232,6 +246,8 @@ class Document {
   int playhead_ = 0;
   double fraction_ = 0;
   bool playing_ = false;
+  bool paused_ = false;      // stopped by TogglePlay: it goes on as it was
+  bool cinematic_ = false;
   int stop_at_ = -1;         // PlayRange's last frame; -1: the shot's
   float speed_ = 1.0f;
   bool looking_through_ = false;

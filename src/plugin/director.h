@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "core/take.h"
+#include "core/walk_plan.h"
 #include "ui/director_ui.h"
 
 namespace bf6d::director {
@@ -113,12 +114,11 @@ bool UnkeyLast(std::string* error);   // L: take the camera's last key away
 // F3, and the editor's Play cinematic: the camera's path once, first key to last.
 bool PlayCinematic(std::string* error);
 void Stop();
-// The world stopped or goes on by some other way than N: a playing film waits for it.
-void HoldWithWorld(bool frozen);
-// N: the world and the film stop together and go together (core/time_control.h PauseOrUnpause).
-// `frozen`: what the world is afterwards. False, and nothing changed, when the world's clock is
-// out of reach.
-bool TogglePause(bool* frozen, std::string* error);
+// N and the timeline's Play/Pause: a playing film pauses where it is, a paused one goes on (a
+// paused Play cinematic stays one), a stopped one plays from the playhead (Document::TogglePlay).
+// The world is not touched: a film through a frozen world poses its actors itself. True when the
+// film plays afterwards.
+bool TogglePlay();
 // The film's playback speed (host_timescale): the film, its camera, its actors and the world.
 bool SetSpeed(float speed, std::string* error);
 // Whether the view is the film's camera while the film stands (Document::looking_through).
@@ -131,7 +131,8 @@ struct State {
   int playhead = 0;
   double time = 0;             // frames, with the part of one played
   bool playing = false;
-  bool held = false;
+  bool paused = false;         // a film paused by N (Document::paused)
+  bool cinematic = false;      // the film plays (or pauses in) Play cinematic (Document::cinematic)
   float speed = 1.0f;          // the film's playback speed (Document::speed)
   bool looking_through = false;   // the view is the film's camera (Document::looking_through)
   int camera = 0;              // id of the camera in use
@@ -198,6 +199,27 @@ struct ClipState {
   std::string cue;
 };
 std::vector<ClipState> Clips();
+
+// The actors' walks (core/walk.h): a path from where the last left him (his mark for the first),
+// walked or run, from a frame on, as long as the path and the gait make it (core/walk_plan.h). For
+// commands; the editor edits them in the film itself. Each settles the actor's walks (SettleWalks)
+// and makes the shot long enough for the last. AddWalk returns the walk's index, -1 with the reason.
+int AddWalk(int item, int start, Gait gait, const std::vector<WalkPoint>& points, std::string* error);
+// Its path, gait or start anew (`walk` whole).
+bool EditWalk(int item, int index, const Walk& walk, std::string* error);
+bool RemoveWalk(int item, int index, std::string* error);
+struct WalkState {
+  int item = 0;
+  int index = 0;
+  Walk walk;
+  int frames = 0;          // on the timeline
+  double metres = 0;
+  double seconds = 0;
+  bool walking = false;    // the game walks his soldier along it now
+};
+std::vector<WalkState> Walks();
+// Where the plan has the actor at `frame` (core/walk_plan.h StandAt). False for no such actor.
+bool WalkStand(int item, double frame, Stand* out);
 
 // A video of the camera's path, first key to last (ui::Host::ExportVideo). With no path it goes to
 // Documents\BF6 Director\Videos under the film's time. False when one is being written.

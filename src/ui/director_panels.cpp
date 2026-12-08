@@ -1306,6 +1306,7 @@ void DirectorUi::DrawActorPage() {
   DrawPlayedBy(id, name, here ? &shown : nullptr);
   DrawMark(id, name, here ? &shown : nullptr);
   if (here) DrawStage(shown.id, name);
+  DrawWalkSection(id, name);   // walk_tool.cpp
   DrawAnimations();
 }
 
@@ -1646,7 +1647,7 @@ void DirectorUi::DrawTimeline() {
   const float button = px(28);
   const float by = area.y + std::round((strip - button) * 0.5f);
   float x = area.x + px(10);
-  const bool moving = PlayButtonShowsPause(doc_->playing(), held_);
+  const bool moving = doc_->playing();
   const GroupButton transport[] = {{"to-start", Icon::ToStart},
                                    {"step-back", Icon::StepBack},
                                    {"play", moving ? Icon::Pause : Icon::Play, moving},
@@ -2005,7 +2006,9 @@ void DirectorUi::DrawTimeline() {
         on_end = mouse.x >= x1 - px(6) && x1 - x0 >= px(12);
       }
     }
-    if (activated) {
+    // walk_tool.cpp: his walks' bars, picked and moved; a clip over one is the clip's.
+    const bool walk_bar = WalkBarInput(item, under >= 0, lane_x, lane_w, length, lane_hovered, activated, active, deactivated);
+    if (activated && !walk_bar) {
       StopPlayback();
       if (under >= 0) {
         clip_item_ = item.id;
@@ -2021,7 +2024,7 @@ void DirectorUi::DrawTimeline() {
       }
     }
     const bool mine = clip_item_ == item.id && clip_index_ >= 0 && clip_index_ < static_cast<int>(item.clips.size());
-    if (active) {
+    if (active && !walk_bar) {
       StopPlayback();
       if (clip_drag_ != 0 && mine) {
         // Tried on a copy first: an undo step is made only for a change.
@@ -2078,14 +2081,15 @@ void DirectorUi::DrawTimeline() {
       rows->AddRectFilled(lane_min, lane_max, Hex(0x181818));
     }
     HLine(rows, lane_min.x, lane_max.x, at.y + row - Pixel(), Hex(0x0B0B0B));
-    if (item.clips.empty() && (current || lane_hovered)) {
+    if (item.clips.empty() && item.walks.empty() && (current || lane_hovered)) {
       rows->AddText(fonts_.caption, fonts_.caption->FontSize,
                     ImVec2(lane_x + px(4), at.y + std::round((row - fonts_.caption->FontSize) * 0.5f)), color::kTextFaint,
                     "No performance yet: + on a cue of the Actor page, or a clip dragged from the animation browser");
     }
 
-    // The clips: blocks in the actor's tape colour, each with its cue's name.
+    // The clips: blocks in the actor's tape colour, each with its cue's name, over his walks' bars.
     rows->PushClipRect(lane_min, lane_max, true);
+    DrawWalkBars(rows, item, at.y, row, lane_x, lane_w, length, lane_hovered && under < 0);
     for (size_t i = 0; i < item.clips.size(); ++i) {
       const Clip& clip = item.clips[i];
       const bool picked = mine && static_cast<int>(i) == clip_index_;

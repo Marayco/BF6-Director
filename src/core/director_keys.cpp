@@ -13,7 +13,8 @@ struct Named {
 // The bindings of core/keymap.h the watcher acts on.
 constexpr Named kActions[] = {
     {"free-camera", DirectorAction::ToggleFreeCamera},
-    {"freeze", DirectorAction::TogglePause},
+    {"pause", DirectorAction::PlayPause},
+    {"freeze", DirectorAction::FreezeWorld},
     {"cinematic", DirectorAction::PlayPath},
     {"stop", DirectorAction::StopPath},
     {"eyes", DirectorAction::ToggleEyes},
@@ -68,7 +69,8 @@ bool DirectorKeyActs(DirectorAction action, bool editor, bool typing, bool right
       return false;
     case DirectorAction::PlaceKey:
       return right_held;
-    case DirectorAction::TogglePause:
+    case DirectorAction::PlayPause:
+    case DirectorAction::FreezeWorld:
       return !(editor && typing);   // N types an n in a text field
     case DirectorAction::Slower:
     case DirectorAction::Faster:

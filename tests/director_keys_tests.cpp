@@ -33,7 +33,20 @@ DirectorAction Press(const Keymap& keys, int key, bool ctrl = false, bool shift 
   return At(Where::NoEditor, keys, Of(key, ctrl, shift, alt));
 }
 
-void TestNPausesAndUnpauses() { CHECK(Press(Keymap(), 'N') == DirectorAction::TogglePause); }
+// N plays and pauses the timeline, and leaves the world as it is. Freezing the world has a binding
+// of its own, with no key until the person gives it one (the World page has the switch).
+void TestNPausesAndUnpauses() { CHECK(Press(Keymap(), 'N') == DirectorAction::PlayPause); }
+
+void TestFreezingTheWorldHasNoKeyUntilGivenOne() {
+  Keymap keys;
+  CHECK(DirectorActionForBinding("freeze") == DirectorAction::FreezeWorld);
+  CHECK(keys.Get("freeze", 0) == Chord() && keys.Get("freeze", 1) == Chord());
+  CHECK(keys.Set("freeze", 0, Chord{'P', false, false, false}));
+  CHECK(Press(keys, 'P') == DirectorAction::FreezeWorld);
+  CHECK(Press(keys, 'N') == DirectorAction::PlayPause);
+  CHECK(DirectorKeyActs(DirectorAction::FreezeWorld, true, false, false));
+  CHECK(!DirectorKeyActs(DirectorAction::FreezeWorld, true, true, false));   // P types a p in a text field
+}
 
 void TestTheArrowsChangeTheSpeedOfTime() {
   CHECK(Press(Keymap(), kLeft) == DirectorAction::Slower);
@@ -83,16 +96,22 @@ void TestTheFlightAndEditorKeysAreNotDirectorKeys() {
 
 void TestEveryActionHasADefaultKey() {
   // Each action must be on at least one of the default keys, but the editor's toggle, which no
-  // key has now.
-  bool seen[12] = {};
+  // key has now, and freezing the world, whose binding has none until the person gives it one.
+  constexpr int kActions = static_cast<int>(DirectorAction::FreezeWorld) + 1;
+  bool seen[kActions] = {};
+  bool keyed[kActions] = {};
   for (const KeyBinding& binding : DefaultBindings()) {
     const DirectorAction action = DirectorActionForBinding(binding.id);
     seen[static_cast<int>(action)] = true;
+    keyed[static_cast<int>(action)] = keyed[static_cast<int>(action)] || binding.chords[0].key != 0;
   }
-  for (int action = 1; action < 12; ++action) {
-    if (action != static_cast<int>(DirectorAction::ToggleEditor)) CHECK(seen[action]);
+  for (int action = 1; action < kActions; ++action) {
+    if (action == static_cast<int>(DirectorAction::ToggleEditor)) continue;
+    CHECK(seen[action]);
+    if (action != static_cast<int>(DirectorAction::FreezeWorld)) CHECK(keyed[action]);
   }
   CHECK(!seen[static_cast<int>(DirectorAction::ToggleEditor)]);
+  CHECK(!keyed[static_cast<int>(DirectorAction::FreezeWorld)]);
 }
 
 void TestEveryDirectorKeyIsPolled() {
@@ -113,12 +132,12 @@ void TestEveryDirectorKeyIsPolled() {
 // A key moved in Settings acts from its new place, and no longer from its old one.
 void TestAChangedKeyActs() {
   Keymap keys;
-  CHECK(keys.Set("freeze", 0, Chord{'P', false, false, false}));
-  CHECK(Press(keys, 'P') == DirectorAction::TogglePause);
+  CHECK(keys.Set("pause", 0, Chord{'P', false, false, false}));
+  CHECK(Press(keys, 'P') == DirectorAction::PlayPause);
   CHECK(Press(keys, 'N') == DirectorAction::None);
   CHECK(keys.Set("cinematic", 1, Chord{'P', true, false, false}));
   CHECK(Press(keys, 'P', true) == DirectorAction::PlayPath);
-  CHECK(Press(keys, 'P') == DirectorAction::TogglePause);
+  CHECK(Press(keys, 'P') == DirectorAction::PlayPause);
 }
 
 // A modifier held to fly (Ctrl down, Shift faster, Alt slower) does not stop a key from acting;
@@ -126,7 +145,7 @@ void TestAChangedKeyActs() {
 void TestAHeldModifierStillLetsAKeyAct() {
   Keymap keys;
   CHECK(Press(keys, kMiddleMouse, true) == DirectorAction::PlaceKey);
-  CHECK(Press(keys, 'N', false, true) == DirectorAction::TogglePause);
+  CHECK(Press(keys, 'N', false, true) == DirectorAction::PlayPause);
   CHECK(Press(keys, 'L', false, false, true) == DirectorAction::RemoveKey);
   CHECK(keys.Set("stop", 1, Chord{kF3, false, true, false}));
   CHECK(Press(keys, kF3, false, true) == DirectorAction::StopPath);
@@ -143,26 +162,27 @@ void TestWhereAKeyIsPressedDecidesWhoseItIs() {
   CHECK(At(Where::Flying, keys, Of(kMiddleMouse)) == DirectorAction::PlaceKey);
   CHECK(At(Where::Flying, keys, Of('L')) == DirectorAction::RemoveKey);
   for (const Where where : {Where::NoEditor, Where::Editor, Where::Flying}) {
-    CHECK(At(where, keys, Of('N')) == DirectorAction::TogglePause);
+    CHECK(At(where, keys, Of('N')) == DirectorAction::PlayPause);
     CHECK(At(where, keys, Of(kF3)) == DirectorAction::PlayPath);
     CHECK(At(where, keys, Of(kF8)) == DirectorAction::ToggleFreeCamera);
   }
 }
 
 // A chord that a binding has exactly is that binding's, even where the key alone would be the
-// director's: Shift+N given to an editor action is no longer a freeze over the editor.
+// director's: Shift+N given to an editor action no longer plays or pauses over the editor.
 void TestAnExactChordComesBeforeTheKeyAlone() {
   Keymap keys;
   CHECK(keys.Set("guides", 0, Of('N', false, true)));
   CHECK(At(Where::Editor, keys, Of('N', false, true)) == DirectorAction::None);
-  CHECK(At(Where::Editor, keys, Of('N')) == DirectorAction::TogglePause);
-  // Flying, the editor's keys are not live: Shift held to fly faster, N still freezes.
-  CHECK(At(Where::Flying, keys, Of('N', false, true)) == DirectorAction::TogglePause);
+  CHECK(At(Where::Editor, keys, Of('N')) == DirectorAction::PlayPause);
+  // Flying, the editor's keys are not live: Shift held to fly faster, N still plays or pauses.
+  CHECK(At(Where::Flying, keys, Of('N', false, true)) == DirectorAction::PlayPause);
 }
 
 void TestTheBindingsOfTheWatcher() {
   CHECK(DirectorActionForBinding("free-camera") == DirectorAction::ToggleFreeCamera);
-  CHECK(DirectorActionForBinding("freeze") == DirectorAction::TogglePause);
+  CHECK(DirectorActionForBinding("pause") == DirectorAction::PlayPause);
+  CHECK(DirectorActionForBinding("freeze") == DirectorAction::FreezeWorld);
   CHECK(DirectorActionForBinding("cinematic") == DirectorAction::PlayPath);
   CHECK(DirectorActionForBinding("stop") == DirectorAction::StopPath);
   CHECK(DirectorActionForBinding("eyes") == DirectorAction::ToggleEyes);
@@ -194,9 +214,9 @@ void TestTheSwitchesActOverTheEditor() {
 }
 
 void TestNPausesOverTheEditorUnlessAFieldIsTyped() {
-  CHECK(DirectorKeyActs(DirectorAction::TogglePause, false, false, false));
-  CHECK(DirectorKeyActs(DirectorAction::TogglePause, true, false, false));
-  CHECK(!DirectorKeyActs(DirectorAction::TogglePause, true, true, false));
+  CHECK(DirectorKeyActs(DirectorAction::PlayPause, false, false, false));
+  CHECK(DirectorKeyActs(DirectorAction::PlayPause, true, false, false));
+  CHECK(!DirectorKeyActs(DirectorAction::PlayPause, true, true, false));
 }
 
 // The flight's presses (time slower and faster, the last key away) act while the right mouse
@@ -247,6 +267,7 @@ void TestTheKeysATextFieldReads() {
 
 int main() {
   TestNPausesAndUnpauses();
+  TestFreezingTheWorldHasNoKeyUntilGivenOne();
   TestTheArrowsChangeTheSpeedOfTime();
   TestTheCameraPathKeys();
   TestTheFreeCameraHasTwoKeys();

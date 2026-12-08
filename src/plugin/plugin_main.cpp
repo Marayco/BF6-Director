@@ -31,6 +31,7 @@
 #include "plugin/sl_tap.h"
 #include "plugin/tweaks.h"
 #include "plugin/vtable_probe.h"
+#include "plugin/walker.h"
 #include "plugin/world_time.h"
 
 namespace {
@@ -114,6 +115,7 @@ DWORD WINAPI Worker(LPVOID) {
   const bool input_clean = game_input::Shutdown();
   tweaks::RestoreAll();
   director::Shutdown();
+  walker::Shutdown();  // its thread calls into the stage
   stage::Shutdown();  // before the seek: its thread waits on a scan
   seek::Shutdown();   // a scan's thread must not outlive the plugin
   data_watch::Stop();  // the threads' debug registers, and the handler that is our code

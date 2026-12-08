@@ -55,18 +55,6 @@ TimeControl StepTimeScale(TimeControl time, int steps) {
   return time;
 }
 
-PauseStep PauseOrUnpause(bool world_frozen, bool film_playing, bool film_held) {
-  PauseStep step;
-  const bool moving = !world_frozen || (film_playing && !film_held);
-  if (moving) {
-    step.world_frozen = true;
-    step.film_held = film_playing;
-  }
-  return step;
-}
-
-bool PlayButtonShowsPause(bool film_playing, bool film_held) { return film_playing && !film_held; }
-
 int SettleOnFreezeMs(const TimeControl& before, const TimeControl& after) {
   return !IsFrozen(before) && IsFrozen(after) ? kFreezeSettleMs : 0;
 }

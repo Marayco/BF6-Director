@@ -2,7 +2,8 @@
 
 // The director's keys: what a press does while the free camera is on. Which key is which is
 // the person's to choose (Settings > Keys, core/keymap.h). The defaults are MGSV Director's: N
-// pauses and unpauses, Left and Right change the speed of time while flying, the middle mouse
+// plays and pauses the timeline (the world is frozen by a binding of its own, with no key until the
+// person gives it one), Left and Right change the speed of time while flying, the middle mouse
 // button with the right one held places a camera-path key, L takes the last one away, F3
 // plays the cinematic, F4 stops it, F2 (and F8) starts the free camera if it is not on already
 // (there is no going back to first person for now). F7 is this project's own: it switches
@@ -20,7 +21,7 @@ namespace bf6d {
 enum class DirectorAction {
   None = 0,
   ToggleFreeCamera,
-  TogglePause,
+  PlayPause,      // the film plays, or pauses where it is; the world is left as it is
   Slower,
   Faster,
   PlaceKey,
@@ -30,6 +31,7 @@ enum class DirectorAction {
   ToggleEyes,
   ToggleEditor,   // no key has it (Tab did until 0.9.1)
   Record,         // a take in first person starts, or ends back in the free camera
+  FreezeWorld,    // the world freezes, or runs again (no default key)
 };
 
 // What a binding of the keymap does for the watcher of the director's keys; None for one the

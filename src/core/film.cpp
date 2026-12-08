@@ -263,12 +263,16 @@ void Document::Play() {
   fraction_ = 0;
   stop_at_ = -1;
   playing_ = true;
+  paused_ = false;
+  cinematic_ = false;
 }
 
 void Document::PlayRange(int first, int last) {
   SetPlayhead(first);
   stop_at_ = std::max(playhead_, last);
   playing_ = true;
+  paused_ = false;
+  cinematic_ = false;
 }
 
 bool Document::PlayCinematic() {
@@ -278,10 +282,27 @@ bool Document::PlayCinematic() {
   const int last = camera->keys.back();
   Select(camera->id);
   PlayRange(first, last);
+  cinematic_ = true;
   return true;
 }
 
-void Document::Stop() { playing_ = false; }
+void Document::TogglePlay() {
+  if (playing_) {
+    playing_ = false;
+    paused_ = true;
+  } else if (paused_) {
+    paused_ = false;
+    playing_ = true;
+  } else {
+    Play();
+  }
+}
+
+void Document::Stop() {
+  playing_ = false;
+  paused_ = false;
+  cinematic_ = false;
+}
 
 void Document::SetSpeed(float speed) {
   if (!std::isfinite(speed)) return;
@@ -298,7 +319,7 @@ void Document::Advance(float seconds) {
   if (now >= static_cast<double>(last)) {
     playhead_ = last;
     fraction_ = 0;
-    playing_ = false;
+    Stop();
     return;
   }
   playhead_ = static_cast<int>(now);

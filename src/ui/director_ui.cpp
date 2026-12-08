@@ -84,17 +84,9 @@ void DirectorUi::BuildActions() {
     doc_->SetPlayhead(doc_->playhead() + frames);
   };
 
-  // While a film plays the button is the pause key (N): it holds the film with the world, and lets
-  // both go on. Where the world's clock is out of reach (the UI lab) it stops the film as before.
-  add("play", "Play or pause", "Playback", ImGuiKey_Space, 0, false, [this] {
-    if (!doc_->playing()) {
-      doc_->Play();
-    } else if (host_->Has(Knob::WorldFrozen)) {
-      PauseKey();
-    } else {
-      StopPlayback();
-    }
-  });
+  // The button is the pause key (N): a playing film pauses where it is, a paused one goes on, a
+  // stopped one plays from the playhead.
+  add("play", "Play or pause", "Playback", ImGuiKey_Space, 0, false, [this] { doc_->TogglePlay(); });
   // In the game the director's keys (F3 here, N for freeze) are the free camera watcher's: the
   // overlay never gives them to the editor, so a key shown beside an action does one thing.
   add("cinematic", "Play cinematic", "Playback", ImGuiKey_F3, 0, false, [this] {
@@ -149,7 +141,9 @@ void DirectorUi::BuildActions() {
   // last click picked one of them, else the camera's key at the playhead.
   add("unkey", "Remove the picked keys, performance or actors, or the key at the playhead", "Camera", ImGuiKey_Delete, 0,
       false, [this] {
-    if (clip_focus_ && clip_item_ != 0) {
+    if (walk_focus_ && walk_item_ != 0) {
+      RemovePickedWalk();   // walk_tool.cpp: the picked point, else the picked walk
+    } else if (clip_focus_ && clip_item_ != 0) {
       RemovePickedClip();
     } else if (actor_focus_ && !picks_.empty()) {
       RemovePickedActors();
@@ -193,16 +187,28 @@ void DirectorUi::BuildActions() {
       false, [this] { TakeActorFromLevel(); });
   add("rotate-actors", "Move or turn the picked actors in the picture", "Actor", ImGuiKey_R, 0, false,
       [this] { ToggleTurning(); });
+  // walk_tool.cpp: the actor the Actor page shows walks where the ground is clicked.
+  add("draw-walk", "Draw a walk for the actor: click the ground for each point", "Actor", ImGuiKey_None, 0, false, [this] {
+    if (walk_actor_ != 0) {
+      EndWalkTool();
+    } else {
+      StartWalkTool(actor_);
+    }
+  });
+  add("toggle-walk-gait", "Walk or run: the walk being drawn, and the next one", "Actor", ImGuiKey_None, 0, false,
+      [this] { walk_gait_ = walk_gait_ == Gait::Run ? Gait::Walk : Gait::Run; });
 
-  // N: the world and the film stop together and go together (core/time_control.h). The World page's
-  // switch freezes the world alone. In the game the key is the watcher's, which follows the same
-  // rule (plugin/director.h TogglePause).
-  add("freeze", "Pause or unpause the world and the film", "World", ImGuiKey_N, 0, false, [this] {
+  // N plays and pauses the timeline, never the world. In the game the key is the watcher's
+  // (plugin/director.h TogglePlay).
+  add("pause", "Play or pause the timeline", "Playback", ImGuiKey_N, 0, false, [this] { doc_->TogglePlay(); });
+  // The world's clock alone, as the World page's switch: no key until the person gives it one. A film
+  // plays on through a frozen world, its actors posed by the director.
+  add("freeze", "Freeze or unfreeze the world", "World", ImGuiKey_None, 0, false, [this] {
     if (!host_->Has(Knob::WorldFrozen)) {
       Notify("The world's clock is out of reach here.", 2);
       return;
     }
-    PauseKey();
+    host_->Set(Knob::WorldFrozen, host_->Get(Knob::WorldFrozen) > 0.5f ? 0.0f : 1.0f);
   });
 
   add("undo", "Undo", "Edit", ImGuiKey_Z, 1, true, [this] {
@@ -401,14 +407,6 @@ void DirectorUi::Notify(const std::string& text, int level) {
 
 void DirectorUi::StopPlayback() { doc_->Stop(); }
 
-void DirectorUi::PauseKey() {
-  const bool frozen = host_->Get(Knob::WorldFrozen) > 0.5f;
-  const PauseStep step = PauseOrUnpause(frozen, doc_->playing(), held_);
-  // Told even when the world stays frozen: the host holds a film that plays through it.
-  host_->Set(Knob::WorldFrozen, step.world_frozen ? 1.0f : 0.0f);
-  held_ = step.film_held;   // the button shows Play at once, not a frame later
-}
-
 const Item* DirectorUi::Camera() const {
   // The selected camera while one is selected, else the first one.
   return bf6d::ViewCamera(doc_->shot(), doc_->selected_id());
@@ -453,6 +451,7 @@ void DirectorUi::PickedAKey() {
   key_focus_ = true;      // Delete is the keys' now
   actor_focus_ = false;
   clip_focus_ = false;
+  walk_focus_ = false;
 }
 
 void DirectorUi::PickKey(int item_id, const std::vector<int>& keys, int frame, bool toggle, bool extend) {
@@ -556,6 +555,7 @@ void DirectorUi::AddClip(int item_id, const StageCue& cue, int start) {
   clip_item_ = item_id;
   clip_index_ = index;
   clip_focus_ = true;
+  walk_focus_ = false;
   panels_.timeline = true;
   Notify(name + " performs it from " + FormatTimecode(placed, fps) + " when the film plays.", 1);
 }
@@ -976,6 +976,7 @@ const ActorInfo* DirectorUi::ActorInfoOf(int item_id) const {
 }
 
 void DirectorUi::PickActor(int item_id, bool toggle) {
+  walk_focus_ = false;   // Delete is the actors' now
   if (toggle && picks_.count(item_id)) {
     picks_.erase(item_id);
     if (actor_ == item_id && !picks_.empty()) actor_ = *picks_.begin();
@@ -1042,8 +1043,9 @@ void DirectorUi::DrawActorsInPicture() {
   if (monitor_.w <= 0 || monitor_.h <= 0 || !host_->View(&view)) {
     EndFollowing(true);
     EndPlacing(true);   // with no picture to point in, one carried stays where he stands
-    if (dragging_) doc_->EndGesture();
+    if (dragging_ || walk_dragging_) doc_->EndGesture();
     dragging_ = false;
+    walk_dragging_ = false;
     return;
   }
   const float aspect = monitor_.w / monitor_.h;
@@ -1070,6 +1072,7 @@ void DirectorUi::DrawActorsInPicture() {
     *out = ImVec2(monitor_.x + u * monitor_.w, monitor_.y + v * monitor_.h);
     return true;
   };
+  DrawWalksInPicture(list, view, aspect);   // walk_tool.cpp: under the rings
   // A ring on the ground under each actor (its mark when it has one), lit when picked, and its name
   // over the picked ones.
   for (const Item& item : doc_->shot().items) {
@@ -1127,6 +1130,7 @@ void DirectorUi::DrawActorsInPicture() {
     }
   }
 
+  DrawWalkTool(list);   // walk_tool.cpp: a chip with buttons, while a walk is drawn
   // The input: one button over the whole picture, submitted last so that the chips on it win.
   ImGui::SetCursorScreenPos(Min(monitor_));
   ImGui::InvisibleButton("##picture-input", ImVec2(monitor_.w, monitor_.h));
@@ -1139,6 +1143,9 @@ void DirectorUi::DrawActorsInPicture() {
   // R with turn_follows_mouse: the picked actors turn as the pointer goes sideways, no button
   // held, until R again; a click in the picture keeps the turn too, Esc puts them back.
   bool click_taken = false;   // the click that ended a turn picks nobody
+  // walk_tool.cpp: the walks' points, and the walk tool's clicks on the ground.
+  if (placing_) EndWalkTool();
+  if (!placing_ && !following_ && WalkInput(list, view, aspect, u, v, hovered, flying)) click_taken = true;
   // A new actor being placed. Once his soldier is there the actor himself goes where the pointer is
   // on the ground, facing the camera, and a click puts him down; before that his outline shows the
   // place, and a click is where he comes to. One put down before he came is shown where until he
@@ -1427,7 +1434,7 @@ void DirectorUi::DrawVideoProgress() {
 }
 
 void DirectorUi::Advance(float dt) {
-  if (in_->own_clock && !in_->held) doc_->Advance(dt);
+  if (in_->own_clock) doc_->Advance(dt);
   for (Toast& toast : toasts_) toast.age += dt;
   toasts_.erase(std::remove_if(toasts_.begin(), toasts_.end(), [](const Toast& t) { return t.age > 4.0f; }),
                 toasts_.end());
@@ -1447,6 +1454,8 @@ void DirectorUi::HandleShortcuts() {
       EndPlacing(false);
     } else if (following_) {
       EndFollowing(false);
+    } else if (walk_actor_ != 0) {
+      EndWalkTool();   // walk_tool.cpp: the walk drawn so far stays
     } else if (close_question_) {
       close_question_ = false;
     } else if (unsaved_question_) {
@@ -1693,7 +1702,6 @@ void DirectorUi::Frame(const FrameInput& input) {
   window_ = host_->HasWindow() ? host_->WindowState() : WindowNow{};
   FollowSettings();
   SetAccent(settings_.accent);
-  held_ = input.held;
   Advance(input.dt);
   HandleShortcuts();
   // After the shortcuts, which rest while a key is awaited: the key read here is not also run.
@@ -1857,7 +1865,7 @@ void DirectorUi::DrawPicture() {
 
   // The world's clock, when it is stopped: centred at the top, where it cannot be missed.
   if (host_->Has(Knob::WorldFrozen) && host_->Get(Knob::WorldFrozen) > 0.5f) {
-    const std::string label = in_->held ? "World frozen, the film waits for it" : "World frozen";
+    const std::string label = doc_->playing() ? "World frozen, the actors posed by the film" : "World frozen";
     const float width = TextWidth(fonts_.caption, label) + px(34);
     const ImVec2 chip_min(std::round(monitor_.x + (monitor_.w - width) * 0.5f), monitor_.y + px(10));
     const ImVec2 chip_max(chip_min.x + width, chip_min.y + chip_height);
@@ -2267,10 +2275,10 @@ void DirectorUi::DrawStatus() {
   std::string hint;
   const Item* camera = Camera();
   const int key = KeyState();
-  if (doc_->playing() && in_->held) {
-    hint = "The film waits for the frozen world. N lets both run, Space stops.";
-  } else if (doc_->playing()) {
-    hint = "Playing. Space pauses.";
+  if (doc_->playing()) {
+    hint = "Playing. N or Space pauses.";
+  } else if (doc_->paused()) {
+    hint = "Paused. N or Space plays on from here.";
   } else if (!camera) {
     hint = "Add a camera with the plus in the outliner.";
   } else if (key == 2) {

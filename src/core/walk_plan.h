@@ -1,0 +1,177 @@
+#pragma once
+
+// How an actor's walks (core/walk.h) go: how long each lasts, where he is along it at any moment,
+// and what to ask of the game while the film plays. Nothing here knows the game.
+//
+// The game walks him itself while the film plays (plugin/walker.h: its own path follower, sent the
+// path and the gait, with its own walk and run, starts, turns and stops). A walk's length on the
+// timeline is planned from the path and the gait as the game's walk was measured to go (GaitTable),
+// and while the film's time stands (stopped, scrubbed, a frozen world, a pace the game's walk does
+// not keep) he stands where that plan has him (StandAt): the timeline shows a walk where it is.
+// Legs that stand still while scrubbing are the price of the plan, until a clip of a stride can be
+// posed.
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <vector>
+
+#include "core/film.h"
+#include "core/walk.h"
+
+namespace bf6d {
+
+// The game's path follower takes the gait as its DesiredMoveSpeed (3 Walk, 4 Run).
+int GaitMoveSpeed(Gait gait);
+
+// How a gait goes on the ground: he stands `delay` seconds after being sent off, gathers speed
+// evenly over `speed_up` seconds, goes on at `speed` metres a second, and comes to a stand evenly
+// over `slow_down` seconds.
+struct GaitTiming {
+  float speed = 1.5f;
+  float delay = 0;
+  float speed_up = 0;
+  float slow_down = 0;
+};
+struct GaitTable {
+  GaitTiming walk;
+  GaitTiming run;
+  const GaitTiming& operator[](Gait gait) const { return gait == Gait::Run ? run : walk; }
+};
+// The game's own, as measured on its soldiers.
+GaitTable MeasuredGaits();
+
+// Metres along the ground (heights left out: the speeds are measured so) from `from` through the
+// points.
+double PathLength(const WalkPoint& from, const std::vector<WalkPoint>& points);
+// The seconds a walk of `metres` takes: delay + speed_up / 2 + metres / speed + slow_down / 2 for
+// one long enough to reach full speed (the plan T(L) = a + L / v + c); a shorter one never does,
+// and takes delay + the time to gather and lose the speed it reaches. 0 for no length.
+double WalkSeconds(double metres, const GaitTiming& timing);
+// How far he has gone `seconds` after being sent off on a walk of `metres`: never back, all of it
+// at WalkSeconds and after.
+double DistanceAt(double seconds, double metres, const GaitTiming& timing);
+
+// A place `metres` along the path and the way he faces there: along the path (a soldier at heading
+// h looks along (-sin h, 0, -cos h), core/cast.h), turning round each corner over kCornerTurn
+// metres rather than on it. The height follows the points. Before the start, the start; past the
+// end, the end, facing the last way. A path of no points: `from`, heading 0.
+struct OnPath {
+  WalkPoint position{};
+  float heading = 0;
+};
+inline constexpr double kCornerTurn = 0.8;
+OnPath AlongPath(const WalkPoint& from, const std::vector<WalkPoint>& points, double metres);
+// The points not yet reached `metres` along the path (a point less than a centimetre ahead counts
+// as reached): what is sent to the game to go on from there.
+std::vector<WalkPoint> PointsAhead(const WalkPoint& from, const std::vector<WalkPoint>& points, double metres);
+
+// A walk as the timeline shows it: from its start for `frames` (at least one), `metres` long.
+struct WalkBlock {
+  int start = 0;
+  int frames = 1;
+  double metres = 0;
+  double seconds = 0;
+  WalkPoint from{};        // where he sets off
+  float from_heading = 0;  // and the way he faces then
+};
+// Each of an actor's walks (in the order of their starts), each setting off where the one before
+// left him; the first from his mark, `heading` the way he faces there (radians).
+std::vector<WalkBlock> WalkBlocks(const std::vector<Walk>& walks, const WalkPoint& mark, float heading, int fps,
+                                  const GaitTable& gaits);
+// The walk the time (frames) is in, from its start up to, not including, its end; -1 when none.
+int WalkAt(const std::vector<WalkBlock>& blocks, double time);
+
+// Where an actor stands at the film's `time` (frames): on his mark until his first walk, along it
+// while it lasts, at its last point facing the way he went until the next, and so on.
+struct Stand {
+  WalkPoint position{};
+  float heading = 0;
+  int walk = -1;        // the walk he is on, -1 for none
+  double seconds = 0;   // seconds into it
+  double metres = 0;    // along it
+};
+Stand StandAt(const std::vector<Walk>& walks, const WalkPoint& mark, float heading, double time, int fps,
+              const GaitTable& gaits);
+
+// Keeps an actor's walks in the order of their starts and apart: one that would set off before the
+// one before it has ended sets off where that ends. A walk that grows pushes those after it along;
+// one that shrinks leaves them where they are.
+void SettleWalks(std::vector<Walk>* walks, const WalkPoint& mark, float heading, int fps, const GaitTable& gaits);
+// Puts a walk among them by its start, settled. Returns its index afterwards, -1 for no list.
+int PlaceWalk(std::vector<Walk>* walks, Walk walk, const WalkPoint& mark, float heading, int fps, const GaitTable& gaits);
+
+// An actor's (core/film.h Item) mark and facing, where his first walk sets off: his position, and
+// his heading in radians (the film keeps degrees).
+WalkPoint MarkOf(const Item& item);
+float MarkHeading(const Item& item);
+// WalkBlocks and StandAt of an actor's own walks, from his mark.
+std::vector<WalkBlock> WalkBlocksOf(const Item& item, int fps, const GaitTable& gaits);
+Stand StandOf(const Item& item, double time, int fps, const GaitTable& gaits);
+// The frame after the last walk ends (the shot must be at least that long); 0 for none.
+int WalksEnd(const std::vector<WalkBlock>& blocks);
+
+// The point of the walks nearest (u, v) in the picture seen through `view` (core/cast.h PictureOf),
+// within `reach` of the picture's height; -1 and -1 for none.
+struct WalkPick {
+  int walk = -1;
+  int point = -1;
+};
+WalkPick WalkPointAt(const std::vector<Walk>& walks, const CameraView& view, float aspect, float u, float v, float reach);
+
+// --- the game walking him while the film plays ---
+
+// Something the film asks of an actor's soldier about walking.
+struct WalkOrder {
+  enum class What {
+    Go,    // the game walks him: `points` with `gait`, from where he is (he should be at `from`)
+    Halt,  // the game stops walking him; he is the keeper's again (stage.h Keep)
+  };
+  int item = 0;
+  uint64_t soldier = 0;
+  What what = What::Go;
+  int walk = -1;
+  Gait gait = Gait::Walk;
+  std::vector<WalkPoint> points;   // Go: the points still ahead
+  WalkPoint from{};                // Go: where the plan has him at that moment
+  float heading = 0;               //     and the way he faces
+};
+
+// Follows the actors' walks from tick to tick and says what to ask of their soldiers, each thing
+// once. While the game can walk him (`game_walks`: the film plays, the world runs at a pace the
+// game's walk keeps), an actor whose time is inside a walk is sent off on it, from its start or
+// from where the plan has him when the time comes into it part-way, and again when the time is
+// moved by hand; he is the game's until a moment after the walk ends (he may still be arriving),
+// or until the time leaves it otherwise, and is then halted. While the game cannot walk him,
+// nothing is asked: he stands where StandAt has him, which is the keeper's to see to.
+class WalkFollower {
+ public:
+  using SoldierOf = std::function<uint64_t(int item)>;
+  std::vector<WalkOrder> Tick(const Shot& shot, double time, int fps, bool game_walks, const SoldierOf& soldier_of,
+                              const GaitTable& gaits);
+  // The film lets its actors go: everyone the game walks is halted.
+  std::vector<WalkOrder> Leave();
+  // Whether the game walks him now: the keeper leaves him alone meanwhile.
+  bool Walking(int item) const;
+  // The game gave up the walk it was sent (no path for him there: no navmesh under the actors'
+  // marks, measured 2026-12-08). He is the plan's for the rest of it, glided along it by the
+  // keeper, and it is not asked of the game again unless the time is moved by hand or the next
+  // walk comes.
+  void Refuse(int item);
+
+  static constexpr double kArriving = 0.5;   // seconds past a walk's end he is still the game's
+  static constexpr double kJump = 0.5;       // seconds the time may move in a tick before it was moved by hand
+
+ private:
+  struct Going {
+    uint64_t soldier = 0;
+    int walk = -1;
+    int end = 0;       // the walk's last frame + 1
+    bool refused = false;
+  };
+  std::map<int, Going> going_;
+  double time_ = 0;
+  bool ticked_ = false;
+};
+
+}  // namespace bf6d

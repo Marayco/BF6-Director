@@ -331,16 +331,24 @@ void TheTimeMovedWhileItRuns() {
   CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Play, "Kneel", 120));
 }
 
-void ThroughAFrozenWorldNobodyIsAsked() {
+// Regression (2026-12-08): a film that played through a frozen world asked nothing of its actors,
+// and every one stood as he was until the world ran. Now each is posed at the moment the film
+// reaches, in parts of a 60th as fine as the film's speed asks (FrozenPoseSubsteps), as a slowed
+// world has them; past his clip he ends it, as in a film that runs.
+void ThroughAFrozenWorldEveryActorIsPosed() {
   const Shot shot = ShotWith({Make(10, 48, "Kneel")});
   ClipFollower follower;
   follower.Tick(shot, 22, 24, FilmPace::Standing, OneEach);
-  CHECK(follower.Tick(shot, 30, 24, FilmPace::ThroughFrozen, OneEach).empty());
-  CHECK(follower.Tick(shot, 70, 24, FilmPace::ThroughFrozen, OneEach).empty());   // past the clip's end, too
-  // The film stops there: he holds the edge of the clip he stood in (ScrubbingOverAClipsEdge).
-  std::vector<ClipOrder> orders = follower.Tick(shot, 70, 24, FilmPace::Standing, OneEach);
-  CHECK_EQ(orders.size(), size_t{1});
-  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 119));
+  std::vector<ClipOrder> orders = follower.Tick(shot, 30, 24, FilmPace::ThroughFrozen, OneEach);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 50));
+  CHECK(follower.Tick(shot, 30.1, 24, FilmPace::ThroughFrozen, OneEach).empty());   // under a 60th on
+  // At a quarter of the film's speed, in quarters of a 60th: 50.25 60ths in.
+  orders = follower.Tick(shot, 30.1, 24, FilmPace::ThroughFrozen, OneEach, 4);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 50));
+  CHECK(!orders.empty() && orders[0].substeps == 4 && orders[0].units == 201);
+  // Past the clip's end: he ends it.
+  orders = follower.Tick(shot, 70, 24, FilmPace::ThroughFrozen, OneEach);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::End));
   // A world that runs again mid-film: the clips are taken up where the film is.
   ClipFollower other;
   other.Tick(shot, 22, 24, FilmPace::Standing, OneEach);
@@ -551,6 +559,46 @@ void ASlowWorldPosesBetweenSixtieths() {
         orders[0].units == 31);
 }
 
+// Through a frozen world the director poses every actor himself (ThroughAFrozenWorldEveryActorIsPosed):
+// at the film's own speed a pose each 60th, as the game plays a cue; slower, a 60th is cut into as many
+// parts as keep that many still poses a second (at a quarter speed: four, 60 a second again).
+void AFrozenWorldIsPosedAsFinelyAsTheGamePlays() {
+  CHECK_EQ(FrozenPoseSubsteps(1.0f), 1);
+  CHECK_EQ(FrozenPoseSubsteps(2.0f), 1);
+  CHECK_EQ(FrozenPoseSubsteps(0.5f), 2);   // where the game would play it itself, it is posed here
+  CHECK_EQ(FrozenPoseSubsteps(0.25f), 4);
+  CHECK_EQ(FrozenPoseSubsteps(0.1f), 10);
+  CHECK_EQ(FrozenPoseSubsteps(0.05f), kMostPoseSubsteps);
+  CHECK_EQ(FrozenPoseSubsteps(0.0f), 1);
+  CHECK_EQ(FrozenPoseSubsteps(std::numeric_limits<float>::quiet_NaN()), 1);
+}
+
+// Regression (2026-12-08). A cue played on him by hand (Perform) in a frozen world waited for the
+// world, and Play Cine let it run at 0.1x: 15 s into the film, in the middle of his clip, the hand
+// cue was over and its end stopped the film's cue under him; the keeper asked the cue out, the film
+// asked for it again, and the two requests crossed. The film now takes an actor from a cue by hand
+// without ending anything (plugin/director.cpp FollowClips), and a cue by hand that ends on an
+// actor gives him back to the film: forgotten, he is asked again where the playhead is, with no end
+// between.
+void AnActorTheFilmForgetsIsAskedAgain() {
+  const Shot shot = ShotWith({Make(10, 48, "Kneel")});
+  ClipFollower follower;
+  std::vector<ClipOrder> orders = follower.Tick(shot, 22, 24, FilmPace::Standing, OneEach);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 30));
+  CHECK(follower.Tick(shot, 22, 24, FilmPace::Standing, OneEach).empty());
+  follower.Forget(2);
+  CHECK(!follower.Asked(2, nullptr));
+  orders = follower.Tick(shot, 22, 24, FilmPace::Standing, OneEach);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 30));
+  // Forgotten outside his clips: nothing at all, not even an end (what has him is not the film's).
+  follower.Tick(shot, 80, 24, FilmPace::Standing, OneEach);
+  follower.Forget(2);
+  CHECK(follower.Tick(shot, 80, 24, FilmPace::Standing, OneEach).empty());
+  CHECK(follower.Tick(shot, 90, 24, FilmPace::Running, OneEach).empty());
+  follower.Forget(7);   // one it never asked: nothing
+  CHECK(follower.Leave().empty());
+}
+
 void AHandCueInASlowWorldIsPosedBetweenSixtieths() {
   HandCueDriver driver(false);
   HandStep step = driver.Tick(0.0, false, 4);
@@ -582,7 +630,7 @@ int main() {
   RunningPlaysTheCues();
   StartedInsideAClipItGoesOnFromThere();
   TheTimeMovedWhileItRuns();
-  ThroughAFrozenWorldNobodyIsAsked();
+  ThroughAFrozenWorldEveryActorIsPosed();
   OnlyActorsWithClipsAndSoldiers();
   ClipsChangedUnderThePlayhead();
   LeavingEndsWhatWasAsked();
@@ -594,5 +642,7 @@ int main() {
   ASlowWorldIsPosedAtEachOfTheGamesTicks();
   ASlowWorldPosesBetweenSixtieths();
   AHandCueInASlowWorldIsPosedBetweenSixtieths();
+  AFrozenWorldIsPosedAsFinelyAsTheGamePlays();
+  AnActorTheFilmForgetsIsAskedAgain();
   return test::Finish("performance_tests");
 }

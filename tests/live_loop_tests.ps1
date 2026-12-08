@@ -443,6 +443,13 @@ try {
   Check 'stage: refused outside the supported build' ($r.code -ne 0 -and $r.json.ok -eq $false -and -not $b.proc.HasExited)
   $r = Tool cmd --pid $b.id stage mark $b.object 0 0 0
   Check 'stage: a mark outside the supported build is refused' ($r.code -ne 0 -and $r.json.ok -eq $false -and -not $b.proc.HasExited)
+  # The walker calls the game's path follower only for a soldier the stage knows: here none.
+  $r = Tool cmd --pid $b.id stage walk $b.object walk 1 0 2
+  Check 'stage walk: refused outside the supported build, and nothing is called' ($r.code -ne 0 -and $r.json.ok -eq $false -and -not $b.proc.HasExited)
+  $r = Tool cmd --pid $b.id stage walking $b.object
+  Check 'stage walking: nothing to read outside the supported build' ($r.code -ne 0 -and $r.json.ok -eq $false -and -not $b.proc.HasExited)
+  $r = Tool cmd --pid $b.id stage halt $b.object
+  Check 'stage halt: nothing was sent, nothing to stop' ($r.code -eq 0 -and -not $b.proc.HasExited)
 
   $r = Tool cmd --pid $b.id vcall $b.object 1 $b.add 40 2
   Check 'vcall: runs at a slot and returns the value' ($r.code -eq 0 -and $r.json.ok -eq $true -and $r.json.value -eq '0x2A')
@@ -659,10 +666,12 @@ try {
   $s = FlyStateWhen $b.id { param($f) [math]::Abs($f.x - 5) -lt 0.01 }
   Check 'film ease: smooth again, the camera is halfway again' ($r.code -eq 0 -and "$($r.json.eases)" -eq 'smooth smooth' -and
     [math]::Abs($s.x - 5) -lt 0.01)
-  # N's work by command. The stand-in has no world to freeze, so nothing may start either.
+  # N's work by command: the film plays and pauses where it is, and the world is left alone. The
+  # stand-in has no world, which N needed until then.
   $r = Tool cmd --pid $b.id film pause
-  Check 'film pause: without a world to freeze it is an error and the film does not start' ($r.code -ne 0 -and
-    $r.json.ok -eq $false -and (Tool cmd --pid $b.id film state).json.playing -eq $false)
+  Check 'film pause: plays the film, with no world to freeze' ($r.code -eq 0 -and $r.json.playing -eq $true)
+  $r = Tool cmd --pid $b.id film pause
+  Check 'film pause: again pauses it' ($r.code -eq 0 -and $r.json.playing -eq $false)
   $r = Tool cmd --pid $b.id film move 60 30
   Check 'film: a key can be moved' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0 30')
   $r = Tool cmd --pid $b.id film move 5 6
@@ -703,6 +712,19 @@ try {
   $s = (Tool cmd --pid $b.id fly state).json
   Check 'film view free: moving the playhead leaves the camera where it is' ($r.json.view -eq 'free' -and (Near $s.x 3) -and
     (Near $s.y 2) -and (Near $s.z 1))
+  # N in the director's own view: the film plays and the camera stays where the director put it;
+  # only Play cinematic flies it.
+  $null = Tool cmd --pid $b.id film playhead 0
+  $r = Tool cmd --pid $b.id film pause
+  Start-Sleep -Milliseconds 300
+  $s = (Tool cmd --pid $b.id fly state).json
+  $p = (Tool cmd --pid $b.id film state).json
+  Check 'film pause in the free view: the film plays, the camera stays where it is' ($r.json.playing -eq $true -and
+    $r.json.cinematic -eq $false -and $p.time -gt 1 -and (Near $s.x 3) -and (Near $s.y 2) -and (Near $s.z 1))
+  $r = Tool cmd --pid $b.id film pause
+  Check 'film pause: a paused film says so' ($r.json.playing -eq $false -and $r.json.paused -eq $true)
+  $null = Tool cmd --pid $b.id film stop
+  $null = Tool cmd --pid $b.id film playhead 15
   $null = Tool cmd --pid $b.id film play cinematic
   Start-Sleep -Milliseconds 200
   $s = (Tool cmd --pid $b.id fly state).json
@@ -728,7 +750,7 @@ try {
   if (-not ($p.time -gt 2 -and $p.time -lt 60 * 0.25 * $seconds + 3)) { Write-Host "  speed: time $($p.time) after $seconds s" }
   Check 'film speed: a quarter of the speed moves a quarter as far' ($p.time -gt 2 -and $p.time -lt 60 * 0.25 * $seconds + 3)
   $r = Tool cmd --pid $b.id film speed 0
-  Check 'film speed: 0 is not a speed (freezing is N)' ($r.code -ne 0 -and $r.json.ok -eq $false)
+  Check 'film speed: 0 is not a speed (freezing is the World page''s)' ($r.code -ne 0 -and $r.json.ok -eq $false)
   $r = Tool cmd --pid $b.id film speed 1
   $r = Tool cmd --pid $b.id film view camera
   $r = Tool cmd --pid $b.id film unkey 15
@@ -804,7 +826,8 @@ try {
   # The person's keys (Settings > Keys): answered, and refused when unknown.
   $r = Tool cmd --pid $b.id keys state
   Check 'keys: lists the bindings with their keys' ($r.code -eq 0 -and $r.json.ok -eq $true -and
-    @($r.json.bindings | Where-Object { $_.id -eq 'freeze' }).Count -eq 1)
+    @($r.json.bindings | Where-Object { $_.id -eq 'freeze' }).Count -eq 1 -and
+    @($r.json.bindings | Where-Object { $_.id -eq 'pause' }).Count -eq 1)
   Check 'keys: state gives the camera label and the animations' ($r.json.camera_label -is [bool] -and $r.json.animations -is [bool])
   $r = Tool cmd --pid $b.id keys label maybe
   Check 'keys: the camera label is on or off, nothing else' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
@@ -1168,6 +1191,14 @@ try {
     Check 'film clip: no performances in a film without actors' ($r.code -eq 0 -and @($r.json.clips).Count -eq 0)
     $r = Tool cmd --pid $g.id film clip add 99 0 0 Some_Cue
     Check 'film clip: no performance for an actor the film does not have' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor')
+    $r = Tool cmd --pid $g.id film walk list
+    Check 'film walk: no walks in a film without actors' ($r.code -eq 0 -and @($r.json.walks).Count -eq 0)
+    $r = Tool cmd --pid $g.id film walk add 99 0 walk 1 0 2
+    Check 'film walk: no walk for an actor the film does not have' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor')
+    $r = Tool cmd --pid $g.id film walk add 99 0 stroll 1 0 2
+    Check 'film walk: a gait it does not know is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
+    $r = Tool cmd --pid $g.id film walk at 99 10
+    Check 'film walk at: no actor, no place' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor')
     $null = Tool cmd --pid $g.id fly off
     $null = Tool cmd --pid $g.id film clear
 

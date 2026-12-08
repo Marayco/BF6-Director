@@ -824,7 +824,7 @@ enum class Called { Done, TimedOut, Failed };
 // run comes off again unless `keep_probe`. With g_call_mutex held. A call that timed out was
 // withdrawn: it does not run later.
 Called CallOn(uintptr_t object, uint32_t slot, uintptr_t function, const uint64_t args[4], uint32_t timeout_ms,
-              bool keep_probe, std::string* error) {
+              bool keep_probe, std::string* error, uint64_t* result = nullptr) {
   // A frozen world's AI does not run: it takes a breath for the call (world_time.h).
   world_time::Breathe(static_cast<int>(timeout_ms) + 200);
   struct Settled {
@@ -846,7 +846,10 @@ Called CallOn(uintptr_t object, uint32_t slot, uintptr_t function, const uint64_
   uint32_t fault = 0;
   uint32_t thread = 0;
   const safe_point::CallStatus status = vtable_probe::Call(object, slot, function, args, timeout_ms, &value, &fault, &thread);
-  if (status == safe_point::CallStatus::Done) return Called::Done;
+  if (status == safe_point::CallStatus::Done) {
+    if (result) *result = value;
+    return Called::Done;
+  }
   if (added && !keep_probe) {
     std::string ignored;
     vtable_probe::Remove(object, &ignored);
@@ -863,7 +866,8 @@ Called CallOn(uintptr_t object, uint32_t slot, uintptr_t function, const uint64_
 }
 
 // Runs function(args) on the brain's own update. The brain gets a table probe the first time.
-bool OnBrain(uintptr_t brain, uintptr_t function, const uint64_t args[4], std::string* error) {
+// `result`: what the function returned (rax).
+bool OnBrain(uintptr_t brain, uintptr_t function, const uint64_t args[4], std::string* error, uint64_t* result = nullptr) {
   std::lock_guard<std::mutex> lock(g_call_mutex);
   // Only of a soldier who lives and whom the stage knows. One taken away is forgotten under this
   // mutex before he goes (Unspawn), so nothing is asked of a brain that is being destroyed.
@@ -881,7 +885,7 @@ bool OnBrain(uintptr_t brain, uintptr_t function, const uint64_t args[4], std::s
     *error = "he is no longer in the level";
     return false;
   }
-  switch (CallOn(brain, kBrainUpdateSlot, function, args, kCallTimeoutMs, true, error)) {
+  switch (CallOn(brain, kBrainUpdateSlot, function, args, kCallTimeoutMs, true, error, result)) {
     case Called::Done:
       return true;
     case Called::TimedOut:
@@ -1158,7 +1162,13 @@ uintptr_t RotationSlot(uintptr_t soldier, std::string* error) {
   if (!ServerPosition(soldier, at)) return refuse("no position");
   const float dx = value[0] - at[0], dy = value[1] - at[1], dz = value[2] - at[2];
   const float length = value[4] * value[4] + value[5] * value[5] + value[6] * value[6] + value[7] * value[7];
-  if (dx * dx + dy * dy + dz * dz > 4.0f) return refuse("it stands elsewhere");
+  if (dx * dx + dy * dy + dz * dz > 4.0f) {
+    // Where, said with it: the frame buffer read (-1 the fixed one), the slot's place and his.
+    char why[192];
+    std::snprintf(why, sizeof(why), "it stands elsewhere: frame %d slot at %.2f %.2f %.2f, he at %.2f %.2f %.2f",
+                  fixed ? -1 : static_cast<int>(frame), value[0], value[1], value[2], at[0], at[1], at[2]);
+    return refuse(why);
+  }
   if (std::fabs(length - 1) > 0.01f || std::fabs(value[4]) > 0.05f || std::fabs(value[6]) > 0.05f) {
     return refuse("not a turn about the vertical");
   }
@@ -1307,6 +1317,12 @@ Parts PartsOf(uintptr_t client_soldier) {
     parts.player = component + kPlayerFromComponent;
   }
   return parts;
+}
+
+bool CallOnBrain(uintptr_t client_soldier, uintptr_t function, const uint64_t args[4], uint64_t* result, std::string* error) {
+  Cast cast;
+  if (!Resolve(client_soldier, &cast, error)) return false;
+  return OnBrain(cast.brain, function, args, error, result);
 }
 
 namespace {
@@ -3104,6 +3120,8 @@ void SettlePlaced(uintptr_t client_soldier, const float lifted[3], float heading
             standing.mailbox ? ", with something in his mailbox" : "");
 }
 
+std::vector<uintptr_t> KeptSoldiers();   // the soldiers the keeper holds on a mark (below)
+
 // One made before that no actor has: he is moved to the place and given again.
 bool GiveAgain(const float position[3], float heading, const std::vector<uintptr_t>& taken, uint64_t kind, float lift,
                uintptr_t* client) {
@@ -3113,9 +3131,13 @@ bool GiveAgain(const float position[3], float heading, const std::vector<uintptr
     std::lock_guard<std::mutex> lock(g_mutex);
     made = g_made;
   }
+  // Nor one the keeper holds on a mark, whoever asks: `stage spawn` passed no actors, and gave an
+  // actor's own soldier away (2026-12-08; the keeper put him back 0.6 s later).
+  std::vector<uintptr_t> kept = taken;
+  for (uintptr_t soldier : KeptSoldiers()) kept.push_back(soldier);
   for (const Made& one : made) {
     actors::Actor actor;
-    if (!one.right || !one.client_soldier || IsTaken(taken, one.client_soldier)) continue;
+    if (!one.right || !one.client_soldier || IsTaken(kept, one.client_soldier)) continue;
     if (!actors::Find(one.client_soldier, &actor) || !IsServerSoldier(one.server_soldier)) continue;
     if (kind != 0 && one.kind != kind) continue;
     const float lifted[3] = {position[0], position[1] + lift, position[2]};
@@ -3744,6 +3766,13 @@ constexpr auto kRescan = std::chrono::seconds(15);
 std::mutex g_keep_mutex;
 std::vector<Keep> g_marks;
 Kept g_kept;
+
+std::vector<uintptr_t> KeptSoldiers() {
+  std::lock_guard<std::mutex> lock(g_keep_mutex);
+  std::vector<uintptr_t> soldiers;
+  for (const Keep& mark : g_marks) soldiers.push_back(mark.client_soldier);
+  return soldiers;
+}
 std::thread g_keeper;
 std::atomic<bool> g_keeper_stop{false};
 std::atomic<uint32_t> g_put_back{0};   // counted up by PutBackAll
@@ -3931,9 +3960,21 @@ void FollowTravelling(const Keep& mark, float lift, Held* h, std::chrono::steady
       ++g_kept.glides;
       return;
     }
-    // No transform of his own to write: teleported, as before there was a glide.
-    static std::atomic<uint32_t> said{0};
-    if (said++ < 5) log::Line("stage: %p cannot glide (%s): teleported", reinterpret_cast<void*>(mark.client_soldier), error.c_str());
+    // No transform of his own to write: teleported, as before there was a glide. Said at most once in
+    // 2 s for each soldier, with how many went unsaid meanwhile (until 2026-12-08 five lines in all for
+    // every soldier together, so the refusals that teleported actor 2 mid-film were never logged).
+    static std::mutex said_mutex;
+    static std::map<uintptr_t, std::pair<std::chrono::steady_clock::time_point, uint32_t>> said;
+    std::lock_guard<std::mutex> said_lock(said_mutex);
+    auto& [last, unsaid] = said[mark.client_soldier];
+    if (last == std::chrono::steady_clock::time_point{} || now - last >= std::chrono::seconds(2)) {
+      log::Line("stage: %p cannot glide (%s): teleported %.3f m (%u refusals unsaid since the last)",
+                reinterpret_cast<void*>(mark.client_soldier), error.c_str(), step.moved, unsaid);
+      last = now;
+      unsaid = 0;
+    } else {
+      ++unsaid;
+    }
   }
   TravelOn(mark, lift, h);
 }
@@ -4046,6 +4087,19 @@ void KeepLoop() {
           continue;
         }
         const float lift = std::isfinite(mark.lift) && mark.lift >= 0 ? mark.lift : 0.3f;
+        // Walked by the game (Keep::walking): left alone, his mark taken as where he was put, so that
+        // when the walk is over he is kept where it ended without a move, and put back only if he
+        // ends more than kStray off it, the patience counted from then.
+        if (mark.walking) {
+          for (int i = 0; i < 3; ++i) h.sent[i] = mark.position[i];
+          h.lift = lift;
+          h.ever = true;
+          h.turned = mark.heading;
+          h.ever_turned = true;
+          h.at = h.turned_at = now;
+          h.tug.put_backs.clear();
+          continue;
+        }
         // Taken along by a cue: moved and turned with his mark as it goes, nothing else.
         if (mark.travels && h.ever) {
           busy = travelling = true;   // looked at again soon: the mark goes on
