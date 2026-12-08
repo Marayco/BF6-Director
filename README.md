@@ -9,7 +9,7 @@ Fly the engine's own free camera through a level, key camera paths on a timeline
   <img src="https://img.shields.io/badge/game-Battlefield_6_campaign_1.0.387-4b6b3c.svg" alt="Game: Battlefield 6 campaign 1.0.387">
   <img src="https://img.shields.io/badge/graphics-Direct3D_12-555555.svg" alt="Graphics: Direct3D 12">
   <img src="https://img.shields.io/badge/editor-Dear_ImGui_1.88-8A2BE2.svg" alt="Editor: Dear ImGui 1.88">
-  <img src="https://img.shields.io/badge/plugin-0.19.0-c98a1b.svg" alt="Plugin 0.19.0">
+  <img src="https://img.shields.io/badge/plugin-0.20.0-c98a1b.svg" alt="Plugin 0.20.0">
 </p>
 
 <p align="center">
@@ -99,7 +99,7 @@ Everything happens in the game's own window. Cameras and their keys sit on the l
 - **Look.** Three presets and the controls under them: brightness, sharpness, tone, fade to black, exposure shift and fixed exposure, depth of field, bloom, vignette, film grain (with its own window: amount, size, saturation and colour, moving, soft), lens distortion, ambient occlusion and reflections. Every one is a setting of the game's own renderer, put back as it was when you leave.
 - **World.** Frozen time and its speed, the game's interface (hidden by default), ground, sky, particles, your own soldier (hidden by default), the level's soldiers (hidden by default, so only the actors show), a blank canvas that takes most of the level out at once, and a button that takes the level's own soldiers out of the level altogether.
 - **Actors.** Click + and Select your actor opens: a picture of every kind of soldier the game has loaded with the level (22 in the campaign's first). Select one and the game makes that soldier for the film; the pointer carries him over the ground, and a click puts him down. Click an actor in the picture to pick it, Ctrl+click to pick more, drag to move them along the ground, R to turn them, or set X, Y, Z and Facing: each placed actor stays on its mark, in a frozen world too. A removed actor's soldier leaves the level again, and an actor whose soldier is gone (a film opened, the level loaded again) gets a new one on its mark by itself.
-- **Performances.** Play the level's ready-made performances on an actor, or put them on its track of the timeline with +: they play when the film does, and a frozen world holds them.
+- **Performances.** Play the level's ready-made performances on an actor, or put them on its track of the timeline with +: they play when the film does, the actor shows the moment the playhead is at when you scrub, and a frozen world holds them.
 - **Stills and video.** File > Export still saves the picture, without the editor, as a PNG in Documents\BF6 Director\Stills. File > Export a video of the camera's path writes the path frame by frame as an .mp4 in Documents\BF6 Director\Videos, no frame dropped.
 - **The animation browser.** The level's animation clips, read out of the running game, in folders and with a search that matches every word anywhere in a clip's path.
 - **Search actions.** Ctrl+K finds any action of the editor by name and shows its key.

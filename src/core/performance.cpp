@@ -1,6 +1,7 @@
 #include "core/performance.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace bf6d {
 namespace {
@@ -110,6 +111,119 @@ std::vector<ClipEvent> ClipsUnderway(const Shot& shot, double time) {
     events.push_back({item.id, clip, clip >= 0});
   }
   return events;
+}
+
+int SixtiethsInto(const Clip& clip, double time, int fps) {
+  const double frames = time - static_cast<double>(clip.start);
+  if (frames <= 0) return 0;
+  return static_cast<int>(std::floor(frames * 60.0 / static_cast<double>(std::max(1, fps))));
+}
+
+int CuePoint(int sixtieths, int length, bool loops) {
+  if (length <= 0) return 0;
+  const int into = std::max(0, sixtieths);
+  return std::max(1, loops ? into % length : std::min(into, length));
+}
+
+CueClock HeldAt(int point) { return CueClock{point, point, false}; }
+
+CueClock RunningFrom(const CueClock& own, int point, int late) {
+  return CueClock{own.length, point + std::max(0, late), own.loops};
+}
+
+int ChooseCopy(const std::vector<int>& others, int mine) {
+  if (mine >= 0 && mine < static_cast<int>(others.size())) return mine;
+  int best = -1;
+  for (size_t i = 0; i < others.size(); ++i) {
+    if (best < 0 || others[i] < others[static_cast<size_t>(best)]) best = static_cast<int>(i);
+  }
+  return best;
+}
+
+std::vector<ClipOrder> ClipFollower::Tick(const Shot& shot, double time, int fps, FilmPace pace,
+                                          const SoldierOf& soldier_of) {
+  std::vector<ClipOrder> orders;
+  const auto end = [&](int item, uint64_t soldier) {
+    ClipOrder order;
+    order.item = item;
+    order.soldier = soldier;
+    order.what = ClipOrder::What::End;
+    orders.push_back(order);
+  };
+  // In step: the film ran at the last tick too, and the time went on by less than a quarter of a
+  // second since. Otherwise it was moved, and a cue that plays is played from where the time now is.
+  const bool in_step = ran_ && time >= time_ && time - time_ <= static_cast<double>(std::max(1, fps)) / 4.0;
+  std::vector<int> actors;
+  for (const Item& item : shot.items) {
+    if (item.kind != ItemKind::Actor) continue;
+    actors.push_back(item.id);
+    const uint64_t soldier = soldier_of ? soldier_of(item.id) : 0;
+    auto had = given_.find(item.id);
+    // Another soldier than the one that was asked (or none any more): that one ends it.
+    if (had != given_.end() && had->second.order.soldier != soldier) {
+      end(item.id, had->second.order.soldier);
+      given_.erase(had);
+      had = given_.end();
+    }
+    if (!soldier) continue;
+    if (pace == FilmPace::ThroughFrozen) continue;
+    const int index = ClipAt(item.clips, time);
+    if (index < 0) {
+      if (had != given_.end()) {
+        end(item.id, soldier);
+        given_.erase(had);
+      }
+      continue;
+    }
+    const Clip& clip = item.clips[static_cast<size_t>(index)];
+    ClipOrder order;
+    order.item = item.id;
+    order.soldier = soldier;
+    order.cue = clip.label;
+    order.sixtieths = SixtiethsInto(clip, time, fps);
+    order.what = pace == FilmPace::Running ? ClipOrder::What::Play : ClipOrder::What::Pose;
+    if (had != given_.end()) {
+      const Given& given = had->second;
+      const bool same_clip = given.order.what == order.what && given.order.cue == order.cue && given.clip_start == clip.start;
+      // A cue that plays goes on by itself; a pose stands until the playhead says another moment.
+      if (same_clip && (order.what == ClipOrder::What::Play ? in_step : given.order.sixtieths == order.sixtieths)) continue;
+    }
+    given_[item.id] = Given{order, clip.start};
+    orders.push_back(order);
+  }
+  // An actor taken out of the film: his soldier ends what it was at.
+  for (auto it = given_.begin(); it != given_.end();) {
+    if (std::find(actors.begin(), actors.end(), it->first) != actors.end()) {
+      ++it;
+      continue;
+    }
+    end(it->first, it->second.order.soldier);
+    it = given_.erase(it);
+  }
+  time_ = time;
+  ran_ = pace == FilmPace::Running;
+  return orders;
+}
+
+std::vector<ClipOrder> ClipFollower::Leave() {
+  std::vector<ClipOrder> orders;
+  for (const auto& [item, given] : given_) {
+    ClipOrder order;
+    order.item = item;
+    order.soldier = given.order.soldier;
+    order.what = ClipOrder::What::End;
+    orders.push_back(order);
+  }
+  given_.clear();
+  ran_ = false;
+  return orders;
+}
+
+bool ClipFollower::Asked(int item, ClipOrder* out) const {
+  const auto found = given_.find(item);
+  if (found == given_.end()) return false;
+  if (out) *out = found->second.order;
+  return true;
 }
 
 }  // namespace bf6d

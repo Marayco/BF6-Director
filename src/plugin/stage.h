@@ -124,10 +124,29 @@ void PlayLater(uintptr_t client_soldier, size_t cue, const std::string& name);
 void StopLater(uintptr_t client_soldier, const std::string& name);
 Outcome LastOutcome();
 
-// For the film's clips (core/performance.h): he plays the cue of that name, or ends what he
-// plays. Carried out in the order asked, on a thread of the stage's own; these never wait.
-void Perform(uintptr_t client_soldier, const std::string& cue);
+// For the film's clips (core/performance.h, ClipFollower), by the cue's name. Carried out on a
+// thread of the stage's own, the latest thing asked of a soldier in place of one still waiting;
+// these never wait.
+//   - Perform: he plays the cue on from `sixtieths` into it (60ths of a second; 0 its start), until
+//     the film ends it: a clip longer than its cue holds the cue's last moment.
+//   - Pose: he stands at that moment of the cue. Moving him to another moment of it is a write to
+//     the cue's clock and shows at once; taking the cue up, or leaving it, blends over about 0.3 s
+//     of the world's own time, which a frozen world is let pass for it.
+//   - EndPerformance: he ends what the film has him at. One the film has at nothing is left alone.
+// How a cue is held and started part-way in: stage.cpp, at g_roles. A cue without a clip of its own
+// cannot be held (he stands as he is) and plays from its start. Each soldier of the film's is given
+// a copy of the cue of his own while the level has one; two at one copy show the same moment.
+void Perform(uintptr_t client_soldier, const std::string& cue, int sixtieths = 0);
+void Pose(uintptr_t client_soldier, const std::string& cue, int sixtieths);
 void EndPerformance(uintptr_t client_soldier);
+// Whether the film has him standing at a moment of a cue (Pose).
+bool HeldByTheFilm(uintptr_t client_soldier);
+struct FilmHold {
+  size_t posed = 0;     // soldiers the film has standing at a moment of a cue
+  size_t playing = 0;   // soldiers playing a clip's cue
+  size_t clocks = 0;    // cues' clocks that are the film's now, the level's own kept to put back
+};
+FilmHold FilmHolds();
 
 // The director's marks (core/film.h, Item::marked): every soldier listed is kept standing on his
 // mark from now on, and one no longer listed is let go where he stands. A soldier is moved at

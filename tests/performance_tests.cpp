@@ -152,6 +152,237 @@ void UnderwayWhenPlayingStarts() {
   CHECK(events[0].item == 2 && events[0].clip == -1 && !events[0].begins);
 }
 
+void SixtiethsIntoAClip() {
+  const Clip clip = Make(10, 48);
+  CHECK_EQ(SixtiethsInto(clip, 10.0, 24), 0);
+  CHECK_EQ(SixtiethsInto(clip, 22.0, 24), 30);    // half a second in
+  CHECK_EQ(SixtiethsInto(clip, 10.5, 24), 1);     // a part of a frame counts
+  CHECK_EQ(SixtiethsInto(clip, 4.0, 24), 0);      // before it
+  CHECK_EQ(SixtiethsInto(clip, 34.0, 30), 48);    // another film's rate: 24 frames of 30 a second
+  CHECK_EQ(SixtiethsInto(clip, 22.0, 0), 720);    // a rate of none counts as a frame a second
+}
+
+void TheMomentOfACueToShow() {
+  // Once through: it stays on its last moment.
+  CHECK_EQ(CuePoint(60, 100, false), 60);
+  CHECK_EQ(CuePoint(100, 100, false), 100);
+  CHECK_EQ(CuePoint(250, 100, false), 100);
+  // It loops: it starts over.
+  CHECK_EQ(CuePoint(60, 100, true), 60);
+  CHECK_EQ(CuePoint(250, 100, true), 50);
+  // Never a moment of no length.
+  CHECK_EQ(CuePoint(0, 100, false), 1);
+  CHECK_EQ(CuePoint(-5, 100, false), 1);
+  CHECK_EQ(CuePoint(200, 100, true), 1);
+  // A cue whose length is not known cannot be held anywhere.
+  CHECK_EQ(CuePoint(60, 0, false), 0);
+  CHECK_EQ(CuePoint(60, -1, true), 0);
+}
+
+void ClocksThatHoldAndRunOn() {
+  CHECK(HeldAt(60) == (CueClock{60, 60, false}));
+  const CueClock once{100, 0, false};
+  CHECK(RunningFrom(once, 60, 0) == (CueClock{100, 60, false}));
+  CHECK(RunningFrom(once, 60, 4) == (CueClock{100, 64, false}));   // set ahead by what the request took
+  CHECK(RunningFrom(once, 60, -3) == (CueClock{100, 60, false}));  // never set back
+  const CueClock loop{190, 0, true};
+  CHECK(RunningFrom(loop, 60, 2) == (CueClock{190, 62, true}));
+}
+
+void WhichCopyOfACue() {
+  CHECK_EQ(ChooseCopy({}, -1), -1);
+  CHECK_EQ(ChooseCopy({0, 0, 0}, -1), 0);
+  CHECK_EQ(ChooseCopy({1, 0, 0}, -1), 1);   // the first nobody else is at
+  CHECK_EQ(ChooseCopy({1, 0, 0}, 0), 0);    // he keeps his own, shared or not
+  CHECK_EQ(ChooseCopy({2, 1, 3}, -1), 1);   // all taken: the one with the fewest
+  CHECK_EQ(ChooseCopy({1, 0}, 5), 1);       // one he has that is not among these counts for nothing
+}
+
+// The soldiers of ShotWith's two actors.
+uint64_t OneEach(int item) { return item == 2 ? 0xA : item == 3 ? 0xB : 0; }
+
+bool Is(const ClipOrder& order, int item, ClipOrder::What what, const char* cue = "", int sixtieths = 0) {
+  return order.item == item && order.what == what && order.cue == cue && order.sixtieths == sixtieths;
+}
+
+void StandingPosesAtThePlayhead() {
+  // A's clip runs from frame 10 for 48 frames of 24 a second; B has none.
+  const Shot shot = ShotWith({Make(10, 48, "Kneel")});
+  ClipFollower follower;
+  // Before the clip: nobody is asked anything.
+  CHECK(follower.Tick(shot, 0, 24, FilmPace::Standing, OneEach).empty());
+  // The playhead inside it: he stands at that moment of the cue, asked once.
+  std::vector<ClipOrder> orders = follower.Tick(shot, 22, 24, FilmPace::Standing, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 30));
+  CHECK(!orders.empty() && orders[0].soldier == 0xA);
+  CHECK(follower.Tick(shot, 22, 24, FilmPace::Standing, OneEach).empty());
+  // Moved: posed anew. A move of less than a 60th asks for nothing.
+  orders = follower.Tick(shot, 34, 24, FilmPace::Standing, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 60));
+  CHECK(follower.Tick(shot, 34.1, 24, FilmPace::Standing, OneEach).empty());
+  // Out of the clip: he ends it, once.
+  orders = follower.Tick(shot, 58, 24, FilmPace::Standing, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::End));
+  CHECK(follower.Tick(shot, 80, 24, FilmPace::Standing, OneEach).empty());
+}
+
+void RunningPlaysTheCues() {
+  const Shot shot = ShotWith({Make(10, 20, "Kneel"), Make(30, 10, "Wave"), Make(100, 5, "Kneel")});
+  ClipFollower follower;
+  CHECK(follower.Tick(shot, 9.8, 24, FilmPace::Running, OneEach).empty());
+  // The time reaches the clip: its cue from the start, asked once.
+  std::vector<ClipOrder> orders = follower.Tick(shot, 10.1, 24, FilmPace::Running, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Play, "Kneel", 0));
+  for (double time = 10.2; time < 29.95; time += 0.1) {
+    CHECK(follower.Tick(shot, time, 24, FilmPace::Running, OneEach).empty());
+  }
+  // The next clip begins where it ends: the next cue takes its place, with no end between.
+  orders = follower.Tick(shot, 30.0, 24, FilmPace::Running, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Play, "Wave", 0));
+  for (double time = 30.1; time < 39.95; time += 0.1) {
+    CHECK(follower.Tick(shot, time, 24, FilmPace::Running, OneEach).empty());
+  }
+  // That one ends on nothing.
+  orders = follower.Tick(shot, 40.0, 24, FilmPace::Running, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::End));
+  CHECK(follower.Tick(shot, 40.1, 24, FilmPace::Running, OneEach).empty());
+  // The same cue in a later clip is played anew.
+  follower.Tick(shot, 99.9, 24, FilmPace::Running, OneEach);
+  orders = follower.Tick(shot, 100.2, 24, FilmPace::Running, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Play, "Kneel", 0));
+}
+
+void StartedInsideAClipItGoesOnFromThere() {
+  const Shot shot = ShotWith({Make(10, 48, "Kneel")});
+  ClipFollower follower;
+  follower.Tick(shot, 22, 24, FilmPace::Standing, OneEach);
+  // The film starts with the playhead inside the clip: the cue from that moment on.
+  std::vector<ClipOrder> orders = follower.Tick(shot, 22.1, 24, FilmPace::Running, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Play, "Kneel", 30));
+  CHECK(follower.Tick(shot, 23, 24, FilmPace::Running, OneEach).empty());
+  // Held by the frozen world: he stands where the film stands.
+  orders = follower.Tick(shot, 34, 24, FilmPace::Standing, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 60));
+  // And on again.
+  orders = follower.Tick(shot, 34, 24, FilmPace::Running, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Play, "Kneel", 60));
+}
+
+void TheTimeMovedWhileItRuns() {
+  const Shot shot = ShotWith({Make(10, 480, "Kneel")});
+  ClipFollower follower;
+  follower.Tick(shot, 10, 24, FilmPace::Running, OneEach);
+  CHECK(follower.Tick(shot, 15, 24, FilmPace::Running, OneEach).empty());   // a step of under a quarter of a second
+  // Back: the cue from where the time now is.
+  std::vector<ClipOrder> orders = follower.Tick(shot, 12, 24, FilmPace::Running, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Play, "Kneel", 5));
+  // Far ahead in one step: again.
+  orders = follower.Tick(shot, 58, 24, FilmPace::Running, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Play, "Kneel", 120));
+}
+
+void ThroughAFrozenWorldNobodyIsAsked() {
+  const Shot shot = ShotWith({Make(10, 48, "Kneel")});
+  ClipFollower follower;
+  follower.Tick(shot, 22, 24, FilmPace::Standing, OneEach);
+  CHECK(follower.Tick(shot, 30, 24, FilmPace::ThroughFrozen, OneEach).empty());
+  CHECK(follower.Tick(shot, 70, 24, FilmPace::ThroughFrozen, OneEach).empty());   // past the clip's end, too
+  // The film stops there: he is asked for what the playhead says.
+  std::vector<ClipOrder> orders = follower.Tick(shot, 70, 24, FilmPace::Standing, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::End));
+  // A world that runs again mid-film: the clips are taken up where the film is.
+  ClipFollower other;
+  other.Tick(shot, 22, 24, FilmPace::Standing, OneEach);
+  other.Tick(shot, 30, 24, FilmPace::ThroughFrozen, OneEach);
+  orders = other.Tick(shot, 34, 24, FilmPace::Running, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Play, "Kneel", 60));
+}
+
+void OnlyActorsWithClipsAndSoldiers() {
+  // B has a clip and no soldier yet; the camera's clips are nobody's.
+  const Shot shot = ShotWith({Make(10, 48, "Kneel")}, {Make(10, 48, "Wave")});
+  ClipFollower follower;
+  std::vector<ClipOrder> orders =
+      follower.Tick(shot, 22, 24, FilmPace::Standing, [](int item) { return item == 2 ? uint64_t{0xA} : uint64_t{0}; });
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && orders[0].item == 2);
+  // B is given a soldier: he is posed too.
+  orders = follower.Tick(shot, 22, 24, FilmPace::Standing, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 3, ClipOrder::What::Pose, "Wave", 30) && orders[0].soldier == 0xB);
+  // A is given another soldier: the one he had ends it, the new one is posed.
+  orders = follower.Tick(shot, 22, 24, FilmPace::Standing,
+                         [](int item) { return item == 2 ? uint64_t{0xC} : item == 3 ? uint64_t{0xB} : uint64_t{0}; });
+  CHECK_EQ(orders.size(), size_t{2});
+  CHECK(orders.size() == 2 && Is(orders[0], 2, ClipOrder::What::End) && orders[0].soldier == 0xA);
+  CHECK(orders.size() == 2 && Is(orders[1], 2, ClipOrder::What::Pose, "Kneel", 30) && orders[1].soldier == 0xC);
+  // B loses his: the soldier ends it.
+  orders = follower.Tick(shot, 22, 24, FilmPace::Standing, [](int item) { return item == 2 ? uint64_t{0xC} : uint64_t{0}; });
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 3, ClipOrder::What::End) && orders[0].soldier == 0xB);
+}
+
+void ClipsChangedUnderThePlayhead() {
+  Shot shot = ShotWith({Make(10, 48, "Kneel")});
+  ClipFollower follower;
+  follower.Tick(shot, 22, 24, FilmPace::Standing, OneEach);
+  // Another cue on the clip: posed in that.
+  shot.items[1].clips[0].label = "Wave";
+  std::vector<ClipOrder> orders = follower.Tick(shot, 22, 24, FilmPace::Standing, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Pose, "Wave", 30));
+  // The clip moved under the playhead: the moment is another.
+  shot.items[1].clips[0].start = 16;
+  orders = follower.Tick(shot, 22, 24, FilmPace::Standing, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Pose, "Wave", 15));
+  // His clips taken off: he ends it.
+  shot.items[1].clips.clear();
+  orders = follower.Tick(shot, 22, 24, FilmPace::Standing, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::End));
+  // The actor taken out of the film while he is posed: the same.
+  Shot again = ShotWith({Make(10, 48, "Kneel")});
+  ClipFollower second;
+  second.Tick(again, 22, 24, FilmPace::Standing, OneEach);
+  again.items.erase(again.items.begin() + 1);
+  orders = second.Tick(again, 22, 24, FilmPace::Standing, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::End) && orders[0].soldier == 0xA);
+}
+
+void LeavingEndsWhatWasAsked() {
+  const Shot shot = ShotWith({Make(10, 48, "Kneel")}, {Make(100, 10, "Wave")});
+  ClipFollower follower;
+  follower.Tick(shot, 22, 24, FilmPace::Standing, OneEach);   // A posed, B in no clip
+  ClipOrder asked;
+  CHECK(follower.Asked(2, &asked) && Is(asked, 2, ClipOrder::What::Pose, "Kneel", 30));
+  CHECK(!follower.Asked(3, &asked));
+  std::vector<ClipOrder> orders = follower.Leave();
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::End) && orders[0].soldier == 0xA);
+  CHECK(follower.Leave().empty());
+  CHECK(!follower.Asked(2, &asked));
+  // Back with the film as it stands: asked anew.
+  orders = follower.Tick(shot, 22, 24, FilmPace::Standing, OneEach);
+  CHECK_EQ(orders.size(), size_t{1});
+  CHECK(!orders.empty() && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 30));
+}
+
 }  // namespace
 
 int main() {
@@ -161,5 +392,17 @@ int main() {
   ClipAtTime();
   EventsAsTimeGoesOn();
   UnderwayWhenPlayingStarts();
+  SixtiethsIntoAClip();
+  TheMomentOfACueToShow();
+  ClocksThatHoldAndRunOn();
+  WhichCopyOfACue();
+  StandingPosesAtThePlayhead();
+  RunningPlaysTheCues();
+  StartedInsideAClipItGoesOnFromThere();
+  TheTimeMovedWhileItRuns();
+  ThroughAFrozenWorldNobodyIsAsked();
+  OnlyActorsWithClipsAndSoldiers();
+  ClipsChangedUnderThePlayhead();
+  LeavingEndsWhatWasAsked();
   return test::Finish("performance_tests");
 }

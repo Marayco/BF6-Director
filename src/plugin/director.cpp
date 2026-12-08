@@ -288,10 +288,8 @@ std::thread g_video_thread;
 std::atomic<bool> g_video_cancel{false};
 std::atomic<bool> g_exporting{false};
 
-// The actors' clips (core/performance.h), as the playing film last went over them.
-bool g_clips_playing = false;      // the film played at the last tick
-bool g_clips_live = false;         // and its clips were followed (the world ran)
-double g_clip_time = 0;            // the film's time then
+// The actors' clips (core/performance.h): what each actor's soldier was last asked for, tick by tick.
+ClipFollower g_follower;
 
 // The catalog's booth (core/portrait.h): a spot in front of where the director's camera was, the
 // camera looking at it, and the soldier shown standing on it.
@@ -1206,66 +1204,42 @@ uintptr_t SoldierOf(int item) {
   return lease == g_leases.end() || !ActorItem(item) ? 0 : lease->second.soldier;
 }
 
-bool HasClips(const Shot& shot) {
-  for (const Item& item : shot.items) {
-    if (item.kind == ItemKind::Actor && !item.clips.empty()) return true;
-  }
-  return false;
-}
-
-// What the clips ask of the actors is passed on to the stage: a cue begun, or what he plays ended.
-void RunClipEvents(const Shot& shot, const std::vector<ClipEvent>& events) {
-  for (const ClipEvent& event : events) {
-    const uintptr_t soldier = SoldierOf(event.item);
+// What the clips ask of the actors' soldiers is passed on to the stage (it never waits).
+void Carry(const std::vector<ClipOrder>& orders) {
+  for (const ClipOrder& order : orders) {
+    const uintptr_t soldier = static_cast<uintptr_t>(order.soldier);
     if (!soldier) continue;
-    if (!event.begins || event.clip < 0) {
-      stage::EndPerformance(soldier);
-      continue;
-    }
-    for (const Item& item : shot.items) {
-      if (item.id != event.item || event.clip >= static_cast<int>(item.clips.size())) continue;
-      stage::Perform(soldier, item.clips[static_cast<size_t>(event.clip)].label);
+    switch (order.what) {
+      case ClipOrder::What::End:
+        stage::EndPerformance(soldier);
+        break;
+      case ClipOrder::What::Pose:
+        stage::Pose(soldier, order.cue, order.sixtieths);
+        break;
+      case ClipOrder::What::Play:
+        stage::Perform(soldier, order.cue, order.sixtieths);
+        break;
     }
   }
 }
 
-// The film stopped, or a video is done: every actor in the middle of a clip ends what he plays.
-void EndClips(const Shot& shot, double time) {
-  for (const ClipEvent& event : ClipsUnderway(shot, time)) {
-    if (event.clip < 0) continue;
-    if (const uintptr_t soldier = SoldierOf(event.item)) stage::EndPerformance(soldier);
-  }
+// How the film's time goes now (core/performance.h): it stands while the film is stopped or waits
+// for the frozen world; a film that plays on through a frozen world is a move through a still scene.
+FilmPace PaceNow() {
+  if (!g_doc->playing() || g_held) return FilmPace::Standing;
+  return world_time::Get().frozen ? FilmPace::ThroughFrozen : FilmPace::Running;
 }
 
-// The playing film's clips, tick by tick. A frozen world holds every performance, so its clips
-// are not followed: they are taken up where the film is when the world runs again.
-void FollowClips() {
+// The film's clips, tick by tick: an actor inside a clip stands at the moment of its cue the
+// playhead is at while the film's time stands, and plays it while the film runs. `time` in frames.
+void FollowClips(double time, FilmPace pace) {
   const Document& doc = *g_doc;
-  const bool playing = doc.playing();
-  const double now = doc.time();
-  if (!playing) {
-    if (g_clips_playing && g_clips_live) EndClips(doc.shot(), g_clip_time);
-    g_clips_playing = false;
-    g_clips_live = false;
-    return;
-  }
-  g_clips_playing = true;
-  if (!HasClips(doc.shot())) {
-    g_clips_live = false;
-    return;
-  }
-  if (g_held || world_time::Get().frozen) {
-    g_clips_live = false;
-    return;
-  }
-  if (!g_clips_live || now < g_clip_time) {
-    RunClipEvents(doc.shot(), ClipsUnderway(doc.shot(), now));   // it began to play, or went back
-  } else if (now > g_clip_time) {
-    RunClipEvents(doc.shot(), ClipEventsBetween(doc.shot(), g_clip_time, now));
-  }
-  g_clips_live = true;
-  g_clip_time = now;
+  Carry(g_follower.Tick(doc.shot(), time, std::max(1, doc.film().fps), pace,
+                        [](int item) { return static_cast<uint64_t>(SoldierOf(item)); }));
 }
+
+// The film lets its actors go (the free camera is left, the plugin goes): what it had them at ends.
+void LeaveClips() { Carry(g_follower.Leave()); }
 
 // --- the catalog's booth ---
 
@@ -1635,11 +1609,8 @@ void WriteVideo(const std::string& path) {
       Force(pose.position, angles, fov);
       g_doc->SetTime(frame);   // the editor's playhead shows how far it is
       Apply(false);
-      // The actors' clips, as when the film plays; a frozen world holds every performance.
-      if (running && HasClips(g_doc->shot())) {
-        RunClipEvents(g_doc->shot(), i == 0 ? ClipsUnderway(g_doc->shot(), frame)
-                                            : ClipEventsBetween(g_doc->shot(), frame - 1, frame));
-      }
+      // The actors' clips, as when the film plays; a frozen world holds every actor as he is.
+      FollowClips(frame, running ? FilmPace::Running : FilmPace::ThroughFrozen);
     }
     // A frame that took longer than its share starts the clock again from here.
     if (Clock::now() > due + std::chrono::milliseconds(40)) due = Clock::now();
@@ -1694,7 +1665,7 @@ void WriteVideo(const std::string& path) {
     g_exporting.store(false);
     Unforce();
     if (g_doc) {
-      if (running) EndClips(g_doc->shot(), g_doc->time());
+      // The actors are taken up by the next tick, where the playhead is put back to.
       g_doc->SetTime(time_before);
       g_placed_time = -1;
       Apply();
@@ -2282,7 +2253,11 @@ class GameHost : public ui::Host {
 
   void StageCue(uint64_t id, size_t cue) override { stage::PlayLater(static_cast<uintptr_t>(id), cue, "The actor"); }
   void StageStop(uint64_t id) override { stage::StopLater(static_cast<uintptr_t>(id), "The actor"); }
-  bool Performing(uint64_t id) const override { return stage::Performing(static_cast<uintptr_t>(id)); }
+  // One a clip holds at the playhead's moment is not stopped by hand: the playhead moves him.
+  bool Performing(uint64_t id) const override {
+    const uintptr_t soldier = static_cast<uintptr_t>(id);
+    return stage::Performing(soldier) && !stage::HeldByTheFilm(soldier);
+  }
 
   std::vector<ui::SoldierChoice> Castable() const override {
     std::vector<ui::SoldierChoice> out;
@@ -2436,7 +2411,7 @@ void Tick(float seconds) {
   // A video being written moves the film itself, frame by frame.
   if (g_exporting.load(std::memory_order_acquire)) return;
   if (g_doc->playing() && !g_held) g_doc->Advance(seconds);
-  FollowClips();
+  FollowClips(g_doc->time(), PaceNow());
   Apply();
 }
 
@@ -2517,6 +2492,7 @@ void RestoreLook() {
   g_grain_lent = false;
   CloseBoothLocked(false);   // the catalog's booth goes with the free camera
   ShowEveryone();   // every soldier the plugin hid is drawn again, the person's own too
+  LeaveClips();     // what the film's clips had the actors at ends
   stage::KeepMarks({});   // and the actors are let go where they stand: the level is the person's again
 }
 

@@ -54,7 +54,9 @@ void Breathe(int milliseconds);
 // times as long, 5 s at most), and then breathes on. A soldier just made is not drawn until some
 // of the world's time has passed (measured live 2026-12-07: not after 25 ms of it, however many
 // ticks went by; drawn after 75 ms). Waits for it; false, at once, when the world is not frozen.
-bool Pass(float seconds);
+// `pace`: the share of its speed it passes at, for work that should not take ten times as long (a
+// pose that blends in, stage.cpp): between a breath's and the world's own.
+bool Pass(float seconds, float pace = 0.1f);
 // The breath ends at most milliseconds from now: the work it was taken for is done.
 void Settle(int milliseconds);
 // How it stands. Cheap enough for every frame of the editor: the time scale is read where it

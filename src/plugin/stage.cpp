@@ -20,6 +20,7 @@
 #include <thread>
 
 #include "core/cast.h"
+#include "core/performance.h"
 #include "plugin/actors.h"
 #include "plugin/log.h"
 #include "plugin/scratch_memory.h"
@@ -126,6 +127,46 @@ struct Act {
   std::chrono::steady_clock::time_point counted{};
 };
 std::map<uintptr_t, Act> g_performing;
+// A cue's clock, and the film's hold on it (core/performance.h, CueClock).
+//
+// A state's clip player part keeps the cue's clock: its length and its start as ints in 60ths of
+// a second (+0x70, +0x74) and a loop flag (+0x78). The game shows the cue at
+//   loops ? (start + elapsed) mod length : min(length, start + elapsed)
+// with `elapsed` counted from the request (decompiled, 0x143CE3260). Measured live 2026-12-08 on a
+// squad soldier in the Prologue, on the game's own frames:
+//   - with length = start = T and no loop the cue stood at T for as long as it was watched (4.5 s
+//     of a running world), and another T written moved the pose at once, with no new request, in
+//     a running world and in a frozen one without a breath of its time;
+//   - a pose taken up from standing blends in over about 0.3 s of the world's own time: after
+//     0.1 s of it he was halfway, after 0.3 s there. A frozen world is let pass that much, or he
+//     hangs between the two;
+//   - from a held pose, a new request with the length put back 0.14 s later ran on from that
+//     moment (held at 40, he was at 60 a third of a second on);
+//   - a vignette, whose state has a sequence part before its clip player, held and moved alike.
+// The part is the level's: one for each copy of a cue the level holds (the Prologue: three of one
+// flinch, four of another, one of each vignette), shared by every soldier at that copy. So each
+// soldier of the film's gets a copy of his own while there is one (core/performance ChooseCopy);
+// two at one copy show the same moment. What the level gave a part is kept from the first write
+// and put back when nobody of the film's is at it; the stage's own plays (a cue by hand, the
+// flinch that frees a soldier) take a copy the film is not at.
+//
+// Client soldier -> the copy of a cue the film has him at; under g_mutex.
+struct Role {
+  uintptr_t state = 0;
+  uintptr_t part = 0;
+  bool posed = false;   // held at a moment of it (Pose); else it runs (Perform)
+};
+std::map<uintptr_t, Role> g_roles;
+// Part -> the clock the level gave it and the one the stage wrote there last, for every part the
+// stage has written; under g_mutex.
+struct KeptClock {
+  CueClock own;
+  CueClock last;
+};
+std::map<uintptr_t, KeptClock> g_own_clocks;
+// Held while a part's clock is read, written down and written: the film's thread, the keeper and a
+// cue by hand all come here. Taken after g_mailbox_mutex and before g_mutex, never the other way.
+std::mutex g_clock_mutex;
 // Server soldier -> the state the stage last played on him (a cue, or the flinch that frees him),
 // under g_mutex: what lies in his mailbox and is not this, the level played (core/cast
 // PlayedByTheLevel).
@@ -276,22 +317,146 @@ std::string AsciiAt(uintptr_t address, size_t most) {
 // second (+0x70) and its loop flag (+0x78). Read live 2026-12-07 on the Prologue's 26 cues: the
 // length was the clip's frames at 60 a second every time (an explosion flinch 90 to 109, the
 // squad's kneel 190, the vignettes 1380 to 1980), the flag 1 on the idles and vignettes only.
+// A state's clip player part: the first of its parts that is one, 0 when it has none.
+uintptr_t ClipPartOf(uintptr_t state) {
+  const uintptr_t parts = Word(state + 0x80);
+  uint32_t count = 0;
+  if (!parts || !Read(parts - 4, &count)) return 0;
+  for (uint32_t i = 0; i < std::min<uint32_t>(count, 8); ++i) {
+    const uintptr_t part = Word(parts + i * 8u);
+    if (part && vtable_probe::TableOf(part) == kClipPlayer) return part;
+  }
+  return 0;
+}
+
+constexpr int kLongestCue = 60 * 600;   // in 60ths: ten minutes
+
+// The clock that stands in a clip player part now.
+bool ReadClock(uintptr_t part, CueClock* out) {
+  int32_t length = 0, offset = 0;
+  uint8_t loop = 0;
+  if (!part || vtable_probe::TableOf(part) != kClipPlayer) return false;
+  if (!Read(part + 0x70, &length) || !Read(part + 0x74, &offset) || !Read(part + 0x78, &loop)) return false;
+  *out = CueClock{length, offset, loop != 0};
+  return true;
+}
+
+// The clock the level gave a part: what was kept when the stage first wrote it, else what stands
+// there. False when it does not read as a cue's clock (a length of up to ten minutes). A part that
+// no longer reads as the stage left it was made anew by a level that came since: what was kept of
+// it is dropped, and what stands there is that level's own. With g_clock_mutex held, g_mutex not.
+bool OwnClockLocked(uintptr_t part, CueClock* out) {
+  CueClock now;
+  if (!ReadClock(part, &now)) return false;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const auto kept = g_own_clocks.find(part);
+    if (kept != g_own_clocks.end()) {
+      if (now == kept->second.last) {
+        *out = kept->second.own;
+        return true;
+      }
+      g_own_clocks.erase(kept);
+    }
+  }
+  *out = now;
+  return now.length > 0 && now.length <= kLongestCue;
+}
+
+bool OwnClock(uintptr_t part, CueClock* out) {
+  std::lock_guard<std::mutex> clocks(g_clock_mutex);
+  return OwnClockLocked(part, out);
+}
+
+// Whether the film can hold the cue at a moment and start it part-way in: it has a clock, begun at
+// 0 as every cue of the Prologue's was (one begun elsewhere is left as the level made it).
+bool Holdable(uintptr_t part, CueClock* own) { return part && OwnClock(part, own) && own->offset == 0; }
+
+// Writes a part's clock, in the order that never shows a moment neither clock has: a clock that
+// holds (no loop) takes the loop flag off first and one that loops puts it on last, and the length
+// goes before the start (while start + elapsed is past the length, the length alone says the moment).
+bool WriteClock(uintptr_t part, const CueClock& clock) {
+  if (!part || vtable_probe::TableOf(part) != kClipPlayer) return false;
+  const int32_t length = clock.length, offset = clock.offset;
+  const uint8_t loop = clock.loops ? 1 : 0;
+  bool ok = true;
+  if (!clock.loops) ok = xhook::memory::WriteSafe(part + 0x78, &loop, sizeof(loop)) && ok;
+  ok = xhook::memory::WriteSafe(part + 0x70, &length, sizeof(length)) && ok;
+  ok = xhook::memory::WriteSafe(part + 0x74, &offset, sizeof(offset)) && ok;
+  if (clock.loops) ok = xhook::memory::WriteSafe(part + 0x78, &loop, sizeof(loop)) && ok;
+  return ok;
+}
+
+// Gives a part a clock of the film's. What the level gave it is written down the first time.
+bool SetClock(uintptr_t part, const CueClock& clock) {
+  std::lock_guard<std::mutex> clocks(g_clock_mutex);
+  CueClock own;
+  if (!OwnClockLocked(part, &own) || !WriteClock(part, clock)) return false;
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_own_clocks[part] = KeptClock{own, clock};
+  return true;
+}
+
+// Puts back what the level gave every part that no soldier of the film's is at any more. Only
+// where the part still reads as the stage left it: one made anew since is its level's.
+void TidyClocks() {
+  std::lock_guard<std::mutex> clocks(g_clock_mutex);
+  std::vector<std::pair<uintptr_t, KeptClock>> free;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (auto it = g_own_clocks.begin(); it != g_own_clocks.end();) {
+      const uintptr_t part = it->first;
+      const bool used = std::any_of(g_roles.begin(), g_roles.end(), [&](const auto& role) { return role.second.part == part; });
+      if (used) {
+        ++it;
+        continue;
+      }
+      free.emplace_back(part, it->second);
+      it = g_own_clocks.erase(it);
+    }
+  }
+  for (const auto& [part, kept] : free) {
+    CueClock now;
+    if (ReadClock(part, &now) && now == kept.last && !WriteClock(part, kept.own)) {
+      log::Line("stage: the clock of a cue's part %p could not be put back", reinterpret_cast<void*>(part));
+    }
+  }
+}
+
+// A part is to run as the level made it: its own clock again, unless a soldier of the film's other
+// than `except` runs under a clock set ahead (he is left his; `except` then starts as far in).
+void LetRun(uintptr_t part, uintptr_t except) {
+  std::lock_guard<std::mutex> clocks(g_clock_mutex);
+  KeptClock kept;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const auto found = g_own_clocks.find(part);
+    if (found == g_own_clocks.end()) return;   // never written: it is as the level gave it
+    for (const auto& [soldier, role] : g_roles) {
+      if (role.part == part && soldier != except && !role.posed) return;
+    }
+    kept = found->second;
+  }
+  CueClock now;
+  const bool ours = ReadClock(part, &now) && now == kept.last;
+  const bool written = ours && WriteClock(part, kept.own);
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (written) {
+    g_own_clocks[part].last = kept.own;
+  } else if (!ours) {
+    g_own_clocks.erase(part);
+  }
+}
+
 void StateLength(uintptr_t state, float* seconds, bool* loops) {
   *seconds = 0;
   *loops = true;   // not known: taken to play until it is stopped
-  const uintptr_t parts = Word(state + 0x80);
-  uint32_t count = 0;
-  if (!parts || !Read(parts - 4, &count)) return;
-  for (uint32_t i = 0; i < std::min<uint32_t>(count, 8); ++i) {
-    const uintptr_t part = Word(parts + i * 8u);
-    int32_t sixtieths = 0;
-    uint8_t loop = 0;
-    if (!part || vtable_probe::TableOf(part) != kClipPlayer) continue;
-    if (!Read(part + 0x70, &sixtieths) || !Read(part + 0x78, &loop) || sixtieths <= 0 || sixtieths > 60 * 600) return;
-    *seconds = static_cast<float>(sixtieths) / 60.0f;
-    *loops = loop != 0;
-    return;
-  }
+  // The level's own clock, also while the film holds the cue at a moment of its own.
+  CueClock own;
+  const uintptr_t part = ClipPartOf(state);
+  if (!part || !OwnClock(part, &own)) return;
+  *seconds = static_cast<float>(own.length) / 60.0f;
+  *loops = own.loops;
 }
 
 // The state's name: its first part's sequence name (+0x20), else the first named part.
@@ -930,23 +1095,8 @@ uintptr_t PlayerOf(uintptr_t server_soldier) {
   return player && vtable_probe::TableOf(player) == kMmPlayer ? player : 0;
 }
 
-bool PlayCue(uintptr_t client_soldier, size_t index, std::string* error) {
-  Cast cast;
-  if (!Resolve(client_soldier, &cast, error)) return false;
-  Cue cue;
-  {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (index >= g_cues.size()) {
-      *error = "no such cue";
-      return false;
-    }
-    cue = g_cues[index];
-  }
-  const uintptr_t player = PlayerOf(cast.soldier);
-  if (!player) {
-    *error = "his motion machine was not found";
-    return false;
-  }
+// Asks his motion machine to play a state: the player's slot 7, on his brain's update.
+bool PlayState(const Cast& cast, uintptr_t player, const Cue& cue, std::string* error) {
   const uintptr_t machine = Word(player + 0x210);
   if (!machine || Word(cue.state + 0x78) != machine) {
     *error = "that cue belongs to another kind of motion machine, or the level that had it is gone";
@@ -969,6 +1119,84 @@ bool PlayCue(uintptr_t client_soldier, size_t index, std::string* error) {
     g_played[cast.soldier] = before;
   }
   return ok;
+}
+
+// The film no longer has him at a cue; his part's clock is the level's again when nobody else of
+// the film's is at it. True when it had him at one.
+bool DropRole(uintptr_t client_soldier) {
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_roles.erase(client_soldier)) return false;
+    g_performing.erase(client_soldier);
+  }
+  TidyClocks();
+  return true;
+}
+
+// For a play that is not the film's (a cue by hand, the flinch that frees a soldier): the copy
+// asked for, unless soldiers of the film's are at it and the level has another copy of that cue,
+// for the same kind of motion machine, that none is at.
+Cue CopyTheFilmIsNotAt(const Cue& asked) {
+  const uintptr_t machine = Word(asked.state + 0x78);
+  std::lock_guard<std::mutex> lock(g_mutex);
+  const auto taken = [&](uintptr_t state) {
+    return std::any_of(g_roles.begin(), g_roles.end(), [&](const auto& role) { return role.second.state == state; });
+  };
+  if (!taken(asked.state)) return asked;
+  for (const Cue& cue : g_cues) {
+    if (cue.name == asked.name && cue.state != asked.state && !taken(cue.state) && Word(cue.state + 0x78) == machine) return cue;
+  }
+  return asked;
+}
+
+// The copy of the cue of that name the film gives him (core/performance ChooseCopy): the one he
+// is at, else one no other soldier of the film's is at, else the least taken. False when the level
+// has none his motion machine takes.
+bool CopyForTheFilm(uintptr_t client_soldier, uintptr_t machine, const std::string& name, Cue* out) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  std::vector<const Cue*> copies;
+  for (const Cue& cue : g_cues) {
+    if (cue.name == name && Word(cue.state + 0x78) == machine) copies.push_back(&cue);
+  }
+  std::vector<int> others(copies.size(), 0);
+  int mine = -1;
+  for (const auto& [soldier, role] : g_roles) {
+    for (size_t i = 0; i < copies.size(); ++i) {
+      if (role.state != copies[i]->state) continue;
+      if (soldier == client_soldier) {
+        mine = static_cast<int>(i);
+      } else {
+        ++others[i];
+      }
+    }
+  }
+  const int chosen = ChooseCopy(others, mine);
+  if (chosen < 0) return false;
+  *out = *copies[static_cast<size_t>(chosen)];
+  return true;
+}
+
+// Plays cue `index` on him as the level made it. Not the film's: what the film had him at ends
+// with it, and it is played on a copy the film holds nobody at while there is one.
+bool PlayCue(uintptr_t client_soldier, size_t index, std::string* error) {
+  Cast cast;
+  if (!Resolve(client_soldier, &cast, error)) return false;
+  Cue cue;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (index >= g_cues.size()) {
+      *error = "no such cue";
+      return false;
+    }
+    cue = g_cues[index];
+  }
+  const uintptr_t player = PlayerOf(cast.soldier);
+  if (!player) {
+    *error = "his motion machine was not found";
+    return false;
+  }
+  DropRole(client_soldier);
+  return PlayState(cast, player, CopyTheFilmIsNotAt(cue), error);
 }
 
 // The state in the layer a soldier's motion machine plays external states on: 0 when it is empty
@@ -1083,8 +1311,12 @@ bool Stop(uintptr_t client_soldier, std::string* error) {
   const bool ok = OnBrain(cast.brain, kAbortLayer, args, error);
   if (ok) {
     log::Line("stage: stopped what %p played on layer %u", reinterpret_cast<void*>(cast.soldier), static_cast<unsigned>(layer));
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_performing.erase(client_soldier);
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      g_performing.erase(client_soldier);
+      g_roles.erase(client_soldier);   // the film's hold on him ends with it
+    }
+    TidyClocks();
   }
   return ok;
 }
@@ -1216,41 +1448,226 @@ void StopLater(uintptr_t client_soldier, const std::string& name) {
 
 namespace {
 
-// What the film's clips ask for (Perform, EndPerformance), carried out in the order asked.
+// What the film's clips ask for (Perform, Pose, EndPerformance), carried out in the order asked.
 struct Asked {
   uintptr_t client_soldier = 0;
-  std::string cue;   // empty: end what he plays
+  std::string cue;     // empty: he ends what the film has him at
+  int sixtieths = 0;   // how far into the clip's cue the film is
+  bool hold = false;   // he stands at that moment (Pose); else he plays on from it (Perform)
+  std::chrono::steady_clock::time_point at{};
+};
+// A cue begun part-way in: held at its moment until the game has taken the request, then let run.
+struct Begun {
+  uintptr_t client_soldier = 0;
+  uintptr_t part = 0;
+  CueClock own;
+  int point = 0;
+  std::chrono::steady_clock::time_point asked{}, sent{};
 };
 std::mutex g_script_mutex;
 std::condition_variable g_script_wake;
 std::deque<Asked> g_script;
 std::thread g_script_thread;
 bool g_script_stop = false;
+// What the film last could not have of a soldier, said once (the playhead asks many times a second).
+std::map<uintptr_t, std::string> g_film_said;
+
+constexpr auto kRequestTaken = std::chrono::milliseconds(120);   // the game has taken a request by then: a tick or two
+constexpr float kBlendSeconds = 0.3f;   // a state taken up or left blends over this much of the world's time
+constexpr float kBlendPace = 0.5f;      // the share of its speed a frozen world lets it pass at
+
+void FilmSaid(uintptr_t client_soldier, const std::string& cue, const std::string& error) {
+  std::string& said = g_film_said[client_soldier];
+  const std::string text = cue + ": " + error;
+  if (said == text) return;
+  said = text;
+  log::Line("stage: the film asked %p for %s: %s", reinterpret_cast<void*>(client_soldier),
+            cue.empty() ? "an end" : cue.c_str(), error.c_str());
+}
+
+// He ends what the film has him at; one it has at nothing is left alone (a cue given him by hand
+// is his). True when a state was left: it blends out.
+bool EndRole(uintptr_t client_soldier) {
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_roles.count(client_soldier)) return false;
+  }
+  std::string error;
+  if (Stop(client_soldier, &error)) return true;   // his role goes with it
+  FilmSaid(client_soldier, std::string(), error);
+  DropRole(client_soldier);
+  return false;
+}
+
+// The film has him stand at a moment of a cue. One who is at that copy already is moved by its
+// clock alone; another takes it up, held from the start. True when a state was taken up or left.
+bool PoseAt(const Asked& asked, std::string* error) {
+  Cast cast;
+  if (!Resolve(asked.client_soldier, &cast, error)) return false;
+  const uintptr_t player = PlayerOf(cast.soldier);
+  const uintptr_t machine = player ? Word(player + 0x210) : 0;
+  if (!machine) {
+    *error = "his motion machine was not found";
+    return false;
+  }
+  Cue cue;
+  if (!CopyForTheFilm(asked.client_soldier, machine, asked.cue, &cue)) {
+    *error = "this level has no cue of that name that he can play";
+    return EndRole(asked.client_soldier);
+  }
+  const uintptr_t part = ClipPartOf(cue.state);
+  CueClock own;
+  const int point = Holdable(part, &own) ? CuePoint(asked.sixtieths, own.length, own.loops) : 0;
+  if (point <= 0) {
+    *error = "that cue has no clock to hold it by: it shows when the film plays";
+    return EndRole(asked.client_soldier);
+  }
+  std::lock_guard<std::mutex> mailbox(g_mailbox_mutex);
+  Role before;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const auto found = g_roles.find(asked.client_soldier);
+    if (found != g_roles.end()) before = found->second;
+  }
+  if (!SetClock(part, HeldAt(point))) {
+    *error = "the cue's clock could not be written";
+    return false;
+  }
+  const bool at_it = before.state == cue.state && StateInMailbox(player, nullptr) == cue.state;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_roles[asked.client_soldier] = Role{cue.state, part, true};
+    if (at_it) g_performing[asked.client_soldier] = Act{};
+  }
+  if (at_it) return false;
+  if (before.part && before.part != part) TidyClocks();
+  if (!PlayState(cast, player, cue, error)) {
+    DropRole(asked.client_soldier);
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_performing[asked.client_soldier] = Act{};   // until the film ends it
+  return true;
+}
+
+// The film has him play a cue on from a moment of it. From its start it is played as the level
+// made it; from inside, or by one who stands held at it, it is held at the moment until the game
+// has taken the request and then let run (`begun`), so that nothing of the cue's end shows between.
+bool PlayFrom(const Asked& asked, std::vector<Begun>* begun, std::string* error) {
+  Cast cast;
+  if (!Resolve(asked.client_soldier, &cast, error)) return false;
+  const uintptr_t player = PlayerOf(cast.soldier);
+  const uintptr_t machine = player ? Word(player + 0x210) : 0;
+  if (!machine) {
+    *error = "his motion machine was not found";
+    return false;
+  }
+  Cue cue;
+  if (!CopyForTheFilm(asked.client_soldier, machine, asked.cue, &cue)) {
+    *error = "this level has no cue of that name that he can play";
+    return EndRole(asked.client_soldier);
+  }
+  const uintptr_t part = ClipPartOf(cue.state);
+  CueClock own;
+  const bool holdable = Holdable(part, &own);
+  std::lock_guard<std::mutex> mailbox(g_mailbox_mutex);
+  Role before;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const auto found = g_roles.find(asked.client_soldier);
+    if (found != g_roles.end()) before = found->second;
+  }
+  const bool at_it = before.state == cue.state && StateInMailbox(player, nullptr) == cue.state;
+  const int point = holdable && (asked.sixtieths > 0 || at_it) ? CuePoint(asked.sixtieths, own.length, own.loops) : 0;
+  if (point > 0) {
+    if (!SetClock(part, HeldAt(point))) {
+      *error = "the cue's clock could not be written";
+      return false;
+    }
+  } else if (part) {
+    LetRun(part, asked.client_soldier);
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_roles[asked.client_soldier] = Role{cue.state, part, false};
+  }
+  if (before.part && before.part != part) TidyClocks();
+  if (!PlayState(cast, player, cue, error)) {
+    DropRole(asked.client_soldier);
+    return false;
+  }
+  {
+    // Until the film ends it: a clip longer than its cue holds the cue's last moment to its end.
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_performing[asked.client_soldier] = Act{};
+  }
+  if (point > 0) begun->push_back(Begun{asked.client_soldier, part, own, point, asked.at, std::chrono::steady_clock::now()});
+  return true;
+}
+
+// The game has taken the requests: each cue begun part-way in runs on from its moment, set ahead
+// by what the asking took (in the world's own time), so that it stays with the film.
+void LetRunOn(const std::vector<Begun>& begun) {
+  const world_time::State time = world_time::Get();
+  const double scale = time.found ? std::max(0.0f, time.value) : 1.0;
+  for (const Begun& one : begun) {
+    {
+      // Only while he is still at it, running: a later play of the stage's own may have taken him.
+      std::lock_guard<std::mutex> lock(g_mutex);
+      const auto role = g_roles.find(one.client_soldier);
+      if (role == g_roles.end() || role->second.part != one.part || role->second.posed) continue;
+    }
+    const double took = std::chrono::duration<double>(one.sent - one.asked).count();
+    const int late = static_cast<int>(std::lround(std::min(2.0, std::max(0.0, took)) * 60.0 * scale)) + 2;   // and a tick
+    SetClock(one.part, RunningFrom(one.own, one.point, late));
+  }
+}
 
 void ScriptLoop() {
   for (;;) {
-    Asked asked;
+    std::vector<Asked> batch;
     {
       std::unique_lock<std::mutex> lock(g_script_mutex);
       g_script_wake.wait(lock, [] { return g_script_stop || !g_script.empty(); });
       if (g_script_stop) return;
-      asked = std::move(g_script.front());
-      g_script.pop_front();
+      batch.assign(g_script.begin(), g_script.end());
+      g_script.clear();
     }
-    std::string error;
-    const bool ok = asked.cue.empty() ? (!Performing(asked.client_soldier) || Stop(asked.client_soldier, &error))
-                                      : PlayNamed(asked.client_soldier, asked.cue, &error);
-    if (!ok) {
-      log::Line("stage: the film asked %p for %s: %s", reinterpret_cast<void*>(asked.client_soldier),
-                asked.cue.empty() ? "an end" : asked.cue.c_str(), error.c_str());
+    TidyClocks();   // of soldiers that went meanwhile
+    bool blends = false;
+    std::vector<Begun> begun;
+    for (const Asked& asked : batch) {
+      std::string error;
+      const bool blend = asked.cue.empty() ? EndRole(asked.client_soldier)
+                         : asked.hold      ? PoseAt(asked, &error)
+                                           : PlayFrom(asked, &begun, &error);
+      blends = blends || blend;
+      if (!error.empty()) {
+        FilmSaid(asked.client_soldier, asked.cue, error);
+      } else {
+        g_film_said.erase(asked.client_soldier);
+      }
     }
+    if (!begun.empty()) {
+      std::this_thread::sleep_for(kRequestTaken);
+      LetRunOn(begun);
+    }
+    // A frozen world lets the poses blend: they do so only in its own time. Nothing in one that runs.
+    if (blends) world_time::Pass(kBlendSeconds, kBlendPace);
   }
 }
 
+// The latest thing asked of a soldier takes the place of one still waiting: each says where he
+// should be, not how to get there.
 void Ask(Asked asked) {
   if (!g_supported) return;
+  asked.at = std::chrono::steady_clock::now();
   std::lock_guard<std::mutex> lock(g_script_mutex);
-  if (g_script_stop || g_script.size() > 64) return;
+  if (g_script_stop) return;
+  g_script.erase(std::remove_if(g_script.begin(), g_script.end(),
+                                [&](const Asked& one) { return one.client_soldier == asked.client_soldier; }),
+                 g_script.end());
+  if (g_script.size() > 64) return;
   g_script.push_back(std::move(asked));
   if (!g_script_thread.joinable()) g_script_thread = std::thread(ScriptLoop);
   g_script_wake.notify_all();
@@ -1258,11 +1675,50 @@ void Ask(Asked asked) {
 
 }  // namespace
 
-void Perform(uintptr_t client_soldier, const std::string& cue) {
-  if (!cue.empty()) Ask({client_soldier, cue});
+void Perform(uintptr_t client_soldier, const std::string& cue, int sixtieths) {
+  if (cue.empty()) return;
+  Asked asked;
+  asked.client_soldier = client_soldier;
+  asked.cue = cue;
+  asked.sixtieths = std::max(0, sixtieths);
+  Ask(std::move(asked));
 }
 
-void EndPerformance(uintptr_t client_soldier) { Ask({client_soldier, std::string()}); }
+void Pose(uintptr_t client_soldier, const std::string& cue, int sixtieths) {
+  if (cue.empty()) return;
+  Asked asked;
+  asked.client_soldier = client_soldier;
+  asked.cue = cue;
+  asked.sixtieths = std::max(0, sixtieths);
+  asked.hold = true;
+  Ask(std::move(asked));
+}
+
+void EndPerformance(uintptr_t client_soldier) {
+  Asked asked;
+  asked.client_soldier = client_soldier;
+  Ask(std::move(asked));
+}
+
+bool HeldByTheFilm(uintptr_t client_soldier) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  const auto role = g_roles.find(client_soldier);
+  return role != g_roles.end() && role->second.posed;
+}
+
+FilmHold FilmHolds() {
+  FilmHold hold;
+  std::lock_guard<std::mutex> lock(g_mutex);
+  for (const auto& [soldier, role] : g_roles) {
+    if (role.posed) {
+      ++hold.posed;
+    } else {
+      ++hold.playing;
+    }
+  }
+  hold.clocks = g_own_clocks.size();
+  return hold;
+}
 
 Outcome LastOutcome() {
   std::lock_guard<std::mutex> lock(g_request_mutex);
@@ -1414,6 +1870,7 @@ void Forget(const std::vector<uintptr_t>& servers) {
     for (auto it = g_pairs.begin(); it != g_pairs.end();) {
       if (it->second == soldier) {
         g_performing.erase(it->first);
+        g_roles.erase(it->first);   // his part's clock is put back at the next tidying
         it = g_pairs.erase(it);
       } else {
         ++it;
@@ -2825,6 +3282,23 @@ void Shutdown() {
   }
   g_script_wake.notify_all();
   if (script.joinable()) script.join();
+  // What the film still has soldiers at ends with it, and every cue's clock is the level's again.
+  if (g_supported) {
+    std::vector<uintptr_t> held;
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      for (const auto& [soldier, role] : g_roles) held.push_back(soldier);
+    }
+    for (uintptr_t soldier : held) {
+      std::string ignored;
+      Stop(soldier, &ignored);
+    }
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      g_roles.clear();
+    }
+    TidyClocks();
+  }
   std::thread spawner;
   {
     std::lock_guard<std::mutex> lock(g_spawn_mutex);

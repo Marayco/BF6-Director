@@ -237,14 +237,16 @@ void Breathe(int milliseconds) {
   g_breath_wake.notify_all();
 }
 
-bool Pass(float seconds) {
+bool Pass(float seconds, float pace) {
   if (!std::isfinite(seconds) || seconds <= 0) return false;
-  const auto wait = std::chrono::milliseconds(static_cast<int>(std::min(5.0f, seconds / kPass) * 1000.0f));
+  if (!std::isfinite(pace) || pace <= 0) pace = kPass;
+  pace = std::min(1.0f, std::max(kBreath, pace));
+  const auto wait = std::chrono::milliseconds(static_cast<int>(std::min(5.0f, seconds / pace) * 1000.0f));
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_breather_stop || !g_held || !IsFrozen(g_time) || Locate(nullptr) != g_address) return false;
-    if (!xhook::memory::WriteSafe(g_address, &kPass, sizeof(kPass))) return false;
-    g_breath_scale = kPass;
+    if (!xhook::memory::WriteSafe(g_address, &pace, sizeof(pace))) return false;
+    g_breath_scale = pace;
     g_breathing = true;
     g_breath_until = std::max(g_breath_until, std::chrono::steady_clock::now() + wait + std::chrono::milliseconds(100));
     if (!g_breather.joinable()) g_breather = std::thread(BreathLoop);

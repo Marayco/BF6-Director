@@ -1650,6 +1650,7 @@ std::string StageCommand(const Tokens& t) {
   const std::string usage =
       "usage: stage refresh | stage state | stage cues [words...] | stage mark <soldier> <x> <y> <z> [heading] | "
       "stage parts <soldier> | stage play <soldier> <cue> | stage stop <soldier> | stage hold <soldier> on|off | "
+      "stage pose <soldier> <cue> <sixtieths> | stage from <soldier> <cue> <sixtieths> | stage end <soldier> | "
       "stage kinds | stage spawn <x> <y> <z> [heading [kind]] | stage made | stage spawners | "
       "stage unspawn <spawner> | stage clear | stage cleared";
   std::string error;
@@ -1660,8 +1661,12 @@ std::string StageCommand(const Tokens& t) {
   if (t.size() == 2 && t[1] == "state") {
     const stage::Status s = stage::Get();
     const stage::Kept k = stage::KeptState();
+    const stage::FilmHold film = stage::FilmHolds();
     return Reply()
         .Bool("ok", true)
+        .U64("posed", film.posed)
+        .U64("playing", film.playing)
+        .U64("clocks", film.clocks)
         .U64("kept", k.marks)
         .U64("moves", k.moves)
         .U64("turns", k.turns)
@@ -1855,7 +1860,30 @@ std::string StageCommand(const Tokens& t) {
     return Reply().Bool("ok", true).Done();
   }
   if (t.size() == 3 && t[1] == "performing") {
-    return Reply().Bool("ok", true).Bool("performing", stage::Performing(static_cast<uintptr_t>(soldier))).Done();
+    return Reply()
+        .Bool("ok", true)
+        .Bool("performing", stage::Performing(static_cast<uintptr_t>(soldier)))
+        .Bool("held_by_film", stage::HeldByTheFilm(static_cast<uintptr_t>(soldier)))
+        .Done();
+  }
+  // As the film's clips ask (stage.h Pose, Perform, EndPerformance): only a request, carried out
+  // on the stage's own thread. The cue by its number in `stage cues`.
+  if (t.size() == 5 && (t[1] == "pose" || t[1] == "from")) {
+    uint64_t cue = 0, sixtieths = 0;
+    if (!protocol::ParseU64(t[3], &cue) || !protocol::ParseU64(t[4], &sixtieths) || sixtieths > 60 * 600) return protocol::Error(usage);
+    const std::vector<stage::Cue> cues = stage::Cues();
+    if (cue >= cues.size()) return protocol::Error("no such cue");
+    const std::string name = cues[static_cast<size_t>(cue)].name;
+    if (t[1] == "pose") {
+      stage::Pose(static_cast<uintptr_t>(soldier), name, static_cast<int>(sixtieths));
+    } else {
+      stage::Perform(static_cast<uintptr_t>(soldier), name, static_cast<int>(sixtieths));
+    }
+    return Reply().Bool("ok", true).Str("cue", name).Done();
+  }
+  if (t.size() == 3 && t[1] == "end") {
+    stage::EndPerformance(static_cast<uintptr_t>(soldier));
+    return Reply().Bool("ok", true).Done();
   }
   if (t.size() == 4 && t[1] == "hold" && (t[3] == "on" || t[3] == "off")) {
     if (!stage::Hold(static_cast<uintptr_t>(soldier), t[3] == "on", &error)) return protocol::Error(error);

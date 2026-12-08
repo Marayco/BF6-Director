@@ -3,9 +3,13 @@
 // An actor's performances on the timeline: the clips of its Item (core/film.h). A clip is a cue
 // the actor plays from its `start` for `length` frames; its label is the cue's name. The cue is
 // the game's own animation, played by the game in the game's time: it starts when the film's
-// time reaches the clip while the film plays, and is ended where the clip ends. It cannot be
-// scrubbed: the playhead moved by hand poses no one.
+// time reaches the clip while the film plays, and is ended where the clip ends. While the film's
+// time stands (the film stopped, the playhead moved by hand), the actor is held at the moment of
+// the cue the playhead is at (ClipFollower): the timeline shows a performance where it is.
 
+#include <cstdint>
+#include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -41,5 +45,92 @@ std::vector<ClipEvent> ClipEventsBetween(const Shot& shot, double from, double t
 // At the moment the film starts to play at `time`: for every actor that has clips, the clip it
 // is in the middle of (begins) or that it is in none (clip -1).
 std::vector<ClipEvent> ClipsUnderway(const Shot& shot, double time);
+
+// --- where in its cue a clip is ---
+
+// How far into a clip the film's time (frames) is, in 60ths of a second, the unit the game counts
+// a cue's clips in: 0 at the clip's start and before it.
+int SixtiethsInto(const Clip& clip, double time, int fps);
+// The moment of a cue to show someone `sixtieths` into it; `length` is the cue's own, in 60ths. A
+// cue that loops starts over; one that plays once stays on its last moment (a clip longer than its
+// cue holds that to its end). Never less than 1: a moment of no length cannot be held. 0 when the
+// cue has no length that is known: it cannot be held anywhere.
+int CuePoint(int sixtieths, int length, bool loops);
+
+// The clock of a cue's clip as the game keeps it: its length and where it starts, in 60ths of a
+// second, and whether it starts over. The game shows the cue at
+//   loops ? (offset + elapsed) mod length : min(length, offset + elapsed)
+// where `elapsed` counts from the moment the game took the request to play it.
+struct CueClock {
+  int length = 0;
+  int offset = 0;
+  bool loops = false;
+  bool operator==(const CueClock& other) const {
+    return length == other.length && offset == other.offset && loops == other.loops;
+  }
+};
+// The clock under which a cue stands at `point`, whatever `elapsed` says: its length and its
+// start both there, and no starting over.
+CueClock HeldAt(int point);
+// The clock under which a cue held at `point` runs on from there: its own length and loop, begun
+// at the point. `late`: the 60ths that went by between the asking and the game's taking the
+// request, which the cue is set ahead by (it stays with the film).
+CueClock RunningFrom(const CueClock& own, int point, int late);
+
+// A level may hold a cue several times over (one copy for each place it is used), and each copy
+// has a clock of its own. Which copy a soldier is given: the one he has (`mine`, -1 for none),
+// else the first no other soldier of the film's is at (`others[i]`: how many are at copy i), else
+// the one with the fewest. -1 when there is none.
+int ChooseCopy(const std::vector<int>& others, int mine);
+
+// --- following the clips ---
+
+// How the film's time goes at a tick.
+enum class FilmPace {
+  Standing,       // it does not advance: the film is stopped, or a playing one waits for the frozen world
+  Running,        // it advances, and the world runs
+  ThroughFrozen,  // it advances through a frozen world: a move through a still scene
+};
+
+// What the film asks of an actor's soldier.
+struct ClipOrder {
+  enum class What {
+    End,    // he ends what the film had him at
+    Pose,   // he stands at that moment of the cue
+    Play,   // he plays the cue on from that moment
+  };
+  int item = 0;
+  uint64_t soldier = 0;
+  What what = What::End;
+  std::string cue;     // the clip's label (Pose, Play)
+  int sixtieths = 0;   // how far into the clip the film is (Pose, Play)
+};
+
+// Follows the actors' clips from tick to tick and says what to ask of their soldiers, each thing
+// once. While the film's time stands, an actor inside a clip is posed where the playhead is, and
+// posed anew when the playhead or the clip moves. While it runs, he plays the clip's cue: from its
+// start when the time reaches the clip, from the moment the time is at when the film starts inside
+// it or the time is moved. Through a frozen world nothing is asked: every actor stays as he is.
+// An actor outside his clips ends what the film had him at; one without clips is never asked
+// anything (what he was told by hand is his).
+class ClipFollower {
+ public:
+  // The soldier an actor's item has, 0 for none.
+  using SoldierOf = std::function<uint64_t(int item)>;
+  std::vector<ClipOrder> Tick(const Shot& shot, double time, int fps, FilmPace pace, const SoldierOf& soldier_of);
+  // The film lets its actors go: everyone it had at something ends it.
+  std::vector<ClipOrder> Leave();
+  // What an actor was last asked for; false when nothing.
+  bool Asked(int item, ClipOrder* out) const;
+
+ private:
+  struct Given {
+    ClipOrder order;
+    int clip_start = 0;   // the clip, by its start (an actor's clips never overlap)
+  };
+  std::map<int, Given> given_;
+  double time_ = 0;
+  bool ran_ = false;   // the last tick's pace was Running
+};
 
 }  // namespace bf6d
