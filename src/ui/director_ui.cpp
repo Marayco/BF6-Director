@@ -433,7 +433,7 @@ void DirectorUi::KeyCamera() {
     Notify("There is no view to key. Turn the free camera on first: F8.", 2);
     return;
   }
-  StopPlayback();
+  // A playing film plays on.
   const bool update = doc_->KeyView(camera->id, doc_->playhead()) != nullptr;
   if (doc_->KeyCamera(camera->id, view)) Notify(update ? "Key updated from the view." : "Key added.", 1);
 }

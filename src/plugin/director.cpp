@@ -3305,13 +3305,12 @@ bool KeyHere(std::string* error) {
   }
   const int id = camera->id;
   Document& doc = *g_doc;
-  doc.Stop();
-  // On the playhead; a key already there takes the new view.
+  // A playing film plays on. On the playhead; a key already there takes the new view.
   const int frame = doc.playhead();
   // A key past the end makes the film longer, in the same undo step as the key.
   constexpr char kGesture[] = "flight-key";
   if (frame >= doc.shot().length) doc.EditShot("Add key", kGesture)->length = frame + 1;
-  doc.SetPlayhead(frame);
+  if (!doc.playing()) doc.SetPlayhead(frame);
   doc.KeyCamera(id, view, kGesture);
   doc.EndGesture();
   Apply();

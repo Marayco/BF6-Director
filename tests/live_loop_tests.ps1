@@ -721,6 +721,20 @@ try {
   $s = (Tool cmd --pid $b.id fly state).json
   Check 'film view free: moving the playhead leaves the camera where it is' ($r.json.view -eq 'free' -and (Near $s.x 3) -and
     (Near $s.y 2) -and (Near $s.z 1))
+  # A key dropped while the film plays leaves it playing. Slowed so the playhead is well clear of
+  # the keys at 0, 15 and 30; taken away again so the cinematic below keeps its keys.
+  $null = Tool cmd --pid $b.id film speed 0.25
+  $null = Tool cmd --pid $b.id film playhead 2
+  $null = Tool cmd --pid $b.id film pause
+  $r = Tool cmd --pid $b.id film key
+  $keyed = [int]$r.json.playhead
+  if (-not ($r.json.playing -eq $true)) { Write-Host "  key while playing: playing $($r.json.playing), keys $($r.json.keys)" }
+  Check 'film: a key dropped while the film plays, the film plays on' ($r.code -eq 0 -and $r.json.playing -eq $true -and
+    @("$($r.json.keys)" -split ' ').Count -eq 4)
+  $null = Tool cmd --pid $b.id film stop
+  $null = Tool cmd --pid $b.id film unkey $keyed
+  $r = Tool cmd --pid $b.id film speed 1
+  Check 'film: the key dropped while playing is taken away again' ("$($r.json.keys)" -eq '0 15 30')
   # N in the director's own view: the film plays and the camera stays where the director put it;
   # only Play cinematic flies it.
   $null = Tool cmd --pid $b.id film playhead 0
