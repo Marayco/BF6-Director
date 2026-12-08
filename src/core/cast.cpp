@@ -532,7 +532,7 @@ CastPlan PlanCast(const std::vector<CastActor>& actors, const std::vector<CastSo
   for (const CastActor& actor : actors) {
     if (actor.kit.empty() || actor.soldier != 0) continue;
     for (const CastSoldier& one : made) {
-      if (one.kit != actor.kit || one.soldier == 0 || one.soldier == keep || taken(one.soldier)) continue;
+      if (one.kit != actor.kit || one.soldier == 0 || one.unseen || one.soldier == keep || taken(one.soldier)) continue;
       plan.give_item = actor.item;
       plan.give_soldier = one.soldier;
       return plan;
@@ -549,11 +549,95 @@ CastPlan PlanCast(const std::vector<CastActor>& actors, const std::vector<CastSo
     bool all_spare = true;
     for (const CastSoldier& other : made) {
       if (other.spawner != one.spawner) continue;
-      if (!other.removable || other.soldier == keep || taken(other.soldier)) all_spare = false;
+      if (!other.removable || other.fresh || other.unseen || other.soldier == keep || taken(other.soldier)) all_spare = false;
     }
     if (all_spare) plan.unspawn.push_back(one.spawner);
   }
   return plan;
+}
+
+void LookAtSpares(SpareWatch* watch, const std::vector<uint64_t>& spare, double now) {
+  std::vector<double> since;
+  since.reserve(spare.size());
+  for (const uint64_t soldier : spare) {
+    double first = now;
+    for (size_t i = 0; i < watch->soldiers.size(); ++i) {
+      if (watch->soldiers[i] == soldier) first = watch->since[i];
+    }
+    since.push_back(first);
+  }
+  watch->soldiers = spare;
+  watch->since = std::move(since);
+}
+
+bool Fresh(const SpareWatch& watch, uint64_t soldier, double now) {
+  for (size_t i = 0; i < watch.soldiers.size(); ++i) {
+    if (watch.soldiers[i] == soldier) return now - watch.since[i] < kSpareGrace;
+  }
+  return true;
+}
+
+bool DrawnInTake(Role role, bool actor_hidden, bool spare) {
+  switch (role) {
+    case Role::Own:
+      return true;
+    case Role::Actor:
+      return !actor_hidden;
+    case Role::Level:
+      return !spare;
+  }
+  return true;
+}
+
+bool MayAsk(const CastAsks& asks, double now) {
+  if (now < asks.again) return false;
+  return asks.asks < kCastAsksMost || now - asks.first >= kCastWindow;
+}
+
+void Asked(CastAsks* asks, double now) {
+  if (asks->asks == 0 || now - asks->first >= kCastWindow) {
+    asks->asks = 0;
+    asks->first = now;
+  }
+  ++asks->asks;
+}
+
+void AskFailed(CastAsks* asks, double now) { asks->again = now + kCastRetry; }
+
+void LookForGone(GoneWatch* watch, const std::vector<int>& missing) {
+  std::vector<int> looks;
+  looks.reserve(missing.size());
+  for (const int item : missing) {
+    int count = 1;
+    for (size_t i = 0; i < watch->items.size(); ++i) {
+      if (watch->items[i] == item) count = watch->looks[i] + 1;
+    }
+    looks.push_back(count);
+  }
+  watch->items = missing;
+  watch->looks = std::move(looks);
+}
+
+bool Gone(const GoneWatch& watch, int item) {
+  for (size_t i = 0; i < watch.items.size(); ++i) {
+    if (watch.items[i] == item) return watch.looks[i] >= kGoneLooks;
+  }
+  return false;
+}
+
+bool LevelStands(LevelWatch* watch, uint64_t own, double now, bool* again) {
+  *again = false;
+  if (own == 0) {
+    watch->own = 0;
+    return false;
+  }
+  if (own != watch->own) {
+    watch->own = own;
+    watch->since = now;
+    *again = true;
+    return false;
+  }
+  return now - watch->since >= kLevelSettle;
 }
 
 }  // namespace bf6d

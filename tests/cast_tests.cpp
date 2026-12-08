@@ -1074,6 +1074,139 @@ void TestTheCastFollowsTheFilm() {
   plan = PlanCast(actors, made, 0);
   CHECK(plan.make_item == 0 && plan.give_item == 0 && plan.unspawn.size() == 1);
 }
+
+// A soldier nobody has is not taken away at once: the editor adds an actor a moment after its
+// soldier is there, and the stage is still settling one it has only just made.
+void TestASpareSoldierStaysAWhile() {
+  const std::string enemy = kEnemyKit;
+  std::vector<CastActor> actors = {{1, enemy, 0xA1}};
+  std::vector<CastSoldier> made = {{0xA1, enemy, 0x30, true}, {0xB7, enemy, 0x31, true}};
+  CHECK(PlanCast(actors, made, 0).unspawn.size() == 1);
+  made[1].fresh = true;
+  CHECK(PlanCast(actors, made, 0).unspawn.empty());
+  // One of several of a spawner being fresh keeps them all: it takes all its soldiers or none.
+  made.push_back({0xB9, enemy, 0x31, true});
+  CHECK(PlanCast(actors, made, 0).unspawn.empty());
+  made.pop_back();
+  // A fresh one is given to an actor of his kind that waits all the same.
+  actors.push_back({2, enemy, 0});
+  const CastPlan plan = PlanCast(actors, made, 0);
+  CHECK(plan.give_item == 2 && plan.give_soldier == 0xB7);
+
+  // Fresh: seen spare for less than kSpareGrace seconds running.
+  SpareWatch watch;
+  LookAtSpares(&watch, {0xB7}, 10.0);
+  CHECK(Fresh(watch, 0xB7, 10.0));
+  CHECK(Fresh(watch, 0xB7, 10.0 + kSpareGrace - 0.1));
+  CHECK(!Fresh(watch, 0xB7, 10.0 + kSpareGrace));
+  // One never looked at is fresh: nothing is known of him yet.
+  CHECK(Fresh(watch, 0xC1, 50.0));
+  // Looking again does not start his time anew...
+  LookAtSpares(&watch, {0xB7}, 11.0);
+  CHECK(!Fresh(watch, 0xB7, 10.0 + kSpareGrace));
+  // ...but being an actor's in between does.
+  LookAtSpares(&watch, {}, 20.0);
+  LookAtSpares(&watch, {0xB7}, 30.0);
+  CHECK(Fresh(watch, 0xB7, 30.0 + kSpareGrace - 0.1));
+  CHECK(!Fresh(watch, 0xB7, 30.0 + kSpareGrace));
+}
+
+// In a take the person plays in first person: their own soldier and the level's are drawn, and the
+// film's actors unless their row hides them. A soldier the director made that no actor has is not.
+void TestATakeShowsTheFilmsCastAndTheLevel() {
+  CHECK(DrawnInTake(Role::Own, false, false));
+  CHECK(DrawnInTake(Role::Level, false, false));
+  CHECK(!DrawnInTake(Role::Level, false, true));   // one the director made, spare
+  CHECK(DrawnInTake(Role::Actor, false, false));
+  CHECK(!DrawnInTake(Role::Actor, true, false));   // hidden on its row
+  CHECK(DrawnInTake(Role::Actor, false, true));    // an actor's soldier is his, whoever made him
+  CHECK(DrawnInTake(Role::Own, true, true));       // the person's own is always there to play
+}
+
+// The cast is kept by itself, so a request is not repeated without end: a soldier that cannot be
+// made, or one that keeps going from the level, is asked for one actor three times in two minutes
+// at the most, and after a request that failed not again for a while.
+void TestARequestIsNotRepeatedWithoutEnd() {
+  CastAsks asks;
+  CHECK(MayAsk(asks, 100.0));
+  Asked(&asks, 100.0);
+  CHECK(MayAsk(asks, 101.0));   // it went well: he may be asked for again when he is gone again
+  AskFailed(&asks, 101.0);
+  CHECK(!MayAsk(asks, 101.0 + kCastRetry - 0.1));
+  CHECK(MayAsk(asks, 101.0 + kCastRetry));
+  Asked(&asks, 125.0);
+  Asked(&asks, 130.0);          // the third within the window
+  CHECK(!MayAsk(asks, 131.0));
+  CHECK(!MayAsk(asks, 100.0 + kCastWindow - 0.1));
+  CHECK(MayAsk(asks, 100.0 + kCastWindow));   // the window has passed: counted anew
+  Asked(&asks, 100.0 + kCastWindow);
+  CHECK(MayAsk(asks, 101.0 + kCastWindow));
+  // A failure holds through a new window too.
+  AskFailed(&asks, 400.0);
+  CHECK(!MayAsk(asks, 400.0 + kCastRetry - 0.1));
+  CHECK(MayAsk(asks, 400.0 + kCastRetry));
+}
+
+// Nothing is asked of a level that has only just come: the person's own soldier must have been
+// the same one for a while. Another one than before means the level came anew (a death, a
+// checkpoint loaded again), and what was read of it earlier is stale.
+void TestTheLevelMustStandBeforeItIsAsked() {
+  LevelWatch watch;
+  bool again = true;
+  CHECK(!LevelStands(&watch, 0, 10.0, &again) && !again);     // no soldier of the person's: no level
+  CHECK(!LevelStands(&watch, 0xA0, 11.0, &again) && again);   // there he is: the level is to be read
+  CHECK(!LevelStands(&watch, 0xA0, 11.0 + kLevelSettle - 0.1, &again) && !again);
+  CHECK(LevelStands(&watch, 0xA0, 11.0 + kLevelSettle, &again) && !again);
+  CHECK(LevelStands(&watch, 0xA0, 60.0, &again) && !again);
+  // Loaded again: a while with none, then another soldier.
+  CHECK(!LevelStands(&watch, 0, 61.0, &again) && !again);
+  CHECK(!LevelStands(&watch, 0xB0, 63.0, &again) && again);
+  CHECK(!LevelStands(&watch, 0xB0, 64.0, &again) && !again);
+  CHECK(LevelStands(&watch, 0xB0, 63.0 + kLevelSettle, &again) && !again);
+  // None found, then one at the same place in memory: he may be another level's all the same.
+  CHECK(!LevelStands(&watch, 0, 81.0, &again) && !again);
+  CHECK(!LevelStands(&watch, 0xB0, 82.0, &again) && again);
+  CHECK(!LevelStands(&watch, 0xB0, 82.0 + kLevelSettle - 0.1, &again) && !again);
+  CHECK(LevelStands(&watch, 0xB0, 82.0 + kLevelSettle, &again) && !again);
+}
+
+// A look at the level's soldiers can be cut short (the game's list changed while it was read), so
+// one look that does not find a soldier proves nothing. An actor's soldier is taken for gone when
+// two looks running did not find him; and a soldier a look did not find is given to nobody, and
+// keeps his spawner from taking anybody away (it would take him along).
+void TestOneLookThatMissesASoldierProvesNothing() {
+  GoneWatch watch;
+  LookForGone(&watch, {3});
+  CHECK(!Gone(watch, 3));
+  LookForGone(&watch, {3});
+  CHECK(Gone(watch, 3));
+  CHECK(!Gone(watch, 4));   // never missed
+  LookForGone(&watch, {});  // found again
+  CHECK(!Gone(watch, 3));
+  LookForGone(&watch, {3, 4});
+  CHECK(!Gone(watch, 3) && !Gone(watch, 4));   // counted anew
+  LookForGone(&watch, {4});
+  CHECK(!Gone(watch, 3) && Gone(watch, 4));
+
+  const std::string enemy = kEnemyKit;
+  // The actor's soldier 0xA1 was not found at this look, so the actor seems to have none (and is
+  // not yet without one: no kit). 0xB7 is spare, on the same spawner.
+  std::vector<CastActor> actors = {{1, "", 0}};
+  std::vector<CastSoldier> made = {{0xA1, enemy, 0x30, true}, {0xB7, enemy, 0x30, true}};
+  made[0].unseen = true;
+  CHECK(PlanCast(actors, made, 0).unspawn.empty());
+  made[0].unseen = false;   // found, and nobody's: both go
+  CHECK(PlanCast(actors, made, 0).unspawn.size() == 1);
+  // One a look did not find is not given: the actor waits for a look that finds him, or has one
+  // made when there is no other.
+  actors[0].kit = enemy;
+  made[0].unseen = true;
+  CastPlan plan = PlanCast(actors, made, 0);
+  CHECK(plan.give_item == 1 && plan.give_soldier == 0xB7);
+  made[1].unseen = true;
+  plan = PlanCast(actors, made, 0);
+  CHECK(plan.give_item == 0 && plan.make_item == 1);
+}
 }  // namespace
 
 int main() {
@@ -1098,6 +1231,11 @@ int main() {
   TestTheLevelsOrdinarySoldierIsTheKitMostSpawnersGive();
   TestASpawnerTakesAwayOnlyTheDirectorsOwn();
   TestTheCastFollowsTheFilm();
+  TestASpareSoldierStaysAWhile();
+  TestATakeShowsTheFilmsCastAndTheLevel();
+  TestARequestIsNotRepeatedWithoutEnd();
+  TestTheLevelMustStandBeforeItIsAsked();
+  TestOneLookThatMissesASoldierProvesNothing();
   TestAHeadingIsTheRotationTheGameKeeps();
   TestAnActorCanBeTurnedTowardAPoint();
   TestHeadingsAreComparedTheShortWayRound();

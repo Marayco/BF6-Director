@@ -349,6 +349,8 @@ struct CastSoldier {      // a soldier the director made
   std::string kit;
   uint64_t spawner = 0;
   bool removable = false; // his spawner holds only the director's own (MayUnspawn)
+  bool fresh = false;     // nobody has had him for less than kSpareGrace (Fresh): he stays for now
+  bool unseen = false;    // the look did not find him: given to nobody, and his spawner takes nobody away
 };
 struct CastPlan {
   int give_item = 0;              // this actor is given give_soldier, a spare one of his kind
@@ -358,8 +360,68 @@ struct CastPlan {
 };
 // One step at a time: the first actor of a kind without a soldier is given a spare soldier of his
 // kind (one no actor has) or, with none, has one made. Only when every actor has his soldier are
-// spawners asked to take theirs away: those whose soldiers are all spare and removable. `keep` is
-// a spare soldier that stays whatever happens (the one the catalog shows), or 0.
+// spawners asked to take theirs away: those whose soldiers are all spare, removable and not
+// fresh. `keep` is a spare soldier that stays whatever happens (the one the catalog shows), or 0.
+// A soldier the look did not find (`unseen`) is given to nobody, and while a spawner has one it
+// takes nobody away: he may be an actor's, whom the look missed.
 CastPlan PlanCast(const std::vector<CastActor>& actors, const std::vector<CastSoldier>& made, uint64_t keep);
+
+// A spare soldier is not taken away at once: the editor adds an actor a moment after its soldier
+// is there, and the stage is still settling one it has just made. He is fresh until he has been
+// seen spare for kSpareGrace seconds running, by the clock of whoever looks.
+inline constexpr double kSpareGrace = 4.0;
+struct SpareWatch {
+  std::vector<uint64_t> soldiers;   // the spare ones at the last look
+  std::vector<double> since;        // and when each was first seen spare
+};
+// One look: the soldiers that are spare at `now`. One who was not spare at the look before starts
+// his time; one who is not spare any more is forgotten.
+void LookAtSpares(SpareWatch* watch, const std::vector<uint64_t>& spare, double now);
+// Whether he has been spare for less than kSpareGrace. One never looked at is fresh.
+bool Fresh(const SpareWatch& watch, uint64_t soldier, double now);
+
+// Who is drawn in a take, where the person plays in first person: their own soldier, the level's,
+// and the film's actors unless their row hides them (`actor_hidden`). A soldier the director made
+// that no actor has (`spare`) is not: he is no part of the level nor of the film.
+bool DrawnInTake(Role role, bool actor_hidden, bool spare);
+
+// The cast is kept by itself, so a request is not repeated without end: a soldier that cannot be
+// made, or one that keeps going from the level, is asked for one actor at most kCastAsksMost
+// times within kCastWindow seconds, and after a request that failed not again for kCastRetry
+// seconds. The same holds for a spawner asked to take its soldiers away.
+inline constexpr double kCastRetry = 20.0;
+inline constexpr int kCastAsksMost = 3;
+inline constexpr double kCastWindow = 120.0;
+struct CastAsks {
+  int asks = 0;       // requests within the window that began at `first`
+  double first = 0;
+  double again = 0;   // none before this
+};
+bool MayAsk(const CastAsks& asks, double now);
+void Asked(CastAsks* asks, double now);       // one more request was made
+void AskFailed(CastAsks* asks, double now);   // the last one failed
+
+// Nothing is asked of a level that has only just come. It stands when the person's own soldier
+// (`own`; 0 when none was found) has been the same one for kLevelSettle seconds, with no look in
+// between that found none. `*again`: he is another than at the look before, so the level came
+// anew (a death, a checkpoint loaded again) and what was read of it earlier is stale.
+inline constexpr double kLevelSettle = 5.0;
+struct LevelWatch {
+  uint64_t own = 0;   // the person's own soldier at the last look; 0: none was found
+  double since = 0;   // when he was first seen
+};
+bool LevelStands(LevelWatch* watch, uint64_t own, double now, bool* again);
+
+// A look at the level's soldiers can be cut short (the game's list changed while it was read), so
+// one look that does not find an actor's soldier proves nothing: he is taken for gone when
+// kGoneLooks looks running did not find him.
+inline constexpr int kGoneLooks = 2;
+struct GoneWatch {
+  std::vector<int> items;   // the actors whose soldier the last look did not find
+  std::vector<int> looks;   // and how many looks running each was not found
+};
+// One look: `missing` are the actors whose soldier it did not find.
+void LookForGone(GoneWatch* watch, const std::vector<int>& missing);
+bool Gone(const GoneWatch& watch, int item);
 
 }  // namespace bf6d
