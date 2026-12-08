@@ -990,8 +990,9 @@ void EnsureCast(const std::vector<actors::Actor>& all) {
   told.fresh = 0;
   for (CastSoldier& soldier : soldiers) soldier.fresh = Fresh(k.spares, soldier.soldier, now);
   for (const uint64_t one : spare) told.fresh += Fresh(k.spares, one, now) ? 1 : 0;
-  // Nobody is taken away while the catalog is open: the soldier it showed before is shown again
-  // without being made again. A spawner's soldiers are counted only when one may go.
+  // Nobody is taken away while the catalog shows a soldier in the picture (its booth is open): the
+  // one it showed before is shown again without being made again. A spawner's soldiers are counted
+  // only when one may go.
   if (!g_booth.open && told.fresh < told.spare) {
     const std::vector<SpawnerSlot> slots = stage::Spawners();
     for (CastSoldier& soldier : soldiers) {
