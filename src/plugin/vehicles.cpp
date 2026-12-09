@@ -17,6 +17,8 @@
 #include <thread>
 #include <utility>
 
+#include "core/vehicle_keeper.h"
+#include "core/vehicle_spawner.h"
 #include "plugin/ground.h"
 #include "plugin/log.h"
 #include "plugin/stage.h"
@@ -27,11 +29,10 @@
 namespace bf6d::vehicles {
 namespace {
 
-// Campaign build 1.0.387.51411 (no ASLR). Measured live 2026-12-09 (vehicles.h).
+// Campaign build 1.0.387.51411 (no ASLR). Measured live 2026-12-09 (vehicles.h). The spawner's and
+// the follower's tables and the spawner's fields are in core/vehicle_spawner.h.
 constexpr uintptr_t kCatalog = 0x149FDED30;          // [it]: the game's vehicle customizations
-constexpr uintptr_t kSpawnerTable = 0x148610108;     // ServerBFVehicleSpawnEntity
 constexpr uintptr_t kVehicleTable = 0x1485D32B8;     // a server vehicle
-constexpr uintptr_t kFollowerTable = 0x1486237F8;    // the level's spline follower
 constexpr uintptr_t kServerSoldier = 0x148643910;    // ServerSPAICharacterEntity
 constexpr uintptr_t kSpawn = 0x14126EF80;            // (spawner)
 constexpr uintptr_t kUnspawn = 0x14126F610;          // (spawner)
@@ -42,12 +43,6 @@ constexpr uint32_t kResumeFollow = 0x26B4CEE0;       // and "ResumeSplineFollow"
 constexpr uint32_t kStartFollow = 0x005B84F9;        // "StartSplineFollow": its updates on, in any state
 constexpr uint32_t kStopFollow = 0x01FF85A1;         // "StopSplineFollow": its updates off, in any state
 
-// A vehicle spawner.
-constexpr uintptr_t kPlace = 0xF0;       // 64 bytes: left, up, forward, position
-constexpr uintptr_t kHandle = 0x130;     // its vehicle: [[it]] - 8
-constexpr uintptr_t kLiving = 0x138;
-constexpr uintptr_t kKey = 0x15C;        // u32: the customization it makes
-constexpr uintptr_t kOwnPlace = 0x16A;   // u8: 1 while the place above is used
 // A server vehicle.
 constexpr uintptr_t kPosition = 0x240;
 constexpr uintptr_t kBody = 0x208;       // its motion machine's body
@@ -58,7 +53,7 @@ constexpr uintptr_t kSoldierPlayer = 0xF8;
 constexpr uintptr_t kSoldierSpawner = 0x130;
 // A spline follower.
 constexpr uintptr_t kFollowerHandle = 0x48;   // [[it]] - 0x10: the body of the vehicle it moves
-constexpr uintptr_t kFollowerState = 0x130;   // core/vehicle_kinds.h kFollower*: 1 jumping, 2 running, 3 paused
+constexpr uintptr_t kFollowerState = kSplineFollowerState;   // core/vehicle_kinds.h kFollower*: 1 jumping, 2 running, 3 paused
 
 constexpr double kTryAgainSeconds = 2.0;      // after a call that did not run
 constexpr double kFailedSeconds = 20.0;       // after one that ran and made nothing
@@ -137,213 +132,65 @@ std::vector<VehicleKind> ReadCatalog() {
 }
 
 // --- calls on the server's thread ----------------------------------------------------------------
-// Plain data only: a fault in the game's code is caught by the call's guard, which runs no destructors.
-
-struct SpawnerFields {
-  uintptr_t handle;
-  uint32_t key;
-  uint32_t living;
-  uint8_t own;
-  float place[16];
-};
-
-void ReadFields(uintptr_t spawner, SpawnerFields* out) {
-  out->handle = *reinterpret_cast<uintptr_t*>(spawner + kHandle);
-  out->key = *reinterpret_cast<uint32_t*>(spawner + kKey);
-  out->living = *reinterpret_cast<uint32_t*>(spawner + kLiving);
-  out->own = *reinterpret_cast<uint8_t*>(spawner + kOwnPlace);
-  std::memcpy(out->place, reinterpret_cast<void*>(spawner + kPlace), sizeof(out->place));
-}
-
-void WriteFields(uintptr_t spawner, const SpawnerFields& fields) {
-  *reinterpret_cast<uintptr_t*>(spawner + kHandle) = fields.handle;
-  *reinterpret_cast<uint32_t*>(spawner + kKey) = fields.key;
-  *reinterpret_cast<uint32_t*>(spawner + kLiving) = fields.living;
-  *reinterpret_cast<uint8_t*>(spawner + kOwnPlace) = fields.own;
-  std::memcpy(reinterpret_cast<void*>(spawner + kPlace), fields.place, sizeof(fields.place));
-}
+// Plain data only: a fault in the game's code is caught by the call's guard, which runs no destructors,
+// and stops the call where it faulted.
 
 using GameCall = uint64_t (*)(uintptr_t, uint64_t, uint64_t, uint64_t);
+
+// What a spawner tells the level of the vehicle it made: core/vehicle_spawner.h. That is how the
+// Prologue's fly-in got hold of the film's vehicles (live 2026-12-09): a crew of three boarded and the
+// level's spline follower flew the vehicle off, and an AI still holding the activity entry of one taken
+// away crashed the game (0x142F064B6, ServerActivityEntryComponentInterface). So a quiet make cuts those
+// links for the call and puts the level's own back after: the level keeps the vehicle it had, and never
+// hears of the film's through them.
+constexpr uintptr_t kReleaseRef = 0x1405109D0;   // (object): its count at +0x10 down, destroyed at 0
+constexpr uintptr_t kFreeBlock = 0x140C496D0;    // (block): a ref block at its last ref
+
+SpawnerReleases GameReleases() {
+  return {reinterpret_cast<void (*)(uintptr_t)>(kReleaseRef), reinterpret_cast<void (*)(uintptr_t)>(kFreeBlock)};
+}
 
 struct MakeOrder {
   uintptr_t spawner;
   uint32_t key;
-  bool quiet;          // the level is not told of it (QuietFields)
+  bool quiet;          // the level is not told of it (QuietSpawner)
   float place[16];
   uintptr_t handle;    // out: the vehicle's handle, kept aside
   uint64_t spawned;    // out: what Spawn returned
   uint32_t cut;        // out: kCut* of what the level would have been told
+  SpawnerLoan loan;    // out: the level's, kept for the call; still lent when it faulted with ours in
 };
-
-// What a spawner tells the level of the vehicle it made (decompiled 2026-12-09: Spawn 0x14126EF80 and
-// its follow-up 0x14126F660). Besides its OnSpawned event and a message of the spawn, the follow-up
-//   - empties its list at +0x190 (a vector: begin, end, capacity; refs with a count at +8; the state
-//     at +0x1B4) and puts the new vehicle's ref in: the level reads "the spawner's vehicle" from it;
-//   - pushes two of its values to whatever the level connected to them (+0x1D0, +0x1D8: skipped while 0);
-//   - links the AI activity at +0x1E0 to the vehicle's activity entry (skipped while 0), keeps that
-//     entry's object at +0x1F0 (a count at +0x10, flags at +0x14: 0x2000 not counted) and hands that
-//     object's +0x18 to the object at +0x1E8 (0x14126FAB0, skipped while 0);
-//   - keeps the vehicle's id for the client at +0x250, and the spawn's team, flag and timer at +0x13C,
-//     +0x140, +0x154.
-// That is how the Prologue's fly-in got hold of the film's vehicles (live 2026-12-09): a crew of three
-// boarded and the level's spline follower flew the vehicle off, and an AI still holding the activity
-// entry of one taken away crashed the game (0x142F064B6, ServerActivityEntryComponentInterface).
-// So a quiet make cuts those links for the call and puts the level's own back after: the level
-// keeps the vehicle it had, and never hears of the film's through them.
-constexpr uintptr_t kList = 0x190;
-constexpr uintptr_t kListState = 0x1B4;
-constexpr uintptr_t kPushIds = 0x1D0;
-constexpr uintptr_t kPushValue = 0x1D8;
-constexpr uintptr_t kActivity = 0x1E0;
-constexpr uintptr_t kActivityTaker = 0x1E8;
-constexpr uintptr_t kActivityRef = 0x1F0;
-constexpr uintptr_t kClientId = 0x250;
-constexpr uintptr_t kTeam = 0x13C;
-constexpr uintptr_t kFlag = 0x140;
-constexpr uintptr_t kTimer = 0x154;
-constexpr uintptr_t kReleaseRef = 0x1405109D0;   // (object): its count at +0x10 down, destroyed at 0
-constexpr uintptr_t kFreeBlock = 0x140C496D0;    // (block): a ref block at its last ref
-constexpr size_t kListMost = 64;                 // the follow-up never fills it past 64
-constexpr uint32_t kCutPushIds = 1, kCutPushValue = 2, kCutActivity = 4, kCutActivityRef = 8, kCutList = 16,
-                   kCutClientId = 32, kCutActivityTaker = 64, kListUntouched = 128;
-
-struct QuietFields {
-  uintptr_t push_ids, push_value, activity, activity_taker, activity_ref;
-  uintptr_t list[kListMost];
-  size_t list_count;
-  bool list_kept;      // false: the list was too long or broken, and was left to the game
-  uint32_t list_state;
-  uint64_t client_id;
-  uint32_t team;
-  uint8_t flag;
-  uint64_t timer;
-};
-
-template <typename T>
-T& At(uintptr_t object, uintptr_t offset) {
-  return *reinterpret_cast<T*>(object + offset);
-}
-
-bool Counted(uintptr_t object) { return object && (At<uint16_t>(object, 0x14) & 0x2000) == 0; }
-
-void LetGoOfBlock(uintptr_t block) {
-  if (block && _InterlockedExchangeAdd(reinterpret_cast<volatile long*>(block + 8), -1) == 1) {
-    reinterpret_cast<void (*)(uintptr_t)>(kFreeBlock)(block);
-  }
-}
-
-void Quiet(uintptr_t spawner, QuietFields* level) {
-  level->push_ids = At<uintptr_t>(spawner, kPushIds);
-  level->push_value = At<uintptr_t>(spawner, kPushValue);
-  level->activity = At<uintptr_t>(spawner, kActivity);
-  level->activity_taker = At<uintptr_t>(spawner, kActivityTaker);
-  level->activity_ref = At<uintptr_t>(spawner, kActivityRef);
-  level->list_state = At<uint32_t>(spawner, kListState);
-  level->client_id = At<uint64_t>(spawner, kClientId);
-  level->team = At<uint32_t>(spawner, kTeam);
-  level->flag = At<uint8_t>(spawner, kFlag);
-  level->timer = At<uint64_t>(spawner, kTimer);
-  // The level's refs are held for the call (the follow-up lets go of each as it empties the list) and
-  // put back after.
-  const auto* begin = At<uintptr_t*>(spawner, kList);
-  const auto* end = At<uintptr_t*>(spawner, kList + 8);
-  level->list_count = 0;
-  level->list_kept = begin && end >= begin && static_cast<size_t>(end - begin) <= kListMost;
-  if (level->list_kept) {
-    for (const uintptr_t* at = begin; at < end; ++at) {
-      level->list[level->list_count++] = *at;
-      if (*at) _InterlockedIncrement(reinterpret_cast<volatile long*>(*at + 8));
-    }
-  }
-  At<uintptr_t>(spawner, kPushIds) = 0;
-  At<uintptr_t>(spawner, kPushValue) = 0;
-  At<uintptr_t>(spawner, kActivity) = 0;
-  At<uintptr_t>(spawner, kActivityTaker) = 0;
-  // Held for the call too: the follow-up lets go of the spawner's when it takes the new one's.
-  if (Counted(level->activity_ref)) _InterlockedIncrement(reinterpret_cast<volatile long*>(level->activity_ref + 0x10));
-}
-
-uint32_t Unquiet(uintptr_t spawner, const QuietFields& level) {
-  uint32_t cut = 0;
-  if (level.push_ids) cut |= kCutPushIds;
-  if (level.push_value) cut |= kCutPushValue;
-  if (level.activity) cut |= kCutActivity;
-  if (level.activity_taker) cut |= kCutActivityTaker;
-  At<uintptr_t>(spawner, kPushIds) = level.push_ids;
-  At<uintptr_t>(spawner, kPushValue) = level.push_value;
-  At<uintptr_t>(spawner, kActivity) = level.activity;
-  At<uintptr_t>(spawner, kActivityTaker) = level.activity_taker;
-  // The entry object: the level's back (the ref held above is the spawner's again), the new one let go.
-  const uintptr_t taken = At<uintptr_t>(spawner, kActivityRef);
-  At<uintptr_t>(spawner, kActivityRef) = level.activity_ref;
-  if (taken != level.activity_ref) {
-    cut |= kCutActivityRef;
-    if (Counted(taken)) reinterpret_cast<void (*)(uintptr_t)>(kReleaseRef)(taken);
-  } else if (Counted(taken)) {
-    reinterpret_cast<void (*)(uintptr_t)>(kReleaseRef)(taken);   // the one held above
-  }
-  // The list: the new vehicle's refs let go as the game lets go of them (0x142564870), the level's put
-  // back in the same buffer. The follow-up only grows it when it was empty, so the level's always fit.
-  if (level.list_kept) {
-    auto* begin = At<uintptr_t*>(spawner, kList);
-    auto* end = At<uintptr_t*>(spawner, kList + 8);
-    auto* capacity = At<uintptr_t*>(spawner, kList + 16);
-    if (begin && end >= begin && static_cast<size_t>(end - begin) <= kListMost &&
-        static_cast<size_t>(capacity - begin) >= level.list_count) {
-      for (uintptr_t* at = begin; at < end; ++at) {
-        if (*at) cut |= kCutList;
-        LetGoOfBlock(*at);
-      }
-      for (size_t i = 0; i < level.list_count; ++i) begin[i] = level.list[i];
-      At<uintptr_t*>(spawner, kList + 8) = begin + level.list_count;
-    } else {
-      for (size_t i = 0; i < level.list_count; ++i) LetGoOfBlock(level.list[i]);
-      cut |= kListUntouched;
-    }
-  } else {
-    cut |= kListUntouched;
-  }
-  At<uint32_t>(spawner, kListState) = level.list_state;
-  if (At<uint64_t>(spawner, kClientId) != level.client_id) cut |= kCutClientId;
-  At<uint64_t>(spawner, kClientId) = level.client_id;
-  At<uint32_t>(spawner, kTeam) = level.team;
-  At<uint8_t>(spawner, kFlag) = level.flag;
-  At<uint64_t>(spawner, kTimer) = level.timer;
-  return cut;
-}
 
 // Keeps the level's handle, key, living id and place aside, writes ours, runs Spawn, takes the handle
-// it left and puts the level's back: one call, so the level never sees the spawner half ours.
+// it left and puts the level's back: one call, so the level never sees the spawner half ours. One that
+// faults part-way leaves `loan` lent, and the keeper puts the level's back (PutBackAfterFault).
 uint64_t RunMake(uint64_t order_address, uint64_t, uint64_t, uint64_t) {
   auto* order = reinterpret_cast<MakeOrder*>(order_address);
   const uintptr_t spawner = order->spawner;
-  if (*reinterpret_cast<uintptr_t*>(spawner) != kSpawnerTable) return 0;
-  SpawnerFields level;
-  ReadFields(spawner, &level);
-  QuietFields quiet{};
-  if (order->quiet) Quiet(spawner, &quiet);
-  SpawnerFields ours = level;
+  if (!stage::IsVehicleSpawner(spawner)) return 0;
+  LendSpawner(spawner, order->quiet, &order->loan);
+  SpawnerFields ours = order->loan.level;
   ours.handle = 0;
   ours.key = order->key;
   ours.own = 1;
   std::memcpy(ours.place, order->place, sizeof(ours.place));
-  WriteFields(spawner, ours);
+  WriteSpawnerFields(spawner, ours);
   order->spawned = reinterpret_cast<GameCall>(kSpawn)(spawner, 0, 0, 0);
-  order->handle = *reinterpret_cast<uintptr_t*>(spawner + kHandle);
-  WriteFields(spawner, level);
-  if (order->quiet) order->cut = Unquiet(spawner, quiet);
+  order->handle = *reinterpret_cast<uintptr_t*>(spawner + kSpawnerHandle);
+  order->cut = ReturnSpawner(spawner, &order->loan, GameReleases());
   return 1;
 }
 
 struct RemoveOrder {
   uintptr_t spawner;
   uintptr_t handle;
-  bool quiet;        // the level is not told of it (Quiet)
+  bool quiet;        // the level is not told of it (QuietSpawner)
   uint64_t result;   // out
   uint32_t cut;      // out: as MakeOrder's
   uint32_t thread;   // out: the game's thread Unspawn ran on
   uint64_t from;     // out: the time stamp counter before Unspawn
   uint64_t to;       // out: and after (to set against the physics guard's gate_tsc)
+  SpawnerLoan loan;  // out: as MakeOrder's
 };
 
 // Ours goes in for the Unspawn, the level's comes back after. Unspawn's follow-up (0x141271850, read
@@ -354,18 +201,28 @@ struct RemoveOrder {
 uint64_t RunRemove(uint64_t order_address, uint64_t, uint64_t, uint64_t) {
   auto* order = reinterpret_cast<RemoveOrder*>(order_address);
   const uintptr_t spawner = order->spawner;
-  if (*reinterpret_cast<uintptr_t*>(spawner) != kSpawnerTable) return 0;
-  SpawnerFields level;
-  ReadFields(spawner, &level);
-  QuietFields quiet{};
-  if (order->quiet) Quiet(spawner, &quiet);
-  *reinterpret_cast<uintptr_t*>(spawner + kHandle) = order->handle;
+  if (!stage::IsVehicleSpawner(spawner)) return 0;
+  LendSpawner(spawner, order->quiet, &order->loan);
+  *reinterpret_cast<uintptr_t*>(spawner + kSpawnerHandle) = order->handle;
   order->thread = GetCurrentThreadId();
   order->from = __rdtsc();
   order->result = reinterpret_cast<GameCall>(kUnspawn)(spawner, 0, 0, 0);
   order->to = __rdtsc();
-  WriteFields(spawner, level);
-  if (order->quiet) order->cut = Unquiet(spawner, quiet);
+  order->cut = ReturnSpawner(spawner, &order->loan, GameReleases());
+  return 1;
+}
+
+// The level's own back after a call that faulted with the film's in (PutBackAfterFault).
+struct ReturnOrder {
+  uintptr_t spawner;
+  SpawnerLoan* loan;
+  uint32_t cut;   // out
+};
+
+uint64_t RunReturn(uint64_t order_address, uint64_t, uint64_t, uint64_t) {
+  auto* order = reinterpret_cast<ReturnOrder*>(order_address);
+  if (!stage::IsVehicleSpawner(order->spawner)) return 0;
+  order->cut = ReturnSpawner(order->spawner, order->loan, GameReleases());
   return 1;
 }
 
@@ -387,7 +244,7 @@ struct EventOrder {
 
 uint64_t RunEvent(uint64_t order_address, uint64_t, uint64_t, uint64_t) {
   auto* order = reinterpret_cast<EventOrder*>(order_address);
-  if (*reinterpret_cast<uintptr_t*>(order->entity) != kFollowerTable) return 0;
+  if (!stage::IsSplineFollower(order->entity)) return 0;
   using Handler = void (*)(uintptr_t, Event*, uint64_t, uint64_t);
   reinterpret_cast<Handler>(order->handler)(order->entity, &order->event, 0, 0);
   return 1;
@@ -437,10 +294,12 @@ std::vector<uintptr_t> CrewSpawners(uintptr_t vehicle, uint32_t* soldiers) {
   return spawners;
 }
 
+// Those the stage knows that still read as one (stage::IsVehicleSpawner: its table alone is no proof),
+// the last scan's first.
 std::vector<uintptr_t> LiveSpawners() {
   std::vector<uintptr_t> out;
   for (uintptr_t spawner : stage::VehicleSpawners()) {
-    if (IsA(spawner, kSpawnerTable)) out.push_back(spawner);
+    if (stage::IsVehicleSpawner(spawner)) out.push_back(spawner);
   }
   return out;
 }
@@ -448,7 +307,7 @@ std::vector<uintptr_t> LiveSpawners() {
 std::vector<uintptr_t> LiveFollowers() {
   std::vector<uintptr_t> out;
   for (uintptr_t follower : stage::SplineFollowers()) {
-    if (IsA(follower, kFollowerTable)) out.push_back(follower);
+    if (stage::IsSplineFollower(follower)) out.push_back(follower);
   }
   return out;
 }
@@ -468,7 +327,9 @@ void SetError(const std::string& error) {
   g_error = error;
 }
 
-struct Record {
+// Its fight to stay on its place (lift_at, settles, up, unsettled, placed_since, next_put) is core's
+// VehicleFight, begun afresh for each vehicle made (BeginVehicleFight).
+struct Record : VehicleFight {
   int item = 0;
   uint32_t kind = 0;
   uint32_t take = 0;   // Wish::take
@@ -479,16 +340,10 @@ struct Record {
   bool quiet = false;       // made without the level hearing of it (MakeOrder::quiet): taken away so too
   double made_at = 0;
   double next_try = 0;
-  double next_put = 0;
   double next_crew = 0;
   bool placed = false;
-  double placed_since = -1; // when it last came to stand where the film has it; -1 while it is off
   float ground = NAN;       // the ground's height under its place, when known (VehicleAirborne)
-  double lift_at = 0;       // made or set on that ground, it is lifted to its place then (0: not settling)
-  uint32_t settles = 0;     // times it fell from its place in the air and was set on the ground again
-  bool up = false;          // seen at its place in the air since it was last lifted: a fall from there is one
   uint32_t puts = 0;
-  uint32_t unsettled = 0;   // puts since it last stood where the film has it (VehiclePutPause)
   bool stuck = false;       // taken away, the level being in its way (VehicleStuck), until the film moves it
   uint32_t crew = 0;
   bool failed = false;
@@ -554,7 +409,7 @@ void PauseFollower(uintptr_t follower) {
 void ResumeFollowers() {
   for (auto it = g_held_followers.begin(); it != g_held_followers.end();) {
     const uintptr_t follower = *it;
-    if (!IsA(follower, kFollowerTable)) {
+    if (!stage::IsSplineFollower(follower)) {
       it = g_held_followers.erase(it);   // gone with its level
       continue;
     }
@@ -584,6 +439,54 @@ bool GroundUnder(Record* record) {
   if (!ground::CastNextFrame(from, to, hit, 300, &error)) return false;
   record->ground = hit[1];
   return true;
+}
+
+// After a call that faulted while the spawner was still lent (SpawnerLoan::lent): everything the call
+// kept of the level's goes back, in a call of its own on the server's thread, since putting the links
+// back lets go of refs through the game's code. When that call cannot run, the plain fields and links
+// at least are written from here, while the spawner still reads as one; the refs held for the call then
+// stay held.
+void PutBackAfterFault(uintptr_t spawner, SpawnerLoan* loan, int item) {
+  if (!loan->lent) return;
+  ReturnOrder order{spawner, loan, 0};
+  const uint64_t args[4] = {reinterpret_cast<uint64_t>(&order), 0, 0, 0};
+  uint64_t ran = 0;
+  std::string error;
+  const bool called = stage::CallOnServer(reinterpret_cast<uintptr_t>(&RunReturn), args, &ran, &error);
+  if (called && ran) {
+    log::Line("vehicles: item %d: the spawner %p given back to the level after the fault%s%s", item,
+              reinterpret_cast<void*>(spawner), loan->quieted ? ", kept from the level: " : "",
+              loan->quieted ? CutNames(order.cut).c_str() : "");
+    return;
+  }
+  if (!loan->lent) {
+    // It began and faulted in the game's release code: nothing is put back twice.
+    log::Line("vehicles: item %d: giving the spawner %p back faulted part-way: %s", item,
+              reinterpret_cast<void*>(spawner), error.c_str());
+    return;
+  }
+  loan->lent = false;
+  if (!stage::IsVehicleSpawner(spawner)) {
+    log::Line("vehicles: item %d: the spawner %p no longer reads as one; nothing of the level's was put back", item,
+              reinterpret_cast<void*>(spawner));
+    return;
+  }
+  const SpawnerFields& level = loan->level;
+  bool written = xhook::memory::WriteSafe(spawner + kSpawnerHandle, &level.handle, sizeof(level.handle)) &&
+                 xhook::memory::WriteSafe(spawner + kSpawnerKey, &level.key, sizeof(level.key)) &&
+                 xhook::memory::WriteSafe(spawner + kSpawnerLiving, &level.living, sizeof(level.living)) &&
+                 xhook::memory::WriteSafe(spawner + kSpawnerOwnPlace, &level.own, sizeof(level.own)) &&
+                 xhook::memory::WriteSafe(spawner + kSpawnerPlace, level.place, sizeof(level.place));
+  if (loan->quieted) {
+    // The four plain links side by side (+0x1D0 to +0x1E8).
+    const uintptr_t links[4] = {loan->quiet.push_ids, loan->quiet.push_value, loan->quiet.activity,
+                                loan->quiet.activity_taker};
+    written = xhook::memory::WriteSafe(spawner + kSpawnerPushIds, links, sizeof(links)) && written;
+  }
+  log::Line("vehicles: item %d: the spawner %p could not be given back on the server's thread (%s); its fields and "
+            "links %s from here, its list and entry object left as they are",
+            item, reinterpret_cast<void*>(spawner), error.empty() ? "it refused" : error.c_str(),
+            written ? "written back" : "could not be written back");
 }
 
 // Makes the record's vehicle. Returns after one try, whatever came of it.
@@ -620,36 +523,32 @@ void Make(Record* record, double now) {
   const bool airborne = GroundUnder(record) && VehicleAirborne(record->position[1], record->ground);
   if (airborne) made_at[1] = record->ground + kVehicleRest;
   VehiclePlace(made_at, record->heading, order.place);
-  SpawnerFields before{};
-  uintptr_t links[4] = {0, 0, 0, 0};   // the quiet make's plain links, put back too if the call faults
-  const bool saved = xhook::memory::ReadSafe(spawner + kHandle, &before.handle, sizeof(before.handle)) &&
-                     ReadAt(spawner + kKey, &before.key) && ReadAt(spawner + kLiving, &before.living) &&
-                     ReadAt(spawner + kOwnPlace, &before.own) &&
-                     xhook::memory::ReadSafe(spawner + kPlace, before.place, sizeof(before.place)) &&
-                     xhook::memory::ReadSafe(spawner + kPushIds, links, sizeof(links));
   const uint64_t args[4] = {reinterpret_cast<uint64_t>(&order), 0, 0, 0};
   uint64_t ran = 0;
   std::string error;
   const bool called = stage::CallOnServer(reinterpret_cast<uintptr_t>(&RunMake), args, &ran, &error);
-  if (!called) {
-    // A call that faulted may have left the spawner half ours: the level's fields go back from here.
-    if (saved && error.find("faulted") != std::string::npos) {
-      xhook::memory::WriteSafe(spawner + kHandle, &before.handle, sizeof(before.handle));
-      xhook::memory::WriteSafe(spawner + kKey, &before.key, sizeof(before.key));
-      xhook::memory::WriteSafe(spawner + kLiving, &before.living, sizeof(before.living));
-      xhook::memory::WriteSafe(spawner + kOwnPlace, &before.own, sizeof(before.own));
-      xhook::memory::WriteSafe(spawner + kPlace, before.place, sizeof(before.place));
-      if (order.quiet) xhook::memory::WriteSafe(spawner + kPushIds, links, sizeof(links));
-    }
+  const bool faulted = !called && error.find("faulted") != std::string::npos;
+  if (faulted) {
+    // The call stopped where the game's code faulted, the spawner maybe still ours. A vehicle Spawn had
+    // made by then is the film's: read off the spawner before the level's handle goes back over it, and
+    // kept, as nobody else would ever take it away (found in review, 2026-12-09: it would have been left
+    // in the level, and another made 60 s later). Then everything the call kept of the level's goes back.
+    uintptr_t handle_now = 0;
+    ReadAt(spawner + kSpawnerHandle, &handle_now);
+    const uintptr_t made = MadeBeforeFault(order.loan, order.handle, handle_now);
+    PutBackAfterFault(spawner, &order.loan, record->item);
+    order.handle = VehicleOf(made) ? made : 0;
+  }
+  if (!called && !order.handle) {
     record->failed = true;
     record->note = "the game did not make it: " + error;
-    record->next_try = now + (error.find("faulted") != std::string::npos ? kFailedSeconds * 3 : kTryAgainSeconds);
+    record->next_try = now + (faulted ? kFailedSeconds * 3 : kTryAgainSeconds);
     SetError(record->note);
     LogOnce("item " + std::to_string(record->item) + ": " + record->note);
     return;
   }
   const uintptr_t vehicle = VehicleOf(order.handle);
-  if (!ran || !vehicle) {
+  if (called && (!ran || !vehicle)) {
     record->failed = true;
     record->note = ran ? "the spawner made nothing of that kind here" : "the spawner left the level";
     record->next_try = now + kFailedSeconds;
@@ -664,22 +563,24 @@ void Make(Record* record, double now) {
   record->spawner = spawner;
   record->quiet = order.quiet;
   record->made_at = Now();   // when the spawn returned: its age counts from there (VehicleMayGo)
-  record->lift_at = airborne ? now + kVehicleSettleSeconds : 0;
-  record->settles = 0;
-  record->up = false;
-  record->placed_since = -1;
-  record->next_put = 0;
+  // Its fight begins afresh: none of the one before it carries over (found in review, 2026-12-09: one made
+  // again after the last was destroyed kept its count of puts, and would at once have given way or stuck).
+  BeginVehicleFight(record, airborne ? now + kVehicleSettleSeconds : 0);
   record->next_crew = 0;
   record->note.clear();
   ++g_made;
-  if (order.quiet) {
-    ++g_quiet_makes;
-    g_last_cut = order.cut;
+  if (order.quiet) ++g_quiet_makes;
+  if (order.quiet && !faulted) g_last_cut = order.cut;
+  if (faulted) {
+    SetError("the game's code faulted while making item " + std::to_string(record->item) +
+             "; the vehicle it had made is kept: " + error);
   }
-  log::Line("vehicles: item %d made%s: key 0x%08X, vehicle %p at %.2f %.2f %.2f%s%s%s", record->item,
-            order.quiet ? " quietly" : "", record->kind, reinterpret_cast<void*>(vehicle), made_at[0], made_at[1],
-            made_at[2], airborne ? " (on the ground under its place, to be lifted)" : "",
-            order.quiet ? ", kept from the level: " : "", order.quiet ? CutNames(order.cut).c_str() : "");
+  log::Line("vehicles: item %d made%s%s: key 0x%08X, vehicle %p at %.2f %.2f %.2f%s%s%s", record->item,
+            order.quiet ? " quietly" : "", faulted ? " before the game's code faulted" : "", record->kind,
+            reinterpret_cast<void*>(vehicle), made_at[0], made_at[1], made_at[2],
+            airborne ? " (on the ground under its place, to be lifted)" : "",
+            order.quiet && !faulted ? ", kept from the level: " : "",
+            order.quiet && !faulted ? CutNames(order.cut).c_str() : "");
   // A vehicle made in a frozen world is drawn only once some of the world's time has passed (as a
   // soldier is, stage.h).
   if (world_time::Get().frozen) world_time::Pass(0.12f);
@@ -696,7 +597,7 @@ bool Remove(Record* record) {
     LogOnce("item " + std::to_string(record->item) + ": waits to be taken away until the game has set it up");
     return false;
   }
-  uintptr_t spawner = IsA(record->spawner, kSpawnerTable) ? record->spawner : 0;
+  uintptr_t spawner = stage::IsVehicleSpawner(record->spawner) ? record->spawner : 0;
   if (!spawner) {
     const std::vector<uintptr_t> spawners = LiveSpawners();
     if (!spawners.empty()) spawner = spawners.front();
@@ -707,20 +608,23 @@ bool Remove(Record* record) {
     return true;   // it stays in the level; nothing more can be done for it
   }
   // Taken away as it was made: the level hears of it going only if it heard of it coming.
-  RemoveOrder order{spawner, record->handle, record->quiet, 0, 0, 0, 0, 0};
-  uintptr_t links[4] = {0, 0, 0, 0};   // the quiet links, put back if the call faults
-  const bool saved = xhook::memory::ReadSafe(spawner + kPushIds, links, sizeof(links));
+  RemoveOrder order{};
+  order.spawner = spawner;
+  order.handle = record->handle;
+  order.quiet = record->quiet;
   const uint64_t args[4] = {reinterpret_cast<uint64_t>(&order), 0, 0, 0};
   uint64_t ran = 0;
   std::string error;
   if (!stage::CallOnServer(reinterpret_cast<uintptr_t>(&RunRemove), args, &ran, &error) || !ran) {
-    if (saved && order.quiet && error.find("faulted") != std::string::npos) {
-      xhook::memory::WriteSafe(spawner + kPushIds, links, sizeof(links));
-    }
+    const bool faulted = error.find("faulted") != std::string::npos;
+    // The call stopped where the game's code faulted, maybe with the film's handle still in the spawner
+    // and the level's links cut: everything the call kept of the level's goes back (found in review,
+    // 2026-12-09: only the four plain links did, and the level's own handle would have been lost).
+    if (faulted) PutBackAfterFault(spawner, &order.loan, record->item);
     record->note = "it could not be taken away: " + (error.empty() ? std::string("the spawner left the level") : error);
     SetError(record->note);
     LogOnce("item " + std::to_string(record->item) + ": " + record->note);
-    return error.find("faulted") != std::string::npos;   // never asked again after a fault
+    return faulted;   // never asked again after a fault
   }
   ++g_removed;
   g_remove_thread = order.thread;
@@ -821,12 +725,13 @@ void Hold(Record* record, double now) {
   if (gave_way || now < record->next_put) return;
   if (VehicleStuck(record->unsettled)) {
     // Thrown off again and again (core VehicleStuck): taken away, so that it does not fly about the
-    // level, until the film moves it or makes it again.
+    // level, until the film moves it or makes it again. Told once it is taken away: while it is too
+    // young to go, Remove waits (and says so, once) and this rule comes back at every pass.
     const float dy = at[1] - record->position[1];
     const int off = static_cast<int>(std::lround(std::sqrt(along * along + dy * dy)));
-    log::Line("vehicles: item %d: thrown %d m off (%.2f, %.2f, %.2f) after %u puts; taken away until it is moved",
-              record->item, off, at[0], at[1], at[2], record->unsettled);
     if (Remove(record)) {
+      log::Line("vehicles: item %d: thrown %d m off (%.2f, %.2f, %.2f) after %u puts; taken away until it is moved",
+                record->item, off, at[0], at[1], at[2], record->unsettled);
       record->handle = 0;
       record->spawner = 0;
       record->placed = false;
@@ -911,6 +816,9 @@ void Pass(const std::vector<Wish>& wishes) {
     for (const Wish& wish : wishes) {
       if (wish.item == it->first && (wish.kind != record.kind || wish.take != record.take)) keep = false;
     }
+    // A note of taking it away (it waits, it failed) tells of nothing once the film wishes it again (found
+    // in review, 2026-12-09: "taken away in a moment" would have stayed, over every note of how it held).
+    if (VehicleNoteOutlived(keep, VehicleOf(record.handle) != 0)) record.note.clear();
     if (keep) {
       ++it;
       continue;
@@ -1155,7 +1063,7 @@ std::vector<Follower> Followers() {
 }
 
 bool TellFollower(uintptr_t follower, const std::string& what, std::string* error) {
-  if (!IsA(follower, kFollowerTable)) {
+  if (!stage::IsSplineFollower(follower)) {
     *error = "no spline follower there";
     return false;
   }

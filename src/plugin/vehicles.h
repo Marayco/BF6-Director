@@ -89,7 +89,7 @@ struct State {
   size_t kinds = 0;
   bool quiet = true;            // vehicles are made without the level hearing of them (SetQuiet)
   uint64_t quiet_makes = 0;     // made so
-  uint32_t last_cut = 0;        // what the last quiet make kept from the level (vehicles.cpp kCut*)
+  uint32_t last_cut = 0;        // what the last quiet make kept from the level (core/vehicle_spawner.h kCut*)
   std::string error;            // the last thing that went wrong
   std::vector<Held> held;
 };
@@ -113,7 +113,7 @@ std::vector<Follower> Followers();
 bool TellFollower(uintptr_t follower, const std::string& what, std::string* error);
 
 // A quiet make (the default) cuts the spawner's links to the level for the call to Spawn: its list
-// of vehicles, the values it pushes, the AI activity it links to the vehicle (vehicles.cpp, Quiet).
+// of vehicles, the values it pushes, the AI activity it links to the vehicle (core/vehicle_spawner.h, QuietSpawner).
 // Off is the game's own way, which hands the vehicle to the level's crew and spline follower.
 void SetQuiet(bool on);
 // Names of what a quiet make's `cut` kept from the level, for `vehicle state`.

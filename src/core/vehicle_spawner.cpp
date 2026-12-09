@@ -1,0 +1,197 @@
+#include "core/vehicle_spawner.h"
+
+#include <intrin.h>
+
+#include <algorithm>
+#include <cstring>
+
+#include "core/vehicle_kinds.h"
+
+namespace bf6d {
+namespace {
+
+template <typename T>
+T& At(uintptr_t object, uintptr_t offset) {
+  return *reinterpret_cast<T*>(object + offset);
+}
+
+bool Counted(uintptr_t object) { return object && (At<uint16_t>(object, 0x14) & 0x2000) == 0; }
+
+void LetGoOfBlock(uintptr_t block, const SpawnerReleases& releases) {
+  if (block && _InterlockedExchangeAdd(reinterpret_cast<volatile long*>(block + 8), -1) == 1) releases.free_block(block);
+}
+
+}  // namespace
+
+void ReadSpawnerFields(uintptr_t spawner, SpawnerFields* out) {
+  out->handle = At<uintptr_t>(spawner, kSpawnerHandle);
+  out->key = At<uint32_t>(spawner, kSpawnerKey);
+  out->living = At<uint32_t>(spawner, kSpawnerLiving);
+  out->own = At<uint8_t>(spawner, kSpawnerOwnPlace);
+  std::memcpy(out->place, reinterpret_cast<void*>(spawner + kSpawnerPlace), sizeof(out->place));
+}
+
+void WriteSpawnerFields(uintptr_t spawner, const SpawnerFields& fields) {
+  At<uintptr_t>(spawner, kSpawnerHandle) = fields.handle;
+  At<uint32_t>(spawner, kSpawnerKey) = fields.key;
+  At<uint32_t>(spawner, kSpawnerLiving) = fields.living;
+  At<uint8_t>(spawner, kSpawnerOwnPlace) = fields.own;
+  std::memcpy(reinterpret_cast<void*>(spawner + kSpawnerPlace), fields.place, sizeof(fields.place));
+}
+
+void QuietSpawner(uintptr_t spawner, QuietFields* level) {
+  level->push_ids = At<uintptr_t>(spawner, kSpawnerPushIds);
+  level->push_value = At<uintptr_t>(spawner, kSpawnerPushValue);
+  level->activity = At<uintptr_t>(spawner, kSpawnerActivity);
+  level->activity_taker = At<uintptr_t>(spawner, kSpawnerActivityTaker);
+  level->activity_ref = At<uintptr_t>(spawner, kSpawnerActivityRef);
+  level->list_state = At<uint32_t>(spawner, kSpawnerListState);
+  level->client_id = At<uint64_t>(spawner, kSpawnerClientId);
+  level->team = At<uint32_t>(spawner, kSpawnerTeam);
+  level->flag = At<uint8_t>(spawner, kSpawnerFlag);
+  level->timer = At<uint64_t>(spawner, kSpawnerTimer);
+  // The level's refs are held for the call (the follow-up lets go of each as it empties the list) and
+  // put back after.
+  // A list never made (begin and end null) is an empty one: the follow-up makes it and puts the new
+  // vehicle's ref in, which is let go after.
+  const auto* begin = At<uintptr_t*>(spawner, kSpawnerList);
+  const auto* end = At<uintptr_t*>(spawner, kSpawnerList + 8);
+  level->list_count = 0;
+  level->list_kept = (!begin && !end) || (begin && end >= begin && static_cast<size_t>(end - begin) <= kSpawnerListMost);
+  if (level->list_kept) {
+    for (const uintptr_t* at = begin; at < end; ++at) {
+      level->list[level->list_count++] = *at;
+      if (*at) _InterlockedIncrement(reinterpret_cast<volatile long*>(*at + 8));
+    }
+  }
+  At<uintptr_t>(spawner, kSpawnerPushIds) = 0;
+  At<uintptr_t>(spawner, kSpawnerPushValue) = 0;
+  At<uintptr_t>(spawner, kSpawnerActivity) = 0;
+  At<uintptr_t>(spawner, kSpawnerActivityTaker) = 0;
+  // Held for the call too: the follow-up lets go of the spawner's when it takes the new one's.
+  if (Counted(level->activity_ref)) _InterlockedIncrement(reinterpret_cast<volatile long*>(level->activity_ref + 0x10));
+}
+
+uint32_t UnquietSpawner(uintptr_t spawner, const QuietFields& level, const SpawnerReleases& releases) {
+  uint32_t cut = 0;
+  if (level.push_ids) cut |= kCutPushIds;
+  if (level.push_value) cut |= kCutPushValue;
+  if (level.activity) cut |= kCutActivity;
+  if (level.activity_taker) cut |= kCutActivityTaker;
+  At<uintptr_t>(spawner, kSpawnerPushIds) = level.push_ids;
+  At<uintptr_t>(spawner, kSpawnerPushValue) = level.push_value;
+  At<uintptr_t>(spawner, kSpawnerActivity) = level.activity;
+  At<uintptr_t>(spawner, kSpawnerActivityTaker) = level.activity_taker;
+  // The entry object: the level's back (the ref held above is the spawner's again), the new one let go.
+  const uintptr_t taken = At<uintptr_t>(spawner, kSpawnerActivityRef);
+  At<uintptr_t>(spawner, kSpawnerActivityRef) = level.activity_ref;
+  if (taken != level.activity_ref) {
+    cut |= kCutActivityRef;
+    if (Counted(taken)) releases.release_ref(taken);
+  } else if (Counted(taken)) {
+    releases.release_ref(taken);   // the one held above
+  }
+  // The list: the new vehicle's refs let go as the game lets go of them (0x142564870), the level's put
+  // back in the same buffer. The follow-up only grows it when it was empty, so the level's always fit;
+  // one it made for a list never made stays, empty.
+  if (level.list_kept) {
+    auto* begin = At<uintptr_t*>(spawner, kSpawnerList);
+    auto* end = At<uintptr_t*>(spawner, kSpawnerList + 8);
+    auto* capacity = At<uintptr_t*>(spawner, kSpawnerList + 16);
+    if (!begin && !end && level.list_count == 0) {
+      // Still never made: nothing went in, nothing to let go of.
+    } else if (begin && end >= begin && static_cast<size_t>(end - begin) <= kSpawnerListMost &&
+               static_cast<size_t>(capacity - begin) >= level.list_count) {
+      for (uintptr_t* at = begin; at < end; ++at) {
+        if (*at) cut |= kCutList;
+        LetGoOfBlock(*at, releases);
+      }
+      for (size_t i = 0; i < level.list_count; ++i) begin[i] = level.list[i];
+      At<uintptr_t*>(spawner, kSpawnerList + 8) = begin + level.list_count;
+    } else {
+      for (size_t i = 0; i < level.list_count; ++i) LetGoOfBlock(level.list[i], releases);
+      cut |= kListUntouched;
+    }
+  } else {
+    cut |= kListUntouched;
+  }
+  At<uint32_t>(spawner, kSpawnerListState) = level.list_state;
+  if (At<uint64_t>(spawner, kSpawnerClientId) != level.client_id) cut |= kCutClientId;
+  At<uint64_t>(spawner, kSpawnerClientId) = level.client_id;
+  At<uint32_t>(spawner, kSpawnerTeam) = level.team;
+  At<uint8_t>(spawner, kSpawnerFlag) = level.flag;
+  At<uint64_t>(spawner, kSpawnerTimer) = level.timer;
+  return cut;
+}
+
+void LendSpawner(uintptr_t spawner, bool quiet, SpawnerLoan* loan) {
+  ReadSpawnerFields(spawner, &loan->level);
+  loan->quieted = false;
+  if (quiet) {
+    QuietSpawner(spawner, &loan->quiet);
+    loan->quieted = true;
+  }
+  loan->lent = true;
+}
+
+uint32_t ReturnSpawner(uintptr_t spawner, SpawnerLoan* loan, const SpawnerReleases& releases) {
+  if (!loan->lent) return 0;
+  // No longer lent from the first step: if the game's release code faults part-way, the links are not
+  // put back a second time (their refs would be let go twice).
+  loan->lent = false;
+  WriteSpawnerFields(spawner, loan->level);
+  return loan->quieted ? UnquietSpawner(spawner, loan->quiet, releases) : 0;
+}
+
+uintptr_t MadeBeforeFault(const SpawnerLoan& loan, uintptr_t taken, uintptr_t handle_now) {
+  if (taken) return taken;
+  // A make writes 0 for the film's handle: while lent, anything else there but the level's own is the
+  // vehicle Spawn made.
+  if (!loan.lent || handle_now == 0 || handle_now == loan.level.handle) return 0;
+  return handle_now;
+}
+
+namespace {
+
+bool PlausiblePointer(uint64_t pointer) { return pointer >= 0x10000 && pointer < 0x7FFFFFFF0000ull && (pointer & 7) == 0; }
+
+bool LooksLikeLevelEntity(const LevelEntityWords& words, uint64_t table) {
+  return words.table == table && PlausiblePointer(words.bus) && words.bus_reads && PlausiblePointer(words.data) &&
+         words.data_reads;
+}
+
+// A vector of 8-byte refs: never made (all null), or begin <= end <= capacity, whole refs apart.
+constexpr uint64_t kListSane = 1u << 16;
+bool LooksLikeList(const uint64_t list[3]) {
+  const uint64_t begin = list[0], end = list[1], capacity = list[2];
+  if (!begin && !end && !capacity) return true;
+  return PlausiblePointer(begin) && end >= begin && capacity >= end && (end - begin) % 8 == 0 &&
+         (capacity - begin) % 8 == 0 && (capacity - begin) / 8 <= kListSane;
+}
+
+}  // namespace
+
+bool LooksLikeVehicleSpawner(const VehicleSpawnerWords& words) {
+  return LooksLikeLevelEntity(words.entity, kVehicleSpawnerTable) && (words.handle == 0 || PlausiblePointer(words.handle)) &&
+         LooksLikeList(words.list);
+}
+
+bool LooksLikeSplineFollower(const SplineFollowerWords& words) {
+  return LooksLikeLevelEntity(words.entity, kSplineFollowerTable) && words.state <= kFollowerStopped;
+}
+
+std::vector<uintptr_t> MergeScanned(std::vector<uintptr_t> found, const std::vector<uintptr_t>& kept) {
+  found.erase(std::remove(found.begin(), found.end(), uintptr_t{0}), found.end());
+  std::sort(found.begin(), found.end());
+  found.erase(std::unique(found.begin(), found.end()), found.end());
+  std::vector<uintptr_t> before;
+  for (uintptr_t one : kept) {
+    if (one && !std::binary_search(found.begin(), found.end(), one)) before.push_back(one);
+  }
+  std::sort(before.begin(), before.end());
+  before.erase(std::unique(before.begin(), before.end()), before.end());
+  found.insert(found.end(), before.begin(), before.end());
+  return found;
+}
+
+}  // namespace bf6d

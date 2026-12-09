@@ -23,6 +23,7 @@
 #include "core/cast.h"
 #include "core/clip_swap.h"
 #include "core/performance.h"
+#include "core/vehicle_spawner.h"
 #include "plugin/actors.h"
 #include "plugin/anim_library.h"
 #include "plugin/log.h"
@@ -64,9 +65,8 @@ constexpr uintptr_t kKitClassInfo = 0x149303770;       // the kit's class: +0x38
 constexpr uintptr_t kCharacter = 0x1488A1F38;          // a character definition (CD_*): who a soldier is built as
 constexpr uintptr_t kCharacterComponent = 0x1488A1170; // the client soldier's component that keeps it at +0x60
 constexpr uintptr_t kKitReference = 0x14928A910;       // the type of a property record that holds a kit
-// For the vehicles (vehicles.h), found by the same scan.
-constexpr uintptr_t kVehicleSpawner = 0x148610108;     // ServerBFVehicleSpawnEntity
-constexpr uintptr_t kSplineFollower = 0x1486237F8;     // the level's exotic spline follower
+// For the vehicles (vehicles.h), found by the same scan: their tables are core/vehicle_spawner.h's
+// kVehicleSpawnerTable and kSplineFollowerTable.
 
 constexpr uint32_t kBrainUpdateSlot = 39;   // 30 a second, on the server's AI thread
 constexpr uint32_t kSpawnerUpdateSlot = 11; // a character spawner's: 30 a second, in a frozen world too
@@ -115,8 +115,9 @@ std::vector<uintptr_t> g_leave_standing;
 // scan found itself. One found once stays known (a scan reads only memory the game has in use, so
 // a spawner with no soldier is missed by some); each is checked by its table whenever it is used.
 std::vector<uintptr_t> g_spawners;
-// The level's vehicle spawners and spline followers the last scan found, under g_mutex (vehicles.h);
-// checked by their tables whenever they are used.
+// The level's vehicle spawners and spline followers, under g_mutex (vehicles.h): the last scan's first,
+// then those found before that it missed and that still read as one (IsVehicleSpawner,
+// IsSplineFollower), as g_spawners keeps the character spawners; checked again whenever they are used.
 std::vector<uintptr_t> g_vehicle_spawners;
 std::vector<uintptr_t> g_followers;
 // What a spawner was seen to give its soldiers (core/cast ArmsSeen, KitsSeen), under g_mutex. Known
@@ -774,10 +775,10 @@ void Scan() {
         continue;
       }
       if (v == 5 || v == 6) {
-        // An object whose own table it is (a hit is any word that holds the value).
-        if (hit % 8 == 0 && vtable_probe::TableOf(hit) == (v == 5 ? kVehicleSpawner : kSplineFollower)) {
-          (v == 5 ? vehicle_spawners : followers).push_back(hit);
-        }
+        // A hit is any word that holds the value, so its table alone says nothing: a copy on a thread's
+        // stack, an entity's memory left behind with its sub-level. What follows it must read as the
+        // entity's own too (IsVehicleSpawner, IsSplineFollower).
+        if (v == 5 ? IsVehicleSpawner(hit) : IsSplineFollower(hit)) (v == 5 ? vehicle_spawners : followers).push_back(hit);
         continue;
       }
       // An entity keeps its data at +0x38; a hit on the data's table is the data.
@@ -837,10 +838,18 @@ void Scan() {
     it = std::binary_search(g_spawners.begin(), g_spawners.end(), *it) ? std::next(it) : g_walks.erase(it);
   }
   g_cues = std::move(cues);
-  std::sort(vehicle_spawners.begin(), vehicle_spawners.end());
-  std::sort(followers.begin(), followers.end());
-  g_vehicle_spawners = std::move(vehicle_spawners);
-  g_followers = std::move(followers);
+  // The vehicle spawners and followers as the character spawners: one found once stays known while it
+  // still reads as one (a scan misses idle ones; found in review, 2026-12-09: one that missed the level's
+  // only vehicle spawner would have left the vehicles with none), the scan's own first.
+  std::vector<uintptr_t> kept_spawners, kept_followers;
+  for (uintptr_t one : g_vehicle_spawners) {
+    if (IsVehicleSpawner(one)) kept_spawners.push_back(one);
+  }
+  for (uintptr_t one : g_followers) {
+    if (IsSplineFollower(one)) kept_followers.push_back(one);
+  }
+  g_vehicle_spawners = MergeScanned(std::move(vehicle_spawners), kept_spawners);
+  g_followers = MergeScanned(std::move(followers), kept_followers);
   g_status.scanning = false;
   g_status.ready = true;
   g_scanned_at = std::chrono::steady_clock::now();
@@ -1301,6 +1310,41 @@ uintptr_t MachineSlot(uintptr_t server_entity, bool writing, std::string* error)
   }
   const uintptr_t rotation = RotationSlot(server_entity, error, writing, false);
   return rotation ? rotation - 16 : 0;
+}
+
+namespace {
+
+// What follows a level entity's table: its bus and data at +0x38 and +0x40, and whether the memory each
+// points at reads. False when the object itself does not read.
+bool ReadEntityWords(uintptr_t object, LevelEntityWords* out) {
+  uint64_t head[9];   // +0x00 to +0x40
+  if (object < 0x10000 || (object & 7) != 0 || !xhook::memory::ReadSafe(object, head, sizeof(head))) return false;
+  out->table = head[0];
+  out->bus = head[7];
+  out->data = head[8];
+  uint64_t first = 0;
+  out->bus_reads = out->bus >= 0x10000 && xhook::memory::ReadSafe(out->bus, &first, sizeof(first));
+  out->data_reads = out->data >= 0x10000 && xhook::memory::ReadSafe(out->data, &first, sizeof(first));
+  return true;
+}
+
+}  // namespace
+
+bool IsVehicleSpawner(uintptr_t object) {
+  VehicleSpawnerWords words;
+  if (!ReadEntityWords(object, &words.entity) || words.entity.table != kVehicleSpawnerTable) return false;
+  if (!xhook::memory::ReadSafe(object + kSpawnerHandle, &words.handle, sizeof(words.handle)) ||
+      !xhook::memory::ReadSafe(object + kSpawnerList, words.list, sizeof(words.list))) {
+    return false;
+  }
+  return LooksLikeVehicleSpawner(words);
+}
+
+bool IsSplineFollower(uintptr_t object) {
+  SplineFollowerWords words;
+  if (!ReadEntityWords(object, &words.entity) || words.entity.table != kSplineFollowerTable) return false;
+  if (!xhook::memory::ReadSafe(object + kSplineFollowerState, &words.state, sizeof(words.state))) return false;
+  return LooksLikeSplineFollower(words);
 }
 
 std::vector<uintptr_t> VehicleSpawners() {

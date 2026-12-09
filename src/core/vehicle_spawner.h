@@ -1,0 +1,147 @@
+#pragma once
+
+// A vehicle spawner of the level's (ServerBFVehicleSpawnEntity), lent to the film for one call on
+// the game's server thread (plugin/vehicles.cpp RunMake, RunRemove): the level's handle, key,
+// living id, own-place flag and place are kept aside and the film's written, and for a quiet call
+// the links through which the spawner tells the level of a vehicle are cut, all put back after.
+// Here, apart from the game, so that what is kept and put back (after a call that faulted too) can
+// be tried on a spawner made of plain memory. And how an object a scan found is told to be such a
+// spawner, or one of the level's spline followers. Layout, decompiled 2026-12-09 (Spawn
+// 0x14126EF80, its follow-up 0x14126F660, Unspawn's follow-up 0x141271850) and measured live.
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace bf6d {
+
+// Their tables (section 3.1).
+inline constexpr uint64_t kVehicleSpawnerTable = 0x148610108;   // ServerBFVehicleSpawnEntity
+inline constexpr uint64_t kSplineFollowerTable = 0x1486237F8;   // ServerVehicleExoticSplineFollowerEntity
+// A spline follower's state (section 8): u32, core/vehicle_kinds.h kFollower*.
+inline constexpr uintptr_t kSplineFollowerState = 0x130;
+
+// A vehicle spawner's own fields.
+inline constexpr uintptr_t kSpawnerPlace = 0xF0;       // 64 bytes: left, up, forward, position
+inline constexpr uintptr_t kSpawnerHandle = 0x130;     // its vehicle: [[it]] - 8; 0 for none
+inline constexpr uintptr_t kSpawnerLiving = 0x138;     // u32: the key its living vehicle was made from
+inline constexpr uintptr_t kSpawnerKey = 0x15C;        // u32: the customization it makes
+inline constexpr uintptr_t kSpawnerOwnPlace = 0x16A;   // u8: 1 while the place above is used
+
+// What a spawner tells the level of the vehicle it made. Besides its OnSpawned event and a message of
+// the spawn, the follow-up
+//   - empties its list at +0x190 (a vector: begin, end, capacity; refs with a count at +8; the state
+//     at +0x1B4) and puts the new vehicle's ref in: the level reads "the spawner's vehicle" from it;
+//   - pushes two of its values to whatever the level connected to them (+0x1D0, +0x1D8: skipped while 0);
+//   - links the AI activity at +0x1E0 to the vehicle's activity entry (skipped while 0), keeps that
+//     entry's object at +0x1F0 (a count at +0x10, flags at +0x14: 0x2000 not counted) and hands that
+//     object's +0x18 to the object at +0x1E8 (0x14126FAB0, skipped while 0);
+//   - keeps the vehicle's id for the client at +0x250, and the spawn's team, flag and timer at +0x13C,
+//     +0x140, +0x154.
+// Unspawn's follow-up tells the level its vehicle is gone through the same links. A quiet call cuts
+// them for the call and puts the level's own back after (QuietSpawner, UnquietSpawner).
+inline constexpr uintptr_t kSpawnerList = 0x190;
+inline constexpr uintptr_t kSpawnerListState = 0x1B4;
+inline constexpr uintptr_t kSpawnerPushIds = 0x1D0;
+inline constexpr uintptr_t kSpawnerPushValue = 0x1D8;
+inline constexpr uintptr_t kSpawnerActivity = 0x1E0;
+inline constexpr uintptr_t kSpawnerActivityTaker = 0x1E8;
+inline constexpr uintptr_t kSpawnerActivityRef = 0x1F0;
+inline constexpr uintptr_t kSpawnerClientId = 0x250;
+inline constexpr uintptr_t kSpawnerTeam = 0x13C;
+inline constexpr uintptr_t kSpawnerFlag = 0x140;
+inline constexpr uintptr_t kSpawnerTimer = 0x154;
+inline constexpr size_t kSpawnerListMost = 64;   // the follow-up never fills it past 64
+
+// What a quiet call kept from the level (UnquietSpawner's answer, `vehicle state` last_cut).
+inline constexpr uint32_t kCutPushIds = 1, kCutPushValue = 2, kCutActivity = 4, kCutActivityRef = 8, kCutList = 16,
+                          kCutClientId = 32, kCutActivityTaker = 64, kListUntouched = 128;
+
+// The level's handle, key, living id, own-place flag and place.
+struct SpawnerFields {
+  uintptr_t handle;
+  uint32_t key;
+  uint32_t living;
+  uint8_t own;
+  float place[16];
+};
+
+// The level's links, as QuietSpawner found them.
+struct QuietFields {
+  uintptr_t push_ids, push_value, activity, activity_taker, activity_ref;
+  uintptr_t list[kSpawnerListMost];
+  size_t list_count;
+  bool list_kept;      // false: the list was too long or broken, and was left to the game (one never made is kept: empty)
+  uint32_t list_state;
+  uint64_t client_id;
+  uint32_t team;
+  uint8_t flag;
+  uint64_t timer;
+};
+
+// The game's own functions a put back lets go of refs with (the plugin's: 0x1405109D0 and 0x140C496D0);
+// a test's own.
+struct SpawnerReleases {
+  void (*release_ref)(uintptr_t object);   // an entry object: its count at +0x10 down, destroyed at 0
+  void (*free_block)(uintptr_t block);     // a ref block at its last ref
+};
+
+// Plain data only, and every one of these runs on the game's server thread inside a guarded call: a
+// fault in the game's code stops the call there, and no destructor runs.
+void ReadSpawnerFields(uintptr_t spawner, SpawnerFields* out);
+void WriteSpawnerFields(uintptr_t spawner, const SpawnerFields& fields);
+// Keeps the level's links in `level`, holds a ref on each of its list's refs and on its entry object
+// (the follow-up lets go of each as it takes the new vehicle's), and cuts the four plain links.
+void QuietSpawner(uintptr_t spawner, QuietFields* level);
+// Puts back what QuietSpawner kept, letting go of what the call took for the new vehicle. Returns the
+// kCut* bits of what the level would have been told.
+uint32_t UnquietSpawner(uintptr_t spawner, const QuietFields& level, const SpawnerReleases& releases);
+
+// A spawner lent to the film for one call: the level's fields and links, and how far the call came.
+struct SpawnerLoan {
+  SpawnerFields level;
+  QuietFields quiet;
+  bool quieted;   // QuietSpawner ran: the links go back too
+  bool lent;      // the level's are kept and the spawner may hold the film's: a call that faults now
+                  // leaves it so, and the level's must be put back (ReturnSpawner)
+};
+// Keeps the level's fields (and, quiet, its links) in `loan` and marks it lent. Before the film's are
+// written.
+void LendSpawner(uintptr_t spawner, bool quiet, SpawnerLoan* loan);
+// Puts back what LendSpawner kept: the fields, then the links. Nothing when not lent. The kCut* bits
+// (0 when not quiet).
+uint32_t ReturnSpawner(uintptr_t spawner, SpawnerLoan* loan, const SpawnerReleases& releases);
+
+// The vehicle a make that faulted had made, read off the spawner before it is put back: `taken`, the
+// handle the call took after Spawn returned (0 when it did not get so far); `handle_now`, the spawner's
+// handle read after the fault. 0 for none.
+uintptr_t MadeBeforeFault(const SpawnerLoan& loan, uintptr_t taken, uintptr_t handle_now);
+
+// What is read of an object where a scan found a level entity's table (plugin/stage.cpp). A hit is
+// any word that holds the table's address, so the words that follow it must read as the entity's own.
+struct LevelEntityWords {
+  uint64_t table = 0;        // +0x00
+  uint64_t bus = 0;          // +0x38 and +0x40: pointers (section 5, check 1)
+  uint64_t data = 0;
+  bool bus_reads = false;    // the memory each points at reads
+  bool data_reads = false;
+};
+struct VehicleSpawnerWords {
+  LevelEntityWords entity;
+  uint64_t handle = 0;               // +0x130: 0, or a pointer
+  uint64_t list[3] = {0, 0, 0};      // +0x190: begin, end, capacity
+};
+struct SplineFollowerWords {
+  LevelEntityWords entity;
+  uint32_t state = 0;                // +0x130: 0 idle .. 4 stopped (core/vehicle_kinds.h kFollower*)
+};
+bool LooksLikeVehicleSpawner(const VehicleSpawnerWords& words);
+bool LooksLikeSplineFollower(const SplineFollowerWords& words);
+
+// The level's vehicle spawners (or spline followers) after a scan: those it `found`, then those known
+// before that it missed and that still look like one (`kept`, checked by the caller). A scan reads only
+// memory the game has in use, and misses idle ones. Each once; the scan's own first, so that one found
+// now is used before one found only before.
+std::vector<uintptr_t> MergeScanned(std::vector<uintptr_t> found, const std::vector<uintptr_t>& kept);
+
+}  // namespace bf6d
