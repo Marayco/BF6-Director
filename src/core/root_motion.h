@@ -17,6 +17,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -117,6 +119,34 @@ Travel TravelInto(const CueTravel& cue, double seconds);
 Travel TravelBetween(const CueTravel& cue, double from, double to);
 // Whether the cue takes him anywhere at all: a centimetre or half a degree, at any moment.
 bool Moves(const CueTravel& cue);
+
+// What the director keeps of each cue's travel, by the cue's name: one that moves, and one that goes
+// nowhere, for good; a reading that failed (a clip not among the level's clips at that reading, or not
+// in memory then) is asked again once the level or its clips were read anew (`era`: a count that goes
+// up with every such reading). Not on a clock: asking for a clip that is not found starts a reading of
+// the clips (stage ClipOfPath). Regression, 2026-12-09: every failure was kept as "goes nowhere", and a
+// clip found later played in place for the plugin's life.
+class TravelKeeper {
+ public:
+  enum class Read {
+    Moves,     // read, and it takes him somewhere (`out` filled)
+    Nowhere,   // read, and it does not
+    Failed,    // not read this time
+    NotYet,    // not to be read yet (the level not read): nothing kept, asked again at the next call
+  };
+  using Reader = std::function<Read(CueTravel* out)>;
+  // The cue's travel; nullptr for one that goes nowhere or is not known (yet). `era` is asked only for a
+  // cue with no answer kept (it is called many times a frame).
+  const CueTravel* Of(const std::string& cue, const std::function<uint64_t()>& era, const Reader& read);
+
+ private:
+  struct Known {
+    std::unique_ptr<CueTravel> travel;
+    bool kept = false;   // an answer, kept for good
+    uint64_t failed_in = 0;
+  };
+  std::map<std::string, Known> known_;
+};
 
 // Where an actor stands: his feet and his heading (radians, core/cast.h).
 struct Placement {

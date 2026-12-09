@@ -185,6 +185,21 @@ class ClipFollower {
   bool ran_ = false;   // the last tick's pace was Running
 };
 
+// The follower asks each thing once, and an order the stage refused is not asked again by itself. A
+// refusal before the stage has read the level (right after a swap or a level change: about 9 s) is no
+// answer, so once a reading is done the film asks again each actor whose last order was refused
+// (ClipFollower::Forget), from where the playhead is. Regression, 2026-12-09: the actors stood out of
+// their poses after a swap until the playhead moved.
+class AskAgain {
+ public:
+  // `readings`: how many readings of the level the stage has finished. `refused`: whether the stage
+  // refused an actor's last order. The actors to forget, once for each new reading.
+  std::vector<int> Due(uint64_t readings, const std::vector<int>& actors, const std::function<bool(int)>& refused);
+
+ private:
+  uint64_t seen_ = 0;
+};
+
 // --- a cue played by hand ---
 
 // What to ask of the soldier of a cue played by hand (the Actor page's Perform) now.

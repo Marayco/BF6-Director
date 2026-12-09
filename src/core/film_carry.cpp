@@ -23,6 +23,12 @@ bool TakeCarry(bool film_empty, int64_t taken, bool untouched, int64_t written) 
   return taken > 0 && untouched && written >= taken;
 }
 
+bool CarryWatch::Look(double now) {
+  if (now - looked_ < kCarryLookSeconds) return false;
+  looked_ = now;
+  return true;
+}
+
 std::vector<CarriedLease> GiveLeases(const std::vector<CarriedLease>& leases, const std::function<bool(const CarriedLease&)>& give) {
   std::vector<CarriedLease> left;
   for (const CarriedLease& lease : leases) {

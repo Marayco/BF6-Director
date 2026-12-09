@@ -819,7 +819,6 @@ void Scan() {
     it = std::binary_search(g_spawners.begin(), g_spawners.end(), *it) ? std::next(it) : g_walks.erase(it);
   }
   g_cues = std::move(cues);
-  g_status.scanning = false;
   g_status.ready = true;
   g_scanned_at = std::chrono::steady_clock::now();
   g_status.soldiers = g_soldiers.size();
@@ -832,6 +831,13 @@ void Scan() {
             g_status.cues, seconds);
   }
   Learn();
+  // The scan is over only now. Refresh joins the thread before it under g_mutex, and Learn takes
+  // that lock: a scan said to be over before Learn let a Refresh in that waited for Learn, which
+  // waited for it (found in the audit of 2026-12-09; it would have frozen the game's thread that
+  // asked, the Stage page's Refresh among them). After this the thread takes the lock no more.
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_status.scanning = false;
+  ++g_status.readings;
 }
 
 // One call into the game at a time: the editor's requests, the keeper of the marks and the making
@@ -1007,6 +1013,8 @@ bool Refresh(std::string* error) {
     *error = "another scan (seek) is running";
     return false;
   }
+  // The scan before said it was over as its last use of g_mutex (Scan), so this join cannot wait for
+  // a thread that waits for the lock.
   if (g_worker.joinable()) g_worker.join();
   g_status.scanning = true;
   g_stop = false;
@@ -3725,11 +3733,28 @@ bool ClearLevelLater(const std::vector<uintptr_t>& keep) {
     WaitFor(20000, [] { return !Get().scanning; });
     // The spawners of the soldiers that are to stay keep all they have: a spawner takes all its
     // soldiers away or none. One of the level's that shares his spawner with a kept one stays too.
+    // A kept soldier's spawner is told by the stage's own record of him (one it made), else by his
+    // paired server half, and only then by a look: a look can miss him while a wave spawns, and his
+    // spawner then went with the level's (the audit of 2026-12-09).
     std::vector<uintptr_t> spared;
     for (uintptr_t client : keep) {
-      const uintptr_t server = ServerOf(client);
-      const uintptr_t spawner = server ? Word(server + 0x130) : 0;
-      if (IsSpawner(spawner)) spared.push_back(spawner);
+      uintptr_t spawner = 0, server = 0;
+      {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        for (const Made& one : g_made) {
+          if (one.client_soldier == client && one.spawner) spawner = one.spawner;
+        }
+        if (const auto pair = g_pairs.find(client); pair != g_pairs.end()) server = pair->second;
+      }
+      if (!IsSpawner(spawner)) {
+        if (!server) server = ServerOf(client);
+        spawner = server ? Word(server + 0x130) : 0;
+      }
+      if (IsSpawner(spawner)) {
+        spared.push_back(spawner);
+      } else {
+        log::Line("stage: the spawner of kept soldier %p is not known: the clear may take him", reinterpret_cast<void*>(client));
+      }
     }
     size_t spawners = 0, soldiers = 0;
     std::string error;

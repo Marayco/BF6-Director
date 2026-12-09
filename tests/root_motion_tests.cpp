@@ -486,6 +486,45 @@ void AClipsSettingsTakeHimAlongWhatItShows() {
   CHECK(Near(undone.side, 1) && Near(undone.ahead, 0) && Near(undone.turn, Deg(-90)));
 }
 
+// Regression (2026-12-09, found in the actor stability audit): the director kept every failed reading
+// of a cue's travel as "goes nowhere" for the plugin's life. A browser clip missed by one reading of
+// the level's clips (they come and go: 485, 1015 and 1126 in three readings of one level), or not in
+// memory at that moment, then played in place for good after it was found: steps that go nowhere.
+void AFailedTravelReadingIsAskedAgainAndAnAnswerIsKept() {
+  CueTravel stumble;
+  stumble.length = 60;
+  stumble.trajectory.keys.resize(2);
+  stumble.trajectory.keys[1].frame = 30;
+  stumble.trajectory.keys[1].position[2] = -1;   // a metre back
+  int asked = 0;
+  TravelKeeper::Read next = TravelKeeper::Read::Failed;
+  const auto read = [&](CueTravel* out) {
+    ++asked;
+    if (next == TravelKeeper::Read::Moves) *out = stumble;
+    return next;
+  };
+  // The readings of the level and its clips so far.
+  const auto era = [](uint64_t readings) { return [readings] { return readings; }; };
+  TravelKeeper keeper;
+  // Not to be read yet (the stage has not read the level): asked again at once, nothing kept.
+  next = TravelKeeper::Read::NotYet;
+  CHECK(!keeper.Of("C_3P_Stumble", era(1), read) && asked == 1);
+  next = TravelKeeper::Read::Failed;
+  CHECK(!keeper.Of("C_3P_Stumble", era(1), read) && asked == 2);
+  // Failed: not asked again until the level or its clips were read anew, then found.
+  next = TravelKeeper::Read::Moves;
+  CHECK(!keeper.Of("C_3P_Stumble", era(1), read) && asked == 2);
+  const CueTravel* found = keeper.Of("C_3P_Stumble", era(2), read);
+  CHECK(found && asked == 3 && found->length == 60);
+  // Found is kept for good, and so is "goes nowhere".
+  next = TravelKeeper::Read::Failed;
+  CHECK(keeper.Of("C_3P_Stumble", era(9), read) == found && asked == 3);
+  next = TravelKeeper::Read::Nowhere;
+  CHECK(!keeper.Of("Idle", era(2), read) && asked == 4);
+  next = TravelKeeper::Read::Moves;
+  CHECK(!keeper.Of("Idle", era(9), read) && asked == 4);
+}
+
 }  // namespace
 
 int main() {
@@ -504,5 +543,6 @@ int main() {
   CuesThatLoopTravelOnEachRound();
   PlacedInTheWorldByHisHeading();
   TheFilmsClipsTakeHimAlong();
+  AFailedTravelReadingIsAskedAgainAndAnAnswerIsKept();
   return test::Finish("root_motion_tests");
 }

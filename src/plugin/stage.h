@@ -59,6 +59,7 @@ struct Cue {
 struct Status {
   bool scanning = false;
   bool ready = false;        // a scan has finished
+  uint64_t readings = 0;     // scans finished: the film asks again what was refused before one (core AskAgain)
   size_t soldiers = 0;       // server soldiers found
   size_t spawners = 0;       // the level's spawners of AI soldiers
   size_t cues = 0;

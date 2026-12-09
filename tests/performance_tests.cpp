@@ -600,6 +600,66 @@ void AnActorTheFilmForgetsIsAskedAgain() {
   CHECK(follower.Leave().empty());
 }
 
+// Regression (2026-12-09, found in the actor stability audit): the follower asks each thing once, and
+// an order the stage refused was never asked again. Right after a swap (or a level change) the stage
+// refuses every one until it has read the level, about 9 s: the actors stood out of their poses until
+// the playhead moved, and a film played from inside a clip never had him play it at all. Once a reading
+// is done, each actor whose last order was refused is asked again, from where the playhead is.
+void AnOrderRefusedBeforeTheLevelWasReadIsAskedAgainAfter() {
+  AskAgain again;
+  const std::vector<int> actors = {2, 3};
+  const auto refused_two = [](int item) { return item == 2; };
+  CHECK(again.Due(0, actors, refused_two).empty());   // no reading done yet: no answer to give
+  const std::vector<int> due = again.Due(1, actors, refused_two);
+  CHECK(due.size() == 1 && due[0] == 2);              // one refused, one that took
+  CHECK(again.Due(1, actors, refused_two).empty());   // once a reading
+  CHECK(again.Due(2, actors, [](int) { return false; }).empty());
+  CHECK(again.Due(3, actors, refused_two).size() == 1);
+
+  // A film playing from inside his clip: the Play is refused, the film goes on in step, and the follower
+  // would never ask it again. Forgotten, he plays it from where the playhead is.
+  const Shot shot = ShotWith({Make(10, 48, "Kneel")});
+  ClipFollower follower;
+  std::vector<ClipOrder> orders = follower.Tick(shot, 22, 24, FilmPace::Running, OneEach);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::Play, "Kneel", 30));
+  CHECK(follower.Tick(shot, 22.5, 24, FilmPace::Running, OneEach).empty());   // in step: asked once
+  for (const int item : again.Due(4, actors, refused_two)) follower.Forget(item);
+  orders = follower.Tick(shot, 23, 24, FilmPace::Running, OneEach);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::Play, "Kneel", 32));
+}
+
+// Regression (2026-12-09, found in the actor stability audit): a clip's time scale (+0x50) is the
+// clip's own, shared by every actor posed in it (every copy of a cue, every walker of one gait), and
+// each pose wrote the cut its own actor wanted. Two walkers of one gait at paces 1 and 0.7, or one actor
+// at half speed beside another at full, wrote 1 and 1/2 in turn, and each one's held clock was read at
+// the other's scale: the wrong leg, or slow motion. Every actor in one clip is posed in one cut, and
+// while one of them plays it the others are posed in whole 60ths.
+void ActorsInOneClipArePosedInOneCut() {
+  Clip half = Make(10, 48, "Kneel");
+  half.speed = 0.5f;
+  const Shot shot = ShotWith({half}, {Make(10, 48, "Kneel")});
+  ClipFollower follower;
+  // Standing in both: A at half speed wants halves of a 60th, and B is posed in halves too.
+  std::vector<ClipOrder> orders = follower.Tick(shot, 22, 24, FilmPace::Standing, OneEach);
+  CHECK(orders.size() == 2);
+  CHECK(orders.size() == 2 && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 15) && orders[0].substeps == 2 &&
+        orders[0].units == 30);
+  CHECK(orders.size() == 2 && Is(orders[1], 3, ClipOrder::What::Pose, "Kneel", 30) && orders[1].substeps == 2 &&
+        orders[1].units == 60);
+  CHECK(follower.Tick(shot, 22, 24, FilmPace::Standing, OneEach).empty());
+  // Played: B plays the clip on the game's clock, and A is posed in whole 60ths beside him.
+  orders = follower.Tick(shot, 23, 24, FilmPace::Running, OneEach);
+  CHECK(orders.size() == 2 && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 16) && orders[0].substeps == 1 &&
+        orders[0].units == 16);
+  CHECK(orders.size() == 2 && Is(orders[1], 3, ClipOrder::What::Play, "Kneel", 32));
+  // Another clip is no matter: each actor alone in his is posed in his own cut.
+  Clip other = Make(10, 48, "Crouch");
+  const Shot apart = ShotWith({half}, {other});
+  ClipFollower alone;
+  orders = alone.Tick(apart, 22, 24, FilmPace::Standing, OneEach);
+  CHECK(orders.size() == 2 && orders[0].substeps == 2 && orders[1].substeps == 1);
+}
+
 void AHandCueInASlowWorldIsPosedBetweenSixtieths() {
   HandCueDriver driver(false);
   HandStep step = driver.Tick(0.0, false, 4);
@@ -901,5 +961,7 @@ int main() {
   AHandCueInASlowWorldIsPosedBetweenSixtieths();
   AFrozenWorldIsPosedAsFinelyAsTheGamePlays();
   AnActorTheFilmForgetsIsAskedAgain();
+  AnOrderRefusedBeforeTheLevelWasReadIsAskedAgainAfter();
+  ActorsInOneClipArePosedInOneCut();
   return test::Finish("performance_tests");
 }
