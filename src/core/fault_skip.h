@@ -11,6 +11,10 @@
 //
 // The handler is a vectored exception handler: it runs on the faulting thread, takes no lock
 // and only reads the thread's own registers and stack, plus what a rule's own test reads.
+// Windows does not call it directly but through a gate (core/handler_gate) in memory of its own
+// that is never freed: the gate counts each call in and out and calls the handler only while it
+// is open, so a thread Windows sent to the handler just as it came out (and that runs only after
+// the plugin is unmapped) finds the gate closed and never reaches the plugin's code.
 
 #include <windows.h>
 
@@ -44,6 +48,7 @@ struct Trip {
 
 struct State {
   bool on = false;
+  uintptr_t gate = 0;               // the code Windows calls; kept for good once made
   uint64_t stepped = 0;             // faults stepped over
   uint64_t refused = 0;             // faults at a rule's instruction that did not land right
   std::vector<Trip> trips;          // distinct (rule, rbx), first ones kept
@@ -51,7 +56,9 @@ struct State {
 
 // Puts the handler in (or replaces its rules). At most 8 rules.
 bool Install(const std::vector<Rule>& rules);
-// Takes the handler out and waits for calls of it in flight.
+// Closes the gate, takes it out of the chain and waits, with no time limit, until no call that
+// found it open is left in the handler or a rule's test. A call that comes in later finds it
+// closed: once this returns, the handler and the rules' tests are not run again until Install.
 void Uninstall();
 State Get();
 

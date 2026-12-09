@@ -196,6 +196,94 @@ void BadRulesAreRefused() {
   CHECK(!fault_skip::Get().on);
 }
 
+// The code Windows calls is not the plugin's: it lies outside every module and is still there,
+// executable, after Uninstall. Windows may send a thread to the handler just as it comes out, and
+// that thread may run its first instruction only after the plugin is unmapped: it finds code there,
+// which answers "not mine" without reaching the plugin, even for a fault at a rule's instruction.
+void TheCodeWindowsCallsOutlivesThePlugin() {
+  CHECK(fault_skip::Install({InnerRule()}));
+  const uintptr_t gate = fault_skip::Get().gate;
+  CHECK(gate != 0);
+  HMODULE module = nullptr;
+  CHECK(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(gate), &module));
+  fault_skip::Uninstall();
+  MEMORY_BASIC_INFORMATION memory{};
+  CHECK(VirtualQuery(reinterpret_cast<const void*>(gate), &memory, sizeof(memory)) == sizeof(memory));
+  CHECK(memory.State == MEM_COMMIT && memory.Protect == PAGE_EXECUTE_READ);
+  CHECK(fault_skip::Get().gate == gate);
+  // A thread late into it: an access violation at the rule's instruction.
+  EXCEPTION_RECORD record{};
+  record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+  CONTEXT context{};
+  context.Rip = InnerRule().rip_begin;
+  EXCEPTION_POINTERS info{&record, &context};
+  CHECK(reinterpret_cast<PVECTORED_EXCEPTION_HANDLER>(gate)(&info) == EXCEPTION_CONTINUE_SEARCH);
+  CHECK(context.Rip == InnerRule().rip_begin);
+  CHECK(fault_skip::Get().stepped == 0 && fault_skip::Get().refused == 0);
+  // In again: the same code, open again.
+  CHECK(fault_skip::Install({InnerRule()}));
+  CHECK(fault_skip::Get().gate == gate);
+  int result = -1;
+  CHECK(Survives(&Outer, nullptr, 9, &result));
+  CHECK(result == OuterWithoutMiddle(9));
+  fault_skip::Uninstall();
+}
+
+// A rule's test that holds the faulting thread until told: Uninstall must not return meanwhile.
+HANDLE g_entered = nullptr;
+HANDLE g_release = nullptr;
+
+bool HoldThenAccept(const CONTEXT&, const CONTEXT&) {
+  SetEvent(g_entered);
+  WaitForSingleObject(g_release, INFINITE);
+  return true;
+}
+
+struct Faulted {
+  bool survived = false;
+  int result = 0;
+};
+
+DWORD WINAPI FaultOnAThreadOfItsOwn(void* parameter) {
+  auto* faulted = static_cast<Faulted*>(parameter);
+  faulted->survived = Survives(&Outer, nullptr, 9, &faulted->result);
+  return 0;
+}
+
+DWORD WINAPI UninstallOnAThreadOfItsOwn(void*) {
+  fault_skip::Uninstall();
+  return 0;
+}
+
+// Uninstall waits for a call in the handler however long it lasts: the plugin's code (the handler
+// and a rule's test) must not be unmapped under a thread still in it. 4 s is longer than the wait
+// that gave up after 200 sleeps of 1 ms (a 15.6 ms tick each: 3.1 s) could last.
+void UninstallWaitsForACallInFlightHoweverLongItLasts() {
+  g_entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  g_release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  fault_skip::Rule rule = InnerRule();
+  rule.accept = &HoldThenAccept;
+  CHECK(fault_skip::Install({rule}));
+  Faulted faulted;
+  const HANDLE faulting = CreateThread(nullptr, 0, FaultOnAThreadOfItsOwn, &faulted, 0, nullptr);
+  CHECK(faulting != nullptr);
+  CHECK(WaitForSingleObject(g_entered, 10000) == WAIT_OBJECT_0);
+  const HANDLE uninstalling = CreateThread(nullptr, 0, UninstallOnAThreadOfItsOwn, nullptr, 0, nullptr);
+  CHECK(uninstalling != nullptr);
+  CHECK(WaitForSingleObject(uninstalling, 4000) == WAIT_TIMEOUT);
+  SetEvent(g_release);
+  CHECK(WaitForSingleObject(uninstalling, 10000) == WAIT_OBJECT_0);
+  CHECK(WaitForSingleObject(faulting, 10000) == WAIT_OBJECT_0);
+  CHECK(faulted.survived);
+  CHECK(faulted.result == OuterWithoutMiddle(9));
+  CHECK(!fault_skip::Get().on);
+  CloseHandle(uninstalling);
+  CloseHandle(faulting);
+  CloseHandle(g_release);
+  CloseHandle(g_entered);
+}
+
 }  // namespace
 
 int main() {
@@ -208,5 +296,8 @@ int main() {
   AfterUninstallTheFaultIsTheHosts();
   OneFrameUpIsTheReturnAddress();
   BadRulesAreRefused();
+  TheCodeWindowsCallsOutlivesThePlugin();
+  // Last: a wait that never ended would hold every later Install.
+  UninstallWaitsForACallInFlightHoweverLongItLasts();
   return test::Finish("fault_skip_tests");
 }

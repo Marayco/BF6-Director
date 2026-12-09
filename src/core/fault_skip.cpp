@@ -1,7 +1,10 @@
 #include "core/fault_skip.h"
 
 #include <atomic>
+#include <cstring>
 #include <mutex>
+
+#include "core/handler_gate.h"
 
 namespace bf6d::fault_skip {
 namespace {
@@ -11,13 +14,16 @@ constexpr size_t kMostTrips = 32;
 constexpr uint32_t kMostFrames = 8;
 
 // The rules are read by the handler without a lock: Install writes them only while the handler
-// is out (count 0 and no call in flight), then publishes the count.
+// is out (the gate closed and no call in it), then publishes the count.
 Rule g_rules[kMostRules];
 std::atomic<size_t> g_rule_count{0};
 
 std::mutex g_mutex;                 // Install, Uninstall, Get
-PVOID g_handler = nullptr;
-std::atomic<uint32_t> g_in_flight{0};
+PVOID g_handler = nullptr;          // the gate's place in the chain of vectored handlers
+// The gate Windows calls (core/handler_gate), in front of Handler: made once, never freed, so a
+// thread Windows sent to it as the handler came out finds code there after the plugin is gone.
+uint8_t* g_gate = nullptr;
+HandlerGateWords* g_gate_words = nullptr;
 std::atomic<uint64_t> g_stepped{0};
 std::atomic<uint64_t> g_refused{0};
 
@@ -65,9 +71,9 @@ bool Lands(const Rule& rule, uintptr_t rip) {
   return false;
 }
 
+// Called only through the gate while it is open; the gate counts each call in and out.
 LONG CALLBACK Handler(EXCEPTION_POINTERS* info) {
   if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
-  g_in_flight.fetch_add(1, std::memory_order_acq_rel);
   LONG answer = EXCEPTION_CONTINUE_SEARCH;
   CONTEXT* context = info->ContextRecord;
   const uintptr_t rip = static_cast<uintptr_t>(context->Rip);
@@ -91,7 +97,6 @@ LONG CALLBACK Handler(EXCEPTION_POINTERS* info) {
     answer = EXCEPTION_CONTINUE_EXECUTION;
     break;
   }
-  g_in_flight.fetch_sub(1, std::memory_order_acq_rel);
   return answer;
 }
 
@@ -103,15 +108,42 @@ bool Sound(const Rule& rule) {
   return false;
 }
 
+// One page of code and one of words, both kept for good. The gate's unwind data is registered for
+// good too, so a stack walk through it (a fault in a rule's test, a crash dump) finds its caller.
+bool MakeGateLocked() {
+  if (g_gate) return true;
+  auto* block = static_cast<uint8_t*>(VirtualAlloc(nullptr, 2 * 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+  if (!block) return false;
+  std::memset(block, 0xCC, 4096);
+  auto* words = reinterpret_cast<HandlerGateWords*>(block + 4096);
+  WriteHandlerGate(block, words);
+  DWORD old = 0;
+  if (!VirtualProtect(block, 4096, PAGE_EXECUTE_READ, &old)) {
+    VirtualFree(block, 0, MEM_RELEASE);   // never called: nothing can be in it
+    return false;
+  }
+  FlushInstructionCache(GetCurrentProcess(), block, 4096);
+  RtlAddFunctionTable(reinterpret_cast<PRUNTIME_FUNCTION>(block + kHandlerGateFunctionAt), 1,
+                      reinterpret_cast<DWORD64>(block));
+  g_gate = block;
+  g_gate_words = words;
+  return true;
+}
+
 void TakeOutLocked() {
   g_rule_count.store(0, std::memory_order_release);
+  if (!g_gate_words) return;
+  // Closed (a full barrier): a call that comes into the gate from now on reads it closed and leaves
+  // without reaching Handler.
+  InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&g_gate_words->handler), 0);
   if (g_handler) {
     RemoveVectoredExceptionHandler(g_handler);
     g_handler = nullptr;
   }
-  // A thread may have entered the handler before it came out: let it leave our code.
-  for (int i = 0; i < 200 && g_in_flight.load(std::memory_order_acquire) != 0; ++i) Sleep(1);
-  Sleep(5);
+  // A call counted in before the close may be in Handler or a rule's test: wait for it, however long
+  // it takes. Once the count reads 0 no thread is in the plugin's code by this way, and one still on
+  // its way into the gate finds it closed.
+  while (g_gate_words->in_flight != 0) Sleep(1);
 }
 
 }  // namespace
@@ -142,6 +174,7 @@ bool Install(const std::vector<Rule>& rules) {
   }
   std::lock_guard<std::mutex> lock(g_mutex);
   TakeOutLocked();
+  if (!MakeGateLocked()) return false;
   for (size_t i = 0; i < rules.size(); ++i) g_rules[i] = rules[i];
   for (Slot& slot : g_slots) {
     slot.ready.store(false);
@@ -153,10 +186,12 @@ bool Install(const std::vector<Rule>& rules) {
   g_stepped.store(0);
   g_refused.store(0);
   g_rule_count.store(rules.size(), std::memory_order_release);
+  InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&g_gate_words->handler),
+                        static_cast<LONG64>(reinterpret_cast<uintptr_t>(&Handler)));
   // First in the chain: before any handler of the host's that might end the process.
-  g_handler = AddVectoredExceptionHandler(1, Handler);
+  g_handler = AddVectoredExceptionHandler(1, reinterpret_cast<PVECTORED_EXCEPTION_HANDLER>(g_gate));
   if (!g_handler) {
-    g_rule_count.store(0);
+    TakeOutLocked();
     return false;
   }
   return true;
@@ -171,6 +206,7 @@ State Get() {
   std::lock_guard<std::mutex> lock(g_mutex);
   State state;
   state.on = g_handler != nullptr;
+  state.gate = reinterpret_cast<uintptr_t>(g_gate);
   state.stepped = g_stepped.load();
   state.refused = g_refused.load();
   for (const Slot& slot : g_slots) {
