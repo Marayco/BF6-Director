@@ -916,6 +916,16 @@ def test_turning_a_vehicle() -> None:
           kept.get("vehicle_following") is False and vehicle(kept, "M1 Abrams").get("heading") == 300)
     check("and what there was to redo is there still",
           redo.get("can_redo") is True and kept.get("can_redo") is True and kept.get("redo") == redo.get("redo"))
+    # Ctrl+Z while it turns: the next frame turns it again, in a step of its own. Esc then leaves nothing of the
+    # turn to redo (2026-12-09 review: the turn's own step, undone, was given back, and Ctrl+Y turned it again).
+    cut = f"{follow}; run undo; wait; move {on_screen(tank, 90)}; wait"
+    going_on = lab(cut, state="vehicles-apart")
+    check("a turn goes on after Ctrl+Z", going_on.get("vehicle_following") is True
+          and vehicle(going_on, "M1 Abrams").get("heading") != 300 and going_on.get("can_redo") is False)
+    cut_up = lab(f"{cut}; esc; esc up; wait; run redo; wait", state="vehicles-apart")
+    check("Esc after Ctrl+Z gives it up, and Ctrl+Y cannot turn it again",
+          cut_up.get("vehicle_following") is False and vehicle(cut_up, "M1 Abrams").get("heading") == 300
+          and cut_up.get("undo") == start.get("undo") and cut_up.get("can_redo") is False)
 
     # The turn is the vehicle's it began on (2026-12-09 review: R turned whichever vehicle the page showed).
     other = lab(f"{follow}; move {row_of(heli)}; wait; down; up; wait; move {on_screen(tank, 200)}; wait", state="vehicles-apart")
@@ -994,6 +1004,18 @@ def test_dragging_a_vehicle() -> None:
     check("a vehicle let go inside another goes back with something to redo", same_place(vehicle(kept, "M1 Abrams"), tank))
     check("and what there was to redo is there still",
           kept.get("can_redo") is True and kept.get("redo") == redo.get("redo") and kept.get("undo") == redo.get("undo"))
+    # Ctrl+Z while the tank is held inside the helicopter: the next frame puts it there again, in a step of its
+    # own. Let go, it goes back, and Ctrl+Y cannot put it inside (2026-12-09 review: the drag's own step, undone,
+    # was given back to redo: the placement the let-go refuses).
+    inside = (f"move {on_screen(tank)}; down; wait; move {on_screen(tank, -40, -10)}; wait; move {on_screen(heli)}; wait; "
+              f"run undo; wait")
+    still_held = lab(inside, state="vehicles")
+    check("a drag goes on after Ctrl+Z", not same_place(vehicle(still_held, "M1 Abrams"), tank)
+          and still_held.get("can_redo") is False)
+    cut_up = lab(f"{inside}; up; wait; run redo; wait", state="vehicles")
+    check("let go inside another after Ctrl+Z, it goes back, and Ctrl+Y cannot put it inside",
+          same_place(vehicle(cut_up, "M1 Abrams"), tank) and cut_up.get("undo") == near.get("undo")
+          and cut_up.get("can_redo") is False)
     moved = lab(f"move {on_screen(tank)}; down; wait; move {on_screen(tank, 40, 15)}; wait; up; wait", state="vehicles")
     check("a vehicle let go where it is clear stays there, one step",
           not same_place(vehicle(moved, "M1 Abrams"), tank) and moved.get("undo") == "Move vehicle")

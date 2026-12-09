@@ -750,6 +750,55 @@ void TestAStepGivenUpKeepsTheRedo() {
   CHECK(!doc.AbandonGesture("drag-vehicle") && !doc.CanRedo());
 }
 
+// An undo in the middle of a gesture ends its step, but the gesture goes on being written (a vehicle
+// turned with R is turned every frame, one dragged is moved every frame) and opens a step again: what
+// there is to redo then is the gesture's own step, and giving the gesture up must not give that back
+// (2026-12-09 review: Ctrl+Z, then Esc, left Ctrl+Y to turn the vehicle as the turn given up had, or
+// to put a tank back inside the helicopter it was let go in).
+void TestAGestureCutByAnUndoGivesNoneOfItBack() {
+  Document doc(TwoShots());
+  const auto vehicle = [&doc]() -> const Item& { return doc.shot().items[0]; };   // item 2
+  const float heading = vehicle().heading;
+  doc.Select(3);
+  doc.EditSelected("Change focal length")->focal_mm = 50.0f;
+  CHECK(doc.Undo() && doc.RedoLabel() == "Change focal length");
+  doc.EditItem(2, "Turn vehicle", "turn-vehicle")->heading = 10.0f;
+  CHECK(doc.Undo() && doc.RedoLabel() == "Turn vehicle");               // Ctrl+Z while it turns
+  doc.EditItem(2, "Turn vehicle", "turn-vehicle")->heading = 20.0f;   // the next frame turns it again
+  CHECK(!doc.CanRedo() && vehicle().heading == 20.0f);
+  CHECK(doc.AbandonGesture("turn-vehicle"));                         // Esc
+  CHECK(vehicle().heading == heading);
+  CHECK(!doc.CanRedo() && doc.RedoLabel() != "Turn vehicle");
+  CHECK(!doc.Redo() && vehicle().heading == heading);
+
+  // More undone than the gesture's step, and some of it redone, before the drag goes on: the drag's
+  // step is still not given back.
+  const float x = vehicle().position[0];
+  doc.EditSelected("Change focal length")->focal_mm = 35.0f;
+  doc.EditItem(2, "Move vehicle", "drag-vehicle")->position[0] = 5.0f;
+  CHECK(doc.Undo() && doc.Undo() && doc.Redo() && doc.RedoLabel() == "Move vehicle");
+  doc.EditItem(2, "Move vehicle", "drag-vehicle")->position[0] = 6.0f;
+  CHECK(doc.AbandonGesture("drag-vehicle"));                         // let go inside another vehicle
+  CHECK(vehicle().position[0] == x && doc.selected()->focal_mm == 35.0f);
+  CHECK(!doc.CanRedo() && doc.RedoLabel() != "Move vehicle");
+
+  // The cut is the gesture's that was cut only: once the UI has ended it, a new drag gives back what
+  // there was to redo, and so does a gesture of another name.
+  doc.EditItem(2, "Move vehicle", "drag-vehicle")->position[0] = 7.0f;
+  CHECK(doc.Undo());
+  doc.EndGesture();
+  CHECK(doc.Undo() && doc.RedoLabel() == "Change focal length");
+  doc.EditItem(2, "Move vehicle", "drag-vehicle")->position[0] = 8.0f;
+  CHECK(!doc.CanRedo());
+  CHECK(doc.AbandonGesture("drag-vehicle"));
+  CHECK(doc.CanRedo() && doc.RedoLabel() == "Change focal length");
+  doc.EditItem(2, "Turn vehicle", "turn-vehicle")->heading = 30.0f;
+  CHECK(doc.Undo() && doc.RedoLabel() == "Turn vehicle");
+  doc.EditItem(2, "Move vehicle", "drag-vehicle")->position[0] = 9.0f;
+  CHECK(doc.AbandonGesture("drag-vehicle"));
+  CHECK(doc.CanRedo() && doc.RedoLabel() == "Turn vehicle");
+}
+
 // An item added beside the selection (a new actor carried by the pointer: the camera in use stays
 // the one selected) leaves its gesture under way, so the steps that place it are one with the add.
 void TestAnItemAddedBesideTheSelection() {
@@ -804,5 +853,6 @@ int main() {
   TestRemovingSeveralKeys();
   TestAStepGivenUpLeavesNoTrace();
   TestAStepGivenUpKeepsTheRedo();
+  TestAGestureCutByAnUndoGivesNoneOfItBack();
   return test::Finish("film_tests");
 }

@@ -195,7 +195,9 @@ class Document {
   // Gives up the step the gesture `gesture` is making: the film is as it was before the step, and
   // what there was to redo then is there to redo again (the step's first edit had ended it). Of a
   // gesture another edit split, only the step made since that edit is given up, and what that edit
-  // ended stays ended. False, and nothing changes, when that gesture is not under way.
+  // ended stays ended. Of one an undo or a redo cut short and the UI went on writing, the step made
+  // since is given up and nothing comes back to redo (it would be the gesture's own step). False, and
+  // nothing changes, when that gesture is not under way.
   bool AbandonGesture(std::string_view gesture);
 
   int AddShot(std::string name);                   // returns its index and goes there
@@ -298,6 +300,8 @@ class Document {
   };
 
   void BeginEdit(std::string_view label, std::string_view gesture);
+  // Ends the gesture under way for an undo or a redo, which the UI may go on writing (see cut_gesture_).
+  void CutGesture();
   Item* FindItem(int item_id);
   void ClampView();
 
@@ -319,6 +323,11 @@ class Document {
   // What there was to redo when the step of the gesture under way was opened: AbandonGesture gives it
   // back. Empty while no gesture is under way.
   std::vector<Step> gesture_redo_;
+  // The gesture an undo or a redo cut short. The UI goes on writing it (a vehicle turned with R is turned
+  // every frame, one dragged is moved every frame), and the step it opens then finds that gesture's own
+  // step to redo: that step keeps nothing for AbandonGesture to give back. Cleared by the next step of any
+  // other gesture or of none, and by EndGesture (Select too); kept through more undos and redos.
+  std::string cut_gesture_;
   uint64_t serial_ = 0;
 };
 

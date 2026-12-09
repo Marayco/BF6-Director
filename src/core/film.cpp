@@ -383,9 +383,13 @@ void Document::BeginEdit(std::string_view label, std::string_view gesture) {
   if (!same_gesture) {
     undo_.push_back({state_, std::string(label)});
     if (undo_.size() > kUndoLimit) undo_.erase(undo_.begin());
-    // A gesture's step keeps what it ends, for AbandonGesture; any other edit ends it for good.
+    // A gesture's step keeps what it ends, for AbandonGesture; any other edit ends it for good, and so
+    // does the step of a gesture going on after an undo or a redo cut it (what it ends holds the
+    // gesture's own step).
+    const bool goes_on = !gesture.empty() && gesture == cut_gesture_;
+    cut_gesture_.clear();
     gesture_redo_.clear();
-    if (!gesture.empty()) gesture_redo_.swap(redo_);
+    if (!gesture.empty() && !goes_on) gesture_redo_.swap(redo_);
     redo_.clear();
   }
   gesture_ = std::string(gesture);
@@ -413,6 +417,15 @@ Film* Document::EditFilm(std::string_view label, std::string_view gesture) {
 }
 
 void Document::EndGesture() {
+  gesture_.clear();
+  gesture_redo_.clear();
+  cut_gesture_.clear();
+}
+
+// A gesture under way is never the one cut (a step of it cleared that), so with none under way the
+// gesture an earlier undo or redo cut stays cut.
+void Document::CutGesture() {
+  if (!gesture_.empty()) cut_gesture_ = gesture_;
   gesture_.clear();
   gesture_redo_.clear();
 }
@@ -734,7 +747,7 @@ bool Document::Undo() {
   undo_.pop_back();
   redo_.push_back({std::move(state_), step.label});
   state_ = std::move(step.state);
-  EndGesture();
+  CutGesture();
   ClampView();
   return true;
 }
@@ -745,7 +758,7 @@ bool Document::Redo() {
   redo_.pop_back();
   undo_.push_back({std::move(state_), step.label});
   state_ = std::move(step.state);
-  EndGesture();
+  CutGesture();
   ClampView();
   return true;
 }
