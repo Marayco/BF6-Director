@@ -72,6 +72,7 @@ enum class Icon {
   Play, Pause, StepBack, StepForward, ToStart, ToEnd, Record, Stop, Key, Plus, Search, Undo, Redo,
   Eye, EyeOff, Lock, Unlock, PanelLeft, PanelRight, PanelBottom, PanelNone, Expand, Actor, Vehicle, Camera,
   World, Close, Shot, Look, Minimise, Sliders, FullScreen, LeaveFullScreen, Light,
+  Star, StarOutline,   // a starred clip of the animation browser, and one that is not
 };
 
 // Draws an icon centred on `center` inside a square of `size` pixels.

@@ -1360,7 +1360,22 @@ void TestActorsAreKeptWhileATakeIsRecorded() {
   CHECK(!KeepsActors(false, false));
 }
 
+// Recast: an actor given another kind lets go of the soldier the director made for his old one, and
+// the keeper makes him one of his new kind; an undo gives the old kind back the same way. One of
+// the level's own soldiers, or an actor of no kind, keeps whoever he has: nothing says that soldier
+// is of another kind.
+void TestAnActorRecastLetsGoOfASoldierOfAnotherKind() {
+  const char* assault = "Game/GlacierSP/Kits/Mission01/Gameplay/PDAISC_Squad_Assault_M01";
+  const char* medic = "Game/GlacierSP/Kits/Mission01/Gameplay/PDAISC_Squad_Medic_M01";
+  CHECK(LetGoOfSoldier(medic, true, assault));     // made as an assault, now a medic
+  CHECK(!LetGoOfSoldier(assault, true, assault));  // of his kind
+  CHECK(!LetGoOfSoldier("", true, assault));       // no kind: whoever he has
+  CHECK(!LetGoOfSoldier(medic, false, ""));        // one of the level's: not known to be another kind
+  CHECK(!LetGoOfSoldier(medic, true, ""));         // made, but of a kind not known
+}
+
 int main() {
+  TestAnActorRecastLetsGoOfASoldierOfAnotherKind();
   TestAPlaceLeftBehindIsWrittenBack();
   TestASoldierTheStageMadeIsHisOwnServersWhateverIsNearer();
   TestASoldierTheStageMadeWhoseServerIsGoneHasNone();

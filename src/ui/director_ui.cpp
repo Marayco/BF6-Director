@@ -8,6 +8,7 @@
 #include <cstring>
 #include <ctime>
 
+#include "core/actor_copy.h"
 #include "core/cast.h"
 #include "core/command_palette.h"
 #include "core/file_names.h"
@@ -216,6 +217,30 @@ void DirectorUi::BuildActions() {
   });
   add("toggle-walk-gait", "Walk, run or crouch: the walk being drawn, and the next one", "Actor", ImGuiKey_None, 0, false,
       [this] { walk_gait_ = NextGait(walk_gait_); });
+  // actor_menu.cpp: copies of actors and of what they do.
+  add("duplicate-actor", "Duplicate the picked actor beside him", "Actor", ImGuiKey_D, 1, false, [this] { DuplicateActors(); });
+  add("copy-performances", "Copy the picked performances", "Actor", ImGuiKey_C, 1, false,
+      [this] { CopyPerformances(0, false); });
+  add("paste-performances", "Paste performances on the actor at the playhead", "Actor", ImGuiKey_V, 1, false,
+      [this] { PastePerformances(0); });
+  add("shift-actor-time", "Move the actor's performances and walks in time", "Actor", ImGuiKey_None, 0, false, [this] {
+    const int shown = picks_.size() == 1 ? *picks_.begin() : ShownActor();
+    if (shown == 0) {
+      Notify("Add an actor first: what he does is moved in time.");
+      return;
+    }
+    OpenActorTime(shown);
+  });
+  add("keep-pose", "Keep the picked performance's moment at the playhead as a pose", "Actor", ImGuiKey_None, 0, false,
+      [this] { OpenKeepPose(); });
+  add("actor-menu", "Open the actor's menu", "Actor", ImGuiKey_None, 0, false, [this] {
+    const int shown = picks_.size() == 1 ? *picks_.begin() : ShownActor();
+    if (shown == 0) {
+      Notify("Add an actor first.");
+      return;
+    }
+    OpenActorMenu(shown, ImVec2(monitor_.x + monitor_.w * 0.5f, monitor_.y + monitor_.h * 0.5f));
+  });
 
   // N plays and pauses the timeline, never the world. In the game the key is the watcher's
   // (plugin/director.h TogglePlay).
@@ -610,8 +635,10 @@ void DirectorUi::AddClip(int item_id, const StageCue& cue, int start) {
   const std::string name = actor->name;
   const int placed = clips[static_cast<size_t>(index)].start;
   if (Item* edit = doc_->EditItem(item_id, "Add performance")) edit->clips = std::move(clips);
+  NoteRecentClip(cue.name);   // the animation browser's Recent (actor_menu.cpp)
   clip_item_ = item_id;
   clip_index_ = index;
+  clip_last_ = -1;
   clip_focus_ = true;
   walk_focus_ = false;
   panels_.timeline = true;
@@ -620,15 +647,20 @@ void DirectorUi::AddClip(int item_id, const StageCue& cue, int start) {
 
 void DirectorUi::RemovePickedClip() {
   const int item_id = clip_item_;
-  const int index = clip_index_;
+  // The picked run (Shift+click) goes whole, in one undo step.
+  const int first = picked_clip_first();
+  const int last = picked_clip_last();
   clip_item_ = 0;
   clip_index_ = -1;
+  clip_last_ = -1;
   clip_focus_ = false;
   for (const Item& item : doc_->shot().items) {
-    if (item.id != item_id || index < 0 || index >= static_cast<int>(item.clips.size())) continue;
-    if (Item* edit = doc_->EditItem(item_id, "Remove performance")) {
-      edit->clips.erase(edit->clips.begin() + index);
-      Notify("Removed the performance. Ctrl+Z brings it back.", 1);
+    if (item.id != item_id || first < 0 || last >= static_cast<int>(item.clips.size())) continue;
+    if (Item* edit = doc_->EditItem(item_id, last > first ? "Remove performances" : "Remove performance")) {
+      edit->clips.erase(edit->clips.begin() + first, edit->clips.begin() + last + 1);
+      Notify(last > first ? "Removed " + std::to_string(last - first + 1) + " performances. Ctrl+Z brings them back."
+                          : std::string("Removed the performance. Ctrl+Z brings it back."),
+             1);
     }
     return;
   }
@@ -873,15 +905,7 @@ void DirectorUi::TakeActorFromLevel() {
 
 int DirectorUi::AddActorWith(uint64_t soldier, const std::string& soldier_name, const float* place,
                              const float* degrees, const std::string& kit, bool carried) {
-  const auto used = [this](const std::string& name) {
-    for (const Item& item : doc_->shot().items) {
-      if (item.kind == ItemKind::Actor && item.name == name) return true;
-    }
-    return false;
-  };
-  int number = 1;
-  while (used("Actor " + std::to_string(number))) ++number;
-  const std::string name = "Actor " + std::to_string(number);
+  const std::string name = FreeActorName(doc_->shot());   // core/actor_copy.h
   // The add and the mark it gets where its soldier stands are one undo step (one gesture); a
   // carried one's goes on until it is put down. The selection stays on the camera it was on
   // (selecting would end the step).
@@ -1380,10 +1404,26 @@ void DirectorUi::DrawActorsInPicture() {
       ImGui::SetMouseCursor(turning_ ? ImGuiMouseCursor_ResizeEW : ImGuiMouseCursor_Hand);
       for (const Item& item : doc_->shot().items) {
         if (item.id != static_cast<int>(over)) continue;
-        Tooltip(item.name + (turning_ ? ": drag sideways to turn, Ctrl+click to pick more" : ": drag to move, Ctrl+click to pick more"),
+        Tooltip(item.name + (turning_ ? ": drag sideways to turn, Ctrl+click to pick more, right-click for his menu"
+                                      : ": drag to move, Ctrl+click to pick more, right-click for his menu"),
                 {});
       }
     }
+  }
+  // A right click on an actor opens his menu (actor_menu.cpp): a right press let go at once where
+  // it began. Held or moved it was the free camera's flight, as everywhere in the picture, and
+  // opens nothing. The walk tool's right click ends the walk instead.
+  if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right) && !placing_ && !following_ && walk_actor_ == 0 &&
+      !picking_light_) {
+    right_press_actor_ = static_cast<int>(SoldierAt(view, aspect, u, v, candidates, kReach));
+    right_press_at_ = ImGui::GetTime();
+  }
+  if (right_press_actor_ != 0 && !ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
+    const float still = px(5);
+    if (ImGui::GetTime() - right_press_at_ <= 0.35 && io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Right] <= still * still) {
+      OpenActorMenu(right_press_actor_, io.MousePos);
+    }
+    right_press_actor_ = 0;
   }
   if (dragging_ && turning_) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
   // While R turns the actors, a chip in the picture's corner says so.
@@ -1483,7 +1523,11 @@ void DirectorUi::HandleShortcuts() {
   // So has the catalog, whose keys are its own (DrawCatalog).
   if (catalog_open_) return;
   if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-    if (placing_) {
+    if (ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
+      // A menu is open (the top bar's, an actor's, Played by's list): Esc closes it, and does nothing
+      // else (regression, 2026-12-09: Esc left an open menu up and acted behind it).
+      ImGui::ClosePopupToLevel(0, true);
+    } else if (placing_) {
       EndPlacing(false);
     } else if (picking_light_) {
       EndPickingLight();   // lights_ui.cpp
@@ -1509,6 +1553,10 @@ void DirectorUi::HandleShortcuts() {
       palette_open_ = false;
     } else if (shortcuts_open_) {
       shortcuts_open_ = false;
+    } else if (keep_pose_open_) {
+      keep_pose_open_ = false;   // actor_menu.cpp: the small windows of an actor's menu, the last opened first
+    } else if (time_open_) {
+      time_open_ = false;
     } else if (!popouts_.empty() && !io.WantTextInput) {
       // The window of its own opened last closes. While the browser's search has the keyboard,
       // Esc only lets go of it.
@@ -1543,7 +1591,9 @@ void DirectorUi::HandleShortcuts() {
   for (const Action& action : actions_) {
     if (shortcuts_open_ && action.id != "shortcuts") continue;
     for (const Chord& chord : action.chords) {
-      if (io.WantTextInput && !chord.ctrl && !chord.alt) continue;   // typing in a field: letters are letters
+      // Typing in a field: letters are letters, and Ctrl+C, Ctrl+V, Ctrl+Z and the like edit the text
+      // (core/keymap.h FieldKeepsChord).
+      if (io.WantTextInput && FieldKeepsChord(chord)) continue;
       if (ChordPressed(chord, action.repeat)) {
         action.run();
         return;
@@ -1725,6 +1775,7 @@ void DirectorUi::Frame(const FrameInput& input) {
   s_ = input.scale;
   SetPixel(input.scale);
   typing_ = ImGui::GetIO().WantTextInput;
+  boxes_.clear();
   actors_ = host_->Actors();
   FollowNewSoldier();
   {
@@ -1777,6 +1828,7 @@ void DirectorUi::Frame(const FrameInput& input) {
     DrawStatus();
     DrawTopBar();   // last: it is the highest surface and shades what lies under its edge
   }
+  DrawActorMenu();   // actor_menu.cpp: an actor's right-click menu, over all of it
   ImGui::End();
 
   // The browser is opened and closed from several places; it takes its place among the
@@ -1791,6 +1843,10 @@ void DirectorUi::Frame(const FrameInput& input) {
   DrawSettingsWindow();
   DrawExportDialog();
   DrawStillDialog();
+  if (!panels_.clean) {
+    DrawActorTime();   // actor_menu.cpp
+    DrawKeepPose();
+  }
   DrawVideoProgress();
   DrawToasts();
   DrawPalette();

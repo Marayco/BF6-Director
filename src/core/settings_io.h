@@ -11,6 +11,7 @@
 #include "core/accent.h"
 #include "core/export_settings.h"
 #include "core/keymap.h"
+#include "core/pose_shelf.h"
 #include "core/still_settings.h"
 #include "core/ui_layout.h"
 
@@ -43,6 +44,9 @@ struct Settings {
   // The widths and the height the person dragged the panels' edges to, in units; 0 leaves one to
   // the layout. "panels" in the file, naming only the sizes given.
   PanelSizes panels;
+  // The animation browser's shelf: poses kept under a name, starred clips, the clips used last
+  // (core/pose_shelf.h), "shelf" in the file. The person's, whatever film is open.
+  Shelf shelf;
 };
 
 // The editor's scale: `base` (the window's DPI's, core/ui_layout.h DpiScale) times the person's

@@ -612,6 +612,10 @@ bool Fresh(const SpareWatch& watch, uint64_t soldier, double now) {
 
 bool KeepsActors(bool flying, bool recording) { return flying || recording; }
 
+bool LetGoOfSoldier(std::string_view actor_kit, bool made, std::string_view made_kit) {
+  return !actor_kit.empty() && made && !made_kit.empty() && made_kit != actor_kit;
+}
+
 bool DrawnInTake(Role role, bool actor_hidden, bool spare) {
   switch (role) {
     case Role::Own:

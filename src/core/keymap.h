@@ -54,6 +54,13 @@ enum class KeyScope { Director, Flight, Editor };
 // not meet each other; a scope meets itself.
 bool ScopesMeet(KeyScope a, KeyScope b);
 
+// Whether a chord is a text field's own while it takes text, and no action of the editor's then:
+// any key without Ctrl or Alt (letters are letters), and the Ctrl chords a field edits with (all,
+// copy, cut, paste, undo, redo, and a word along or away: Ctrl with an arrow, Home, End, Backspace
+// or Delete). Regression, 2026-12-09: Ctrl+C in the browser's search would have copied the picked
+// performances, and Ctrl+Z there undid the film's last edit along with the field's.
+bool FieldKeepsChord(const Chord& chord);
+
 struct KeyBinding {
   std::string id;
   std::string title;      // what it does, as Settings lists it

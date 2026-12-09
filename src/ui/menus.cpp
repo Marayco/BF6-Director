@@ -92,10 +92,24 @@ bool DirectorUi::MenuAction(const char* id, const char* label, bool checked, boo
   const Action* action = FindAction(id);
   if (!action) return false;
   const std::string shortcut = ShortcutText(*action);
-  const bool chosen = ImGui::MenuItem(label ? label : action->title.c_str(), shortcut.empty() ? nullptr : shortcut.c_str(),
-                                      checked, enabled);
+  const bool chosen = MenuRow(label ? label : action->title.c_str(), shortcut.empty() ? nullptr : shortcut.c_str(), checked, enabled);
   if (chosen) action->run();
   return chosen;
+}
+
+bool DirectorUi::MenuRow(const char* label, const char* keys, bool checked, bool enabled) {
+  if (!enabled) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+  const bool chosen = ImGui::MenuItem(label, keys, checked, enabled);
+  if (!enabled) ImGui::PopStyleColor();
+  return chosen;
+}
+
+bool DirectorUi::BeginMenuRow(const char* label, bool enabled) {
+  // The colour is given back before what the menu shows is drawn: its rows are not greyed by it.
+  if (!enabled) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+  const bool open = ImGui::BeginMenu(label, enabled);
+  if (!enabled) ImGui::PopStyleColor();
+  return open;
 }
 
 void DirectorUi::DrawMenu(int menu) {

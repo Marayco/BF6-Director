@@ -69,6 +69,7 @@ std::string SettingsToText(const Settings& settings) {
     if (std::isfinite(size) && size > 0) panels.Set(field.name, json::Value::Number(std::round(size)));
   }
   root.Set("panels", std::move(panels));
+  root.Set("shelf", ShelfValue(settings.shelf));
   json::Value keys = json::Value::Object();
   for (const KeyBinding& binding : settings.keys.bindings()) {
     json::Value chords = json::Value::Array();
@@ -124,6 +125,7 @@ bool SettingsFromText(std::string_view text, Settings* settings, std::string* er
           units > 0 ? std::clamp(static_cast<float>(std::min(units, 1e6)), field.least, kPanelMost) : 0.0f;
     }
   }
+  if (const json::Value* shelf = root.Find("shelf")) ReadShelf(*shelf, &read.shelf);
   if (const json::Value* accent = root.Find("accent"); accent && accent->is_string()) {
     uint32_t rgb = 0;
     if (ParseAccent(accent->as_string(), &rgb)) read.accent = rgb;

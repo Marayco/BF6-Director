@@ -539,9 +539,30 @@ void TestTheRevisionMovesOnlyWhenSomethingChanges() {
   CHECK(keymap.revision() == at_start + 4);
 }
 
+// While a field takes text, the keys it edits with are its own (regression, 2026-12-09: Ctrl+C in the
+// browser's search would have copied the picked performances, and Ctrl+Z there undid the film's last
+// edit along with the field's). Saving, settings and the panels stay the editor's.
+void TestATextFieldKeepsTheKeysItEditsWith() {
+  CHECK(FieldKeepsChord(Key('D')));                      // letters are letters
+  CHECK(FieldKeepsChord(Key(kSpace)));
+  CHECK(FieldKeepsChord(Key('C', true)) && FieldKeepsChord(Key('V', true)) && FieldKeepsChord(Key('X', true)));
+  CHECK(FieldKeepsChord(Key('A', true)) && FieldKeepsChord(Key('Z', true)) && FieldKeepsChord(Key('Y', true)));
+  CHECK(FieldKeepsChord(Key(kLeft, true)) && FieldKeepsChord(Key(kRight, true)));
+  CHECK(!FieldKeepsChord(Key('S', true)));               // Ctrl+S saves the film even from a field
+  CHECK(!FieldKeepsChord(Key('D', true)));               // and Ctrl+D duplicates the actor
+  CHECK(!FieldKeepsChord(Key('K', true)));               // and Ctrl+K searches the actions
+  CHECK(!FieldKeepsChord(Key('S', true, true)));
+  CHECK(!FieldKeepsChord(Key('C', true, false, true)));  // Ctrl+Alt+C is no field's
+  CHECK(!FieldKeepsChord(Key(kF3, false, false, true)));  // nor Alt+F3
+  // Every default the editor's search or fields would leave alone is one a field does not keep.
+  const Keymap keymap;
+  CHECK(FieldKeepsChord(keymap.Get("copy-performances")) && FieldKeepsChord(keymap.Get("paste-performances")));
+  CHECK(FieldKeepsChord(keymap.Get("undo")) && !FieldKeepsChord(keymap.Get("save-film")));
+}
+
 void TestTheDefaultsAreMgsvDirectorsBinds() {
   const std::vector<KeyBinding>& defaults = DefaultBindings();
-  CHECK(defaults.size() == 50);
+  CHECK(defaults.size() == 53);
   if (defaults.empty()) return;
   CHECK(defaults.front().id == "free-camera" && defaults.back().id == "full-screen");
   const Keymap keymap;
@@ -561,6 +582,13 @@ void TestTheDefaultsAreMgsvDirectorsBinds() {
   CHECK(keymap.Get("toggle-timeline") == Key('2', true));
   CHECK(keymap.Get("aspect") == Key('G', false, true));
   CHECK(keymap.Get("full-screen") == Key(kF11));
+  // An actor copied, and performances copied and put on another: the keys every editor has for
+  // them.
+  CHECK(keymap.Get("duplicate-actor") == Key('D', true));
+  CHECK(keymap.Get("copy-performances") == Key('C', true));
+  CHECK(keymap.Get("paste-performances") == Key('V', true));
+  const KeyBinding* duplicate = keymap.Find("duplicate-actor");
+  CHECK(duplicate != nullptr && duplicate->scope == KeyScope::Editor);
   const KeyBinding* level = keymap.Find("level");
   CHECK(level != nullptr && level->scope == KeyScope::Flight && !level->held);   // pressed, not held
   const KeyBinding* fast = keymap.Find("fly-fast");
@@ -672,6 +700,7 @@ int main() {
   TestAKeyIsPolledOnceAndNotForTheEditor();
   TestTheRevisionMovesOnlyWhenSomethingChanges();
   TestTheDefaultsAreMgsvDirectorsBinds();
+  TestATextFieldKeepsTheKeysItEditsWith();
   TestEveryDefaultCanBeShownAndBound();
   TestTheDefaultsHaveNoClashWhereScopesMeet();
   return test::Finish("keymap_tests");
