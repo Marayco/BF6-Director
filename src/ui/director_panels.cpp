@@ -195,6 +195,8 @@ std::string Distance(float metres) {
   return metres < 10.0f ? Format("%.1f m", metres) : Format("%.0f m", metres);
 }
 
+}  // namespace
+
 // A cue as it is shown: without the long prefix the level's names share, its marks as spaces.
 std::string CueTitle(const std::string& name) {
   // A clip of the animation browser is named by its path: its own name is the last part.
@@ -210,6 +212,8 @@ std::string CueTitle(const std::string& name) {
   return shown;
 }
 
+namespace {
+
 // How long a cue plays: "1.6 s", or "loops 3.2 s" for one that starts over; nothing when not known.
 std::string CueLength(const StageCue& cue) {
   if (!(cue.seconds > 0)) return cue.loops ? std::string("loops") : std::string();
@@ -219,7 +223,10 @@ std::string CueLength(const StageCue& cue) {
 bool SameClips(const std::vector<Clip>& a, const std::vector<Clip>& b) {
   if (a.size() != b.size()) return false;
   for (size_t i = 0; i < a.size(); ++i) {
-    if (a[i].start != b[i].start || a[i].length != b[i].length || a[i].label != b[i].label) return false;
+    if (a[i].start != b[i].start || a[i].length != b[i].length || a[i].label != b[i].label ||
+        a[i].speed != b[i].speed || a[i].reverse != b[i].reverse || a[i].in != b[i].in || a[i].hold != b[i].hold) {
+      return false;
+    }
   }
   return true;
 }
@@ -651,6 +658,7 @@ bool DirectorUi::SliderField(const char* label, float* value, float low, float h
   const ImVec2 box_max(box_min.x + width, box_min.y + px(28));
   ImGui::PushID(label);
   ImGui::InvisibleButton("##slider", ImVec2(width, px(28)));
+  field_box_ = Rect{box_min.x, box_min.y, width, px(28)};
   const bool active = ImGui::IsItemActive();
   const bool hovered = ImGui::IsItemHovered();
   bool changed = false;
@@ -700,6 +708,7 @@ bool DirectorUi::ToggleField(const char* label, bool* value) {
   const ImVec2 sw_max(sw_min.x + width, sw_min.y + height);
   ImGui::SetCursorScreenPos(sw_min);
   const bool clicked = ImGui::InvisibleButton("##toggle", ImVec2(width, height));
+  field_box_ = Rect{sw_min.x, sw_min.y, width, height};
   const bool hovered = ImGui::IsItemHovered();
   if (clicked) *value = !*value;
   // The knob slides across and the slot lights as it goes.
@@ -1330,6 +1339,7 @@ void DirectorUi::DrawActorPage() {
   }
   DrawPlayedBy(id, name, here ? &shown : nullptr);
   DrawMark(id, name, here ? &shown : nullptr);
+  DrawClipTiming(id, name);   // clip_timing.cpp
   if (here) DrawStage(shown.id, name);
   DrawWalkSection(id, name);   // walk_tool.cpp
   DrawAnimations();
@@ -2119,8 +2129,11 @@ void DirectorUi::DrawTimeline() {
     }
     if (under >= 0 && lane_hovered && !dragging_clip) {
       const Clip& clip = item.clips[static_cast<size_t>(under)];
+      const std::string timing = ClipTimingText(clip);
       Tooltip(CueTitle(clip.label) + ", " + Format("%.1f s", static_cast<double>(clip.length) / fps) +
-                  ". Drag to move it, drag its end for how long it plays, Delete removes it.",
+                  (timing.empty() ? std::string() : ", " + timing) +
+                  ". Drag to move it, drag its end for how long it plays, Delete removes it. Its speed, direction and "
+                  "freeze frame are on the Actor page.",
               {});
     }
 
@@ -2167,9 +2180,12 @@ void DirectorUi::DrawTimeline() {
       }
       if (max.x - min.x > px(26)) {
         rows->PushClipRect(ImVec2(min.x + px(2), min.y), ImVec2(max.x - px(7), max.y), true);
+        // Its cue, and how it is performed when not as the game plays it ("0.5x, reversed").
+        const std::string timing = ClipTimingText(clip);
+        const std::string shown_text = timing.empty() ? CueTitle(clip.label) : CueTitle(clip.label) + "  " + timing;
         rows->AddText(fonts_.caption, fonts_.caption->FontSize,
                       ImVec2(min.x + px(7), std::round((min.y + max.y - fonts_.caption->FontSize) * 0.5f)),
-                      lit ? color::kText : Hex(0xDADADA), CueTitle(clip.label).c_str());
+                      lit ? color::kText : Hex(0xDADADA), shown_text.c_str());
         rows->PopClipRect();
       }
     }

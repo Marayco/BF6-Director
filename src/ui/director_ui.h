@@ -419,6 +419,19 @@ struct FrameInput {
   bool own_clock = true;               // the editor moves a playing film on; false: the host does
 };
 
+// How a clip is performed, in a few words for the timeline: "0.5x, reversed", "frozen at 0.50 s";
+// empty for one the game plays as it is (clip_timing.cpp).
+std::string ClipTimingText(const Clip& clip);
+
+// Where the rows of the picked clip's timing stood on the Actor page (DirectorUi::clip_timing).
+struct ClipTimingBoxes {
+  Rect speed;
+  Rect reverse;
+  Rect in;
+  Rect hold;
+  Rect fit;
+};
+
 class DirectorUi {
  public:
   enum class Page { Camera, Look, World, Actor };
@@ -481,6 +494,11 @@ class DirectorUi {
   // The World page's button that takes the level's soldiers away, where it was drawn in the last
   // frame; empty when it was not.
   const Rect& clear_button() const { return clear_rect_; }
+  // The rows of the picked clip's timing on the Actor page (DrawClipTiming), where they were drawn in
+  // the last frame; empty when they were not.
+  const ClipTimingBoxes& clip_timing() const { return clip_boxes_; }
+  // Picks clip `index` of the actor `item_id`, as a click on it on the timeline does.
+  void PickClip(int item_id, int index);
   // What the editor said last in its notices; empty when it has said nothing that still shows.
   std::string last_notice() const { return toasts_.empty() ? std::string() : toasts_.back().text; }
   // The editor's regions as they were last laid out.
@@ -646,6 +664,21 @@ class DirectorUi {
   int clip_drag_ = 0;                  // 0 none, 1 the clip is moved, 2 its end is
   int clip_grab_ = 0;                  // frames from the clip's start to where it was grabbed
   int snap_line_ = -1;                 // the frame a dragged clip or walk snapped to (-1: none)
+  // clip_timing.cpp: how the picked clip is performed: its speed, its direction, where in its cue
+  // it begins and a freeze frame, on the Actor page.
+  void DrawClipTiming(int item_id, const std::string& name);
+  // Stores clip `index` of the actor as `clip`, in the edit `label`, part of `gesture`'s step when it
+  // has one.
+  void StoreClip(int item_id, int index, const Clip& clip, const char* label, const char* gesture);
+  // How long a cue plays once through, in 60ths: a level cue's as the stage says, an animation clip's
+  // as the browser's list does; 0 when not known.
+  int CueSixtiethsOf(const std::string& label);
+  // What CueSixtiethsOf found, by label, and the ImGui time it asked (a length not known is asked
+  // again a while later, never at every frame).
+  std::map<std::string, std::pair<int, double>> cue_sixtieths_;
+  bool clip_shaping_ = false;          // a slider of the picked clip is held: one undo step for the drag
+  ClipTimingBoxes clip_boxes_;
+  Rect field_box_;                     // the control of the last SliderField or ToggleField drawn
 
   // walk_tool.cpp: an actor's walks (core/walk.h). As in a strategy game: with the tool on, each
   // click on the ground adds a point to his walk, drawn on the floor as a line with dots; Esc,

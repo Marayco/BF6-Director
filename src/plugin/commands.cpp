@@ -1301,17 +1301,49 @@ std::string FilmReply() {
 // length <frames> | move <from> <to>: the film the editor shows, for the camera in use.
 // `play cinematic` (or `play start`, its older name) is F3's: a camera's path once.
 // film clip list | film clip add <actor item> <start frame> <frames, 0 for the cue's own length> <cue> |
-// film clip remove <actor item> <index>: the actors' performances on the timeline
-// (core/performance.h), as the + beside a cue and Delete make and remove them.
+// film clip remove <actor item> <index> | film clip set <actor item> <index> [speed <x>] [reverse on|off]
+// [in <60ths>] [hold on|off]: the actors' performances on the timeline (core/performance.h), as the +
+// beside a cue and Delete make and remove them, and the Actor page's Timing times them.
 std::string FilmClips(const Tokens& t) {
   const std::string usage =
       "usage: film clip list | film clip add <actor item> <start frame> <frames, 0: the cue's own> <cue> | "
-      "film clip remove <actor item> <index>";
+      "film clip remove <actor item> <index> | "
+      "film clip set <actor item> <index> [speed <0.1 to 4>] [reverse on|off] [in <60ths>] [hold on|off]";
   std::string error;
   uint64_t item = 0;
   int a = 0;
   int b = 0;
-  if (t.size() == 7 && t[2] == "add") {
+  if (t.size() >= 7 && t.size() % 2 == 1 && t[2] == "set") {
+    if (!protocol::ParseU64(t[3], &item) || !ParseFrame(t[4], &a)) return protocol::Error(usage);
+    const auto change = [&t, &usage](Clip* clip, std::string* why) {
+      for (size_t i = 5; i + 1 < t.size(); i += 2) {
+        const std::string& key = t[i];
+        const std::string& value = t[i + 1];
+        if (key == "speed") {
+          float speed = 0;
+          if (!ParseNumber(value, &speed) || !(speed > 0)) {
+            *why = "speed: a number from 0.1 to 4";
+            return false;
+          }
+          clip->speed = ClipSpeed(speed);
+        } else if ((key == "reverse" || key == "hold") && (value == "on" || value == "off")) {
+          (key == "reverse" ? clip->reverse : clip->hold) = value == "on";
+        } else if (key == "in") {
+          int in = 0;
+          if (!ParseFrame(value, &in)) {
+            *why = "in: 60ths of the cue, 0 or more";
+            return false;
+          }
+          clip->in = in;
+        } else {
+          *why = usage;
+          return false;
+        }
+      }
+      return true;
+    };
+    if (!director::EditClip(static_cast<int>(item), a, change, &error)) return protocol::Error(error);
+  } else if (t.size() == 7 && t[2] == "add") {
     if (!protocol::ParseU64(t[3], &item) || !ParseFrame(t[4], &a) || !ParseFrame(t[5], &b)) return protocol::Error(usage);
     if (director::AddClip(static_cast<int>(item), t[6], a, b, &error) < 0) return protocol::Error(error);
   } else if (t.size() == 5 && t[2] == "remove") {
@@ -1329,6 +1361,10 @@ std::string FilmClips(const Tokens& t) {
                 .U64("start", static_cast<uint64_t>(clip.start))
                 .U64("length", static_cast<uint64_t>(clip.length))
                 .Str("cue", clip.cue)
+                .Raw("speed", Number(clip.speed))
+                .Bool("reverse", clip.reverse)
+                .U64("in", static_cast<uint64_t>(std::max(0, clip.in)))
+                .Bool("hold", clip.hold)
                 .Done();
   }
   list.push_back(']');

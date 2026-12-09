@@ -280,9 +280,70 @@ void TheFilmsClipsTakeHimAlong() {
   CHECK(Near(PlacementAt(cut, 100, 30, mark, travel_of).position[2], -0.5));
 }
 
+// The travel that takes him back where it began, and the travel between two moments of a cue.
+void TravelUndoneAndBetweenTwoMoments() {
+  // A metre ahead while turning a quarter to the left: back is a metre to his left (where he came
+  // from is behind his first facing, which is his right now), turning a quarter to the right.
+  const Travel arc{0, 1, Deg(90)};
+  const Travel back = Undone(arc);
+  CHECK(Near(back.side, 1) && Near(back.ahead, 0) && Near(back.turn, Deg(-90)));
+  const Travel none = Then(arc, back);
+  CHECK(Near(none.side, 0) && Near(none.ahead, 0) && Near(none.turn, 0));
+  CueTravel cue;
+  cue.trajectory.rate = 60;
+  cue.trajectory.keys = {Key(0, 0, 0, 0, 0), Key(60, 0, 0, 0, 1)};   // a metre ahead in a second
+  cue.length = 60;
+  CHECK(Near(TravelBetween(cue, 0.25, 0.75).ahead, 0.5));
+  CHECK(Near(TravelBetween(cue, 0.75, 0.25).ahead, -0.5));   // backward
+  CHECK(Near(TravelBetween(cue, 0.4, 0.4).ahead, 0));
+}
+
+// A clip's speed, direction, in point and freeze frame (core/performance.h ClipMoment) take him along
+// the stretch of its cue the clip shows, in its direction, from where he stands as it begins.
+void AClipsSettingsTakeHimAlongWhatItShows() {
+  std::map<std::string, CueTravel> cues;
+  CueTravel& stumble = cues["Stumble"];
+  stumble.trajectory.rate = 60;
+  stumble.trajectory.keys = {Key(0, 0, 0, 0, 0), Key(120, 0, 0, 0, 2)};   // two metres ahead in two seconds
+  stumble.length = 120;
+  CueTravel& arc = cues["Arc"];
+  arc.trajectory.rate = 60;
+  arc.trajectory.keys = {Key(0, 0, 0, 0, 0), Key(60, 90, 0, 0, 1)};   // a metre ahead, a quarter to the left
+  arc.length = 60;
+  const TravelOf travel_of = [&](const std::string& label) -> const CueTravel* {
+    const auto found = cues.find(label);
+    return found == cues.end() ? nullptr : &found->second;
+  };
+  const auto along = [&](const Clip& clip, double time) { return TravelAlong({clip}, time, 30, travel_of); };
+  // From frame 0 for 60 frames of 30 a second: two seconds.
+  Clip clip = MakeClip(0, 60, "Stumble");
+  CHECK(Near(along(clip, 30).ahead, 1));
+  clip.speed = 0.5f;
+  CHECK(Near(along(clip, 30).ahead, 0.5));
+  CHECK(Near(along(clip, 90).ahead, 1));   // the clip shows a second of the cue
+  clip.speed = 1.0f;
+  clip.in = 60;   // begun a second in: he starts where he stands
+  CHECK(Near(along(clip, 0).ahead, 0));
+  CHECK(Near(along(clip, 15).ahead, 0.5));
+  CHECK(Near(along(clip, 90).ahead, 1));   // the cue is over a second later: the rest of it
+  clip.in = 0;
+  clip.reverse = true;   // backward from where it would end
+  CHECK(Near(along(clip, 30).ahead, -1));
+  CHECK(Near(along(clip, 90).ahead, -2));
+  clip.hold = true;   // a freeze frame goes nowhere
+  CHECK(Near(along(clip, 30).ahead, 0) && Near(along(clip, 90).ahead, 0));
+  // Reversed, a turning cue takes him back the way it came: to his left, turning right.
+  Clip reversed = MakeClip(0, 30, "Arc");
+  reversed.reverse = true;
+  const Travel undone = along(reversed, 30);
+  CHECK(Near(undone.side, 1) && Near(undone.ahead, 0) && Near(undone.turn, Deg(-90)));
+}
+
 }  // namespace
 
 int main() {
+  TravelUndoneAndBetweenTwoMoments();
+  AClipsSettingsTakeHimAlongWhatItShows();
   ConstantChannelsComeFromTheirBases();
   TermsAreReadBlockByBlock();
   DataThatDoesNotAddUpIsRefused();

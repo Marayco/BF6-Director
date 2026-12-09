@@ -44,7 +44,20 @@ struct Clip {
   // stride of a walk, locked to the ground he has covered (WithStrides). Negative: by the time. Never
   // saved.
   double moment = -1.0;
+  // How the actor performs it, saved with the film. core/performance.h ClipMoment says what moment
+  // of its cue they show at a time of the film.
+  float speed = 1.0f;     // of the cue's own time a frame of the film shows (ClipSpeed): 0.5 half as fast
+  bool reverse = false;   // it plays backward: from where it would end to where it begins
+  int in = 0;             // where in its cue it begins, in 60ths of the cue's own time
+  bool hold = false;      // a freeze frame: it shows the moment it begins at (`in`) all through
 };
+
+// The slowest and fastest a clip is played at.
+inline constexpr float kSlowestClipSpeed = 0.1f;
+inline constexpr float kFastestClipSpeed = 4.0f;
+// A clip's speed as it is used: one that is no number or no speed is 1, one past the ends is held
+// to them.
+float ClipSpeed(float speed);
 
 struct Item {
   int id = 0;

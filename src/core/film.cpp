@@ -187,6 +187,11 @@ bool SameView(const CameraView& a, const CameraView& b) {
          std::fabs(a.roll - b.roll) <= kRadians && std::fabs(a.fov - b.fov) <= kDegrees;
 }
 
+float ClipSpeed(float speed) {
+  if (!std::isfinite(speed) || !(speed > 0.0f)) return 1.0f;
+  return std::clamp(speed, kSlowestClipSpeed, kFastestClipSpeed);
+}
+
 Document::Document(Film film) {
   static std::atomic<uint64_t> made{0};
   serial_ = ++made;

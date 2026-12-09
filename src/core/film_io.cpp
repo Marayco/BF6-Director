@@ -99,6 +99,12 @@ Value ItemValue(const Item& item) {
     entry.Set("start", Value::Number(clip.start));
     entry.Set("length", Value::Number(clip.length));
     entry.Set("label", Value::String(clip.label));
+    // How it is performed, only what is not as the game plays it: a plain clip is written as clips
+    // were before they had any of it.
+    if (ClipSpeed(clip.speed) != 1.0f) entry.Set("speed", Value::Number(ClipSpeed(clip.speed)));
+    if (clip.reverse) entry.Set("reverse", Value::Bool(true));
+    if (clip.in > 0) entry.Set("in", Value::Number(clip.in));
+    if (clip.hold) entry.Set("hold", Value::Bool(true));
     clips.Push(std::move(entry));
   }
   out.Set("clips", std::move(clips));
@@ -202,6 +208,10 @@ Clip ReadClip(const Value& object) {
   clip.start = IntField(object, "start", defaults.start);
   clip.length = IntField(object, "length", defaults.length);
   clip.label = TextField(object, "label");
+  clip.speed = ClipSpeed(FloatField(object, "speed", defaults.speed));
+  clip.reverse = BoolField(object, "reverse", defaults.reverse);
+  clip.in = std::max(0, IntField(object, "in", defaults.in));
+  clip.hold = BoolField(object, "hold", defaults.hold);
   return clip;
 }
 

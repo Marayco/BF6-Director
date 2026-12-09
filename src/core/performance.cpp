@@ -120,13 +120,46 @@ double RateOf(const Clip& clip) {
   return std::isfinite(clip.rate) && clip.rate > 0.01f && clip.rate < 16.0f ? static_cast<double>(clip.rate) : 1.0;
 }
 
+// A stride locked to the ground he covers (Clip::moment).
+bool Locked(const Clip& clip) { return clip.moment >= 0.0 && std::isfinite(clip.moment); }
+
 }  // namespace
 
+double ClipMoment(const Clip& clip, double time, int fps) {
+  if (Locked(clip)) return clip.moment;
+  const double in = static_cast<double>(std::max(0, clip.in));
+  if (clip.hold) return in;
+  const double per_frame =
+      60.0 / static_cast<double>(std::max(1, fps)) * RateOf(clip) * static_cast<double>(ClipSpeed(clip.speed));
+  const double length = static_cast<double>(std::max(0, clip.length));
+  const double frames = std::clamp(time - static_cast<double>(clip.start), 0.0, length);
+  return in + (clip.reverse ? length - frames : frames) * per_frame;
+}
+
 int SixtiethsInto(const Clip& clip, double time, int fps) {
-  const double frames = time - static_cast<double>(clip.start);
-  if (frames <= 0) return 0;
   // A hair let through, as UnitsOf: a moment computed as 0.9999 of a 60th is that 60th.
-  return static_cast<int>(std::floor(frames * 60.0 / static_cast<double>(std::max(1, fps)) * RateOf(clip) + 1e-9));
+  return static_cast<int>(std::floor(ClipMoment(clip, time, fps) + 1e-9));
+}
+
+bool GamePlaysClip(const Clip& clip) {
+  return RateOf(clip) == 1.0 && ClipSpeed(clip.speed) == 1.0f && !clip.reverse && !clip.hold && !Locked(clip);
+}
+
+float SnapClipSpeed(float speed) {
+  if (!std::isfinite(speed)) return 1.0f;
+  static constexpr float kRound[] = {0.1f, 0.25f, 0.5f, 0.75f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f};
+  for (const float round : kRound) {
+    if (std::fabs(speed / round - 1.0f) <= 0.04f) return ClipSpeed(round);
+  }
+  return ClipSpeed(std::round(speed * 100.0f) / 100.0f);
+}
+
+int ClipFramesToPlay(const Clip& clip, int cue, int fps) {
+  if (cue <= 0 || clip.hold) return clip.length;
+  const double left = static_cast<double>(std::max(0, cue - std::max(0, clip.in)));
+  const double per_frame =
+      60.0 / static_cast<double>(std::max(1, fps)) * RateOf(clip) * static_cast<double>(ClipSpeed(clip.speed));
+  return std::max(1, static_cast<int>(std::lround(left / per_frame)));
 }
 
 int CuePoint(int sixtieths, int length, bool loops) {
@@ -259,10 +292,9 @@ std::vector<ClipOrder> ClipFollower::Tick(const Shot& shot, double time, int fps
       if (pace == FilmPace::Standing && given.order.what == ClipOrder::What::Pose && kept != item.clips.end()) {
         const double edge = time < static_cast<double>(kept->start) ? static_cast<double>(kept->start)
                                                                      : static_cast<double>(End(*kept)) - 1e-3;
-        // A stride locked to the ground (Clip::moment) is where the walk has him: its moment is it.
-        const int sixtieths = kept->moment >= 0.0 && std::isfinite(kept->moment)
-                                  ? static_cast<int>(std::floor(kept->moment + 1e-9))
-                                  : SixtiethsInto(*kept, edge, fps);
+        // A stride locked to the ground (Clip::moment) is where the walk has him: its moment is it. A
+        // reversed clip begins at the moment it would end at.
+        const int sixtieths = SixtiethsInto(*kept, edge, fps);
         if (sixtieths != given.order.sixtieths || given.order.substeps != 1) {
           ClipOrder order = given.order;
           order.soldier = soldier;
@@ -286,23 +318,21 @@ std::vector<ClipOrder> ClipFollower::Tick(const Shot& shot, double time, int fps
     order.what = pace == FilmPace::Running ? ClipOrder::What::Play : ClipOrder::What::Pose;
     // A slowed film, or one through a frozen world, is posed in parts of a 60th (PoseSubsteps,
     // FrozenPoseSubsteps), so that the body moves at every tick.
-    const double rate = RateOf(clip);
-    const bool locked = clip.moment >= 0.0 && std::isfinite(clip.moment);
-    if (rate != 1.0 || locked) {
-      // A clip at another rate than the game plays it at is posed, even while the film runs, at its
+    if (!GamePlaysClip(clip)) {
+      // A clip the game cannot play on its own clock (another rate or speed than the game's, reversed,
+      // frozen, or a stride locked to the ground he covers) is posed, even while the film runs, at its
       // own moment, in as many parts of a 60th as move it at every 60th of the film (and finer as the
-      // pace asks). So is a stride locked to the ground he covers (Clip::moment), at that moment.
+      // pace asks). A freeze frame stands at one moment: in whole 60ths.
+      const double rate = RateOf(clip) * static_cast<double>(ClipSpeed(clip.speed));
       const int pace_parts = (pace == FilmPace::Slow || pace == FilmPace::ThroughFrozen) ? std::max(1, substeps) : 1;
-      const double parts = std::ceil(static_cast<double>(pace_parts) / std::min(1.0, rate) - 1e-4);
+      const double parts = clip.hold ? 1.0 : std::ceil(static_cast<double>(pace_parts) / std::min(1.0, rate) - 1e-4);
       const int cut = static_cast<int>(std::clamp(parts, 1.0, static_cast<double>(kMostPoseSubsteps)));
-      const double moment =
-          locked ? clip.moment : (time - static_cast<double>(clip.start)) * 60.0 / static_cast<double>(std::max(1, fps)) * rate;
       order.what = ClipOrder::What::Pose;
       order.substeps = cut;
-      order.units = UnitsOf(moment, cut);
+      order.units = UnitsOf(ClipMoment(clip, time, fps), cut);
       order.sixtieths = order.units / cut;
     } else if ((pace == FilmPace::Slow || pace == FilmPace::ThroughFrozen) && substeps > 1) {
-      const double moment = (time - static_cast<double>(clip.start)) * 60.0 / static_cast<double>(std::max(1, fps));
+      const double moment = ClipMoment(clip, time, fps);
       order.substeps = substeps;
       order.units = UnitsOf(moment, substeps);
       order.sixtieths = order.units / substeps;

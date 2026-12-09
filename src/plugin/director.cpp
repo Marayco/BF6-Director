@@ -4461,6 +4461,20 @@ bool RemoveClip(int item, int index, std::string* error) {
   return true;
 }
 
+bool EditClip(int item, int index, const std::function<bool(Clip*, std::string*)>& change, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* actor = ActorItem(item);
+  if (!actor || index < 0 || index >= static_cast<int>(actor->clips.size())) {
+    *error = "no such performance";
+    return false;
+  }
+  Clip clip = actor->clips[static_cast<size_t>(index)];
+  if (!change(&clip, error)) return false;
+  g_doc->EditItem(item, "Change performance's timing")->clips[static_cast<size_t>(index)] = std::move(clip);
+  return true;
+}
+
 std::vector<ClipState> Clips() {
   std::lock_guard<std::mutex> lock(g_mutex);
   Ensure();
@@ -4474,6 +4488,10 @@ std::vector<ClipState> Clips() {
       clip.start = item.clips[i].start;
       clip.length = item.clips[i].length;
       clip.cue = item.clips[i].label;
+      clip.speed = ClipSpeed(item.clips[i].speed);
+      clip.reverse = item.clips[i].reverse;
+      clip.in = item.clips[i].in;
+      clip.hold = item.clips[i].hold;
       out.push_back(std::move(clip));
     }
   }

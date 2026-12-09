@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstring>
 
+#include "core/performance.h"
+
 namespace bf6d {
 namespace {
 
@@ -227,6 +229,14 @@ Travel Then(const Travel& a, const Travel& b) {
   return out;
 }
 
+Travel Undone(const Travel& travel) {
+  Travel out;
+  Turn(-static_cast<double>(travel.turn), -static_cast<double>(travel.side), -static_cast<double>(travel.ahead), &out.side,
+       &out.ahead);
+  out.turn = Wrap(-static_cast<double>(travel.turn));
+  return out;
+}
+
 Travel TravelAt(const Trajectory& t, double seconds) {
   Travel out;
   if (t.keys.empty() || !(t.rate > 0)) return out;
@@ -249,6 +259,10 @@ Travel TravelInto(const CueTravel& cue, double seconds) {
   Travel out;
   for (int i = 0; i < static_cast<int>(std::min(rounds, 1000.0)); ++i) out = Then(out, round);
   return Then(out, TravelAt(cue.trajectory, seconds - rounds * length));
+}
+
+Travel TravelBetween(const CueTravel& cue, double from, double to) {
+  return Then(Undone(TravelInto(cue, from)), TravelInto(cue, to));
 }
 
 bool Moves(const CueTravel& cue) {
@@ -282,14 +296,16 @@ Placement Before(const Placement& to, const Travel& travel) {
 }
 
 Travel TravelAlong(const std::vector<Clip>& clips, double time, int fps, const TravelOf& travel_of) {
-  const double rate = static_cast<double>(std::max(1, fps));
   Travel travel;
   for (const Clip& clip : clips) {
     if (time <= clip.start) break;
     const CueTravel* cue = travel_of ? travel_of(clip.label) : nullptr;
     if (!cue) continue;
-    const double frames = std::min(time, static_cast<double>(clip.start) + clip.length) - clip.start;
-    travel = Then(travel, TravelInto(*cue, frames / rate));
+    // The stretch of the cue the clip shows up to now (core/performance.h ClipMoment): from its in
+    // point at its speed, backward when reversed, nowhere when it is a freeze frame.
+    const double begins = ClipMoment(clip, static_cast<double>(clip.start), fps) / 60.0;
+    const double now = ClipMoment(clip, std::min(time, static_cast<double>(clip.start) + clip.length), fps) / 60.0;
+    travel = Then(travel, TravelBetween(*cue, begins, now));
   }
   return travel;
 }

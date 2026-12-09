@@ -16,6 +16,7 @@
 // Every function here may be called from any thread.
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -208,12 +209,19 @@ bool ActorWhereabouts(int item, Whereabouts* out);
 // cue is, or two seconds for one that loops) and returns the clip's index, -1 with the reason.
 int AddClip(int item, const std::string& cue, int start, int length, std::string* error);
 bool RemoveClip(int item, int index, std::string* error);
+// Changes how a performance is performed (core/film.h Clip: speed, reverse, in, hold), as the Actor
+// page's Timing does: `change` is given a copy, and false from it (with the reason) leaves it as it was.
+bool EditClip(int item, int index, const std::function<bool(Clip*, std::string*)>& change, std::string* error);
 struct ClipState {
   int item = 0;
   int index = 0;
   int start = 0;
   int length = 0;
   std::string cue;
+  float speed = 1.0f;
+  bool reverse = false;
+  int in = 0;
+  bool hold = false;
 };
 std::vector<ClipState> Clips();
 

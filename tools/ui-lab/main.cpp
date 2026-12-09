@@ -753,8 +753,11 @@ class LabHost : public ui::Host {
       // His performances on the timeline: what each plays, from which frame, for how many.
       for (size_t c = 0; c < item.clips.size(); ++c) {
         const Clip& clip = item.clips[c];
+        char timing[128];
+        std::snprintf(timing, sizeof(timing), ",\"speed\":%g,\"reverse\":%s,\"in\":%d,\"hold\":%s",
+                      static_cast<double>(clip.speed), clip.reverse ? "true" : "false", clip.in, clip.hold ? "true" : "false");
         out += std::string(c ? "," : "") + "{\"label\":\"" + protocol::Escape(clip.label) + "\",\"start\":" +
-               std::to_string(clip.start) + ",\"length\":" + std::to_string(clip.length) + "}";
+               std::to_string(clip.start) + ",\"length\":" + std::to_string(clip.length) + timing + "}";
       }
       // His walks: where each starts, its gait, how many points and how many frames it lasts.
       out += "],\"walks\":[";
@@ -1020,8 +1023,9 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     host->view_.roll = 0.0f;
   }
   if (state == "actor" || state == "actor-empty" || state == "actor-mark") editor->ShowPage(ui::DirectorUi::Page::Actor);
-  if (state == "performance" || state == "performing") {
-    // An actor with two performances on its track, the first picked; in "performing", he plays one.
+  if (state == "performance" || state == "performing" || state == "performance-timing") {
+    // An actor with two performances on its track; in "performing", he plays one; in
+    // "performance-timing" the first is picked, and the Actor page shows its timing.
     const int selected = doc->selected_id();
     const int first = doc->AddItem(ItemKind::Actor, "Actor 1");
     host->GiveSoldier(first, 0x1001);
@@ -1032,6 +1036,7 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     doc->EndGesture();
     editor->RunAction("page-actor");
     if (state == "performing") host->performing_ = 0x1001;
+    if (state == "performance-timing") editor->PickClip(first, 0);
   }
   // "makes": the host makes soldiers, as the game does, and nothing is open yet. "makes-busy": it
   // is busy with soldiers of its own for the first frames, as the game is while it takes one away.
@@ -1498,7 +1503,8 @@ int wmain(int argc, wchar_t** argv) {
                       "\"undo\":\"%s\",\"redo\":\"%s\",\"actors\":[%s],\"placing\":%s,\"catalog\":%s,\"chosen\":%d,"
                       "\"catalog_at\":%s,\"cards_at\":%s,\"chosen_at\":%s,\"status_at\":%s,"
                       "\"booth\":%s,\"made\":%d,\"catalog_preview\":%s,"
-                      "\"clear_at\":%s,\"clears\":%d,\"level_soldiers\":%d,\"calm\":%s,\"monitor_at\":%s,\"said\":\"%s\",\"played\":\"%s\"}\n",
+                      "\"clear_at\":%s,\"clears\":%d,\"level_soldiers\":%d,\"calm\":%s,\"monitor_at\":%s,\"said\":\"%s\",\"played\":\"%s\","
+                      "\"clip_speed_at\":%s,\"clip_reverse_at\":%s,\"clip_in_at\":%s,\"clip_hold_at\":%s,\"clip_fit_at\":%s}\n",
                       options.width, options.height, static_cast<double>(scale), options.state.c_str(),
                       AccentText(kept.accent).c_str(), kept.camera_label ? "true" : "false",
                       static_cast<double>(kept.interface_size), document.playhead(), document.shot().length,
@@ -1511,7 +1517,9 @@ int wmain(int argc, wchar_t** argv) {
                       static_cast<int>(host.made()), flag(kept.catalog_preview),
                       place(editor.clear_button()).c_str(), host.clears_, host.level_soldiers_, flag(host.calm_),
                       place(editor.monitor()).c_str(), protocol::Escape(editor.last_notice()).c_str(),
-                      protocol::Escape(host.played_clip_).c_str());
+                      protocol::Escape(host.played_clip_).c_str(), place(editor.clip_timing().speed).c_str(),
+                      place(editor.clip_timing().reverse).c_str(), place(editor.clip_timing().in).c_str(),
+                      place(editor.clip_timing().hold).c_str(), place(editor.clip_timing().fit).c_str());
           result = 0;
         } else {
           std::printf("{\"ok\":false,\"error\":\"cannot write the PNG\"}\n");

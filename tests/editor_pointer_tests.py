@@ -17,6 +17,7 @@ checks fail clearly when they are off.
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
@@ -576,6 +577,82 @@ def test_the_animation_browser() -> None:
     check("Play plays the chosen clip on him", played.get("played", "").endswith("/A_3P_Vault_High_01") and his_clips(played) == [])
 
 
+def middle_of(rect: tuple) -> str:
+    return f"{(rect[0] + rect[2]) / 2:.0f},{(rect[1] + rect[3]) / 2:.0f}"
+
+
+def along(rect: tuple, t: float) -> str:
+    """A point of a slider's well, `t` of the way along it."""
+    return f"{rect[0] + (rect[2] - rect[0]) * t:.0f},{(rect[1] + rect[3]) / 2:.0f}"
+
+
+def first_clip(result: dict) -> dict:
+    clips = his_clips(result)
+    return clips[0] if clips else {}
+
+
+def test_a_performances_timing() -> None:
+    # "performance-timing": Actor 1's first performance (Front_01: its cue plays 1.5 s; 96 frames on the
+    # timeline from 90, the next at 260) is picked, and the Actor page shows how it is performed.
+    start = lab("wait", state="performance-timing")
+    clip = first_clip(start)
+    check("the picked performance plays as the game plays it",
+          clip.get("speed") == 1 and clip.get("reverse") is False and clip.get("in") == 0 and clip.get("hold") is False)
+    speed, reverse, begins, hold = (box(start, name) for name in ("clip_speed_at", "clip_reverse_at", "clip_in_at", "clip_hold_at"))
+    check("its speed, direction, start and freeze frame are on the page, in that order",
+          all(r[2] > r[0] for r in (speed, reverse, begins, hold)) and speed[1] < reverse[1] < begins[1] < hold[1])
+    check("its rows are on the Actor page", all(r[0] > 1270 for r in (speed, reverse, begins, hold)))
+
+    flipped = lab(f"move {middle_of(reverse)}; down; up; wait; wait", state="performance-timing")
+    check("Reverse plays it backward, one undo step", first_clip(flipped).get("reverse") is True
+          and flipped.get("undo") == "Reverse performance")
+
+    # Speed: a drag to the slider's left end is the slowest; the whole drag is one undo step.
+    left = f"{speed[0] - 30:.0f},{(speed[1] + speed[3]) / 2:.0f}"
+    slowest = lab(f"move {along(speed, 0.6)}; down; move {along(speed, 0.3)}; move {left}; wait; up; wait",
+                  state="performance-timing")
+    check("dragged to the left end it plays at a tenth", first_clip(slowest).get("speed") == 0.1
+          and slowest.get("undo") == "Change performance's speed")
+    undone = lab(f"move {along(speed, 0.6)}; down; move {along(speed, 0.3)}; move {left}; wait; up; wait; run undo; wait",
+                 state="performance-timing")
+    check("one undo takes the whole drag back", first_clip(undone).get("speed") == 1)
+    # Half speed sits where log2 puts it between a tenth and four times; the slider takes it to 0.5.
+    half = (math.log2(0.5) - math.log2(0.1)) / (math.log2(4) - math.log2(0.1))
+    halved = lab(f"move {along(speed, 0.6)}; down; move {along(speed, half)}; wait; up; wait", state="performance-timing")
+    check("near half speed is half speed", first_clip(halved).get("speed") == 0.5)
+    # Fit length: as long as the cue takes once at half speed (180 frames), but no further than the
+    # next performance (at 260): 170.
+    fitted = lab(f"move {along(speed, 0.6)}; down; move {along(speed, half)}; wait; up; wait; "
+                 f"move {middle_of(box(start, 'clip_fit_at'))}; down; up; wait; wait", state="performance-timing")
+    check("Fit length makes it as long as its cue at its speed, up to the next one",
+          first_clip(fitted).get("length") == 170 and fitted.get("undo") == "Fit performance's length")
+
+    # Starts at: halfway along is halfway through the cue (45 of its 90 60ths).
+    later = lab(f"move {along(begins, 0.2)}; down; move {along(begins, 0.5)}; wait; up; wait", state="performance-timing")
+    check("Starts at halfway along is halfway into the cue", near(first_clip(later).get("in"), 45, 2))
+
+    frozen = lab(f"move {middle_of(hold)}; down; up; wait; wait", state="performance-timing")
+    check("Freeze frame holds it", first_clip(frozen).get("hold") is True and frozen.get("undo") == "Freeze performance")
+    check("and the rows stay where they were", box(frozen, "clip_hold_at") == hold)
+
+
+def test_removing_an_actor_by_its_action() -> None:
+    # "Remove this actor", as "Remove this camera": the actor the Actor page shows, by search actions or command
+    # (an actor carried across a swap has no undo step that takes him away).
+    # "actor-mark": Actor 1 on the Actor page, Actor 2 beside him.
+    start = lab("wait", state="actor-mark")
+    check("the film has two actors", [a.get("name") for a in actors(start)] == ["Actor 1", "Actor 2"])
+    gone = lab("run remove-actor; wait", state="actor-mark")
+    check("Remove this actor takes the one the Actor page shows out of the film, one undo step",
+          [a.get("name") for a in actors(gone)] == ["Actor 2"] and gone.get("undo") == "Remove Actor 1")
+    back = lab("run remove-actor; wait; run undo; wait", state="actor-mark")
+    check("and one undo brings him back", [a.get("name") for a in actors(back)] == ["Actor 1", "Actor 2"])
+    both = lab("run remove-actor; wait; run remove-actor; wait", state="actor-mark")
+    check("again, the page shows the next and that one goes", actors(both) == [] and both.get("undo") == "Remove Actor 2")
+    empty = lab("run remove-actor; wait; run remove-actor; wait; run remove-actor; wait", state="actor-mark")
+    check("with no actor left it removes nothing more", actors(empty) == [] and empty.get("undo") == "Remove Actor 2")
+
+
 def in_picture(result: dict, u: float, v: float) -> str:
     """A point of the picture, by how far across and down it is (0 to 1)."""
     left, top, right, bottom = box(result, "monitor_at")
@@ -676,6 +753,8 @@ def main() -> int:
     test_the_catalogs_cards()
     test_removing_the_levels_soldiers()
     test_the_animation_browser()
+    test_a_performances_timing()
+    test_removing_an_actor_by_its_action()
     test_the_walk_tool()
     print(f"{'PASS' if failures == 0 else 'FAIL'} editor_pointer_tests ({checks} checks, {failures} failed)")
     return 1 if failures else 0

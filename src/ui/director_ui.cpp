@@ -185,6 +185,21 @@ void DirectorUi::BuildActions() {
       [this] { AddActorHere(0); });
   add("take-actor", "Add the level's soldier in the middle of the picture as an actor", "Actor", ImGuiKey_None, 0,
       false, [this] { TakeActorFromLevel(); });
+  // The actor the Actor page shows (the chosen one, else the first), as Remove this camera.
+  add("remove-actor", "Remove this actor", "Actor", ImGuiKey_None, 0, false, [this] {
+    int shown = 0;
+    for (const Item& item : doc_->shot().items) {
+      if (item.kind != ItemKind::Actor) continue;
+      if (shown == 0 || item.id == actor_) shown = item.id;
+      if (item.id == actor_) break;
+    }
+    if (shown == 0) {
+      Notify("There is no actor to remove.");
+      return;
+    }
+    if (following_) EndFollowing(true);
+    RemoveActor(shown);
+  });
   add("rotate-actors", "Move or turn the picked actors in the picture", "Actor", ImGuiKey_R, 0, false,
       [this] { ToggleTurning(); });
   // walk_tool.cpp: the actor the Actor page shows walks where the ground is clicked.

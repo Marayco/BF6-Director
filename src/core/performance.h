@@ -48,9 +48,24 @@ std::vector<ClipEvent> ClipsUnderway(const Shot& shot, double time);
 
 // --- where in its cue a clip is ---
 
-// How far into a clip the film's time (frames) is, in 60ths of a second, the unit the game counts
-// a cue's clips in: 0 at the clip's start and before it.
+// The moment of its cue a clip shows at the film's `time` (frames at `fps`), in 60ths of the cue's own
+// time, the unit the game counts a cue's clips in: from its in point (Clip::in) on at its speed (and a
+// walk stride's rate), backward from where that would end when it is reversed, its in point all
+// through when it is held; a stride locked to the ground (Clip::moment) is that moment. Before the
+// clip, the moment it begins at; after it, the moment it ends at.
+double ClipMoment(const Clip& clip, double time, int fps);
+// The same in whole 60ths.
 int SixtiethsInto(const Clip& clip, double time, int fps);
+// Whether the game can play a clip itself, on its own clock: forward at the pace it plays cues at,
+// not held, and not locked to the ground. Any other clip is posed by the director at every moment.
+bool GamePlaysClip(const Clip& clip);
+// A speed given by a slider, taken to a round one within 4 % of it (a tenth, a quarter, a half,
+// three quarters, 1, 1.5, 2, 3, 4), else to a hundredth; inside the slowest and fastest (ClipSpeed).
+float SnapClipSpeed(float speed);
+// The frames a clip takes to show its cue once from its in point at its speed (and rate), at least
+// one; `cue` is the cue's own length in 60ths. A cue whose length is not known (0), or a freeze frame,
+// keeps the clip's length.
+int ClipFramesToPlay(const Clip& clip, int cue, int fps);
 // The moment of a cue to show someone `sixtieths` into it; `length` is the cue's own, in 60ths. A
 // cue that loops starts over; one that plays once stays on its last moment (a clip longer than its
 // cue holds that to its end). Never less than 1: a moment of no length cannot be held. 0 when the

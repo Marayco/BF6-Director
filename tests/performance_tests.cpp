@@ -1,5 +1,6 @@
 #include "core/performance.h"
 
+#include <cmath>
 #include <limits>
 #include <string>
 #include <vector>
@@ -703,9 +704,172 @@ void AStrideLockedToTheGroundIsPosedAtItsMoment() {
   CHECK_EQ(orders[0].sixtieths, 120);
 }
 
+// A clip has a speed, a direction, a point of its cue it begins at and a freeze frame of its own,
+// saved with the film; the moment it shows follows from them.
+void AClipsSpeedDirectionInPointAndFreeze() {
+  // From frame 10 for 48 frames of 24 a second: two seconds, 120 60ths of its cue.
+  Clip clip = Make(10, 48);
+  CHECK(ClipMoment(clip, 22, 24) == 30.0);
+  CHECK(ClipMoment(clip, 4, 24) == 0.0);     // before it: the moment it begins at
+  CHECK(ClipMoment(clip, 90, 24) == 120.0);  // after it: the moment it ends at
+  // Half as fast: half a second of the film is a quarter of a second of the cue.
+  clip.speed = 0.5f;
+  CHECK(ClipMoment(clip, 22, 24) == 15.0);
+  CHECK_EQ(SixtiethsInto(clip, 22, 24), 15);
+  clip.speed = 2.0f;
+  CHECK_EQ(SixtiethsInto(clip, 22, 24), 60);
+  // A speed that is no speed is 1; one past the ends is held to them.
+  clip.speed = std::numeric_limits<float>::quiet_NaN();
+  CHECK_EQ(SixtiethsInto(clip, 22, 24), 30);
+  clip.speed = 0.0f;
+  CHECK_EQ(SixtiethsInto(clip, 22, 24), 30);
+  clip.speed = 40.0f;
+  CHECK_EQ(SixtiethsInto(clip, 22, 24), static_cast<int>(30 * kFastestClipSpeed));
+  clip.speed = 0.01f;
+  CHECK(std::fabs(ClipMoment(clip, 22, 24) - 30.0 * static_cast<double>(kSlowestClipSpeed)) < 1e-6);
+  // Begun 20 60ths into its cue.
+  clip = Make(10, 48);
+  clip.in = 20;
+  CHECK_EQ(SixtiethsInto(clip, 10, 24), 20);
+  CHECK_EQ(SixtiethsInto(clip, 22, 24), 50);
+  CHECK_EQ(SixtiethsInto(clip, 4, 24), 20);
+  // Reversed: from where it would end back to where it begins.
+  clip = Make(10, 48);
+  clip.reverse = true;
+  CHECK(ClipMoment(clip, 10, 24) == 120.0);
+  CHECK(ClipMoment(clip, 22, 24) == 90.0);
+  CHECK(ClipMoment(clip, 58, 24) == 0.0);
+  CHECK(ClipMoment(clip, 4, 24) == 120.0);
+  CHECK(ClipMoment(clip, 90, 24) == 0.0);
+  // Reversed, begun 20 in, half as fast: a minute of 60ths from 80 back to 20.
+  clip.in = 20;
+  clip.speed = 0.5f;
+  CHECK(ClipMoment(clip, 10, 24) == 80.0);
+  CHECK(ClipMoment(clip, 22, 24) == 65.0);
+  CHECK(ClipMoment(clip, 58, 24) == 20.0);
+  // Frozen: the moment it begins at, all through, whatever its speed or direction.
+  clip.hold = true;
+  CHECK(ClipMoment(clip, 10, 24) == 20.0 && ClipMoment(clip, 40, 24) == 20.0 && ClipMoment(clip, 90, 24) == 20.0);
+  // A negative in point is the cue's start.
+  Clip early = Make(0, 24);
+  early.in = -30;
+  CHECK(ClipMoment(early, 0, 24) == 0.0);
+  // As the game plays it: forward at its own pace, not frozen, not locked to the ground. An in point
+  // alone is played from there.
+  Clip plain = Make(0, 24);
+  CHECK(GamePlaysClip(plain));
+  plain.in = 40;
+  CHECK(GamePlaysClip(plain));
+  Clip other = plain;
+  other.speed = 0.5f;
+  CHECK(!GamePlaysClip(other));
+  other = plain;
+  other.reverse = true;
+  CHECK(!GamePlaysClip(other));
+  other = plain;
+  other.hold = true;
+  CHECK(!GamePlaysClip(other));
+  other = plain;
+  other.rate = 0.5f;
+  CHECK(!GamePlaysClip(other));
+  other = plain;
+  other.moment = 3.0;
+  CHECK(!GamePlaysClip(other));
+}
+
+// The game plays a cue only forward at its own pace, so a clip at another speed, reversed or frozen is
+// posed by the director at its moment even while the film runs, as a walk's stride is.
+void ASpedReversedOrFrozenClipIsPosed() {
+  // Twice as fast, 60 frames a second: two 60ths of the cue at each 60th of the film.
+  Clip fast = Make(0, 120, "Kneel");
+  fast.speed = 2.0f;
+  ClipFollower running;
+  std::vector<ClipOrder> orders = running.Tick(ShotWith({fast}), 10, 60, FilmPace::Running, OneEach);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 20) && orders[0].substeps == 1);
+  orders = running.Tick(ShotWith({fast}), 11, 60, FilmPace::Running, OneEach);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 22));
+  // Half as fast: in halves of a 60th, a new pose at each 60th of the film.
+  Clip slow = Make(0, 120, "Kneel");
+  slow.speed = 0.5f;
+  ClipFollower halves;
+  orders = halves.Tick(ShotWith({slow}), 10, 60, FilmPace::Running, OneEach);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 5) && orders[0].substeps == 2 &&
+        orders[0].units == 10);
+  // A stride's rate and the clip's speed go together: a quarter, in quarters.
+  slow.rate = 0.5f;
+  ClipFollower quarters;
+  orders = quarters.Tick(ShotWith({slow}), 10, 60, FilmPace::Running, OneEach);
+  CHECK(orders.size() == 1 && orders[0].substeps == 4 && orders[0].units == 10);
+  // Reversed: posed backward from its end.
+  Clip back = Make(0, 60, "Kneel");
+  back.reverse = true;
+  ClipFollower reversed;
+  orders = reversed.Tick(ShotWith({back}), 10, 60, FilmPace::Running, OneEach);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 50));
+  orders = reversed.Tick(ShotWith({back}), 11, 60, FilmPace::Running, OneEach);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 49));
+  // Frozen: posed once at its in point, then asked nothing while the film runs through it.
+  Clip still = Make(0, 60, "Kneel");
+  still.hold = true;
+  still.in = 33;
+  still.speed = 0.25f;
+  ClipFollower frozen;
+  orders = frozen.Tick(ShotWith({still}), 10, 60, FilmPace::Running, OneEach);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 33) && orders[0].substeps == 1);
+  for (double time = 10.5; time < 59.5; time += 0.5) {
+    CHECK(frozen.Tick(ShotWith({still}), time, 60, FilmPace::Running, OneEach).empty());
+  }
+  // Begun later in its cue, at its own pace: the game plays it from there.
+  Clip later = Make(0, 60, "Kneel");
+  later.in = 40;
+  ClipFollower played;
+  orders = played.Tick(ShotWith({later}), 0.1, 60, FilmPace::Running, OneEach);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::Play, "Kneel", 40));
+  // Standing before a reversed clip, he holds the moment it begins at (its end); after it, its start.
+  ClipFollower standing;
+  standing.Tick(ShotWith({back}), 30, 60, FilmPace::Standing, OneEach);
+  orders = standing.Tick(ShotWith({back}), 70, 60, FilmPace::Standing, OneEach);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 0));
+}
+
+// The speed a slider gives is taken to a round one near it, so that 1x (as the game plays it), half and
+// double are easy to find again; between them, to a hundredth.
+void ASpeedFromTheSliderIsRounded() {
+  CHECK(SnapClipSpeed(0.98f) == 1.0f && SnapClipSpeed(1.03f) == 1.0f);
+  CHECK(SnapClipSpeed(0.49f) == 0.5f && SnapClipSpeed(2.06f) == 2.0f && SnapClipSpeed(0.252f) == 0.25f);
+  CHECK(std::fabs(SnapClipSpeed(0.637f) - 0.64f) < 1e-6f);
+  CHECK(std::fabs(SnapClipSpeed(1.234f) - 1.23f) < 1e-6f);
+  CHECK(SnapClipSpeed(0.02f) == kSlowestClipSpeed && SnapClipSpeed(9.0f) == kFastestClipSpeed);
+  CHECK(SnapClipSpeed(std::numeric_limits<float>::quiet_NaN()) == 1.0f);
+}
+
+// A clip made as long as its cue plays once from its in point at its speed: what "Fit length" does.
+void AClipFitToItsCue() {
+  Clip clip = Make(0, 10);
+  CHECK_EQ(ClipFramesToPlay(clip, 120, 60), 120);   // two seconds at 60 frames a second
+  CHECK_EQ(ClipFramesToPlay(clip, 120, 24), 48);
+  clip.speed = 0.5f;
+  CHECK_EQ(ClipFramesToPlay(clip, 120, 60), 240);   // half as fast: twice as long
+  clip.in = 60;
+  CHECK_EQ(ClipFramesToPlay(clip, 120, 60), 120);   // what is left of it from a second in
+  clip.reverse = true;
+  CHECK_EQ(ClipFramesToPlay(clip, 120, 60), 120);   // backward, the same stretch
+  clip.in = 200;
+  CHECK_EQ(ClipFramesToPlay(clip, 120, 60), 1);     // begun past its end: a frame
+  // Not known, or a freeze frame (it has no length of its own): as long as it is.
+  CHECK_EQ(ClipFramesToPlay(Make(0, 37), 0, 60), 37);
+  Clip held = Make(0, 37);
+  held.hold = true;
+  CHECK_EQ(ClipFramesToPlay(held, 120, 60), 37);
+}
+
 }  // namespace
 
 int main() {
+  ASpeedFromTheSliderIsRounded();
+  AClipFitToItsCue();
+  AClipsSpeedDirectionInPointAndFreeze();
+  ASpedReversedOrFrozenClipIsPosed();
   AStrideLockedToTheGroundIsPosedAtItsMoment();
   AClipAtASlowerRateIsPosedAtItsOwnMoment();
   PlacingKeepsOrderAndNeverOverlaps();

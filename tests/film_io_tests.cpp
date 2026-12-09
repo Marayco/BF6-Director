@@ -28,7 +28,10 @@ bool Same(const CameraView& a, const CameraView& b) {
          a.ease == b.ease;
 }
 
-bool Same(const Clip& a, const Clip& b) { return a.start == b.start && a.length == b.length && a.label == b.label; }
+bool Same(const Clip& a, const Clip& b) {
+  return a.start == b.start && a.length == b.length && a.label == b.label && Exact(a.speed, b.speed) &&
+         a.reverse == b.reverse && a.in == b.in && a.hold == b.hold;
+}
 
 bool Same(const Walk& a, const Walk& b) {
   if (a.start != b.start || a.gait != b.gait || a.points.size() != b.points.size()) return false;
@@ -521,6 +524,54 @@ void TestAnAnimationClipIsKeptByItsPath() {
   CHECK(again.clips.size() == 2 && again.clips[1].label == "AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Back_01");
 }
 
+// A clip's speed, direction, in point and freeze frame are kept with it; a clip that has none of them
+// is written as clips were before they existed, and a film from before reads them as none.
+void TestAClipsSettingsAreWrittenAndRead() {
+  Film film = GameFilm();
+  Item actor = NewItem(3, ItemKind::Actor, "Lead");
+  Clip plain;
+  plain.start = 10;
+  plain.length = 40;
+  plain.label = "Kneel";
+  Clip set = plain;
+  set.start = 60;
+  set.speed = 0.25f;
+  set.reverse = true;
+  set.in = 45;
+  set.hold = true;
+  actor.clips = {plain, set};
+  film.shots[0].items.push_back(actor);
+  const std::string text = FilmToText(film);
+  CHECK(Has(text, "\"speed\": 0.25") && Has(text, "\"reverse\": true") && Has(text, "\"in\": 45") &&
+        Has(text, "\"hold\": true"));
+  const Film back = Opened(text);
+  const Item& read = ItemOf(back, 0, 1);
+  CHECK(read.clips.size() == 2 && Same(read.clips[0], plain) && Same(read.clips[1], set));
+  // The plain one says none of them.
+  Film only = GameFilm();
+  Item one = NewItem(3, ItemKind::Actor, "Lead");
+  one.clips = {plain};
+  only.shots[0].items.push_back(one);
+  const std::string plain_text = FilmToText(only);
+  CHECK(!Has(plain_text, "\"reverse\"") && !Has(plain_text, "\"in\"") && !Has(plain_text, "\"hold\""));
+  CHECK(Has(plain_text, "\"label\": \"Kneel\"\n"));   // its last field, as before
+  // Read with care: a speed past the ends is held to them, one that is no number or no speed is 1, an
+  // in point before the cue's start is its start.
+  const Film odd = Opened(OneShot(
+      "{\"id\": 2, \"clips\": [{\"start\": 0, \"length\": 10, \"label\": \"A\", \"speed\": 99, \"in\": -4},"
+      "{\"start\": 20, \"length\": 10, \"label\": \"B\", \"speed\": \"fast\", \"reverse\": 1},"
+      "{\"start\": 40, \"length\": 10, \"label\": \"C\", \"speed\": 0},"
+      "{\"start\": 60, \"length\": 10, \"label\": \"D\", \"speed\": 0.01}]}"));
+  const Item& clips = ItemOf(odd, 0, 0);
+  CHECK(clips.clips.size() == 4);
+  if (clips.clips.size() == 4) {
+    CHECK(Exact(clips.clips[0].speed, kFastestClipSpeed) && clips.clips[0].in == 0);
+    CHECK(Exact(clips.clips[1].speed, 1.0f) && !clips.clips[1].reverse);
+    CHECK(Exact(clips.clips[2].speed, 1.0f));
+    CHECK(Exact(clips.clips[3].speed, kSlowestClipSpeed));
+  }
+}
+
 void TestAnActorsWalksAreWrittenAndRead() {
   Film film = GameFilm();
   Item actor = NewItem(3, ItemKind::Actor, "Lead");
@@ -616,6 +667,7 @@ int main() {
   TestMissingFieldsAreDefaults();
   TestClipsAreKeptAsTheyAre();
   TestAnAnimationClipIsKeptByItsPath();
+  TestAClipsSettingsAreWrittenAndRead();
   TestAnActorsWalksAreWrittenAndRead();
   TestWalksAreReadInOrderAndWhatIsNotAWalkIsLeftOut();
   TestAKeysEaseIsWrittenByName();

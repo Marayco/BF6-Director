@@ -69,6 +69,9 @@ struct Travel {
 };
 // `b` after `a`: b counted from where a left him.
 Travel Then(const Travel& a, const Travel& b);
+// The travel that takes him back to where `travel` began, counted from where it left him:
+// Then(t, Undone(t)) goes nowhere.
+Travel Undone(const Travel& travel);
 // After `seconds` of the clip, from its first key; held at its last key after it.
 Travel TravelAt(const Trajectory& trajectory, double seconds);
 
@@ -81,6 +84,9 @@ struct CueTravel {
 // After `seconds` of the cue: a cue that loops travels on through each round, one that plays once
 // stays where it ended.
 Travel TravelInto(const CueTravel& cue, double seconds);
+// From `from` seconds of the cue to `to`, counted from where he stood at `from`; backward when `to`
+// comes first.
+Travel TravelBetween(const CueTravel& cue, double from, double to);
 // Whether the cue takes him anywhere at all: a centimetre or half a degree, at any moment.
 bool Moves(const CueTravel& cue);
 
