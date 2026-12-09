@@ -90,7 +90,7 @@ function Start-Stub([bool]$allowForeign, [string]$mode = '') {
   [pscustomobject]@{ proc = $proc; id = $proc.Id; marker = $info.marker; value = $info.value
                      thread = $info.thread; tick = $info.tick; add = $info.add; addThread = $info.add_thread
                      object = $info.object; objectTotal = $info.object_total; camera = $info.camera; fov = $info.fov
-                     timeScale = $info.time_scale
+                     timeScale = $info.time_scale; busyTotal = $info.busy_total
                      presenting = $info.presenting; debugLayer = $info.debug_layer; swap = $info.swap; queue = $info.queue
                      frames = $info.frames; framesLooked = $info.frames_looked; drawnPixels = $info.drawn_pixels
                      gpuErrors = $info.gpu_errors; gpuError = $info.gpu_error
@@ -491,6 +491,33 @@ try {
     "$($w.gate)" -eq $gateCode -and $w.total -ge 1)
   $null = Tool cmd --pid $b.id watch stop
   Check 'stand-in survived the watch' (-not $b.proc.HasExited)
+
+  # watch stop with a thread in the middle of its traps (2026-12-09 review): Windows gives a thread the
+  # debug registers its exception record holds, so one on its way through a trap as Stop cleared them
+  # went back armed, and its next write after the handler was gone was an exception nobody handled. The
+  # busy stand-in's thread writes its total 2,000 times a millisecond: watched, it is nearly always in a
+  # trap. Then the same with the plugin's unload, a watch still on.
+  $busy = Start-Stub $true '--busy'
+  $null = Tool inject --pid $busy.id --dll $dll
+  $rounds = 0
+  for ($i = 0; $i -lt 12 -and -not $busy.proc.HasExited; $i++) {
+    $r = Tool cmd --pid $busy.id watch $busy.busyTotal size 8
+    if ($r.code -ne 0) { break }
+    $null = ReadWhen { (Tool cmd --pid $busy.id watch state).json } { param($s) $s.total -ge 200 }
+    $r = Tool cmd --pid $busy.id watch stop
+    if ($r.code -ne 0) { break }
+    $rounds++
+  }
+  $from = U64Of (Tool cmd --pid $busy.id r $busy.busyTotal 8)
+  $on = ReadWhen { U64Of (Tool cmd --pid $busy.id r $busy.busyTotal 8) } { param($t) $null -ne $from -and $t -gt $from + 20000 }
+  Check 'watch stop: a thread in the middle of its traps goes on unwatched, every time' (
+    $rounds -eq 12 -and -not $busy.proc.HasExited -and $null -ne $from -and $on -gt $from + 20000)
+  $r = Tool cmd --pid $busy.id watch $busy.busyTotal size 8
+  $null = ReadWhen { (Tool cmd --pid $busy.id watch state).json } { param($s) $s.total -ge 200 }
+  $r = Tool eject --pid $busy.id
+  Start-Sleep -Milliseconds 300
+  Check 'eject: with a watch on, a thread in the middle of its traps goes on' ($r.code -eq 0 -and -not $busy.proc.HasExited)
+  Stop-Stub $busy
 
   # guard state: the physics guard goes in only in the supported build (plugin/physics_guard.h), so in
   # the stand-in its fault guard's gate was never made and lets nothing through.
@@ -1756,9 +1783,11 @@ try {
   Stop-Stub $a
   Stop-Stub $b
   Stop-Stub $g
+  Stop-Stub $busy
+  Stop-Stub $dying
   foreach ($id in $launched) { Stop-Pid $id }
   # A film a stand-in's plugin kept for the next one (core/film_carry.h) is not left in Documents.
-  foreach ($one in @($a, $b, $g)) {
+  foreach ($one in @($a, $b, $g, $busy)) {
     if ($one -and $one.id) {
       $kept = Join-Path ([Environment]::GetFolderPath('MyDocuments')) ("BF6 Director\carried-film-{0}.json" -f $one.id)
       Remove-Item -LiteralPath $kept -ErrorAction SilentlyContinue
@@ -1772,7 +1801,7 @@ if ((KeptFilmStamp) -ne $keptBefore) {
   $line = @(Get-Content -LiteralPath $keptFilm -TotalCount 2 -ErrorAction SilentlyContinue)
   if ($line.Count -ge 2 -and $line[1] -match '^game (\d+)') { $keptBy = [int]$Matches[1] }
 }
-$standIns = @(@($a, $b, $g) | Where-Object { $_ -and $_.id } | ForEach-Object { [int]$_.id })
+$standIns = @(@($a, $b, $g, $busy, $dying) | Where-Object { $_ -and $_.id } | ForEach-Object { [int]$_.id })
 Check 'the film kept for after a crash is not a stand-in''s to write' (-not ($standIns -contains $keptBy))
 
 if ($script:failures -eq 0) {

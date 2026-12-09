@@ -12,6 +12,8 @@
 //   host_stub <status file> [--window]     idle as above; --window also shows a window
 //   host_stub <status file> --d3d12        the same, and the window presents a frame through
 //                                          Direct3D 12 every tick (stub_d3d12.h)
+//   host_stub <status file> --busy         idle, and a thread of its own writes g_busy_total
+//                                          in bursts (a hot address for `watch`)
 //   host_stub --relaunch <args...>         start `host_stub <args...>` and exit with 0x1337
 //   host_stub --quit-after <ms>            exit with code 7 after that long
 
@@ -29,6 +31,9 @@ __declspec(dllexport) volatile char g_marker[17] = "BF6D-STUB-MARKER";
 __declspec(dllexport) volatile unsigned long long g_ticks = 0;
 __declspec(dllexport) volatile unsigned long g_add_thread = 0;
 __declspec(dllexport) volatile unsigned long long g_object_total = 0;
+// With --busy, a thread of its own adds 1 to this 2,000 times every millisecond or so: watched, it is
+// nearly always on its way through a trap.
+__declspec(dllexport) volatile unsigned long long g_busy_total = 0;
 // A camera transform in the engine's layout (rows right, up, back, position), for the fly
 // camera to steer: level, at (1, 2, 3).
 __declspec(dllexport) float g_camera[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 2, 3, 1};
@@ -87,6 +92,13 @@ Ticker* volatile g_ticker = nullptr;
 
 __declspec(noinline) Ticker* MakeTicker() { return new Ticker(); }
 
+DWORD WINAPI BusyWriter(void*) {
+  for (;;) {
+    for (int i = 0; i < 2000; ++i) g_busy_total = g_busy_total + 1;
+    Sleep(1);
+  }
+}
+
 bool Elevated() {
   HANDLE token = nullptr;
   if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
@@ -143,6 +155,11 @@ int wmain(int argc, wchar_t** argv) {
   }
   const bool d3d12 = argc >= 3 && std::wcscmp(argv[2], L"--d3d12") == 0;
   const bool windowed = d3d12 || (argc >= 3 && std::wcscmp(argv[2], L"--window") == 0);
+  if (argc >= 3 && std::wcscmp(argv[2], L"--busy") == 0) {
+    const HANDLE busy = CreateThread(nullptr, 0, BusyWriter, nullptr, 0, nullptr);
+    if (!busy) return 2;
+    CloseHandle(busy);
+  }
   // The picture comes first, so that the status file can say whether there is one.
   HWND window = nullptr;
   stub_gpu::Gpu gpu;
@@ -188,6 +205,7 @@ int wmain(int argc, wchar_t** argv) {
                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&g_drawn_pixels)),
                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&g_gpu_errors)),
                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&g_gpu_error[0])));
+  std::fprintf(f, "busy_total=0x%llX\n", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&g_busy_total)));
   std::fprintf(f, "picture_width=%u\npicture_height=%u\nrect=0x%llX\nrect_flat=0x%llX\nrect_total=0x%llX\n",
                presenting ? stub_gpu::kWidth : 0, presenting ? stub_gpu::kHeight : 0,
                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&g_rect[0])),

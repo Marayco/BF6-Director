@@ -8,11 +8,15 @@
 #include <mutex>
 
 #include "core/handler_gate.h"
+#include "core/watch_registers.h"
 
 namespace bf6d::data_watch {
 namespace {
 
 constexpr size_t kMaxHits = 64;   // distinct instructions kept
+// How long Stop leaves the handler in after each clearing of the registers, for a thread on its way
+// through a trap (a few microseconds, unless it is kept waiting) to reach it.
+constexpr DWORD kSettleMs = 50;
 
 std::mutex g_mutex;               // Start/Stop/Get; the handler takes no lock
 std::atomic<bool> g_on{false};
@@ -80,19 +84,23 @@ LONG CALLBACK Handler(EXCEPTION_POINTERS* info) {
       if (dr6 & (1ull << i)) Note(context, i);
     }
   }
-  context->Dr6 = 0;
+  // The thread goes back with the registers this context holds, whatever Stop set meanwhile: a watch
+  // that is off by now (read again, after the hit was noted) sends it back with none of its slots.
+  WatchRegisters registers;
+  registers.dr[0] = context->Dr0;
+  registers.dr[1] = context->Dr1;
+  registers.dr[2] = context->Dr2;
+  registers.dr[3] = context->Dr3;
+  registers.dr6 = dr6;
+  registers.dr7 = context->Dr7;
+  AfterWatchTrap(g_on.load(std::memory_order_acquire), &registers);
+  context->Dr0 = registers.dr[0];
+  context->Dr1 = registers.dr[1];
+  context->Dr2 = registers.dr[2];
+  context->Dr3 = registers.dr[3];
+  context->Dr6 = registers.dr6;
+  context->Dr7 = registers.dr7;
   return EXCEPTION_CONTINUE_EXECUTION;
-}
-
-DWORD64 Dr7For(size_t count, uint32_t size) {
-  const DWORD64 len = size == 1 ? 0 : size == 2 ? 1 : size == 8 ? 2 : 3;
-  DWORD64 dr7 = 0;
-  for (size_t i = 0; i < count; ++i) {
-    dr7 |= 1ull << (i * 2);                    // local enable
-    dr7 |= 1ull << (16 + i * 4);               // RW = 01: writes
-    dr7 |= len << (18 + i * 4);
-  }
-  return dr7;
 }
 
 // Sets (or clears, with no addresses) the debug registers of every other thread of the process.
@@ -117,7 +125,7 @@ uint32_t Apply(const std::vector<uintptr_t>& addresses, uint32_t size) {
         context.Dr2 = addresses.size() > 2 ? addresses[2] : 0;
         context.Dr3 = addresses.size() > 3 ? addresses[3] : 0;
         context.Dr6 = 0;
-        context.Dr7 = Dr7For(addresses.size(), size);
+        context.Dr7 = WatchDr7(addresses.size(), size);
         if (SetThreadContext(thread, &context)) ++done;
       }
       ResumeThread(thread);
@@ -171,11 +179,21 @@ bool Start(const std::vector<uintptr_t>& addresses, uint32_t size, std::string* 
 void Stop() {
   std::lock_guard<std::mutex> lock(g_mutex);
   if (!g_on && !g_gate.in_chain()) return;
-  Apply({}, 4);
+  // Off first: from here the handler sends every thread it meets back with no breakpoint of ours.
+  // Windows gives a thread that trapped the registers its exception record holds, not those Apply
+  // set while it was on its way, so clearing the threads' registers alone let one in the middle of a
+  // trap go back armed, and its next write, after the handler was gone, was an exception nobody
+  // handled (2026-12-09 review; the loop test's busy stand-in died of it at once).
   g_on = false;
-  // The handler stays in while a breakpoint may still be in flight; it comes out after the
-  // registers are clear, because no new single steps of ours can come then. The gate is closed
-  // and taken out, and a call that found it open is waited for, however long it takes.
+  Apply({}, 4);
+  // A thread already in the handler when g_on fell may have read it on, and goes back armed: once it
+  // is out, Apply again. The handler stays in meanwhile for a thread on its way through a trap, and
+  // for a while after, for one that trapped again before the second Apply reached it.
+  Sleep(kSettleMs);
+  Apply({}, 4);
+  Sleep(kSettleMs);
+  // The gate is closed and taken out, and a call that found it open is waited for, however long it
+  // takes.
   g_gate.Uninstall();
 }
 
