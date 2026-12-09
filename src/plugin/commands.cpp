@@ -2001,6 +2001,7 @@ std::string StageCommand(const Tokens& t) {
         .U64("releases", k.releases)
         .U64("quieted", k.quieted)
         .U64("paths", k.paths)
+        .U64("pinned", k.pinned)
         .U64("failures", k.failures)
         .Str("keep_error", k.error)
         .Bool("scanning", s.scanning)

@@ -3253,11 +3253,12 @@ bool Still(uintptr_t client_soldier, std::string* with) {
 // ended once, seen to walk or not: in a frozen world a walk does not show until the world runs.
 // He stays the soldier given whether it worked or not. Where he was put is kept (g_posts): the
 // level's state may still come after this.
-void SettlePlaced(uintptr_t client_soldier, const float lifted[3], float heading, bool fresh) {
+// Returns how far from his place he is left, along the ground; -1 when he was not found.
+float SettlePlaced(uintptr_t client_soldier, const float lifted[3], float heading, bool fresh) {
   std::lock_guard<std::mutex> settle(g_settle_mutex);
   Cast cast;
   std::string error;
-  if (!Resolve(client_soldier, &cast, &error)) return;
+  if (!Resolve(client_soldier, &cast, &error)) return -1;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     Post& post = g_posts[cast.soldier];
@@ -3342,10 +3343,11 @@ void SettlePlaced(uintptr_t client_soldier, const float lifted[3], float heading
       if (!standing.turned) did += ", a turn did not hold: " + error;
     }
   }
-  if (did.empty() && standing.turned) return;   // as most are: put there, turned, done
+  if (did.empty() && standing.turned) return standing.off;   // as most are: put there, turned, done
   log::Line("stage: settled %p%s; he is %.2f m from his place, %s%s%s", reinterpret_cast<void*>(cast.soldier), did.c_str(),
             standing.off, standing.turned ? "turned" : "NOT turned", standing.walking ? ", WALKING" : "",
             standing.mailbox ? ", with something in his mailbox" : "");
+  return standing.off;
 }
 
 std::vector<uintptr_t> KeptSoldiers();   // the soldiers the keeper holds on a mark (below)
@@ -4068,6 +4070,7 @@ struct Held {
   bool ever_turned = false;
   std::chrono::steady_clock::time_point turned_at{};
   Tug tug;                     // the level taking him back (core/cast ShouldRelease)
+  Pin pin;                     // one of the director's own the game holds off his mark (core/cast NextForPinned)
 };
 
 double Seconds(std::chrono::steady_clock::time_point at) {
@@ -4420,6 +4423,8 @@ void KeepLoop() {
         // Moved with his mark; and put down again once the floor under a mark he was dropped onto
         // from a guess is known (in a frozen world he would hang where he was dropped from).
         bool move = !h.ever || Apart(mark.position, h.sent) > kMoved || h.lift - lift > 0.1f;
+        // A mark moved starts a pin over: the game may let him have the new place.
+        if (move) h.pin = Pin{};
         bool strayed = false;
         float facing = mark.heading;
         if (!move && now - h.at > kPatience) {
@@ -4445,7 +4450,26 @@ void KeepLoop() {
         // end it (measured live 2026-12-08: put back three times in 6 s, 7 m off each time). So he
         // is settled as when he was placed, which ends it.
         if (strayed && !performing && IsMade(mark.client_soldier)) {
-          SettlePlaced(mark.client_soldier, lifted, facing, false);
+          // One the game holds off his mark is not settled again and again for nothing (core/cast
+          // NextForPinned; regression 2026-12-09: 707 settles in 3.5 hours, none held).
+          const PinStep step = NextForPinned(h.pin, Seconds(now));
+          if (step == PinStep::Wait) continue;
+          if (step == PinStep::Release) {
+            Release(mark, &h);
+            NoteRelease(&h.pin);
+            busy = true;
+            continue;
+          }
+          const bool was_pinned = PinnedNow(h.pin);
+          const float off = SettlePlaced(mark.client_soldier, lifted, facing, false);
+          if (off >= 0) NoteSettle(&h.pin, off <= kStray, Seconds(std::chrono::steady_clock::now()));
+          if (PinnedNow(h.pin) && !was_pinned) {
+            log::Line("stage: %p is held %.2f m off his mark by the game: %d settles in a row did not hold; a release "
+                      "is tried, then he is settled again after %.0f s, longer each time",
+                      reinterpret_cast<void*>(mark.client_soldier), off, kPinTries, kPinRest);
+          } else if (was_pinned && !PinnedNow(h.pin)) {
+            log::Line("stage: %p is on his mark again", reinterpret_cast<void*>(mark.client_soldier));
+          }
           for (int i = 0; i < 3; ++i) h.sent[i] = mark.position[i];
           h.lift = lift;
           h.ever = true;
@@ -4479,6 +4503,12 @@ void KeepLoop() {
             if (Refresh(&ignored)) scanned = std::chrono::steady_clock::now();
           }
         }
+      }
+      {
+        const size_t pinned = static_cast<size_t>(
+            std::count_if(held.begin(), held.end(), [](const auto& one) { return PinnedNow(one.second.pin); }));
+        std::lock_guard<std::mutex> lock(g_keep_mutex);
+        g_kept.pinned = pinned;
       }
       // The stage's soldiers that no mark keeps (the spares, the one shown in the catalog, one
       // whose actor has no mark): what lies in their mailboxes is taken out as well, on every pass

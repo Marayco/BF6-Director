@@ -343,6 +343,53 @@ void TestASoldierOfTheDirectorsOwnIsNeverReleased() {
   CHECK(!ShouldRelease(tug, 4.0, true));
 }
 
+// Regression, 2026-12-09 (pid 24152): Actor 1, a soldier of the director's own, was held 88 m off
+// his mark by the game from 14:40, and the keeper settled him every 2.2 s for 3.5 hours (707
+// settles, two teleports each), not one of which held. Three settles in a row that leave him off:
+// one release is tried, then he is settled again less and less often; a settle that holds, or a
+// mark moved, starts it over.
+void TestAPinnedSoldierIsNotSettledForever() {
+  Pin pin;
+  CHECK(NextForPinned(pin, 0.0) == PinStep::Settle);
+  NoteSettle(&pin, false, 0.0);
+  NoteSettle(&pin, false, 2.2);
+  CHECK(!PinnedNow(pin));
+  CHECK(NextForPinned(pin, 4.4) == PinStep::Settle);    // twice is not yet a pin
+  NoteSettle(&pin, false, 4.4);
+  CHECK(PinnedNow(pin));
+  CHECK(NextForPinned(pin, 6.6) == PinStep::Release);   // three in a row: one release
+  NoteRelease(&pin);
+  CHECK(NextForPinned(pin, 6.7) == PinStep::Settle);    // then a settle, to see if it helped
+  NoteSettle(&pin, false, 8.8);
+  CHECK(NextForPinned(pin, 9.0) == PinStep::Wait);      // it did not: left be
+  CHECK(NextForPinned(pin, 8.8 + kPinRest - 0.1) == PinStep::Wait);
+  CHECK(NextForPinned(pin, 8.8 + kPinRest) == PinStep::Settle);
+  NoteSettle(&pin, false, 8.8 + kPinRest);
+  CHECK(NextForPinned(pin, 8.8 + 2.5 * kPinRest) == PinStep::Wait);   // longer each time
+  CHECK(NextForPinned(pin, 8.8 + 3.0 * kPinRest) == PinStep::Settle);
+  NoteSettle(&pin, true, 200.0);                         // he held: over
+  CHECK(!PinnedNow(pin));
+  CHECK(NextForPinned(pin, 200.1) == PinStep::Settle);
+  NoteSettle(&pin, false, 201.0);
+  NoteSettle(&pin, false, 203.0);
+  NoteSettle(&pin, false, 205.0);
+  CHECK(NextForPinned(pin, 206.0) == PinStep::Release);  // a new pin is released again
+
+  // The night of 2026-12-09 again: a pass every 2.2 s for 3.5 hours, none holding.
+  Pin night;
+  int settles = 0, releases = 0;
+  for (double t = 0; t < 3.5 * 3600; t += 2.2) {
+    switch (NextForPinned(night, t)) {
+      case PinStep::Settle: ++settles; NoteSettle(&night, false, t); break;
+      case PinStep::Release: ++releases; NoteRelease(&night); break;
+      case PinStep::Wait: break;
+    }
+  }
+  CHECK(releases == 1);
+  CHECK(settles <= 60);    // was 707
+  CHECK(settles >= 10);    // still tried now and then: what held him may let go
+}
+
 // A soldier with nothing to play is turned by his own AI to where he aims, and the game keeps that
 // as a yaw of its own: pi minus the heading, from 0 up to a whole turn (measured live 2026-12-08:
 // a soldier at heading 1.2 held 1.9416 there, and -2.5 written came back as 3.7832).
@@ -1412,6 +1459,7 @@ int main() {
   TestHeadingsAreComparedTheShortWayRound();
   TestTheKeeperReleasesASoldierTheLevelKeepsTakingBack();
   TestASoldierOfTheDirectorsOwnIsNeverReleased();
+  TestAPinnedSoldierIsNotSettledForever();
   TestTheAimIsKeptAsAYawOfItsOwn();
   TestTheReleaseIsAFlinchWhereHeStands();
   TestAStateTheDirectorDidNotPlayIsTheLevels();

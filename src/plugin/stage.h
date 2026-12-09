@@ -409,6 +409,7 @@ struct Kept {
   uint64_t releases = 0; // soldiers let go of by the level's own looping state (stage.cpp Release)
   uint64_t quieted = 0;  // times something was taken out of the mailbox of a soldier of the director's own
   uint64_t paths = 0;    // times the following of a waypoint path was paused for one (stage.cpp HoldPaths)
+  size_t pinned = 0;     // of the director's own, those the game holds off their marks now (core/cast Pin)
   uint64_t failures = 0;
   std::string error;     // the last move's that failed
 };

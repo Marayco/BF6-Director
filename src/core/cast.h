@@ -144,6 +144,28 @@ struct Tug {
 // soldier of the director's own (`made`): nothing of the level's holds him once its state is
 // stopped (ShouldClearMailbox), so one who is pushed off his mark is put back and no more.
 bool ShouldRelease(const Tug& tug, double now, bool made);
+
+// A soldier of the director's own the game holds off his mark: each settle (plugin/stage.cpp
+// SettlePlaced) ends with him still off it. Regression, 2026-12-09 (pid 24152): Actor 1 was held 88
+// m away from 14:40, and the keeper settled him every 2.2 s for 3.5 hours (707 settles, two
+// teleports each), none of which held; what held him is not known. After kPinTries such settles in
+// a row, one release (an in-place cue, as for the level's own looping states) is tried and settled
+// after; then he is settled again only after kPinRest seconds, twice that the next time, up to
+// kPinRestMost. A settle that holds, or a mark moved, starts it over.
+struct Pin {
+  int failed = 0;           // settles in a row that left him off his mark
+  bool released = false;    // the release was tried since the last settle that held
+  double rest = 0;          // seconds left between settles now
+  double next = 0;          // seconds: no settle before this
+};
+enum class PinStep { Settle, Release, Wait };
+inline constexpr int kPinTries = 3;
+inline constexpr double kPinRest = 30.0;
+inline constexpr double kPinRestMost = 600.0;
+PinStep NextForPinned(const Pin& pin, double now);
+void NoteSettle(Pin* pin, bool held, double now);
+void NoteRelease(Pin* pin);
+bool PinnedNow(const Pin& pin);
 // The cues to try for a release, best first: flinches from the front, then other flinches, then
 // the rest (a cue plays only on the kind of motion machine it was made for).
 std::vector<size_t> ReleaseCues(const std::vector<std::string>& names);

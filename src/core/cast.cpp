@@ -339,6 +339,27 @@ bool ShouldRelease(const Tug& tug, double now, bool made) {
   return recent >= kPutBacks || tug.failed_turns >= kFailedTurns;
 }
 
+PinStep NextForPinned(const Pin& pin, double now) {
+  if (pin.failed >= kPinTries && !pin.released) return PinStep::Release;
+  return now < pin.next ? PinStep::Wait : PinStep::Settle;
+}
+
+void NoteSettle(Pin* pin, bool held, double now) {
+  if (held) {
+    *pin = Pin{};
+    return;
+  }
+  ++pin->failed;
+  // Before the release he is tried again at the keeper's own pace; after it, less and less often.
+  if (!pin->released) return;
+  pin->rest = pin->rest <= 0 ? kPinRest : std::min(pin->rest * 2, kPinRestMost);
+  pin->next = now + pin->rest;
+}
+
+void NoteRelease(Pin* pin) { pin->released = true; }
+
+bool PinnedNow(const Pin& pin) { return pin.failed >= kPinTries; }
+
 std::vector<size_t> ReleaseCues(const std::vector<std::string>& names) {
   const auto rank = [](const std::string& name) {
     std::string lower(name);
