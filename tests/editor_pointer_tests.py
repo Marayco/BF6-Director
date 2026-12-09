@@ -9,6 +9,10 @@ anything about the game: the lab stands in for it.
 
     py -3.12 tests/editor_pointer_tests.py
 
+The tests are independent of each other (each lab run is a process of its own, with a fixed time
+step a frame), so they run side by side, BF6_TEST_JOBS at a time (3 when it is not set; the build
+passes its -TestJobs on), and what each says is printed in the order of the tests.
+
 Where things are is measured off a shot of the lab at this size and scale (bf6-ui-lab --shot).
 When the editor's layout changes, take a new shot and put the numbers below right; the first
 checks fail clearly when they are off.
@@ -22,6 +26,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import traceback
+from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LAB = os.path.join(ROOT, "build", "ui", "bf6-ui-lab.exe")
@@ -62,14 +69,27 @@ KITS = [
 
 checks = 0
 failures = 0
+_counting = threading.Lock()
+_test = threading.local()
+
+
+def say(text: str) -> None:
+    """A line of the test that runs on this thread, printed with the rest of its lines at its turn."""
+    lines = getattr(_test, "lines", None)
+    if lines is None:
+        print(text)
+    else:
+        lines.append(text)
 
 
 def check(name: str, condition) -> None:
     global checks, failures
-    checks += 1
+    with _counting:
+        checks += 1
+        if not condition:
+            failures += 1
     if not condition:
-        failures += 1
-        print(f"FAIL {name}")
+        say(f"FAIL {name}")
 
 
 def row(index: int) -> str:
@@ -92,7 +112,7 @@ def lab(script: str, state: str = "camera", size: str = SIZE, scale: str = SCALE
             [LAB, "--size", size, "--scale", scale, "--state", state, "--shot", shot, "--script", script],
             capture_output=True, text=True, timeout=120)
     if done.returncode != 0:
-        print(f"FAIL the lab ended with {done.returncode} for: {script}\n{done.stderr.strip()}")
+        say(f"FAIL the lab ended with {done.returncode} for: {script}\n{done.stderr.strip()}")
         return {}
     return json.loads(done.stdout.strip().splitlines()[-1])
 
@@ -812,23 +832,36 @@ def main() -> int:
     if stale():
         print("SKIP editor_pointer_tests: the UI lab is older than its sources (scripts/build.ps1 -Target ui)")
         return 0
-    test_the_key_list()
-    test_the_timeline()
-    test_the_ease()
-    test_the_editor_size()
-    test_pause()
-    test_placing_a_new_actor()
-    test_giving_a_new_actor_up()
-    test_the_catalogs_eye()
-    test_selecting_while_the_game_is_busy()
-    test_the_catalogs_cards()
-    test_removing_the_levels_soldiers()
-    test_the_animation_browser()
-    test_a_performances_timing()
-    test_removing_an_actor_by_its_action()
-    test_the_walk_tool()
-    test_recording_an_actors_take()
-    test_folding_perform()
+    tests = [test_the_key_list, test_the_timeline, test_the_ease, test_the_editor_size, test_pause,
+             test_placing_a_new_actor, test_giving_a_new_actor_up, test_the_catalogs_eye,
+             test_selecting_while_the_game_is_busy, test_the_catalogs_cards, test_removing_the_levels_soldiers,
+             test_the_animation_browser, test_a_performances_timing, test_removing_an_actor_by_its_action,
+             test_the_walk_tool, test_recording_an_actors_take, test_folding_perform]
+    # The longest go first (the walk tool runs the lab 21 times, the key list and the timeline 13).
+    first = [test_the_walk_tool, test_the_key_list, test_the_timeline]
+    order = first + [test for test in tests if test not in first]
+
+    def run(test) -> list[str]:
+        # A test that raises is a failure: what it said before, and how it fell, are printed at its turn.
+        global failures
+        _test.lines = []
+        try:
+            test()
+        except Exception:
+            with _counting:
+                failures += 1
+            _test.lines.append(f"FAIL {test.__name__} raised\n{traceback.format_exc().rstrip()}")
+        return _test.lines
+
+    try:
+        workers = max(1, int(os.environ.get("BF6_TEST_JOBS", "3")))
+    except ValueError:
+        workers = 3
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        running = {test: pool.submit(run, test) for test in order}
+        for test in tests:
+            for line in running[test].result():
+                print(line)
     print(f"{'PASS' if failures == 0 else 'FAIL'} editor_pointer_tests ({checks} checks, {failures} failed)")
     return 1 if failures else 0
 
