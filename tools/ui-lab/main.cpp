@@ -2100,6 +2100,10 @@ int wmain(int argc, wchar_t** argv) {
           for (const auto& [name, rect] : editor.boxes()) {
             boxes += (boxes.empty() ? "\"" : ",\"") + protocol::Escape(name) + "\":" + place(rect);
           }
+          // Where the last press on a vehicle took it on the ground.
+          const float* grab = editor.vehicle_grab();
+          std::printf("\"vehicle_grab\":[%.3f,%.3f,%.3f],", static_cast<double>(grab[0]), static_cast<double>(grab[1]),
+                      static_cast<double>(grab[2]));
           std::printf("\"actor_menu\":%d,\"actor_menu_at\":%s,\"copied\":%d,\"clip_run\":[%d,%d,%d],\"time_open\":%s,"
                       "\"keep_pose_open\":%s,\"keep_pose_at\":%s,\"shelf\":{\"poses\":[%s],\"favourites\":%s,\"recent\":%s},"
                       "\"shelf_at\":%s,\"first_pose_at\":%s,\"typing\":%s,\"browser_open\":%s,\"boxes\":{%s}}\n",

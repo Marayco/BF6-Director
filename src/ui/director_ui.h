@@ -39,6 +39,7 @@
 #include "core/settings_io.h"
 #include "core/ui_layout.h"
 #include "core/vehicle_kinds.h"
+#include "core/walk_plan.h"
 #include "imgui.h"
 #include "ui/files.h"
 #include "ui/ui_style.h"
@@ -603,6 +604,8 @@ class DirectorUi {
   // The vehicle the Vehicle page shows, and whether R turns it with the mouse.
   int shown_vehicle() const { return ShownVehicle(); }
   bool vehicle_following() const { return vehicle_following_; }
+  // Where on the ground the last press on a vehicle in the picture took it, a turn's too (three floats).
+  const float* vehicle_grab() const { return vehicle_drag_origin_; }
   // A vehicle's row in the outliner as it was laid out in the last frame; empty when it was not.
   Rect vehicle_row(int item_id) const;
   // The Settings window, a window of its own: the keys, each one changeable, and the editor.
@@ -832,9 +835,11 @@ class DirectorUi {
   void DrawWalksInPicture(ImDrawList* list, const CameraView& view, float aspect);
   // The picture's input for walks: a point added, picked or dragged. True when it took the click.
   bool WalkInput(ImDrawList* list, const CameraView& view, float aspect, float u, float v, bool hovered, bool flying);
-  // Whether a point of a walk WalkInput would pick (a picked actor's, or the walk tool's actor's) is at
-  // (u, v) of the picture (director_ui.cpp): the vehicles under it leave it the click.
-  bool WalkPointUnder(const CameraView& view, float aspect, float u, float v) const;
+  // The point of a walk at (u, v) of the picture that a click picks (a picked actor's walks, or the walk
+  // tool's actor's), with the actor it is of (director_ui.cpp). The one place that decides it: WalkInput
+  // picks with it, and the vehicles under such a point leave it the click.
+  bool WalkPointUnder(const CameraView& view, float aspect, float u, float v, int* item_id = nullptr,
+                      WalkPick* pick = nullptr) const;
   // The walk tool's pop-up in the picture's corner (Walk, Run, Done): before the picture's input, so
   // its buttons are under the pointer rather than the picture.
   void DrawWalkTool(ImDrawList* list);

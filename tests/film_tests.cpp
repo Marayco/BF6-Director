@@ -692,7 +692,7 @@ void TestRemovingSeveralKeys() {
 }
 
 // A step given up while it is being made (Esc while a new actor is still being placed) leaves no
-// trace: the film as it was before it, the selection too, and nothing to redo.
+// trace: the film as it was before it, the selection too, and nothing of it to redo.
 void TestAStepGivenUpLeavesNoTrace() {
   Document doc(TwoShots());
   doc.Select(3);
@@ -713,6 +713,41 @@ void TestAStepGivenUpLeavesNoTrace() {
   CHECK(!doc.AbandonGesture("place-actor"));
   CHECK(doc.shot().items.size() == items + 1);
   CHECK(!doc.AbandonGesture(""));
+}
+
+// A step given up gives back what there was to redo before it (2026-12-09 review: a vehicle let go
+// inside another, or a turn given up with Esc, left Ctrl+Y with "Nothing to redo").
+void TestAStepGivenUpKeepsTheRedo() {
+  Document doc(TwoShots());
+  doc.Select(3);
+  doc.EditSelected("Change focal length")->focal_mm = 50.0f;
+  CHECK(doc.Undo() && doc.CanRedo() && doc.RedoLabel() == "Change focal length");
+  // A drag in the picture (item 2 stands in for a vehicle): its first edit opens the step, and that
+  // ends what there was to redo.
+  for (int i = 0; i < 3; ++i) doc.EditItem(2, "Move vehicle", "drag-vehicle")->position[0] = static_cast<float>(i + 1);
+  CHECK(!doc.CanRedo());
+  CHECK(doc.AbandonGesture("drag-vehicle"));
+  CHECK(doc.CanRedo() && doc.RedoLabel() == "Change focal length");
+  CHECK(doc.UndoLabel() != "Move vehicle");
+  CHECK(doc.Redo() && doc.selected()->focal_mm == 50.0f);
+  CHECK(!doc.CanRedo());
+
+  // A gesture split by another edit: that edit ended the redo for good, and giving up the gesture's
+  // newest step gives back only what that step found (nothing).
+  CHECK(doc.Undo() && doc.CanRedo());
+  doc.EditItem(2, "Turn vehicle", "turn-vehicle")->heading = 10.0f;
+  doc.EditSelected("Change focal length")->focal_mm = 35.0f;
+  doc.EditItem(2, "Turn vehicle", "turn-vehicle")->heading = 20.0f;
+  CHECK(doc.AbandonGesture("turn-vehicle"));
+  CHECK(!doc.CanRedo());
+  CHECK(doc.selected()->focal_mm == 35.0f && doc.UndoLabel() == "Change focal length");
+
+  // A gesture that ended keeps nothing to give back: abandoning it later is refused, and the redo it
+  // ended stays ended.
+  CHECK(doc.Undo() && doc.Undo() && doc.CanRedo());
+  doc.EditItem(2, "Move vehicle", "drag-vehicle")->position[0] = 9.0f;
+  doc.EndGesture();
+  CHECK(!doc.AbandonGesture("drag-vehicle") && !doc.CanRedo());
 }
 
 // An item added beside the selection (a new actor carried by the pointer: the camera in use stays
@@ -768,5 +803,6 @@ int main() {
   TestMovingSeveralKeysTogether();
   TestRemovingSeveralKeys();
   TestAStepGivenUpLeavesNoTrace();
+  TestAStepGivenUpKeepsTheRedo();
   return test::Finish("film_tests");
 }

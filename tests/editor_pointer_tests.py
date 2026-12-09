@@ -905,6 +905,17 @@ def test_turning_a_vehicle() -> None:
     split = lab(f"{follow}; run add-camera; wait; move {on_screen(tank, 120)}; wait; esc; esc up; wait", state="vehicles-apart")
     check("a turn split by another edit is given up whole",
           vehicle(split, "M1 Abrams").get("heading") == 300 and split.get("can_redo") is False)
+    # With something to redo first, Esc gives it back (2026-12-09 review: the turn given up took it).
+    undone = "run add-camera; wait; run undo; wait"
+    redo = lab(undone, state="vehicles-apart")
+    going = lab(f"{undone}; {follow}", state="vehicles-apart")
+    check("a turn with something to redo turns, and ends the redo while it goes",
+          vehicle(going, "M1 Abrams").get("heading") != 300 and going.get("can_redo") is False)
+    kept = lab(f"{undone}; {follow}; esc; esc up; wait", state="vehicles-apart")
+    check("Esc gives a turn up with something to redo: it faces as before",
+          kept.get("vehicle_following") is False and vehicle(kept, "M1 Abrams").get("heading") == 300)
+    check("and what there was to redo is there still",
+          redo.get("can_redo") is True and kept.get("can_redo") is True and kept.get("redo") == redo.get("redo"))
 
     # The turn is the vehicle's it began on (2026-12-09 review: R turned whichever vehicle the page showed).
     other = lab(f"{follow}; move {row_of(heli)}; wait; down; up; wait; move {on_screen(tank, 200)}; wait", state="vehicles-apart")
@@ -928,6 +939,15 @@ def test_turning_a_vehicle() -> None:
           len(vehicles(carried)) == 2 and carried.get("vehicle_following") is False and carried.get("placing_vehicle") == 0)
     check("leaving the others as they faced", vehicle(carried, "M1 Abrams").get("heading") == 300
           and vehicle(carried, "UH-60 Black Hawk").get("heading") == 30)
+    # Another vehicle shown while one is carried: R names the one carried (2026-12-09 review: it named the
+    # one the page showed).
+    shown = lab(f"run place-vehicle; wait; move {clear}; wait; move {row_of(heli)}; wait; down; up; wait; run rotate-actors; wait",
+                state="vehicles-apart")
+    new_one = [one for one in vehicles(shown) if one.get("id") == shown.get("placing_vehicle")]
+    check("a vehicle carried while another is shown is carried still",
+          len(new_one) == 1 and shown.get("shown_vehicle") == heli.get("id") and shown.get("vehicle_following") is False)
+    check("and R says to put that one down", len(new_one) == 1 and
+          f"Click to put {new_one[0].get('name')} down first" in shown.get("said", "") and "UH-60" not in shown.get("said", ""))
 
 
 def test_dragging_a_vehicle() -> None:
@@ -941,6 +961,17 @@ def test_dragging_a_vehicle() -> None:
     turned = vehicle(escaped, "M1 Abrams")
     check("a vehicle turned by a drag is turned", turned.get("heading") not in (None, 300))
     check("and Esc while the drag is held leaves it where it stands", same_place(turned, tank))
+    # The same with the turning grab the first of the session (2026-12-09 review: the check above had a
+    # moving grab at the same pixel first, which noted the place the turning grab was to note).
+    moved_grab = lab(f"move {on_screen(tank)}; down; wait; up; wait", state="vehicles-drag-turn")
+    first = lab(f"run rotate-actors; wait; move {on_screen(tank)}; down; wait; move {on_screen(tank, 40)}; wait; esc; esc up; "
+                f"wait; move {on_screen(tank, 80)}; wait; up; wait", state="vehicles-drag-turn")
+    turned_first = vehicle(first, "M1 Abrams")
+    check("a first grab that turns turns", turned_first.get("heading") not in (None, 300))
+    check("and Esc while it is held leaves it where it stands", same_place(turned_first, tank))
+    grab, noted = moved_grab.get("vehicle_grab") or [0, 0, 0], first.get("vehicle_grab") or [0, 0, 0]
+    check("a grab notes where on the ground it took the vehicle", apart(grab, where(tank)) < 3)
+    check("and one that turns notes it too", apart(noted, grab) < 0.001)
 
     # Let go inside another vehicle: back where it was, with no step left of it (2026-12-09 review: an undo step
     # that changed nothing). "vehicles" has the helicopter near the tank.
@@ -951,6 +982,18 @@ def test_dragging_a_vehicle() -> None:
     check("a vehicle let go inside another goes back", same_place(vehicle(into, "M1 Abrams"), tank)
           and vehicle(into, "M1 Abrams").get("heading") == 300)
     check("and leaves nothing to undo", into.get("undo") == near.get("undo") and into.get("can_redo") is False)
+    # With something to redo first (2026-12-09 review: the drag given up took Ctrl+Y's step with it).
+    undone = "run add-camera; wait; run undo; wait"
+    redo = lab(undone, state="vehicles")
+    check("the lab has something to redo", redo.get("can_redo") is True and redo.get("redo") not in (None, ""))
+    into_heli = f"{undone}; move {on_screen(tank)}; down; wait; move {on_screen(tank, -40, -10)}; wait; move {on_screen(heli)}; wait"
+    held = lab(into_heli, state="vehicles")
+    check("a drag with something to redo moves it, and ends the redo while it goes",
+          not same_place(vehicle(held, "M1 Abrams"), tank) and held.get("can_redo") is False)
+    kept = lab(f"{into_heli}; up; wait", state="vehicles")
+    check("a vehicle let go inside another goes back with something to redo", same_place(vehicle(kept, "M1 Abrams"), tank))
+    check("and what there was to redo is there still",
+          kept.get("can_redo") is True and kept.get("redo") == redo.get("redo") and kept.get("undo") == redo.get("undo"))
     moved = lab(f"move {on_screen(tank)}; down; wait; move {on_screen(tank, 40, 15)}; wait; up; wait", state="vehicles")
     check("a vehicle let go where it is clear stays there, one step",
           not same_place(vehicle(moved, "M1 Abrams"), tank) and moved.get("undo") == "Move vehicle")

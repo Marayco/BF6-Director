@@ -49,8 +49,8 @@ bool ChordPressed(const Chord& chord, bool repeat) {
 // The undo step a new actor is added and placed in while the pointer carries it.
 constexpr char kPlaceGesture[] = "place-actor";
 
-// How near a walk's dot a click picks it, of the picture's height: walk_tool.cpp's kPointReach, which
-// WalkInput picks with. The two must agree.
+// How near a walk's dot a click picks it, of the picture's height (DirectorUi::WalkPointUnder, which
+// WalkInput in walk_tool.cpp picks with too).
 constexpr float kWalkPointReach = 0.014f;
 
 // A heading in degrees, 0 up to 360, as an actor keeps its facing.
@@ -1149,13 +1149,17 @@ bool DirectorUi::ActorFeet(const Item& item, float out[3]) const {
   return true;
 }
 
-// As WalkInput's point_under picks (walk_tool.cpp): the walks of the picked actors and of the one the
-// walk tool draws for.
-bool DirectorUi::WalkPointUnder(const CameraView& view, float aspect, float u, float v) const {
+// The walks of the picked actors and of the one the walk tool draws for.
+bool DirectorUi::WalkPointUnder(const CameraView& view, float aspect, float u, float v, int* item_id,
+                                WalkPick* pick) const {
   for (const Item& item : doc_->shot().items) {
     if (item.kind != ItemKind::Actor || item.hidden || item.walks.empty()) continue;
     if (!picks_.count(item.id) && item.id != walk_actor_) continue;
-    if (WalkPointAt(item.walks, view, aspect, u, v, kWalkPointReach).walk >= 0) return true;
+    const WalkPick found = WalkPointAt(item.walks, view, aspect, u, v, kWalkPointReach);
+    if (found.walk < 0) continue;
+    if (item_id) *item_id = item.id;
+    if (pick) *pick = found;
+    return true;
   }
   return false;
 }

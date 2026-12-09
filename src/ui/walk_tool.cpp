@@ -18,7 +18,6 @@ namespace {
 constexpr const char* kDrawGesture = "draw-walk";
 constexpr const char* kPointGesture = "drag-walk-point";
 constexpr const char* kBarGesture = "drag-walk";
-constexpr float kPointReach = 0.014f;   // of the picture's height, around a point's dot
 
 const char* GaitTitle(Gait gait) { return gait == Gait::Run ? "Run" : gait == Gait::Crouch ? "Crouch" : "Walk"; }
 
@@ -232,20 +231,9 @@ bool DirectorUi::WalkInput(ImDrawList* list, const CameraView& view, float aspec
   if (walk_actor_ != 0 && !drawing) EndWalkTool();
   FollowDrawnWalk();
 
-  // A point of a picked actor's walk under the pointer: picked, and dragged along the ground.
-  const auto point_under = [&](int* item_id, WalkPick* pick) {
-    for (const Item& item : doc_->shot().items) {
-      if (item.kind != ItemKind::Actor || item.hidden || item.walks.empty()) continue;
-      if (!picks_.count(item.id) && item.id != walk_actor_) continue;
-      const WalkPick found = WalkPointAt(item.walks, view, aspect, u, v, kPointReach);
-      if (found.walk >= 0) {
-        *item_id = item.id;
-        *pick = found;
-        return true;
-      }
-    }
-    return false;
-  };
+  // A point of a picked actor's walk under the pointer: picked, and dragged along the ground. Picked as
+  // the vehicles see it (director_ui.cpp), so a point they leave the click to is always taken here.
+  const auto point_under = [&](int* item_id, WalkPick* pick) { return WalkPointUnder(view, aspect, u, v, item_id, pick); };
   bool took = false;
   if (ImGui::IsItemActivated() && !flying) {
     int item_id = 0;

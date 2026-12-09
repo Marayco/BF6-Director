@@ -255,13 +255,13 @@ void Document::SelectShot(int index) {
   if (index < 0 || index >= static_cast<int>(state_.film.shots.size()) || index == state_.shot) return;
   state_.shot = index;
   state_.selected = 0;
-  gesture_.clear();
+  EndGesture();
   ClampView();
 }
 
 void Document::Select(int item_id) {
   state_.selected = FindItem(item_id) ? item_id : 0;
-  gesture_.clear();
+  EndGesture();
 }
 
 void Document::SetPlayhead(int frame) {
@@ -383,6 +383,9 @@ void Document::BeginEdit(std::string_view label, std::string_view gesture) {
   if (!same_gesture) {
     undo_.push_back({state_, std::string(label)});
     if (undo_.size() > kUndoLimit) undo_.erase(undo_.begin());
+    // A gesture's step keeps what it ends, for AbandonGesture; any other edit ends it for good.
+    gesture_redo_.clear();
+    if (!gesture.empty()) gesture_redo_.swap(redo_);
     redo_.clear();
   }
   gesture_ = std::string(gesture);
@@ -409,12 +412,20 @@ Film* Document::EditFilm(std::string_view label, std::string_view gesture) {
   return &state_.film;
 }
 
-void Document::EndGesture() { gesture_.clear(); }
+void Document::EndGesture() {
+  gesture_.clear();
+  gesture_redo_.clear();
+}
 
+// gesture_ names the gesture of the newest step only while nothing else has been edited since that
+// step was opened (another edit, an undo, a redo or a new selection changes it), so gesture_redo_
+// is what that step found.
 bool Document::AbandonGesture(std::string_view gesture) {
   if (gesture.empty() || gesture != gesture_ || undo_.empty()) return false;
   state_ = std::move(undo_.back().state);
   undo_.pop_back();
+  redo_ = std::move(gesture_redo_);
+  gesture_redo_.clear();
   gesture_.clear();
   ClampView();
   return true;
@@ -723,7 +734,7 @@ bool Document::Undo() {
   undo_.pop_back();
   redo_.push_back({std::move(state_), step.label});
   state_ = std::move(step.state);
-  gesture_.clear();
+  EndGesture();
   ClampView();
   return true;
 }
@@ -734,7 +745,7 @@ bool Document::Redo() {
   redo_.pop_back();
   undo_.push_back({std::move(state_), step.label});
   state_ = std::move(step.state);
-  gesture_.clear();
+  EndGesture();
   ClampView();
   return true;
 }

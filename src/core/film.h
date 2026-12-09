@@ -192,8 +192,10 @@ class Document {
   Shot* EditShot(std::string_view label, std::string_view gesture = {});
   Film* EditFilm(std::string_view label, std::string_view gesture = {});
   void EndGesture();
-  // Gives up the step the gesture `gesture` is making: the film is as it was before the step,
-  // and there is nothing to redo. False, and nothing changes, when that gesture is not under way.
+  // Gives up the step the gesture `gesture` is making: the film is as it was before the step, and
+  // what there was to redo then is there to redo again (the step's first edit had ended it). Of a
+  // gesture another edit split, only the step made since that edit is given up, and what that edit
+  // ended stays ended. False, and nothing changes, when that gesture is not under way.
   bool AbandonGesture(std::string_view gesture);
 
   int AddShot(std::string name);                   // returns its index and goes there
@@ -314,6 +316,9 @@ class Document {
   std::vector<Step> undo_;
   std::vector<Step> redo_;
   std::string gesture_;
+  // What there was to redo when the step of the gesture under way was opened: AbandonGesture gives it
+  // back. Empty while no gesture is under way.
+  std::vector<Step> gesture_redo_;
   uint64_t serial_ = 0;
 };
 

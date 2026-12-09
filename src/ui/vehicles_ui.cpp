@@ -480,7 +480,8 @@ void DirectorUi::EndPlacingVehicle(bool keep) {
     }
     return;
   }
-  // Given up: the film is as it was before it, with nothing of it to undo or redo.
+  // Given up: the film is as it was before it, with nothing of it to undo or redo, and what there was
+  // to redo before it is there again (unless another edit came in between, as below).
   doc_->AbandonGesture(kPlaceVehicleGesture);
   if (in_film()) {
     Shot* shot = doc_->EditShot("Remove vehicle");
@@ -544,9 +545,13 @@ void DirectorUi::ToggleVehicleTurning() {
     return;
   }
   // One carried by the pointer is put down first: Esc gives it up whole, and nothing of it would be left
-  // turning.
+  // turning. It is named, not the one shown: another vehicle's row can be clicked while it is carried.
   if (placing_vehicle_) {
-    Notify("Click to put " + item->name + " down first; then R turns it.");
+    std::string carried = "the vehicle";
+    for (const Item& one : doc_->shot().items) {
+      if (one.id == placing_vehicle_ && one.kind == ItemKind::Vehicle) carried = one.name;
+    }
+    Notify("Click to put " + carried + " down first; then R turns it.");
     return;
   }
   vehicle_following_ = true;
@@ -584,9 +589,10 @@ void DirectorUi::EndVehicleFollowing(bool keep) {
     doc_->EndGesture();
     return;
   }
-  // Given up: the turn's step is dropped, with nothing of it left to redo. An edit in between ends that
-  // step and the turn goes on in a new one (it is written every frame), so a part of it can be left
-  // under that edit: the vehicle is turned back from that too, in a step of its own.
+  // Given up: the turn's step is dropped, with nothing of it left to redo and what there was to redo
+  // before it given back. An edit in between ends that step and the turn goes on in a new one (it is
+  // written every frame), so a part of it can be left under that edit: the vehicle is turned back from
+  // that too, in a step of its own.
   doc_->AbandonGesture(kTurnVehicleGesture);
   if (const Item* item = find(); item && TurnedFrom(*item, vehicle_drag_degrees_)) {
     TurnVehicle(id, vehicle_drag_degrees_, "Turn vehicle", kTurnVehicleGesture);
@@ -1132,7 +1138,8 @@ bool DirectorUi::VehiclesInPicture(ImDrawList* list, const CameraView& view, flo
     if (!ImGui::IsItemActive()) {
       if (vehicle_drag_moved_) {
         // Let go inside another of the film's vehicles: back where the drag began, with no step left of
-        // the drag (put back in its own step, it was one that changed nothing and cleared what Ctrl+Y had).
+        // the drag and what Ctrl+Y had before it given back (Document::AbandonGesture). Put back in a step
+        // of its own, it was one that changed nothing and ended what there was to redo.
         std::string inside;
         if (const Item* item = find(vehicle_dragged_)) {
           if (const Item* other = InTheWay(doc_->shot(), *item, item->position, item->heading)) {
