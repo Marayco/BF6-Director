@@ -11,7 +11,7 @@
 namespace bf6d::ui {
 
 // Draws into the foreground of the current Dear ImGui frame. `width` and `height` are the
-// picture's, `scale` the editor's (ui_style.h AutoScale), `seconds` the take's so far,
+// picture's, `scale` the editor's (core/settings_io.h EditorScaleFor), `seconds` the take's so far,
 // `stop_key` the key that ends the take as Settings > Keys names it ("F6"); empty leaves the
 // hint out.
 void DrawRecordBadge(const Fonts& fonts, float width, float height, float scale, double seconds,

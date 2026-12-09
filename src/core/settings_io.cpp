@@ -36,6 +36,18 @@ bool ReadBinding(const KeyBinding& binding, const json::Value& value, Given* out
   return true;
 }
 
+// The panels' sizes as the file names them, with the least each keeps.
+struct PanelField {
+  const char* name;
+  float PanelSizes::*size;
+  float least;
+};
+constexpr PanelField kPanelFields[] = {
+    {"outliner", &PanelSizes::left, kOutlinerLeast},
+    {"properties", &PanelSizes::right, kPropertiesLeast},
+    {"timeline", &PanelSizes::timeline, kTimelineLeast},
+};
+
 }  // namespace
 
 std::string SettingsToText(const Settings& settings) {
@@ -51,6 +63,12 @@ std::string SettingsToText(const Settings& settings) {
   root.Set("perform_open", json::Value::Bool(settings.perform_open));
   root.Set("export", ExportSettingsValue(settings.video));
   root.Set("still", StillSettingsValue(settings.still));
+  json::Value panels = json::Value::Object();
+  for (const PanelField& field : kPanelFields) {
+    const float size = settings.panels.*field.size;
+    if (std::isfinite(size) && size > 0) panels.Set(field.name, json::Value::Number(std::round(size)));
+  }
+  root.Set("panels", std::move(panels));
   json::Value keys = json::Value::Object();
   for (const KeyBinding& binding : settings.keys.bindings()) {
     json::Value chords = json::Value::Array();
@@ -95,6 +113,17 @@ bool SettingsFromText(std::string_view text, Settings* settings, std::string* er
   }
   if (const json::Value* video = root.Find("export")) ReadExportSettings(*video, &read.video);
   if (const json::Value* still = root.Find("still")) ReadStillSettings(*still, &read.still);
+  if (const json::Value* panels = root.Find("panels"); panels && panels->is_object()) {
+    // 0 or less gives the size back to the layout; a size is kept to the unit, between the least
+    // the panel's content needs and kPanelMost.
+    for (const PanelField& field : kPanelFields) {
+      const json::Value* size = panels->Find(field.name);
+      if (!size || !size->is_number() || !std::isfinite(size->as_number())) continue;
+      const double units = std::round(size->as_number());
+      read.panels.*field.size =
+          units > 0 ? std::clamp(static_cast<float>(std::min(units, 1e6)), field.least, kPanelMost) : 0.0f;
+    }
+  }
   if (const json::Value* accent = root.Find("accent"); accent && accent->is_string()) {
     uint32_t rgb = 0;
     if (ParseAccent(accent->as_string(), &rgb)) read.accent = rgb;
@@ -126,14 +155,18 @@ bool SettingsFromText(std::string_view text, Settings* settings, std::string* er
   return true;
 }
 
-float EditorScale(float automatic, float interface_size) {
+float EditorScale(float base, float interface_size) {
   constexpr float kStep = 0.01f;
   constexpr float kLeast = 0.6f;
   constexpr float kMost = 2.5f;
   const float size = std::isfinite(interface_size) ? std::clamp(interface_size, kInterfaceSizeLeast, kInterfaceSizeMost) : 1.0f;
-  const float scale = std::round(automatic * size / kStep) * kStep;
+  const float scale = std::round(base * size / kStep) * kStep;
   if (!std::isfinite(scale)) return 1.0f;
   return std::clamp(scale, kLeast, kMost);
+}
+
+float EditorScaleFor(unsigned dpi, float interface_size, float width, float height) {
+  return std::min(EditorScale(DpiScale(dpi), interface_size), RoomScale(width, height));
 }
 
 bool InterfaceSizeFromText(std::string_view text, float* size) {

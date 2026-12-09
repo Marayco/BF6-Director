@@ -43,6 +43,8 @@ struct State {
   uint32_t buffers = 0;
   uint32_t format = 0;       // DXGI_FORMAT of the picture
   uint32_t thread = 0;       // the thread that presented last
+  uint32_t dpi = 0;          // the game's window's, as Windows gives it (96 at 100 percent)
+  float ui_scale = 0;        // the editor's scale: the DPI's times the editor size, held to the room
   float monitor[4] = {};     // where the editor showed the game's picture: x, y, width, height
   // The editor's pointer in the last frame drawn: "mouse" (moved by the mouse's own
   // movement, while the free camera is on), "cursor" (the system cursor), "flying" (none:

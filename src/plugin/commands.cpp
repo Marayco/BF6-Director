@@ -1220,6 +1220,9 @@ std::string Ui(const Tokens& t) {
       .U64("buffers", state.buffers)
       .U64("format", state.format)
       .U64("thread", state.thread)
+      // The game's window's DPI and the editor's scale it gives (overlay::WantedScale).
+      .U64("dpi", state.dpi)
+      .Raw("ui_scale", Number(state.ui_scale))
       .Raw("monitor", "[" + Number(state.monitor[0]) + "," + Number(state.monitor[1]) + "," + Number(state.monitor[2]) +
                           "," + Number(state.monitor[3]) + "]")
       .Str("pointer", state.pointer)

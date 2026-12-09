@@ -1,10 +1,19 @@
 // BF6 Director UI lab: the editor interface in a window of its own, without the game.
 //
 //   bf6-ui-lab                                   open the editor on the sample film
-//   bf6-ui-lab --shot out.png [--size 1920x1080] [--scale 1.0] [--state name]
+//   bf6-ui-lab --shot out.png [--size 1920x1080] [--scale 1.0] [--dpi 96] [--state name]
 //                             [--backdrop picture.png] [--hover x,y] [--click x,y]
 //                             [--accent RRGGBB or a name]
 //                                                render one frame off screen to a PNG
+//
+// Without --scale the editor takes the scale the plugin gives it (core/settings_io.h
+// EditorScaleFor): the screen's DPI, --dpi (96 is 100 percent in Display > Scale, 120 is 125, 144
+// is 150), times the editor size, held to what the window holds. Open, the lab takes its window's
+// own DPI.
+//
+// A script's move, down and up drag a panel's inner edge as a person does; the JSON printed
+// after the shot says where the panels ended ("outliner_at" and kin), the sizes kept
+// ("panel_sizes", in units) and the pointer's shape ("cursor").
 //
 // --accent draws the editor in that accent, as if chosen in Settings > Editor (core/accent.h):
 // six hex digits (PowerShell takes a # for a comment, so it may be left out) or amber, lime,
@@ -83,7 +92,8 @@ struct Options {
   std::string state = "camera";
   int width = 1920;
   int height = 1080;
-  float scale = 0;         // 0: from the window size, as the plugin picks it
+  float scale = 0;         // 0: from the DPI and the window's size, as the plugin picks it
+  unsigned dpi = kBaseDpi;   // --dpi: the screen's, for that scale
   bool hover = false;
   float hover_x = 0;
   float hover_y = 0;
@@ -1334,6 +1344,24 @@ bool OpenLate(const std::string& state, LabHost* host, ui::DirectorUi* editor) {
   return true;
 }
 
+// The pointer's shape the editor asked for in its last frame, by the names the plugin's `ui state`
+// gives them (plugin/native_cursor.cpp).
+const char* CursorName(ImGuiMouseCursor cursor) {
+  switch (cursor) {
+    case ImGuiMouseCursor_None: return "none";
+    case ImGuiMouseCursor_Arrow: return "arrow";
+    case ImGuiMouseCursor_TextInput: return "text";
+    case ImGuiMouseCursor_ResizeAll: return "move";
+    case ImGuiMouseCursor_ResizeNS: return "resize-ns";
+    case ImGuiMouseCursor_ResizeEW: return "resize-ew";
+    case ImGuiMouseCursor_ResizeNESW: return "resize-nesw";
+    case ImGuiMouseCursor_ResizeNWSE: return "resize-nwse";
+    case ImGuiMouseCursor_Hand: return "hand";
+    case ImGuiMouseCursor_NotAllowed: return "not-allowed";
+    default: return "other";
+  }
+}
+
 bool ParseOptions(int argc, wchar_t** argv, Options* options) {
   for (int i = 1; i < argc; ++i) {
     const std::wstring arg = argv[i];
@@ -1349,6 +1377,10 @@ bool ParseOptions(int argc, wchar_t** argv, Options* options) {
       if (swscanf_s(argv[++i], L"%dx%d", &options->width, &options->height) != 2) return false;
     } else if (arg == L"--scale" && has_value) {
       options->scale = static_cast<float>(_wtof(argv[++i]));
+    } else if (arg == L"--dpi" && has_value) {
+      const int dpi = _wtoi(argv[++i]);
+      if (dpi < 48 || dpi > 480) return false;
+      options->dpi = static_cast<unsigned>(dpi);
     } else if (arg == L"--hover" && has_value) {
       if (swscanf_s(argv[++i], L"%f,%f", &options->hover_x, &options->hover_y) != 2) return false;
       options->hover = true;
@@ -1390,7 +1422,7 @@ int wmain(int argc, wchar_t** argv) {
   Options options;
   if (!ParseOptions(argc, argv, &options)) {
     std::fprintf(stderr,
-                 "usage: bf6-ui-lab [--shot out.png] [--size WxH] [--scale S] [--state name]\n"
+                 "usage: bf6-ui-lab [--shot out.png] [--size WxH] [--scale S] [--dpi 96|120|144|...] [--state name]\n"
                  "                  [--backdrop picture.png] [--hover x,y] [--click x,y]\n"
                  "                  [--script \"move x,y; down; up; wheel n; ctrl on|off; shift on|off; type <text>;\n"
                  "                             run <action>; wait; scale n; and the keys enter esc left right\n"
@@ -1504,7 +1536,7 @@ int wmain(int argc, wchar_t** argv) {
   if (offscreen) {
     const float width = static_cast<float>(options.width);
     const float height = static_cast<float>(options.height);
-    set_scale(options.scale > 0 ? options.scale : EditorScale(AutoScale(width, height), host.interface_size()));
+    set_scale(options.scale > 0 ? options.scale : EditorScaleFor(options.dpi, host.interface_size(), width, height));
     ApplyState(options.state, &document, &host, &editor);
     // A few frames: scroll regions and popups take one to measure themselves. A script takes two
     // to begin with, one for each of its steps and three to come to rest.
@@ -1636,6 +1668,17 @@ int wmain(int argc, wchar_t** argv) {
                           static_cast<double>(r.w), static_cast<double>(r.h));
             return std::string(text);
           };
+          // The panels as the last frame laid them out, the sizes the person's drags kept (in units,
+          // 0 for the layout's own), the DPI the scale came from and the pointer's shape.
+          const Layout& laid = editor.layout();
+          char sizes[96];
+          std::snprintf(sizes, sizeof sizes, "[%.0f,%.0f,%.0f]", static_cast<double>(kept.panels.left),
+                        static_cast<double>(kept.panels.right), static_cast<double>(kept.panels.timeline));
+          const std::string panels = ",\"dpi\":" + std::to_string(options.dpi) + ",\"panel_sizes\":" + sizes +
+                                     ",\"outliner_at\":" + place(laid.left) + ",\"properties_at\":" + place(laid.right) +
+                                     ",\"timeline_at\":" + place(laid.timeline) + ",\"picture_at\":" + place(laid.picture) +
+                                     ",\"top_at\":" + place(laid.top) + ",\"cursor\":\"" + CursorName(ImGui::GetMouseCursor()) +
+                                     "\"";
           std::printf("{\"ok\":true,\"width\":%d,\"height\":%d,\"scale\":%.2f,\"state\":\"%s\",\"accent\":\"%s\","
                       "\"camera_label\":%s,\"interface_size\":%.2f,\"playhead\":%d,\"length\":%d,\"playing\":%s,\"frozen\":%s,"
                       "\"keys\":[%s],\"eases\":[%s],\"picked\":[%s],\"can_undo\":%s,\"can_redo\":%s,"
@@ -1645,7 +1688,7 @@ int wmain(int argc, wchar_t** argv) {
                       "\"clear_at\":%s,\"clears\":%d,\"level_soldiers\":%d,\"calm\":%s,\"monitor_at\":%s,\"said\":\"%s\",\"played\":\"%s\","
                       "\"clip_speed_at\":%s,\"clip_reverse_at\":%s,\"clip_in_at\":%s,\"clip_hold_at\":%s,\"clip_fit_at\":%s,"
                       "\"record_take_at\":%s,\"took_for\":%d,\"recorded\":%s,"
-                      "\"perform_at\":%s,\"cues_at\":%s,\"perform_open\":%s}\n",
+                      "\"perform_at\":%s,\"cues_at\":%s,\"perform_open\":%s%s}\n",
                       options.width, options.height, static_cast<double>(scale), options.state.c_str(),
                       AccentText(kept.accent).c_str(), kept.camera_label ? "true" : "false",
                       static_cast<double>(kept.interface_size), document.playhead(), document.shot().length,
@@ -1662,7 +1705,8 @@ int wmain(int argc, wchar_t** argv) {
                       place(editor.clip_timing().reverse).c_str(), place(editor.clip_timing().in).c_str(),
                       place(editor.clip_timing().hold).c_str(), place(editor.clip_timing().fit).c_str(),
                       place(editor.record_take_button()).c_str(), host.took_for_, flag(host.Recorded()),
-                      place(editor.perform_title()).c_str(), place(editor.cue_list()).c_str(), flag(kept.perform_open));
+                      place(editor.perform_title()).c_str(), place(editor.cue_list()).c_str(), flag(kept.perform_open),
+                      panels.c_str());
           result = 0;
         } else {
           std::printf("{\"ok\":false,\"error\":\"cannot write the PNG\"}\n");
@@ -1700,7 +1744,7 @@ int wmain(int argc, wchar_t** argv) {
       Sleep(50);
       continue;
     }
-    set_scale(options.scale > 0 ? options.scale : EditorScale(AutoScale(width, height), host.interface_size()));
+    set_scale(options.scale > 0 ? options.scale : EditorScaleFor(GetDpiForWindow(hwnd), host.interface_size(), width, height));
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();

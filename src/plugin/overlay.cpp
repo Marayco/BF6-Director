@@ -73,6 +73,23 @@ void Release(T*& pointer) {
   pointer = nullptr;
 }
 
+// The DPI Windows gives the game's window: its screen's (Display > Scale: 96 at 100 percent, 144
+// at 150) when the game is aware of DPI per screen, 96 when it is not and Windows stretches the
+// window instead. GetDpiForWindow is Windows 10's (1607); without it, or without a window, 96.
+UINT WindowDpi(HWND window) {
+  using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+  static const auto get = reinterpret_cast<GetDpiForWindowFn>(
+      reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow")));
+  const UINT dpi = get && window ? get(window) : 0;
+  return dpi != 0 ? dpi : kBaseDpi;
+}
+
+// The editor's scale for the renderer's picture on its window's screen (core/settings_io.h
+// EditorScaleFor): the DPI's, times the person's editor size, held to what the window holds.
+float WantedScale(UINT width, UINT height, UINT dpi) {
+  return EditorScaleFor(dpi, keys::InterfaceSize(), static_cast<float>(width), static_cast<float>(height));
+}
+
 // What a frame is drawn with for one of the swap chain's buffers. Its commands may still be
 // running on the graphics card when the buffer comes round again, hence the fence value.
 struct FrameSlot {
@@ -118,9 +135,11 @@ struct Renderer {
   bool portraits_failed = false;
   ui::Fonts fonts;
   float scale = 0;
-  // The picture's size as FollowScale saw it last, and since when it has been that size.
+  // The picture's size and the window's DPI as FollowScale saw them last, and since when they
+  // have been those.
   UINT sized_width = 0;
   UINT sized_height = 0;
+  UINT sized_dpi = 0;
   ULONGLONG sized_at = 0;
   // The keyboard, as last read: for edges, and to repeat a held key's character.
   bool down[256] = {};
@@ -195,6 +214,8 @@ std::atomic<uintptr_t> g_bound{0};
 std::atomic<uintptr_t> g_queue{0};
 std::atomic<uint32_t> g_width{0};
 std::atomic<uint32_t> g_height{0};
+std::atomic<uint32_t> g_dpi{0};
+std::atomic<float> g_ui_scale{0};
 std::atomic<uint32_t> g_buffers{0};
 std::atomic<uint32_t> g_format{0};
 
@@ -562,8 +583,10 @@ bool Bind(IDXGISwapChain* swap, const DXGI_SWAP_CHAIN_DESC& desc, std::string* p
   io.BackendFlags |= ImGuiBackendFlags_HasMouseCursors;
   io.BackendPlatformName = "bf6director";
   r.texture_size = r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-  r.scale = EditorScale(AutoScale(static_cast<float>(desc.BufferDesc.Width), static_cast<float>(desc.BufferDesc.Height)),
-                        keys::InterfaceSize());
+  r.sized_dpi = WindowDpi(desc.OutputWindow);
+  r.scale = WantedScale(desc.BufferDesc.Width, desc.BufferDesc.Height, r.sized_dpi);
+  g_dpi.store(r.sized_dpi);
+  g_ui_scale.store(r.scale);
   r.fonts = ui::LoadFonts(io, r.scale);
   ui::ApplyStyle(r.scale);
   if (!ImGui_ImplDX12_Init(r.device, static_cast<int>(desc.BufferCount), desc.BufferDesc.Format, r.texture_heap,
@@ -598,20 +621,24 @@ bool Drain(Renderer& r) {
   return WaitForFence(r, r.fence_value, 2000);
 }
 
-// The interface's scale follows the picture's size. A new scale makes the fonts and the
-// renderer's device objects again (its shaders, pipeline and font texture), which takes a
-// while, so it waits until the size has held still for kScaleRestMs and no side or title bar
-// of the window is being dragged: a drag across sizes makes them once, where it ends, rather
-// than at every step of the scale it passes. True when they were made.
+// The interface's scale follows the window's DPI (a window taken to a screen of another scale),
+// the person's editor size, and the picture's size where the window is too small to hold the
+// editor at its own. A new scale makes the fonts and the renderer's device objects again (its
+// shaders, pipeline and font texture), which takes a while, so it waits until the size and the
+// DPI have held still for kScaleRestMs and no side or title bar of the window is being dragged: a
+// drag across sizes or screens makes them once, where it ends, rather than at every step of the
+// scale it passes. True when they were made.
 bool FollowScale(Renderer& r) {
   const ULONGLONG now = GetTickCount64();
-  if (r.width != r.sized_width || r.height != r.sized_height) {
+  const UINT dpi = WindowDpi(r.window);
+  if (r.width != r.sized_width || r.height != r.sized_height || dpi != r.sized_dpi) {
     r.sized_width = r.width;
     r.sized_height = r.height;
+    r.sized_dpi = dpi;
     r.sized_at = now;
+    g_dpi.store(dpi);
   }
-  // The person's editor size (Settings > Editor) scales what the window's size asks for.
-  const float wanted = EditorScale(AutoScale(static_cast<float>(r.width), static_cast<float>(r.height)), keys::InterfaceSize());
+  const float wanted = WantedScale(r.width, r.height, dpi);
   if (wanted == r.scale || now - r.sized_at < kScaleRestMs) return false;
   const game_window::State window = game_window::Get();
   if (window.dragging || window.resizing) return false;
@@ -620,6 +647,7 @@ bool FollowScale(Renderer& r) {
   ImGuiIO& io = ImGui::GetIO();
   io.Fonts->Clear();
   r.scale = wanted;
+  g_ui_scale.store(r.scale);
   r.fonts = ui::LoadFonts(io, r.scale);
   ui::ApplyStyle(r.scale);
   // Made here rather than by the next ImGui_ImplDX12_NewFrame, so that the time they take is
@@ -1904,6 +1932,8 @@ State Get() {
   state.buffers = g_buffers.load();
   state.format = g_format.load();
   state.thread = g_thread.load();
+  state.dpi = g_dpi.load();
+  state.ui_scale = g_ui_scale.load();
   {
     // Not held while the director's lock is taken below: the director notes its times under it.
     std::lock_guard<std::mutex> lock(g_cost_mutex);
