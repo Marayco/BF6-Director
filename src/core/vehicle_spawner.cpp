@@ -3,6 +3,7 @@
 #include <intrin.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 
 #include "core/vehicle_kinds.h"
@@ -20,6 +21,10 @@ bool Counted(uintptr_t object) { return object && (At<uint16_t>(object, 0x14) & 
 void LetGoOfBlock(uintptr_t block, const SpawnerReleases& releases) {
   if (block && _InterlockedExchangeAdd(reinterpret_cast<volatile long*>(block + 8), -1) == 1) releases.free_block(block);
 }
+
+// A record of how far a call came is in memory before the next step that may fault: the compiler may not
+// hold it back past it (the guard that stops the call is no C++ exception it knows of).
+void Recorded() { std::atomic_signal_fence(std::memory_order_seq_cst); }
 
 }  // namespace
 
@@ -40,6 +45,11 @@ void WriteSpawnerFields(uintptr_t spawner, const SpawnerFields& fields) {
 }
 
 void QuietSpawner(uintptr_t spawner, QuietFields* level) {
+  level->list_held = 0;
+  level->entry_held = false;
+  level->links_cut = false;
+  Recorded();
+  // The spawner's own words first: they read (the spawner was checked before the call).
   level->push_ids = At<uintptr_t>(spawner, kSpawnerPushIds);
   level->push_value = At<uintptr_t>(spawner, kSpawnerPushValue);
   level->activity = At<uintptr_t>(spawner, kSpawnerActivity);
@@ -59,20 +69,38 @@ void QuietSpawner(uintptr_t spawner, QuietFields* level) {
   level->list_count = 0;
   level->list_kept = (!begin && !end) || (begin && end >= begin && static_cast<size_t>(end - begin) <= kSpawnerListMost);
   if (level->list_kept) {
-    for (const uintptr_t* at = begin; at < end; ++at) {
-      level->list[level->list_count++] = *at;
-      if (*at) _InterlockedIncrement(reinterpret_cast<volatile long*>(*at + 8));
-    }
+    for (const uintptr_t* at = begin; at < end; ++at) level->list[level->list_count++] = *at;
   }
+  // Every ref is taken before anything is cut (found in review, 2026-12-09: the links were cut first, and a
+  // block or entry object freed under the spawner faulted the call with them cut and nothing lent). Each
+  // is counted as held the moment it is, so that a fault at the next leaves a true record.
+  for (size_t i = 0; i < level->list_count; ++i) {
+    if (level->list[i]) _InterlockedIncrement(reinterpret_cast<volatile long*>(level->list[i] + 8));
+    level->list_held = i + 1;
+    Recorded();
+  }
+  // Held for the call too: the follow-up lets go of the spawner's when it takes the new one's.
+  if (Counted(level->activity_ref)) {
+    _InterlockedIncrement(reinterpret_cast<volatile long*>(level->activity_ref + 0x10));
+    level->entry_held = true;
+    Recorded();
+  }
+  // Last, the cut: writes to the spawner alone, which do not fault.
   At<uintptr_t>(spawner, kSpawnerPushIds) = 0;
   At<uintptr_t>(spawner, kSpawnerPushValue) = 0;
   At<uintptr_t>(spawner, kSpawnerActivity) = 0;
   At<uintptr_t>(spawner, kSpawnerActivityTaker) = 0;
-  // Held for the call too: the follow-up lets go of the spawner's when it takes the new one's.
-  if (Counted(level->activity_ref)) _InterlockedIncrement(reinterpret_cast<volatile long*>(level->activity_ref + 0x10));
+  level->links_cut = true;
 }
 
 uint32_t UnquietSpawner(uintptr_t spawner, const QuietFields& level, const SpawnerReleases& releases) {
+  if (!level.links_cut) {
+    // The quiet stopped part-way, at a ref it could not take: nothing of the game's ran after it, so the
+    // links, the list and the entry object are still the level's as they were. Only what it held is let go.
+    for (size_t i = 0; i < level.list_held; ++i) LetGoOfBlock(level.list[i], releases);
+    if (level.entry_held) releases.release_ref(level.activity_ref);
+    return 0;
+  }
   uint32_t cut = 0;
   if (level.push_ids) cut |= kCutPushIds;
   if (level.push_value) cut |= kCutPushValue;
@@ -88,7 +116,7 @@ uint32_t UnquietSpawner(uintptr_t spawner, const QuietFields& level, const Spawn
   if (taken != level.activity_ref) {
     cut |= kCutActivityRef;
     if (Counted(taken)) releases.release_ref(taken);
-  } else if (Counted(taken)) {
+  } else if (level.entry_held) {
     releases.release_ref(taken);   // the one held above
   }
   // The list: the new vehicle's refs let go as the game lets go of them (0x142564870), the level's put
@@ -125,13 +153,16 @@ uint32_t UnquietSpawner(uintptr_t spawner, const QuietFields& level, const Spawn
 }
 
 void LendSpawner(uintptr_t spawner, bool quiet, SpawnerLoan* loan) {
-  ReadSpawnerFields(spawner, &loan->level);
-  loan->quieted = false;
-  if (quiet) {
-    QuietSpawner(spawner, &loan->quiet);
-    loan->quieted = true;
-  }
+  ReadSpawnerFields(spawner, &loan->level);   // reads alone
+  loan->quiet.list_held = 0;
+  loan->quiet.entry_held = false;
+  loan->quiet.links_cut = false;
+  loan->quieted = quiet;
+  // Lent before the first write (found in review, 2026-12-09: only once the quiet was over, so a fault in it
+  // left the links cut and a loan nobody gave back).
   loan->lent = true;
+  Recorded();
+  if (quiet) QuietSpawner(spawner, &loan->quiet);
 }
 
 uint32_t ReturnSpawner(uintptr_t spawner, SpawnerLoan* loan, const SpawnerReleases& releases) {

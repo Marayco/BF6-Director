@@ -477,8 +477,9 @@ void PutBackAfterFault(uintptr_t spawner, SpawnerLoan* loan, int item) {
                  xhook::memory::WriteSafe(spawner + kSpawnerLiving, &level.living, sizeof(level.living)) &&
                  xhook::memory::WriteSafe(spawner + kSpawnerOwnPlace, &level.own, sizeof(level.own)) &&
                  xhook::memory::WriteSafe(spawner + kSpawnerPlace, level.place, sizeof(level.place));
-  if (loan->quieted) {
-    // The four plain links side by side (+0x1D0 to +0x1E8).
+  if (loan->quieted && loan->quiet.links_cut) {
+    // The four plain links side by side (+0x1D0 to +0x1E8); a quiet that stopped before it cut them left
+    // them as they were.
     const uintptr_t links[4] = {loan->quiet.push_ids, loan->quiet.push_value, loan->quiet.activity,
                                 loan->quiet.activity_taker};
     written = xhook::memory::WriteSafe(spawner + kSpawnerPushIds, links, sizeof(links)) && written;

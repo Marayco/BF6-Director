@@ -66,7 +66,9 @@ struct SpawnerFields {
   float place[16];
 };
 
-// The level's links, as QuietSpawner found them.
+// The level's links, as QuietSpawner found them, and how far it came: it takes every ref first and cuts the
+// links last, so a fault in the game's memory part-way (a list ref's block or the entry object freed under
+// the spawner) leaves the links as they were and a record of the refs it holds.
 struct QuietFields {
   uintptr_t push_ids, push_value, activity, activity_taker, activity_ref;
   uintptr_t list[kSpawnerListMost];
@@ -77,6 +79,9 @@ struct QuietFields {
   uint32_t team;
   uint8_t flag;
   uint64_t timer;
+  size_t list_held;    // of `list`, the first this many have their ref held
+  bool entry_held;     // a ref on the entry object (`activity_ref`) is held
+  bool links_cut;      // the four plain links are cut: the quiet is whole
 };
 
 // The game's own functions a put back lets go of refs with (the plugin's: 0x1405109D0 and 0x140C496D0);
@@ -90,23 +95,25 @@ struct SpawnerReleases {
 // fault in the game's code stops the call there, and no destructor runs.
 void ReadSpawnerFields(uintptr_t spawner, SpawnerFields* out);
 void WriteSpawnerFields(uintptr_t spawner, const SpawnerFields& fields);
-// Keeps the level's links in `level`, holds a ref on each of its list's refs and on its entry object
-// (the follow-up lets go of each as it takes the new vehicle's), and cuts the four plain links.
+// Keeps the level's links in `level`, holds a ref on each of its list's refs and then on its entry object
+// (the follow-up lets go of each as it takes the new vehicle's), and last cuts the four plain links.
 void QuietSpawner(uintptr_t spawner, QuietFields* level);
 // Puts back what QuietSpawner kept, letting go of what the call took for the new vehicle. Returns the
-// kCut* bits of what the level would have been told.
+// kCut* bits of what the level would have been told. After a quiet that stopped part-way (not
+// `links_cut`) nothing of the game's ran: only the refs it held are let go, and 0 returned.
 uint32_t UnquietSpawner(uintptr_t spawner, const QuietFields& level, const SpawnerReleases& releases);
 
 // A spawner lent to the film for one call: the level's fields and links, and how far the call came.
 struct SpawnerLoan {
   SpawnerFields level;
   QuietFields quiet;
-  bool quieted;   // QuietSpawner ran: the links go back too
+  bool quieted;   // a quiet call: QuietSpawner began, and the links go back as far as it came
   bool lent;      // the level's are kept and the spawner may hold the film's: a call that faults now
                   // leaves it so, and the level's must be put back (ReturnSpawner)
 };
-// Keeps the level's fields (and, quiet, its links) in `loan` and marks it lent. Before the film's are
-// written.
+// Keeps the level's fields (and, quiet, its links) in `loan`, marked lent before the first write to the
+// spawner, so that a fault anywhere after (in the quiet too) leaves a loan ReturnSpawner gives back. Before
+// the film's are written.
 void LendSpawner(uintptr_t spawner, bool quiet, SpawnerLoan* loan);
 // Puts back what LendSpawner kept: the fields, then the links. Nothing when not lent. The kCut* bits
 // (0 when not quiet).

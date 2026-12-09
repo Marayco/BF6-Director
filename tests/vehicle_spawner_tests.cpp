@@ -1,5 +1,7 @@
 #include "core/vehicle_spawner.h"
 
+#include <windows.h>
+
 #include <cstddef>
 #include <cstring>
 #include <vector>
@@ -92,9 +94,11 @@ struct Level {
     s.at<uint32_t>(kSpawnerTeam) = 2;
     s.at<uint8_t>(kSpawnerFlag) = 1;
     s.at<uint64_t>(kSpawnerTimer) = 0x66;
-    std::memcpy(before, s.bytes, sizeof(before));
+    KeepAsBefore();
     Forget();
   }
+  // What the spawner is to be given back as.
+  void KeepAsBefore() { std::memcpy(before, spawner.bytes, sizeof(before)); }
   bool AsBefore() const { return std::memcmp(before, spawner.bytes, sizeof(before)) == 0; }
   bool RefsAsBefore() const { return refs[0].count == 1 && refs[1].count == 1 && entry.count == 1 && !Freed(&refs[0]) && !Freed(&refs[1]); }
 };
@@ -314,6 +318,64 @@ void AListTooLongIsLeftToTheGame() {
   CHECK((ReturnSpawner(s.address(), &loan, kReleases) & kListUntouched) != 0);
 }
 
+// Lends the spawner as RunMake and RunRemove do on the game's server thread, under a guard like that call's
+// (stage::CallOnServer): false when memory faulted part-way. The guard runs no destructors, and the call
+// stops where it faulted. No C++ objects here (__try).
+bool LendUnderGuard(uintptr_t spawner, bool quiet, SpawnerLoan* loan) {
+  __try {
+    LendSpawner(spawner, quiet, loan);
+    return true;
+  } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+    return false;
+  }
+}
+
+// Memory that neither reads nor writes: an object freed under the spawner.
+uintptr_t Unreadable() {
+  static void* const page = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+  return reinterpret_cast<uintptr_t>(page);
+}
+
+// Found in review (2026-12-09), not seen live: the quiet cut the spawner's four links before it took a ref
+// on the entry object at +0x1F0, and the loan was marked lent only once the quiet was over. An entry object
+// freed under the spawner (the AI activity-entry trouble the quiet works around) would have faulted the call
+// there with the links cut and nothing lent: nobody put them back, and the list's refs taken for the call
+// were never let go. Every ref is taken first and the links cut last, the loan is lent before the first
+// write, and a loan whose quiet stopped part-way lets go of what it held and leaves the rest as it was.
+void AFaultAtTheEntryObjectLeavesTheLevelsLinks() {
+  Level level;
+  Spawner& s = level.spawner;
+  s.at<uintptr_t>(kSpawnerActivityRef) = Unreadable();
+  level.KeepAsBefore();
+  SpawnerLoan loan{};
+  CHECK(!LendUnderGuard(s.address(), true, &loan));
+  CHECK(loan.lent);   // the keeper reads this after the fault
+  ReturnSpawner(s.address(), &loan, kReleases);
+  CHECK(level.AsBefore());
+  CHECK(s.at<uintptr_t>(kSpawnerPushIds) == 0x1110 && s.at<uintptr_t>(kSpawnerPushValue) == 0x2220 &&
+        s.at<uintptr_t>(kSpawnerActivity) == 0x3330 && s.at<uintptr_t>(kSpawnerActivityTaker) == 0x4440);
+  CHECK(level.refs[0].count == 1 && level.refs[1].count == 1);
+  CHECK(g_freed.empty() && g_released.empty());   // nothing of the entry object's was touched
+  CHECK(!loan.lent);
+}
+
+// The same for a list ref whose block was freed under the spawner: the refs taken before it are let go,
+// and nothing else.
+void AFaultAtAListRefLetsGoOfThoseTaken() {
+  Level level;
+  Spawner& s = level.spawner;
+  level.list[1] = Unreadable();
+  level.KeepAsBefore();
+  SpawnerLoan loan{};
+  CHECK(!LendUnderGuard(s.address(), true, &loan));
+  CHECK(loan.lent);
+  ReturnSpawner(s.address(), &loan, kReleases);
+  CHECK(level.AsBefore());
+  CHECK(level.refs[0].count == 1);
+  CHECK(level.entry.count == 1);
+  CHECK(g_freed.empty() && g_released.empty());
+}
+
 // What a live vehicle spawner reads as: its table, its bus and data pointers to memory that reads, no
 // handle or a pointer, and a list that is a vector.
 VehicleSpawnerWords ASpawnersWords() {
@@ -430,6 +492,8 @@ int main() {
   WhatAFaultedMakeMade();
   AListNeverMadeIsEmptyAgainAfterAQuietMake();
   AListTooLongIsLeftToTheGame();
+  AFaultAtTheEntryObjectLeavesTheLevelsLinks();
+  AFaultAtAListRefLetsGoOfThoseTaken();
   AScanHitIsASpawnerOnlyWhenWhatFollowsReadsAsOne();
   AScanHitIsAFollowerOnlyWhenWhatFollowsReadsAsOne();
   ASpawnerTheScanMissedStaysKnown();
