@@ -4,7 +4,9 @@
 
 #include <cstddef>
 #include <cstring>
+#include <functional>
 #include <map>
+#include <string>
 #include <vector>
 
 #include "check.h"
@@ -717,6 +719,120 @@ void ATornListIsLeftToTheGameAndTheRestGivenBack() {
   CHECK(Freed(&level.refs[0]) && Freed(&level.refs[1]));
 }
 
+// What stage::CallOnServer's answer says of a call on a spawner (its error after a fault is stage.cpp's).
+void HowACallOnASpawnerEnded() {
+  CHECK(SpawnerCallEndOf(true, 1, "") == SpawnerCallEnd::kRan);
+  CHECK(SpawnerCallEndOf(true, 0, "") == SpawnerCallEnd::kRefused);   // the spawner was no longer one
+  CHECK(SpawnerCallEndOf(false, 0, "the game's code faulted (0xC0000005) and was stopped") == SpawnerCallEnd::kFaulted);
+  CHECK(SpawnerCallEndOf(false, 0, "no call point") == SpawnerCallEnd::kNotRun);
+  CHECK(SpawnerCallEndOf(false, 0, "the plugin is leaving") == SpawnerCallEnd::kNotRun);
+}
+
+// The game as the keeper's make and removal reach it, on a spawner of plain memory: the call runs as far as
+// `fault_at` says (as RunMake and RunRemove would before the game's code faulted), and each step is told.
+struct Port {
+  Level level;
+  SpawnerLoan loan{};
+  uintptr_t taken = 0;   // the call's own record of the handle Spawn left (MakeOrder::handle)
+  std::vector<std::string> steps;
+  SpawnerPort port;
+  explicit Port(std::function<SpawnerCallEnd(Port&, std::string*)> run) {
+    port.call = [this, run](std::string* error) {
+      steps.push_back("call");
+      return run(*this, error);
+    };
+    port.handle_now = [this] {
+      steps.push_back("handle");
+      return level.spawner.at<uintptr_t>(kSpawnerHandle);
+    };
+    port.give_back = [this](SpawnerLoan* given) {
+      steps.push_back("give back");
+      ReturnSpawner(level.spawner.address(), given, kReleases);
+    };
+  }
+};
+
+const char* const kFaultText = "the game's code faulted (0xC0000005) and was stopped";
+
+// Found in review (2026-12-09): the first round's tests pinned the core helpers but not the keeper's use of
+// them. Its removal's fault branch could have gone back to writing the four plain links alone, or its make
+// put the level's back before reading what Spawn had made, with every test still green. The flow is core's
+// now (RemoveOnLentSpawner, MakeOnLentSpawner), the game reached through a port: after a faulted removal
+// everything is given back.
+void AFaultedRemovalIsGivenBackWhole() {
+  Port game([](Port& p, std::string* error) {
+    Spawner& s = p.level.spawner;
+    LendSpawner(s.address(), true, &p.loan);
+    s.at<uintptr_t>(kSpawnerHandle) = kFilmsHandle;   // ours in for the Unspawn
+    EmptyTheList(s);                                  // its follow-up begins...
+    s.at<uintptr_t>(kSpawnerHandle) = 0;
+    s.at<uint64_t>(kSpawnerClientId) = 0;
+    *error = kFaultText;                              // ... and faults
+    return SpawnerCallEnd::kFaulted;
+  });
+  std::string error;
+  CHECK(RemoveOnLentSpawner(game.port, &game.loan, &error) == SpawnerCallEnd::kFaulted);
+  CHECK(game.level.AsBefore());
+  CHECK(game.level.spawner.at<uintptr_t>(kSpawnerHandle) == kLevelsHandle);
+  CHECK(game.level.RefsAsBefore());
+  CHECK(!game.loan.lent);
+  CHECK(error == kFaultText);
+  CHECK((game.steps == std::vector<std::string>{"call", "give back"}));
+
+  // One that ran, or did not run at all, has nothing to give back (RunRemove gives its own back).
+  for (SpawnerCallEnd end : {SpawnerCallEnd::kRan, SpawnerCallEnd::kNotRun, SpawnerCallEnd::kRefused}) {
+    Port other([end](Port&, std::string*) { return end; });
+    CHECK(RemoveOnLentSpawner(other.port, &other.loan, &error) == end);
+    CHECK((other.steps == std::vector<std::string>{"call"}));
+  }
+}
+
+// After a faulted make the handle is read BEFORE the level's goes back over it, and the vehicle Spawn had
+// made is kept.
+void AFaultedMakeKeepsWhatItMadeThroughThePort() {
+  Port game([](Port& p, std::string* error) {
+    Spawner& s = p.level.spawner;
+    LendSpawner(s.address(), true, &p.loan);
+    WriteOurs(s);
+    s.at<uintptr_t>(kSpawnerHandle) = kFilmsHandle;   // Spawn made it, then its follow-up faulted
+    EmptyTheList(s);
+    *error = kFaultText;
+    return SpawnerCallEnd::kFaulted;
+  });
+  uintptr_t made = 0;
+  std::string error;
+  CHECK(MakeOnLentSpawner(game.port, &game.loan, &game.taken, &made, &error) == SpawnerCallEnd::kFaulted);
+  CHECK(made == kFilmsHandle);
+  CHECK((game.steps == std::vector<std::string>{"call", "handle", "give back"}));
+  CHECK(game.level.AsBefore());
+  CHECK(game.level.RefsAsBefore());
+
+  // One that ran gives the handle it took; one that refused or did not run, none; neither gives back.
+  Port ran([](Port& p, std::string*) {
+    p.taken = kFilmsHandle;
+    return SpawnerCallEnd::kRan;
+  });
+  CHECK(MakeOnLentSpawner(ran.port, &ran.loan, &ran.taken, &made, &error) == SpawnerCallEnd::kRan);
+  CHECK(made == kFilmsHandle);
+  CHECK((ran.steps == std::vector<std::string>{"call"}));
+  for (SpawnerCallEnd end : {SpawnerCallEnd::kNotRun, SpawnerCallEnd::kRefused}) {
+    Port other([end](Port&, std::string*) { return end; });
+    CHECK(MakeOnLentSpawner(other.port, &other.loan, &other.taken, &made, &error) == end);
+    CHECK(made == 0);
+    CHECK((other.steps == std::vector<std::string>{"call"}));
+  }
+  // One that faulted before Spawn made anything keeps nothing, and still gives the level's back.
+  Port early([](Port& p, std::string* error) {
+    LendSpawner(p.level.spawner.address(), true, &p.loan);
+    WriteOurs(p.level.spawner);
+    *error = kFaultText;
+    return SpawnerCallEnd::kFaulted;
+  });
+  CHECK(MakeOnLentSpawner(early.port, &early.loan, &early.taken, &made, &error) == SpawnerCallEnd::kFaulted);
+  CHECK(made == 0);
+  CHECK(early.level.AsBefore());
+}
+
 }  // namespace
 
 int main() {
@@ -738,5 +854,8 @@ int main() {
   EachPartOfTheIdentityCounts();
   ATornSpawnerIsStillGivenBack();
   ATornListIsLeftToTheGameAndTheRestGivenBack();
+  HowACallOnASpawnerEnded();
+  AFaultedRemovalIsGivenBackWhole();
+  AFaultedMakeKeepsWhatItMadeThroughThePort();
   return test::Finish("vehicle_spawner_tests");
 }

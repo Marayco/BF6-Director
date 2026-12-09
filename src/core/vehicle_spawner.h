@@ -11,6 +11,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <string>
 #include <vector>
 
 namespace bf6d {
@@ -123,6 +125,36 @@ uint32_t ReturnSpawner(uintptr_t spawner, SpawnerLoan* loan, const SpawnerReleas
 // handle the call took after Spawn returned (0 when it did not get so far); `handle_now`, the spawner's
 // handle read after the fault. 0 for none.
 uintptr_t MadeBeforeFault(const SpawnerLoan& loan, uintptr_t taken, uintptr_t handle_now);
+
+// How a call into the game on a lent spawner ended.
+enum class SpawnerCallEnd {
+  kRan,       // it ran through, and gave the level's own back itself
+  kRefused,   // it ran, but the spawner was no longer one: nothing was lent
+  kNotRun,    // it could not run (no call point, the plugin leaving): nothing was lent
+  kFaulted,   // the game's code faulted part-way: the spawner may still be lent
+};
+// From stage::CallOnServer's answer: whether the call ran (`called`), what it returned (`ran`, 0 when it
+// refused), and its error ("the game's code faulted ..." after a fault).
+SpawnerCallEnd SpawnerCallEndOf(bool called, uint64_t ran, const std::string& error);
+
+// The game as the keeper's make and removal reach it (plugin/vehicles.cpp Make, Remove); a test's own.
+struct SpawnerPort {
+  // Runs the call (RunMake, RunRemove) on the game's server thread; it fills the loan as it goes.
+  std::function<SpawnerCallEnd(std::string* error)> call;
+  // The spawner's handle as it reads now; 0 when it does not.
+  std::function<uintptr_t()> handle_now;
+  // The level's own back after a fault, everything the loan kept (PutBackAfterFault: ReturnSpawner on the
+  // server's thread).
+  std::function<void(SpawnerLoan* loan)> give_back;
+};
+// A make. `loan` and `taken` are the call's own record (MakeOrder::loan and ::handle), filled by the call.
+// After a fault, the vehicle Spawn had made is read off the spawner (MadeBeforeFault) BEFORE the level's
+// handle goes back over it, and kept; then the loan is given back. `*made`: the handle of the vehicle the
+// make made (after a fault, the one made before it); 0 for none.
+SpawnerCallEnd MakeOnLentSpawner(const SpawnerPort& port, SpawnerLoan* loan, const uintptr_t* taken, uintptr_t* made,
+                                 std::string* error);
+// A removal: after a fault the loan is given back, everything the call kept of the level's with it.
+SpawnerCallEnd RemoveOnLentSpawner(const SpawnerPort& port, SpawnerLoan* loan, std::string* error);
 
 // How an object a scan found is told to be one of these (plugin/stage.cpp IsVehicleSpawner,
 // IsSplineFollower). A hit is any word that holds the table's address (a copy on a thread's stack, an

@@ -444,6 +444,15 @@ bool GroundUnder(Record* record) {
   return true;
 }
 
+// Runs a call on a spawner (RunMake, RunRemove) with its order on the server's thread, and says how it
+// ended (core/vehicle_spawner.h).
+SpawnerCallEnd CallSpawner(uint64_t (*function)(uint64_t, uint64_t, uint64_t, uint64_t), void* order, std::string* error) {
+  const uint64_t args[4] = {reinterpret_cast<uint64_t>(order), 0, 0, 0};
+  uint64_t ran = 0;
+  const bool called = stage::CallOnServer(reinterpret_cast<uintptr_t>(function), args, &ran, error);
+  return SpawnerCallEndOf(called, ran, *error);
+}
+
 // After a call that faulted while the spawner was still lent (SpawnerLoan::lent): everything the call
 // kept of the level's goes back, in a call of its own on the server's thread, since putting the links
 // back lets go of refs through the game's code. When that call cannot run, the plain fields and links
@@ -528,22 +537,23 @@ void Make(Record* record, double now) {
   const bool airborne = GroundUnder(record) && VehicleAirborne(record->position[1], record->ground);
   if (airborne) made_at[1] = record->ground + kVehicleRest;
   VehiclePlace(made_at, record->heading, order.place);
-  const uint64_t args[4] = {reinterpret_cast<uint64_t>(&order), 0, 0, 0};
-  uint64_t ran = 0;
+  // The call, and after a fault the vehicle Spawn had made read off the spawner before the level's own
+  // goes back over it (core MakeOnLentSpawner; found in review, 2026-12-09: it would have been left in the
+  // level, and another made 60 s later).
+  SpawnerPort port;
+  port.call = [&order](std::string* error) { return CallSpawner(&RunMake, &order, error); };
+  port.handle_now = [spawner] {
+    uintptr_t handle = 0;
+    return ReadAt(spawner + kSpawnerHandle, &handle) ? handle : uintptr_t{0};
+  };
+  port.give_back = [spawner, record](SpawnerLoan* loan) { PutBackAfterFault(spawner, loan, record->item); };
+  uintptr_t made = 0;
   std::string error;
-  const bool called = stage::CallOnServer(reinterpret_cast<uintptr_t>(&RunMake), args, &ran, &error);
-  const bool faulted = !called && error.find("faulted") != std::string::npos;
-  if (faulted) {
-    // The call stopped where the game's code faulted, the spawner maybe still ours. A vehicle Spawn had
-    // made by then is the film's: read off the spawner before the level's handle goes back over it, and
-    // kept, as nobody else would ever take it away (found in review, 2026-12-09: it would have been left
-    // in the level, and another made 60 s later). Then everything the call kept of the level's goes back.
-    uintptr_t handle_now = 0;
-    ReadAt(spawner + kSpawnerHandle, &handle_now);
-    const uintptr_t made = MadeBeforeFault(order.loan, order.handle, handle_now);
-    PutBackAfterFault(spawner, &order.loan, record->item);
-    order.handle = VehicleOf(made) ? made : 0;
-  }
+  const SpawnerCallEnd end = MakeOnLentSpawner(port, &order.loan, &order.handle, &made, &error);
+  const bool called = end == SpawnerCallEnd::kRan || end == SpawnerCallEnd::kRefused;
+  const bool ran = end == SpawnerCallEnd::kRan;
+  const bool faulted = end == SpawnerCallEnd::kFaulted;
+  if (faulted) order.handle = VehicleOf(made) ? made : 0;
   if (!called && !order.handle) {
     record->failed = true;
     record->note = "the game did not make it: " + error;
@@ -591,16 +601,19 @@ void Make(Record* record, double now) {
   if (world_time::Get().frozen) world_time::Pass(0.12f);
 }
 
-bool Remove(Record* record) {
+// Takes the record's vehicle away, and says how that ended (core VehicleRemoval; found in review,
+// 2026-12-09: a removal that faulted or found no spawner answered as one that took it away, and the
+// stuck rule said "taken away"). `why`, when given, is the reason of one that did not end cleanly.
+VehicleRemoval Remove(Record* record, std::string* why = nullptr) {
   const uintptr_t vehicle = VehicleOf(record->handle);
-  if (!vehicle) return true;   // gone already: nothing to take away
+  if (!vehicle) return VehicleRemoval::kGoneAlready;   // nothing to take away
   // Never before the game has set it up (core VehicleMayGo): it stays, and is asked again at a later
   // pass, until it is old enough.
   if (!VehicleMayGo(Now() - record->made_at)) {
     record->note = "taken away in a moment: the game is still setting it up";
     ++g_waits;
     LogOnce("item " + std::to_string(record->item) + ": waits to be taken away until the game has set it up");
-    return false;
+    return VehicleRemoval::kWaits;
   }
   uintptr_t spawner = stage::IsVehicleSpawner(record->spawner) ? record->spawner : 0;
   if (!spawner) {
@@ -609,27 +622,28 @@ bool Remove(Record* record) {
   }
   if (!spawner) {
     record->note = "no vehicle spawner left to take it away";
+    if (why) *why = record->note;
     LogOnce("item " + std::to_string(record->item) + ": " + record->note);
-    return true;   // it stays in the level; nothing more can be done for it
+    return VehicleRemoval::kNoSpawner;   // it stays in the level; nothing more can be done for it
   }
   // Taken away as it was made: the level hears of it going only if it heard of it coming.
   RemoveOrder order{};
   order.spawner = spawner;
   order.handle = record->handle;
   order.quiet = record->quiet;
-  const uint64_t args[4] = {reinterpret_cast<uint64_t>(&order), 0, 0, 0};
-  uint64_t ran = 0;
+  // After a fault everything the call kept of the level's goes back (core RemoveOnLentSpawner).
+  SpawnerPort port;
+  port.call = [&order](std::string* error) { return CallSpawner(&RunRemove, &order, error); };
+  port.give_back = [spawner, record](SpawnerLoan* loan) { PutBackAfterFault(spawner, loan, record->item); };
   std::string error;
-  if (!stage::CallOnServer(reinterpret_cast<uintptr_t>(&RunRemove), args, &ran, &error) || !ran) {
-    const bool faulted = error.find("faulted") != std::string::npos;
-    // The call stopped where the game's code faulted, maybe with the film's handle still in the spawner
-    // and the level's links cut: everything the call kept of the level's goes back (found in review,
-    // 2026-12-09: only the four plain links did, and the level's own handle would have been lost).
-    if (faulted) PutBackAfterFault(spawner, &order.loan, record->item);
-    record->note = "it could not be taken away: " + (error.empty() ? std::string("the spawner left the level") : error);
+  const VehicleRemoval how = VehicleRemovalAfter(RemoveOnLentSpawner(port, &order.loan, &error));
+  if (how != VehicleRemoval::kTakenAway) {
+    const std::string reason = error.empty() ? std::string("the spawner left the level") : error;
+    if (why) *why = reason;
+    record->note = "it could not be taken away: " + reason;
     SetError(record->note);
     LogOnce("item " + std::to_string(record->item) + ": " + record->note);
-    return faulted;   // never asked again after a fault
+    return how;   // a fault is never asked again; anything else is
   }
   ++g_removed;
   g_remove_thread = order.thread;
@@ -639,7 +653,7 @@ bool Remove(Record* record) {
             order.quiet ? " quietly" : "", reinterpret_cast<void*>(vehicle), order.thread,
             static_cast<unsigned long long>(order.from), static_cast<unsigned long long>(order.to),
             order.quiet ? ", kept from the level: " : "", order.quiet ? CutNames(order.cut).c_str() : "");
-  return true;
+  return VehicleRemoval::kTakenAway;
 }
 
 // The place and the turn, each in one aligned 16-byte store, so the game never reads half of one.
@@ -730,20 +744,29 @@ void Hold(Record* record, double now) {
   if (gave_way || now < record->next_put) return;
   if (VehicleStuck(record->unsettled)) {
     // Thrown off again and again (core VehicleStuck): taken away, so that it does not fly about the
-    // level, until the film moves it or makes it again. Told once it is taken away: while it is too
-    // young to go, Remove waits (and says so, once) and this rule comes back at every pass.
+    // level, until the film moves it or makes it again. Told once the keeper is done with it: while it is
+    // too young to go, Remove waits (and says so, once) and this rule comes back at every pass. One whose
+    // removal faulted or found no spawner is given up all the same, and told as such: it may still stand
+    // in the level (core VehicleStuckNote).
     const float dy = at[1] - record->position[1];
     const int off = static_cast<int>(std::lround(std::sqrt(along * along + dy * dy)));
-    if (Remove(record)) {
-      log::Line("vehicles: item %d: thrown %d m off (%.2f, %.2f, %.2f) after %u puts; taken away until it is moved",
-                record->item, off, at[0], at[1], at[2], record->unsettled);
+    std::string why;
+    const VehicleRemoval how = Remove(record, &why);
+    if (VehicleRemovalOver(how)) {
+      if (VehicleRemovalClean(how)) {
+        log::Line("vehicles: item %d: thrown %d m off (%.2f, %.2f, %.2f) after %u puts; taken away until it is moved",
+                  record->item, off, at[0], at[1], at[2], record->unsettled);
+      } else {
+        log::Line("vehicles: item %d: thrown %d m off (%.2f, %.2f, %.2f) after %u puts; it could not be taken away "
+                  "cleanly (%s), given up until it is moved",
+                  record->item, off, at[0], at[1], at[2], record->unsettled, why.c_str());
+      }
       record->handle = 0;
       record->spawner = 0;
       record->placed = false;
       record->stuck = true;
       record->hold_note.clear();
-      record->note = "the game threw it " + std::to_string(off) +
-                     " m off its place again and again. Taken away: move it, or Make it again, to try once more";
+      record->note = VehicleStuckNote(how, off, why);
     }
     return;
   }
@@ -828,7 +851,7 @@ void Pass(const std::vector<Wish>& wishes) {
       ++it;
       continue;
     }
-    if (Remove(&record)) {
+    if (VehicleRemovalOver(Remove(&record))) {
       it = g_records.erase(it);
     } else {
       ++it;   // asked again next pass

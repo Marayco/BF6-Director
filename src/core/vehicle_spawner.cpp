@@ -183,6 +183,35 @@ uintptr_t MadeBeforeFault(const SpawnerLoan& loan, uintptr_t taken, uintptr_t ha
   return handle_now;
 }
 
+SpawnerCallEnd SpawnerCallEndOf(bool called, uint64_t ran, const std::string& error) {
+  if (called) return ran ? SpawnerCallEnd::kRan : SpawnerCallEnd::kRefused;
+  return error.find("faulted") != std::string::npos ? SpawnerCallEnd::kFaulted : SpawnerCallEnd::kNotRun;
+}
+
+SpawnerCallEnd MakeOnLentSpawner(const SpawnerPort& port, SpawnerLoan* loan, const uintptr_t* taken, uintptr_t* made,
+                                 std::string* error) {
+  *made = 0;
+  const SpawnerCallEnd end = port.call(error);
+  if (end == SpawnerCallEnd::kRan) *made = *taken;
+  if (end == SpawnerCallEnd::kFaulted) {
+    // The call stopped where the game's code faulted, the spawner maybe still the film's. A vehicle Spawn
+    // had made by then is the film's: read off the spawner before the level's handle goes back over it, and
+    // kept, as nobody else would ever take it away. Then everything the call kept of the level's goes back.
+    *made = MadeBeforeFault(*loan, *taken, port.handle_now());
+    port.give_back(loan);
+  }
+  return end;
+}
+
+SpawnerCallEnd RemoveOnLentSpawner(const SpawnerPort& port, SpawnerLoan* loan, std::string* error) {
+  const SpawnerCallEnd end = port.call(error);
+  // The call stopped where the game's code faulted, maybe with the film's handle still in the spawner and
+  // the level's links cut: everything the call kept of the level's goes back (found in review, 2026-12-09:
+  // only the four plain links did, and the level's own handle would have been lost).
+  if (end == SpawnerCallEnd::kFaulted) port.give_back(loan);
+  return end;
+}
+
 namespace {
 
 bool PlausiblePointer(uint64_t pointer) { return pointer >= 0x10000 && pointer < 0x7FFFFFFF0000ull && (pointer & 7) == 0; }

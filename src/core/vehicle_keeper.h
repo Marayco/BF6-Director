@@ -3,6 +3,10 @@
 // What the vehicle keeper (plugin/vehicles.cpp) counts of each of the film's vehicles, and when what it
 // says of one stops being true; apart from the game, so that it can be tried.
 
+#include <string>
+
+#include "core/vehicle_spawner.h"
+
 namespace bf6d {
 
 // A vehicle's fight to stay where the film has it (vehicles.cpp Hold; core/vehicle_kinds.h
@@ -24,5 +28,25 @@ void BeginVehicleFight(VehicleFight* fight, double lift_at);
 // one come only while it has none; those of a removal (it waits, it failed) while it stands, and one the
 // film wishes again is not being taken away.
 bool VehicleNoteOutlived(bool wished, bool stands);
+
+// How taking a vehicle away ended (vehicles.cpp Remove).
+enum class VehicleRemoval {
+  kTakenAway,     // the game took it away
+  kGoneAlready,   // there was none left to take away
+  kWaits,         // too young to go (VehicleMayGo): asked again at a later pass
+  kTryAgain,      // its call into the game did not run: asked again at a later pass
+  kNoSpawner,     // no vehicle spawner left to take it away with: it stays in the level
+  kFaulted,       // the game's code faulted part-way: it may stay in the level, and is never asked again
+};
+// A removal whose call into the game ended so (core/vehicle_spawner.h RemoveOnLentSpawner).
+VehicleRemoval VehicleRemovalAfter(SpawnerCallEnd end);
+// Whether the keeper is done with it: never asked again, and its record may go.
+bool VehicleRemovalOver(VehicleRemoval how);
+// Whether it is out of the level for sure.
+bool VehicleRemovalClean(VehicleRemoval how);
+// The note the stuck rule (vehicles.cpp Hold) leaves of a vehicle the game threw `off` metres from its place
+// again and again and that it gave up: taken away only when it was, else that it could not be taken away
+// cleanly and why (`why`, the removal's own reason).
+std::string VehicleStuckNote(VehicleRemoval how, int off, const std::string& why);
 
 }  // namespace bf6d
