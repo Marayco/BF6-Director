@@ -21,7 +21,10 @@
 #include <utility>
 #include <vector>
 
+#include "core/actor_copy.h"
+#include "core/anim_names.h"
 #include "core/calm.h"
+#include "core/camera_rig.h"
 #include "core/camera_track.h"
 #include "core/cast.h"
 #include "core/export_settings.h"
@@ -37,6 +40,7 @@
 #include "core/night.h"
 #include "core/performance.h"
 #include "core/png_writer.h"
+#include "core/pose_shelf.h"
 #include "core/portrait.h"
 #include "core/portrait_pack.h"
 #include "core/root_motion.h"
@@ -351,6 +355,8 @@ std::atomic<bool> g_exporting{false};
 
 // The actors' clips (core/performance.h): what each actor's soldier was last asked for, tick by tick.
 ClipFollower g_follower;
+// Orders the stage refused before it had read the level, asked again once it has (core AskAgain).
+AskAgain g_ask_again;
 // The actors' walks (core/walk_plan.h): whom the game walks now (plugin/walker.h).
 WalkFollower g_walk_follower;
 
@@ -877,19 +883,26 @@ bool FloorUnder(const Item& item, float* height) { return FloorAt(item.id, item.
 
 constexpr float kRadians = 3.14159265f / 180.0f;
 
-// What a cue does, by its name, read once (stage::TravelOf); a cue that goes nowhere is kept as none.
-std::map<std::string, std::unique_ptr<CueTravel>> g_cue_travels;
+// What a cue does, by its name (stage::TravelOf): what it found, and a cue that goes nowhere, kept for
+// good; a reading that failed is asked again once the stage has read the level anew or the library its
+// clips (core/root_motion TravelKeeper).
+TravelKeeper g_cue_travels;
 
 const CueTravel* CueTravelOf(const std::string& cue) {
-  const auto known = g_cue_travels.find(cue);
-  if (known != g_cue_travels.end()) return known->second.get();
-  if (!stage::Get().ready) return nullptr;   // the cues are not known yet: asked again later
-  if (IsClipPath(cue) && !anim_library::Get().done) return nullptr;   // nor the clips
-  CueTravel travel;
-  std::string why;
-  std::unique_ptr<CueTravel> kept;
-  if (stage::TravelOf(cue, &travel, &why) && Moves(travel)) kept = std::make_unique<CueTravel>(std::move(travel));
-  return (g_cue_travels[cue] = std::move(kept)).get();
+  stage::Status stage_now;
+  anim_library::Status library;
+  const auto era = [&] {
+    stage_now = stage::Get();
+    library = anim_library::Get();
+    return stage_now.readings + library.generation;
+  };
+  return g_cue_travels.Of(cue, era, [&](CueTravel* out) {
+    if (!stage_now.ready) return TravelKeeper::Read::NotYet;   // the cues are not known yet
+    if (IsClipPath(cue) && !library.done) return TravelKeeper::Read::NotYet;   // nor the clips
+    std::string why;
+    if (!stage::TravelOf(cue, out, &why)) return TravelKeeper::Read::Failed;
+    return Moves(*out) ? TravelKeeper::Read::Moves : TravelKeeper::Read::Nowhere;
+  });
 }
 
 // The heading an actor without a facing of his own (Item::faced) travels from: the one he had when a
@@ -987,6 +1000,62 @@ bool PlacementOf(const Item& item, uintptr_t soldier, Placement* out) {
   }
   *out = placed;
   return true;
+}
+
+// --- cameras that watch, ride or see through the eyes of an actor (core/camera_rig.h) ---
+//
+// Where the actor is comes from the film's plan of him at the film's time (his mark, his walks, his
+// clips' cues: PlannedSubject), so scrubbing, Play cinematic and a video see the same shot. What the
+// plan does not say, the editor's view takes from the game (RigFill::Preview): where an actor without
+// a mark is (his soldier), the way one without a facing of his own faces (the heading his cues travel
+// from, else his soldier's), and a cue played by hand from the Actor page (its carry, as PlacementOf).
+// A video takes only the facing, read once as it starts and the same for every frame (WriteVideo).
+
+enum class RigFill { Preview, Video };
+
+// Where an actor's soldier is now, as the game has him.
+bool SoldierPlace(int item, Placement* out) {
+  const auto lease = g_leases.find(item);
+  if (lease == g_leases.end()) return false;
+  actors::Actor actor;
+  if (!actors::Find(lease->second.soldier, &actor)) return false;
+  for (int i = 0; i < 3; ++i) out->position[i] = actor.position[i];
+  out->heading = actor.heading;
+  return true;
+}
+
+PlanSource RigSource(RigFill fill) {
+  PlanSource source;
+  source.fps = std::max(1, g_doc->film().fps);
+  source.travel_of = [](const std::string& cue) { return CueTravelOf(cue); };
+  source.facing = [](int item, float* heading) {
+    const auto from = g_travel_from.find(item);
+    if (from != g_travel_from.end()) {
+      *heading = from->second;
+      return true;
+    }
+    Placement place;
+    if (!SoldierPlace(item, &place)) return false;
+    *heading = place.heading;
+    return true;
+  };
+  if (fill == RigFill::Preview) {
+    source.unmarked = [](int item, Placement* out) { return SoldierPlace(item, out); };
+    source.carried = [](int item, Placement* place) {
+      const auto hand = g_hand_cues.find(item);
+      if (hand == g_hand_cues.end() || !hand->second.begun) return false;
+      const CueTravel* travel = CueTravelOf(hand->second.cue);
+      if (!travel) return false;
+      *place = Moved(*place, TravelInto(*travel, hand->second.seconds));
+      return true;
+    };
+  }
+  return source;
+}
+
+// The plan of a camera's actor; none when it has none in the shot.
+SubjectPlan RigPlan(const Item& camera, RigFill fill) {
+  return PlanOf(g_doc->shot(), camera.subject, RigSource(fill));
 }
 
 // The film's actors that have a mark (Item::marked) are kept on it by the stage, while the free
@@ -1337,6 +1406,22 @@ void EnsureCast(const std::vector<actors::Actor>& all) {
   bool again = false;
   told.stands = LevelStands(&k.level, own, now, &again);
 
+  // An actor recast as another kind (Item::kit; actor_menu.cpp RecastActor), or brought back to his
+  // kind by an undo, whose soldier was made of the kind he was: he lets go of him, and is given one of
+  // his kind below (core/cast.h LetGoOfSoldier). The one let go is a spare from now on.
+  const std::vector<stage::Made> made = stage::MadeSoldiers();
+  for (const Item& item : g_doc->shot().items) {
+    const auto lease = g_leases.find(item.id);
+    if (item.kind != ItemKind::Actor || lease == g_leases.end()) continue;
+    for (const stage::Made& one : made) {
+      if (one.client_soldier != lease->second.soldier || !one.right) continue;
+      if (!bf6d::LetGoOfSoldier(item.kit, true, one.kit)) continue;
+      log::Line("cast: actor %d is of another kind now: he lets go of soldier %d", item.id, lease->second.number);
+      g_leases.erase(lease);
+      break;
+    }
+  }
+
   // The film's actors and the soldiers they have. One is made only where he can be: of a kind, on
   // a mark, and not asked for too often; and only when two looks running did not find his soldier
   // (core/cast.h GoneWatch: a look can be cut short, the game changing its list under it).
@@ -1364,7 +1449,6 @@ void EnsureCast(const std::vector<actors::Actor>& all) {
     may_make = may_make || !one.kit.empty();
     cast.push_back(std::move(one));
   }
-  const std::vector<stage::Made> made = stage::MadeSoldiers();
   if (!may_make && made.empty()) {   // nobody to make and nobody to take away
     k.spares = SpareWatch();
     told.spare = told.fresh = 0;
@@ -1605,6 +1689,29 @@ void CinematicOver(const Document& doc) {
   g_free_pose.kept = false;
 }
 
+// What a camera that works with an actor (core/camera_rig.h) was last put to see. Its view follows
+// him, so it is put there again when what it sees changes (he is carried on while the film stands),
+// not only when the playhead or its keys do; otherwise the person may fly from it, as from any camera.
+CameraView g_rig_placed;
+bool g_rig_was_placed = false;
+// The camera's rig and actor as Apply last saw them: a change places it anew, as new keys do.
+CameraRig g_rig_kind = CameraRig::Own;
+int g_rig_subject = 0;
+
+void ApplyRig(const Item& camera, double time, bool changed, bool place) {
+  const bool moved_on = changed || time != g_placed_time;
+  g_placed_time = time;
+  if (moved_on) g_rig_was_placed = false;
+  if (!place || ForcedNow() || !FliesThePath(*g_doc)) return;
+  CameraView view;
+  if (!CameraViewAt(camera, time, std::max(1, g_doc->film().fps), RigPlan(camera, RigFill::Preview), &view)) return;
+  if (g_rig_was_placed && SameView(view, g_rig_placed)) return;
+  g_rig_placed = view;
+  g_rig_was_placed = true;
+  const float angles[3] = {view.yaw, view.pitch, view.roll};
+  fly::Place(view.position, angles, view.fov);
+}
+
 // Brings the camera to the film: when the playhead or the camera's keys changed since the
 // last time, the camera is put where its path is at the playhead. `place` false only notes
 // where things are, so that a new flight starts where it is.
@@ -1629,7 +1736,16 @@ void Apply(bool place = true) {
     g_path_camera = id;
   }
   const double time = doc.time();
-  if (!changed && time == g_placed_time) return;
+  if (camera && RigsSubject(*camera)) {
+    ApplyRig(*camera, time, changed || camera->rig != g_rig_kind || camera->subject != g_rig_subject, place);
+    g_rig_kind = camera->rig;
+    g_rig_subject = camera->subject;
+    return;
+  }
+  const bool rig_left = g_rig_kind != CameraRig::Own;   // it was watching someone: back to its path
+  g_rig_kind = CameraRig::Own;
+  g_rig_subject = 0;
+  if (!changed && !rig_left && time == g_placed_time) return;
   g_placed_time = time;
   if (!place || g_path.size() == 0) return;
   if (ForcedNow()) return;   // the booth or a video has the camera
@@ -1653,6 +1769,10 @@ std::string CarryPath() {
 int64_t NowSeconds() {
   return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
+
+// This copy wrote its own film for the next one: it never reads that back (it looks for a kept film
+// for as long as it lives, CarryFilmLater).
+bool g_carried_out = false;
 
 // The plugin goes: a film with anything in it is written for the next one, the time it was written on
 // its first line. With g_mutex held.
@@ -1685,6 +1805,7 @@ void CarryFilmOut() {
     return;
   }
   stage::LeaveStanding(kept);
+  g_carried_out = true;
   log::Line("film: kept for the next plugin in %s (%zu actors, %zu of them made by the director)", path.c_str(),
             leases.size(), kept.size());
 }
@@ -1695,6 +1816,14 @@ std::string g_carry_taken_text;
 // Actors of the kept film whose soldiers this copy could not see yet: tried again while it looks for
 // kept films (CarryFilmLater).
 std::vector<CarriedLease> g_carry_leases;
+// When this copy looks for a kept film, and how long its actors wait (core/film_carry CarryWatch).
+CarryWatch g_carry_watch;
+// The last reason a kept film could not be read, said once (the file stays for the next look).
+std::string g_carry_unread;
+
+double SteadySeconds() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 // Gives each actor of the film the soldier he had, where the game has him and nobody else has
 // him already; returns those still to give. With g_mutex held.
@@ -1710,8 +1839,8 @@ std::vector<CarriedLease> GiveCarriedLeases(const std::vector<CarriedLease>& lea
 }
 
 // The plugin comes: the film the one before it kept, if it is fresh, is the film (core/film_carry
-// TakeCarry says when it replaces the one in hand). The file goes either way. With g_mutex held,
-// g_doc made.
+// TakeCarry says when it replaces the one in hand). The file goes either way once it was read; one
+// that cannot be read yet stays for the next look. With g_mutex held, g_doc made.
 void CarryFilmIn() {
   // Films other games kept and nobody took (the game closed with the plugin in) go once stale.
   if (const std::string home = ui::HomeFolder(); !home.empty()) {
@@ -1729,10 +1858,16 @@ void CarryFilmIn() {
   if (path.empty() || !ui::FileExists(path)) return;
   std::string text;
   std::string error;
-  const bool read = ui::ReadText(path, &text, &error);
+  if (!ui::ReadText(path, &text, &error)) {
+    // Held a moment by someone else (a scanner, a sync client): it stays for the next look, half a
+    // second on. It was removed unread, with no word, and the film was lost (the audit of 2026-12-09).
+    if (error != g_carry_unread) log::Line("film: the one kept by the plugin before cannot be read yet: %s", error.c_str());
+    g_carry_unread = error;
+    return;
+  }
+  g_carry_unread.clear();
   std::error_code ignored;
   std::filesystem::remove(std::filesystem::u8path(path), ignored);
-  if (!read) return;
   int64_t written = 0;
   std::vector<CarriedLease> leases;
   std::string_view film_text;
@@ -1752,6 +1887,7 @@ void CarryFilmIn() {
     return;
   }
   *g_doc = Document(std::move(film));
+  g_carry_watch.Taken(SteadySeconds(), g_doc->serial());
   // Each actor gets the soldier he had, where the game still has him (the level's own soldiers are
   // in no film; one the stage made is found again by his kind as well).
   CheckLeases();
@@ -1774,30 +1910,42 @@ void CarryFilmIn() {
 
 // A swap loads the new plugin before the old one leaves, and the new one makes its film on its first
 // frame: the old one's is written after that (regression, 2026-12-08: the first live swap with the
-// carry, the film stayed empty and its file lay there). So for its first two minutes, while its own
-// film is still empty, or still the kept one it opened untouched (a file left by the swap before may be
-// found first), the plugin looks for one kept for it, twice a second. With g_mutex held.
-constexpr auto kCarryWatch = std::chrono::seconds(120);
-constexpr auto kCarryLook = std::chrono::milliseconds(500);
-std::chrono::steady_clock::time_point g_carry_since{}, g_carry_looked{};
-
-// How long an actor waits for the soldier he had before he is given a new one.
-constexpr auto kLeaseWatch = std::chrono::seconds(15);
-
+// carry, the film stayed empty and its file lay there). So the plugin looks for one kept for it twice a
+// second for as long as it lives, and its actors wait for their soldiers from the take, in the film
+// taken only (core/film_carry CarryWatch; regression, 2026-12-09: both were counted from the plugin's
+// own start). A film in hand that is neither empty nor the kept one it opened untouched stays, and
+// CarryFilmIn says so. With g_mutex held.
 bool LeaseStillCarried(int item, uintptr_t soldier) {
+  if (!g_doc || !g_carry_watch.LeasesWait(SteadySeconds(), g_doc->serial())) return false;
   return std::any_of(g_carry_leases.begin(), g_carry_leases.end(), [&](const CarriedLease& lease) {
     return lease.item == item || (soldier != 0 && static_cast<uintptr_t>(lease.soldier) == soldier);
   });
 }
 
+// The soldiers a clear of the level keeps (core/cast KeptFromAClear): the actors' by their leases,
+// those still carried over a swap, the one the catalog shows, and the actors a look found. With
+// g_mutex held.
+std::vector<uintptr_t> KeptFromAClearNow(const std::vector<uintptr_t>& looked) {
+  std::vector<uint64_t> leased, carried;
+  for (const uintptr_t one : ActorsSoldiers()) leased.push_back(one);
+  if (g_doc && g_carry_watch.LeasesWait(SteadySeconds(), g_doc->serial())) {
+    for (const CarriedLease& lease : g_carry_leases) carried.push_back(lease.soldier);
+  }
+  const uint64_t booth = g_booth.open ? static_cast<uint64_t>(g_booth.soldier) : 0;
+  const std::vector<uint64_t> keep =
+      KeptFromAClear(leased, carried, booth, std::vector<uint64_t>(looked.begin(), looked.end()));
+  return std::vector<uintptr_t>(keep.begin(), keep.end());
+}
+
 void CarryFilmLater() {
-  const auto now = std::chrono::steady_clock::now();
-  if (!g_carry_leases.empty() && now - g_carry_since > kLeaseWatch) {
-    log::Line("film: %zu actors' soldiers were not found again; they are given new ones", g_carry_leases.size());
+  if (g_carried_out) return;
+  const double now = SteadySeconds();
+  if (!g_carry_leases.empty() && !g_carry_watch.LeasesWait(now, g_doc->serial())) {
+    log::Line("film: %zu actors' soldiers were not found again, or another film was opened; they are given new ones",
+              g_carry_leases.size());
     g_carry_leases.clear();
   }
-  if (now - g_carry_since > kCarryWatch || now - g_carry_looked < kCarryLook) return;
-  g_carry_looked = now;
+  if (!g_carry_watch.Look(now)) return;
   if (!g_carry_leases.empty()) {
     const size_t before = g_carry_leases.size();
     CheckLeases();
@@ -1807,7 +1955,8 @@ void CarryFilmLater() {
                 g_carry_leases.size());
     }
   }
-  if (FilmWorthCarrying(g_doc->film()) && g_carry_taken == 0) return;
+  // A film in hand of the person's own does not stop the look: CarryFilmIn says that it stays (it
+  // used to be passed over with no word, and the kept film lay there).
   const std::string path = CarryPath();
   if (!path.empty() && ui::FileExists(path)) CarryFilmIn();
 }
@@ -1911,7 +2060,7 @@ void Ensure() {
     return;
   }
   g_doc = std::make_unique<Document>(GameFilm());
-  g_carry_since = g_carry_looked = std::chrono::steady_clock::now();
+  g_carry_watch.Came(SteadySeconds());
   CarryFilmIn();
   KeptFilmIn();
 }
@@ -2044,6 +2193,18 @@ void FollowClips(double time, FilmPace pace) {
     strided = WithStrides(
         doc.shot(), fps, MeasuredGaits(), StridesNow(doc.shot()),
         [game_walks](int item, int walk) { return !game_walks || g_walk_follower.GaveUp(item) == walk; }, time);
+  }
+  // An order the stage refused before it had read the level (right after a swap: about 9 s) is asked
+  // again once it has, from where the playhead is (regression, 2026-12-09). Not one under a cue by hand.
+  std::vector<int> actors;
+  for (const Item& item : doc.shot().items) {
+    if (item.kind == ItemKind::Actor) actors.push_back(item.id);
+  }
+  for (const int item : g_ask_again.Due(stage::Get().readings, actors, [](int item) {
+         const uintptr_t soldier = SoldierOf(item);
+         return soldier != 0 && !g_hand_cues.count(item) && !stage::FilmNote(soldier).empty();
+       })) {
+    g_follower.Forget(item);
   }
   const std::vector<ClipOrder> orders = g_follower.Tick(
       walks ? strided : doc.shot(), time, fps, pace, [](int item) { return static_cast<uint64_t>(SoldierOf(item)); },
@@ -2763,6 +2924,12 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
   double speed = 1.0;   // of the film: at 0.25 each frame of the video is a quarter of one of the film
   double time_before = 0;
   bool on_path = false; // the camera has keys: it is put on its path at each frame
+  // A camera that works with an actor (core/camera_rig.h): put where the film's plan of him has it at
+  // each frame. `rig_note` says when the plan does not place him and the camera flies its own path.
+  bool rigged = false;
+  Item rig_camera;
+  SubjectPlan rig_plan;
+  std::string rig_note;
   FreePose own;         // the director's own camera, to go back to when the view is not the film's
   bool interface_hidden = false;
   bool scaled = false;  // drawn larger (ExportSettings::supersample) until the end
@@ -2799,6 +2966,27 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
       film_fps = source.film_fps;
       speed = source.film_speed;
       on_path = !source.camera_keys.empty();
+      if (camera && RigsSubject(*camera)) {
+        // The plan alone, and the facing of an actor without one of his own as it is now, for every
+        // frame: the video is the same shot however often it is made.
+        PlanSource rig_source = RigSource(RigFill::Video);
+        float facing = 0;
+        const bool faces = rig_source.facing(camera->subject, &facing);
+        const int subject = camera->subject;
+        rig_source.facing = [subject, faces, facing](int item, float* heading) {
+          if (!faces || item != subject) return false;
+          *heading = facing;
+          return true;
+        };
+        rig_camera = *camera;
+        rig_plan = PlanOf(g_doc->shot(), subject, rig_source);
+        rigged = rig_plan && rig_plan(plan.first).known && CameraHasView(rig_camera, film_fps, rig_plan);
+        if (rigged) {
+          on_path = true;
+        } else {
+          rig_note = " " + camera->name + "'s actor has no mark: it flew its own path.";
+        }
+      }
       time_before = g_doc->time();
       g_doc->Stop();
       Apply(false);   // the path, as the keys are now
@@ -2887,7 +3075,15 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
         error = "the free camera was left";
         break;
       }
-      if (on_path) {
+      if (rigged) {
+        CameraView view;
+        if (!CameraViewAt(rig_camera, frame, film_fps, rig_plan, &view)) {
+          error = "the camera's view of its actor could not be read";
+          break;
+        }
+        const float angles[3] = {view.yaw, view.pitch, view.roll};
+        Force(view.position, angles, view.fov);
+      } else if (on_path) {
         FlyPose pose;
         float fov = 0;
         if (!g_path.Sample(static_cast<float>(frame / film_fps), &pose, &fov)) {
@@ -3030,7 +3226,7 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
     std::snprintf(text, sizeof(text), " (%d frames, %ux%u, %d fps, %.1f s%s%s; it took %.0f s)", written, out.width, out.height,
                   plan.fps, static_cast<double>(written) / plan.fps, out.deep ? ", 16 bits a channel" : "",
                   scaled ? (supersample >= 2.0f ? ", drawn at 2x" : ", drawn at 1.5x") : "", took);
-    VideoDone(true, (out.png ? "Saved the frames in " : "Saved the video ") + file + " " + where + text + ".");
+    VideoDone(true, (out.png ? "Saved the frames in " : "Saved the video ") + file + " " + where + text + "." + rig_note);
   }
 }
 
@@ -3450,6 +3646,14 @@ class GameHost : public ui::Host {
     Recast();
   }
 
+  // Recast as another kind (actor_menu.cpp RecastActor): he lets go of the soldier he has, who goes as
+  // a spare does (one of the level's own is the level's again), and the cast keeper (EnsureCast) gives
+  // him a spare of his kind or has one made on his mark.
+  void LetGoOfSoldier(int item) override {
+    if (g_leases.erase(item) > 0) log::Line("cast: actor %d is recast: he lets go of his soldier", item);
+    Recast();
+  }
+
   void Recast() override {
     ApplyCast(actors::List());
     listed_once_ = false;
@@ -3551,10 +3755,12 @@ class GameHost : public ui::Host {
       return false;
     }
     CheckLeases();
-    std::vector<uintptr_t> keep;
+    // Kept by what the actors were given, not by one look alone (KeptFromAClearNow).
+    std::vector<uintptr_t> looked;
     for (const actors::Actor& soldier : actors::List()) {
-      if (ActorOf(soldier.entity) || (g_booth.open && soldier.entity == g_booth.soldier)) keep.push_back(soldier.entity);
+      if (ActorOf(soldier.entity)) looked.push_back(soldier.entity);
     }
+    const std::vector<uintptr_t> keep = KeptFromAClearNow(looked);
     const uint64_t before = stage::LastClear().serial;
     if (!stage::ClearLevelLater(keep)) {
       *error = "A soldier is being made or taken away: try again in a moment";
@@ -3600,14 +3806,15 @@ class GameHost : public ui::Host {
       log::Line("calm stage: %zu soldiers taken away, %zu left", last.soldiers, last.left);
     }
     const std::vector<stage::Made> made = stage::MadeSoldiers();
-    std::vector<uintptr_t> keep;
+    std::vector<uintptr_t> looked;
     size_t level = 0;
     for (const actors::Actor& soldier : all) {
       bool hidden = false;
       const Role role = RoleOf(soldier, &hidden);
-      if (role == Role::Actor || (g_booth.open && soldier.entity == g_booth.soldier)) {
-        keep.push_back(soldier.entity);
-      } else if (role == Role::Level && std::none_of(made.begin(), made.end(), [&](const stage::Made& one) {
+      if (role == Role::Actor) {
+        looked.push_back(soldier.entity);
+      } else if (role == Role::Level && soldier.entity != (g_booth.open ? g_booth.soldier : 0) &&
+                 std::none_of(made.begin(), made.end(), [&](const stage::Made& one) {
                    return one.client_soldier == soldier.entity;
                  })) {
         ++level;
@@ -3615,7 +3822,8 @@ class GameHost : public ui::Host {
     }
     const double now = CalmSeconds();
     if (!CalmClearsNow(g_calm, level, last.busy || g_calm_waiting, now)) return;
-    if (!stage::ClearLevelLater(keep)) return;
+    // Kept by what the actors were given, not by this one look alone (KeptFromAClearNow).
+    if (!stage::ClearLevelLater(KeptFromAClearNow(looked))) return;
     CalmAsked(&g_calm, now);
     g_calm_waiting = true;
     g_calm_serial = last.serial;
@@ -3792,6 +4000,8 @@ class GameHost : public ui::Host {
     if (heading) *heading = placed->second.at.heading;
     return true;
   }
+
+  PlanSource CameraRigSource() const override { return RigSource(RigFill::Preview); }
 
   std::vector<ui::SoldierChoice> Castable() const override {
     std::vector<ui::SoldierChoice> out;
@@ -4489,6 +4699,7 @@ bool KeyHere(std::string* error) {
     return false;
   }
   const int id = camera->id;
+  const Item kept = *camera;   // as it is before the edits below
   Document& doc = *g_doc;
   // A playing film plays on. On the playhead; a key already there takes the new view.
   const int frame = doc.playhead();
@@ -4496,7 +4707,8 @@ bool KeyHere(std::string* error) {
   constexpr char kGesture[] = "flight-key";
   if (frame >= doc.shot().length) doc.EditShot("Add key", kGesture)->length = frame + 1;
   if (!doc.playing()) doc.SetPlayhead(frame);
-  doc.KeyCamera(id, view, kGesture);
+  // A camera with an actor marks the key with where he is then (core/camera_rig.h AnchoredView).
+  doc.KeyCamera(id, AnchoredView(kept, view, frame, RigPlan(kept, RigFill::Preview)), kGesture);
   doc.EndGesture();
   Apply();
   return true;
@@ -4669,6 +4881,95 @@ void Clear() {
   g_path = CameraPath();
   g_path_camera = 0;
   Apply(false);
+}
+
+bool SetRig(CameraRig rig, int subject, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* camera = CameraInUse();
+  if (!camera) {
+    *error = "the film has no camera";
+    return false;
+  }
+  const int id = camera->id;
+  const int who = subject != 0 ? subject : camera->subject;
+  if (rig != CameraRig::Own && who == 0) {
+    *error = "name the actor: film rig " + std::string(CameraRigName(rig)) + " <actor item>";
+    return false;
+  }
+  if (who != 0) {
+    const Item* actor = ActorItem(who);
+    if (!actor) {
+      *error = "no actor " + std::to_string(who) + " in this shot";
+      return false;
+    }
+  }
+  if (camera->rig == rig && camera->subject == who) return true;   // as asked already
+  if (!SetCameraRig(g_doc.get(), id, rig, who, RigSource(RigFill::Preview))) {
+    *error = "the camera could not be changed";
+    return false;
+  }
+  Apply();
+  return true;
+}
+
+bool Rig(double frame, bool video, RigState* out, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* camera = CameraInUse();
+  if (!camera) {
+    *error = "the film has no camera";
+    return false;
+  }
+  RigState state;
+  state.camera = camera->id;
+  state.camera_name = camera->name;
+  state.rig = camera->rig;
+  state.subject = camera->subject;
+  state.frame = frame >= 0 ? frame : g_doc->time();
+  if (const Item* actor = ActorItem(camera->subject)) state.subject_name = actor->name;
+  for (const CameraView& view : camera->views) state.anchored += view.anchored ? 1 : 0;
+  const SubjectPlan plan = RigPlan(*camera, video ? RigFill::Video : RigFill::Preview);
+  if (plan) {
+    const SubjectAt at = plan(state.frame);
+    state.known = at.known;
+    state.planned = at.planned;
+    state.at = at.place;
+  }
+  state.seen = CameraViewAt(*camera, state.frame, std::max(1, g_doc->film().fps), plan, &state.view);
+  *out = state;
+  return true;
+}
+
+int AddMarkedActor(const float position[3], float degrees, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  for (int i = 0; i < 3; ++i) {
+    if (!std::isfinite(position[i])) {
+      *error = "not a place";
+      return 0;
+    }
+  }
+  if (!std::isfinite(degrees)) {
+    *error = "not a facing";
+    return 0;
+  }
+  int actors = 0;
+  for (const Item& item : g_doc->shot().items) actors += item.kind == ItemKind::Actor ? 1 : 0;
+  constexpr char kGesture[] = "add-marked-actor";
+  const int id = g_doc->AddItem(ItemKind::Actor, "Actor " + std::to_string(actors + 1), kGesture, false);
+  Item* item = g_doc->EditItem(id, "Add actor", kGesture);
+  if (!item) {
+    g_doc->EndGesture();
+    *error = "the actor could not be added";
+    return 0;
+  }
+  for (int i = 0; i < 3; ++i) item->position[i] = position[i];
+  item->marked = true;
+  item->heading = degrees;
+  item->faced = true;
+  g_doc->EndGesture();
+  return id;
 }
 
 std::vector<KnobState> Knobs() {
@@ -4947,6 +5248,193 @@ std::vector<ClipState> Clips() {
     }
   }
   return out;
+}
+
+namespace {
+
+std::vector<Clip> g_copied_clips;   // film clip copy's run, for film clip paste
+
+}  // namespace
+
+int DuplicateActor(int item, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* actor = ActorItem(item);
+  if (!actor) {
+    *error = "no actor " + std::to_string(item) + " in the film";
+    return 0;
+  }
+  if (actor->kit.empty()) {
+    *error = actor->name + " is one of the level's own soldiers: a copy needs a kind (actor recast first)";
+    return 0;
+  }
+  if (!actor->marked) {
+    *error = actor->name + " has no mark: a copy is set down beside his mark (actor mark first)";
+    return 0;
+  }
+  Item copy = CopyOfActor(*actor, BesideOffset(*actor));
+  // On the floor there, as the editor sets it down.
+  const float from[3] = {copy.position[0], copy.position[1] + 1.0f, copy.position[2]};
+  const float to[3] = {copy.position[0], copy.position[1] - 2.0f, copy.position[2]};
+  float hit[3];
+  if (g_host.Ground(from, to, hit)) copy.position[1] = hit[1];
+  copy.name = FreeActorName(g_doc->shot());
+  const int made = g_doc->AddCopy(copy, "Duplicate actor", "duplicate-actors");
+  g_doc->EndGesture();
+  KeepMarks();
+  g_host.Recast();
+  return made;
+}
+
+bool ShiftActor(int item, int frames, int* moved, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* actor = ActorItem(item);
+  if (!actor) {
+    *error = "no actor " + std::to_string(item) + " in the film";
+    return false;
+  }
+  Item shifted = *actor;
+  *moved = ShiftPerformances(&shifted, frames);
+  if (*moved == 0) return true;   // nothing to move, or at the film's start already
+  const int fps = std::max(1, g_doc->film().fps);
+  const int end = std::max(ClipsEnd(shifted.clips), WalksEnd(WalkBlocksOf(shifted, fps, MeasuredGaits())));
+  const char* label = "Move performances in time";
+  Item* edit = g_doc->EditItem(item, label, "shift-actor");
+  edit->clips = std::move(shifted.clips);
+  edit->walks = std::move(shifted.walks);
+  if (end > g_doc->shot().length) g_doc->EditShot(label, "shift-actor")->length = end;
+  g_doc->EndGesture();
+  KeepMarks();
+  return true;
+}
+
+bool RecastActor(int item, size_t kind, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* actor = ActorItem(item);
+  if (!actor) {
+    *error = "no actor " + std::to_string(item) + " in the film";
+    return false;
+  }
+  const std::vector<stage::Kind> kinds = stage::Kinds();
+  if (kind >= kinds.size() || kinds[kind].kit.empty()) {
+    *error = "no such kind (stage kinds)";
+    return false;
+  }
+  if (actor->kit == kinds[kind].kit) {
+    *error = actor->name + " is of that kind already";
+    return false;
+  }
+  if (!actor->marked) {
+    *error = actor->name + " has no mark: his new soldier is made on it (actor mark first)";
+    return false;
+  }
+  g_doc->EditItem(item, "Recast actor")->kit = kinds[kind].kit;
+  g_host.LetGoOfSoldier(item);
+  KeepMarks();
+  return true;
+}
+
+int CopyActorClips(int item, int first, int last, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* actor = ActorItem(item);
+  if (!actor) {
+    *error = "no actor " + std::to_string(item) + " in the film";
+    return -1;
+  }
+  std::vector<Clip> copied = CopyClips(actor->clips, first, last);
+  if (copied.empty()) {
+    *error = "no such performances (film clip list)";
+    return -1;
+  }
+  g_copied_clips = std::move(copied);
+  return static_cast<int>(g_copied_clips.size());
+}
+
+int PasteActorClips(int item, int at, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* actor = ActorItem(item);
+  if (!actor) {
+    *error = "no actor " + std::to_string(item) + " in the film";
+    return -1;
+  }
+  if (g_copied_clips.empty()) {
+    *error = "nothing copied (film clip copy first)";
+    return -1;
+  }
+  const int from = at >= 0 ? at : g_doc->playhead();
+  const int length = std::max(g_doc->shot().length, from + CopiedSpan(g_copied_clips));
+  std::vector<Clip> clips = actor->clips;
+  const int count = PasteClips(&clips, g_copied_clips, from, length);
+  if (count == 0) {
+    *error = "no room on his track there";
+    return -1;
+  }
+  const bool grows = length > g_doc->shot().length;
+  g_doc->EditItem(item, "Paste performances", "paste-performances")->clips = std::move(clips);
+  if (grows) g_doc->EditShot("Paste performances", "paste-performances")->length = length;
+  g_doc->EndGesture();
+  return count;
+}
+
+bool KeepActorPose(int item, int index, const std::string& name, std::string* kept, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* actor = ActorItem(item);
+  if (!actor || index < 0 || index >= static_cast<int>(actor->clips.size())) {
+    *error = "no such performance (film clip list)";
+    return false;
+  }
+  const Clip& clip = actor->clips[static_cast<size_t>(index)];
+  Pose pose;
+  pose.name = name;
+  pose.clip = clip.label;
+  // The moment of it the playhead shows, as Keep a pose takes it (actor_menu.cpp PoseAtPlayhead).
+  pose.moment = clip.hold ? clip.in : SixtiethsInto(clip, static_cast<double>(g_doc->playhead()), std::max(1, g_doc->film().fps));
+  Settings settings = keys::Get();
+  int at = -1;
+  if (!KeepPose(&settings.shelf, pose, &at)) {
+    *error = "the shelf is full: take a pose off it first (shelf remove)";
+    return false;
+  }
+  *kept = settings.shelf.poses[static_cast<size_t>(at)].name;
+  return keys::Set(settings, error);
+}
+
+bool PutActorPose(int item, const std::string& name, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* actor = ActorItem(item);
+  if (!actor) {
+    *error = "no actor " + std::to_string(item) + " in the film";
+    return false;
+  }
+  const Settings settings = keys::Get();
+  const Pose* pose = FindPose(settings.shelf, name);
+  if (!pose) {
+    *error = "no pose " + name + " on the shelf (shelf list)";
+    return false;
+  }
+  // Only a clip the level has in its memory can be posed (the browser greys the others).
+  if (IsClipPath(pose->clip)) {
+    anim_library::Clip found;
+    if (!anim_library::Lookup(pose->clip, &found) || found.sixtieths <= 0) {
+      *error = "its clip is not in the level's memory now (anim list)";
+      return false;
+    }
+  }
+  const int fps = std::max(1, g_doc->film().fps);
+  std::vector<Clip> clips = actor->clips;
+  const Clip held = HeldClip(*pose, g_doc->playhead(), static_cast<int>(std::lround(kPoseSeconds * static_cast<float>(fps))));
+  if (PlaceClip(&clips, held, g_doc->shot().length) < 0) {
+    *error = "no room on his track at the playhead";
+    return false;
+  }
+  g_doc->EditItem(item, "Put pose")->clips = std::move(clips);
+  return true;
 }
 
 namespace {

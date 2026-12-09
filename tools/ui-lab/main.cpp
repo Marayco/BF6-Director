@@ -1,10 +1,19 @@
 // BF6 Director UI lab: the editor interface in a window of its own, without the game.
 //
 //   bf6-ui-lab                                   open the editor on the sample film
-//   bf6-ui-lab --shot out.png [--size 1920x1080] [--scale 1.0] [--state name]
+//   bf6-ui-lab --shot out.png [--size 1920x1080] [--scale 1.0] [--dpi 96] [--state name]
 //                             [--backdrop picture.png] [--hover x,y] [--click x,y]
 //                             [--accent RRGGBB or a name]
 //                                                render one frame off screen to a PNG
+//
+// Without --scale the editor takes the scale the plugin gives it (core/settings_io.h
+// EditorScaleFor): the screen's DPI, --dpi (96 is 100 percent in Display > Scale, 120 is 125, 144
+// is 150), times the editor size, held to what the window holds. Open, the lab takes its window's
+// own DPI.
+//
+// A script's move, down and up drag a panel's inner edge as a person does; the JSON printed
+// after the shot says where the panels ended ("outliner_at" and kin), the sizes kept
+// ("panel_sizes", in units) and the pointer's shape ("cursor").
 //
 // --accent draws the editor in that accent, as if chosen in Settings > Editor (core/accent.h):
 // six hex digits (PowerShell takes a # for a comment, so it may be left out) or amber, lime,
@@ -34,7 +43,10 @@
 // walk goes), vehicle-picker (the Vehicles' picker open on the tanks), vehicle-picker-helis (on the
 // helicopters), vehicle-picker-many (on eleven tanks, more than it shows at once),
 // vehicle-placing (the M1 Abrams chosen: with
-// `--script "wait; run place-vehicle; move x,y"` one is carried by the pointer). look-dof-opening,
+// `--script "wait; run place-vehicle; move x,y"` one is carried by the pointer), actor-cast (an actor
+// of a kind on a mark, with two performances, and one of the level's soldiers), actor-menu (his own
+// menu open), actor-time (Move in time open), keep-pose (Keep a pose open on his first performance),
+// browser-shelf and browser-poses (the browser on the shelf's Favourites or Poses). look-dof-opening,
 // browser-opening and settings-opening catch
 // that window as it pops out, 30 ms after it opened.
 //
@@ -93,7 +105,8 @@ struct Options {
   std::string state = "camera";
   int width = 1920;
   int height = 1080;
-  float scale = 0;         // 0: from the window size, as the plugin picks it
+  float scale = 0;         // 0: from the DPI and the window's size, as the plugin picks it
+  unsigned dpi = kBaseDpi;   // --dpi: the screen's, for that scale
   bool hover = false;
   float hover_x = 0;
   float hover_y = 0;
@@ -551,6 +564,21 @@ class LabHost : public ui::Host {
     return 0;
   }
   void GiveSoldier(int item, uint64_t soldier) override { leases_[item] = soldier; }
+  // Recast as another kind: he has no soldier now, and the cast keeper (KeepCast) has one of his kind
+  // made on his mark, as the plugin's does.
+  void LetGoOfSoldier(int item) override { leases_.erase(item); }
+  // A soldier of the `kind_index`th kind, made for the film and standing at `place` at once, as the
+  // game's would be after its second or two: for a state that begins with him.
+  uint64_t MadeNow(size_t kind_index, const float place[3]) {
+    ui::ActorInfo soldier;
+    soldier.made = true;
+    soldier.id = 0x4001 + made_kinds_.size();
+    soldier.name = "Soldier " + std::to_string(soldiers_.size() + 1);
+    for (int i = 0; i < 3; ++i) soldier.position[i] = place[i];
+    made_kinds_[soldier.id] = 0x3001 + kind_index;
+    soldiers_.push_back(soldier);
+    return soldier.id;
+  }
   // Every soldier of the lab's level, with the actor that has him.
   std::vector<ui::SoldierChoice> Castable() const override {
     std::vector<ui::SoldierChoice> out;
@@ -883,6 +911,7 @@ class LabHost : public ui::Host {
       ++cleared_.serial;
       level_soldiers_ = stay;
     }
+    KeepCast();
     if (arriving_ == 0 || --arriving_ > 0) return;
     ++made_serial_;
     if (coming_to_booth_) booth_standing_ = booth_open_ && booth_kind_ == coming_kind_;
@@ -892,6 +921,7 @@ class LabHost : public ui::Host {
       for (int i = 0; i < 3; ++i) soldier.position[i] = coming_.position[i];
       soldier.heading = coming_.heading;
       last_made_ = soldier.id;
+      GiveCast();
       return;
     }
     coming_.id = 0x4001 + made_kinds_.size();
@@ -899,7 +929,48 @@ class LabHost : public ui::Host {
     made_kinds_[coming_.id] = coming_kind_;
     soldiers_.push_back(coming_);
     last_made_ = coming_.id;
+    GiveCast();
   }
+  // The plugin's cast keeper (director.cpp EnsureCast, core/cast.h), a soldier at a time: an actor of a
+  // kind with a mark and no soldier gets one made on his mark; one whose made soldier is of another
+  // kind (an undo of a recast) lets him go first.
+  void KeepCast() {
+    if (!film_ || !makes_ || arriving_ > 0 || busy_other_ > 0) return;
+    const std::vector<ui::SoldierKind> kinds = SoldierKinds();
+    const auto kind_of_kit = [&](const std::string& kit) {
+      for (const ui::SoldierKind& kind : kinds) {
+        if (kind.kit == kit) return kind.id;
+      }
+      return uint64_t{0};
+    };
+    for (const Item& item : film_->shot().items) {
+      if (item.kind != ItemKind::Actor || item.kit.empty() || !item.marked) continue;
+      const auto lease = leases_.find(item.id);
+      if (lease != leases_.end()) {
+        const auto made = made_kinds_.find(lease->second);
+        std::string made_kit;
+        for (const ui::SoldierKind& kind : kinds) {
+          if (made != made_kinds_.end() && kind.id == made->second) made_kit = kind.kit;
+        }
+        if (!bf6d::LetGoOfSoldier(item.kit, made != made_kinds_.end(), made_kit)) continue;
+        leases_.erase(lease);
+      }
+      const uint64_t kind = kind_of_kit(item.kit);
+      if (kind == 0) continue;
+      const float radians = item.faced ? item.heading * 3.14159265f / 180.0f : 0.0f;
+      std::string error;
+      if (MakeSoldier(kind, item.position, radians, true, &error)) casting_ = item.id;
+      return;
+    }
+  }
+  // The soldier the keeper asked for is there: he is the actor's, on his mark.
+  void GiveCast() {
+    if (casting_ == 0) return;
+    if (Exists(casting_)) leases_[casting_] = last_made_;
+    casting_ = 0;
+    MarksChanged();
+  }
+  int casting_ = 0;   // the actor the keeper's soldier on his way is for; 0 none
   size_t made() const { return made_kinds_.size(); }
   // The film's actors as JSON, each with its soldier's name: for the line the lab prints.
   std::string ActorsJson() const {
@@ -915,10 +986,11 @@ class LabHost : public ui::Host {
       char row[512];
       std::snprintf(row, sizeof(row),
                     "%s{\"id\":%d,\"name\":\"%s\",\"kit\":\"%s\",\"soldier\":\"%s\",\"marked\":%s,\"x\":%.3f,\"y\":%.3f,\"z\":%.3f,"
-                    "\"faced\":%s,\"heading\":%.1f,\"clips\":[",
+                    "\"faced\":%s,\"heading\":%.1f,\"hidden\":%s,\"clips\":[",
                     out.empty() ? "" : ",", item.id, item.name.c_str(), item.kit.c_str(), soldier.c_str(), item.marked ? "true" : "false",
                     static_cast<double>(item.position[0]), static_cast<double>(item.position[1]),
-                    static_cast<double>(item.position[2]), item.faced ? "true" : "false", static_cast<double>(item.heading));
+                    static_cast<double>(item.position[2]), item.faced ? "true" : "false", static_cast<double>(item.heading),
+                    item.hidden ? "true" : "false");
       out += row;
       // His performances on the timeline: what each plays, from which frame, for how many.
       for (size_t c = 0; c < item.clips.size(); ++c) {
@@ -1220,6 +1292,35 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     host->view_.roll = 0.0f;
   }
   if (state == "actor" || state == "actor-empty" || state == "actor-mark") editor->ShowPage(ui::DirectorUi::Page::Actor);
+  // Cameras that work with an actor (core/camera_rig.h), on the Camera page: Actor 1 on a mark ahead of
+  // Camera 1's keys, Actor 2 without one. "camera-watch", "camera-follow", "camera-eyes": Camera 1 works
+  // with Actor 1 so. "camera-rig-own": the actors are there, the camera is its own. "camera-rig-empty":
+  // no actors in the film, the section dimmed.
+  if (state.rfind("camera-", 0) == 0 && state != "camera-rig-empty") {
+    const int camera = doc->selected_id();
+    const int first = doc->AddItem(ItemKind::Actor, "Actor 1");
+    host->GiveSoldier(first, 0x1001);
+    const int second = doc->AddItem(ItemKind::Actor, "Actor 2");
+    host->GiveSoldier(second, 0x1002);
+    Item* placed = doc->EditItem(first, "Place actor");
+    placed->position[0] = 6.0f;
+    placed->position[1] = 0.0f;
+    placed->position[2] = -12.0f;
+    placed->marked = true;
+    placed->faced = true;
+    placed->heading = 20.0f;
+    doc->Select(camera);
+    doc->EndGesture();
+    host->MarksChanged();
+    const CameraRig rig = state == "camera-watch"    ? CameraRig::Watch
+                          : state == "camera-follow" ? CameraRig::Follow
+                          : state == "camera-eyes"   ? CameraRig::Eyes
+                                                     : CameraRig::Own;
+    PlanSource source;
+    source.fps = doc->film().fps;
+    if (rig != CameraRig::Own) SetCameraRig(doc, camera, rig, first, source);
+  }
+  if (state.rfind("camera-", 0) == 0) editor->ShowPage(ui::DirectorUi::Page::Camera);
   // "lights": two of the stand-in's lights in the film, the first keyed off and on again, the Light page
   // on it with the playhead where it is off. "light-picking": the Lights' + clicked, the level's lights
   // shown in the picture to pick from.
@@ -1353,6 +1454,68 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     editor->RunAction("page-actor");
     if (state == "performing") host->performing_ = 0x1001;
     if (state == "performance-timing") editor->PickClip(first, 0);
+  }
+  // "actor-cast": Actor 1 played by a new soldier of a kind (Enemy Assault), on a mark in front of the
+  // camera with two performances; Actor 2, a soldier of the level, beside him; the stand-in makes
+  // soldiers, and the Actor page shows Actor 1. "actor-menu": and his own menu open in the middle of
+  // the picture (ApplyLater; a right click on him opens it where it was). "actor-time": Move in time
+  // open for him. "keep-pose": his first performance picked, the playhead in it, Keep a pose open.
+  // "browser-shelf" and "browser-poses": the person's shelf (core/pose_shelf.h) with starred and recent
+  // clips, one starred clip this level has not, and three poses: of a clip, of a level's cue, and of
+  // the door's clip the level has not loaded (greyed, with why); the browser open on Favourites or Poses.
+  const bool cast = state == "actor-cast" || state == "actor-menu" || state == "actor-time" || state == "keep-pose" ||
+                    state == "browser-shelf" || state == "browser-poses";
+  if (cast) {
+    host->makes_ = true;
+    const int selected = doc->selected_id();
+    const int first = doc->AddItem(ItemKind::Actor, "Actor 1");
+    const int second = doc->AddItem(ItemKind::Actor, "Actor 2");
+    host->GiveSoldier(second, 0x1002);
+    Item* aside = doc->EditItem(second, "Place actor");   // to the right of the picture, clear of Actor 1
+    aside->position[0] = -961.2f;
+    aside->position[1] = 199.1f;
+    aside->position[2] = 172.0f;
+    aside->marked = true;
+    Item* placed = doc->EditItem(first, "Place actor");
+    placed->position[0] = -964.0f;
+    placed->position[1] = 199.1f;
+    placed->position[2] = 171.0f;
+    placed->marked = true;
+    placed->kit = "Game/GlacierSP/Kits/Enemies/Assault/PDAISC_Enemy_Assault_SP_Build_Random";
+    placed->clips.push_back({90, 96, "AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Front_01"});
+    placed->clips.push_back({260, 190, "AISE_M01_0310_Squad_Run_to_GearUp_Crate_Idle_Dash"});
+    host->GiveSoldier(first, host->MadeNow(0, placed->position));
+    doc->Select(selected);
+    doc->EndGesture();
+    host->MarksChanged();
+    host->view_.position[0] = -963.0f;
+    host->view_.position[1] = 200.9f;
+    host->view_.position[2] = 177.0f;
+    host->view_.yaw = 0.15f;
+    host->view_.pitch = -0.12f;
+    host->view_.roll = 0.0f;
+    editor->ShowPage(ui::DirectorUi::Page::Actor);
+    if (state == "actor-time") editor->OpenActorTime(first);
+    if (state == "keep-pose") {
+      doc->SetPlayhead(120);
+      editor->PickClip(first, 0);
+      editor->OpenKeepPose();
+    }
+    if (state == "browser-shelf" || state == "browser-poses") {
+      const std::string assets = "Animations/Glacier/Assets/";
+      Settings settings = host->GetSettings();
+      settings.shelf.favourites = {assets + "3P/Traversal/Vault/A_3P_Vault_High_01", assets + "3P/Gestures/A_3P_Gesture_Wave_01",
+                                   assets + "3P/Gestures/A_3P_Gesture_Salute_01"};
+      settings.shelf.recent = {assets + "3P/Gestures/A_3P_Gesture_Point_01", assets + "3P/Traversal/Vault/A_3P_Vault_Low_01",
+                               assets + "3P/Idle/A_3P_Stand_Idle_01"};
+      settings.shelf.poses = {{"Kneel and watch", assets + "3P/Idle/A_3P_Crouch_Idle_01", 30},
+                              {"Braced", "AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Front_01", 45},
+                              {"Door half open", assets + "Props/Door/A_Door_Open_Push_01", 20}};
+      std::string ignored;
+      host->SetSettings(settings, &ignored);
+      editor->OpenBrowser();
+      editor->ShowShelf(state == "browser-poses" ? 2 : 0);
+    }
   }
   // "makes": the host makes soldiers, as the game does, and nothing is open yet. "makes-busy": it
   // is busy with soldiers of its own for the first frames, as the game is while it takes one away.
@@ -1496,6 +1659,12 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
   }
 }
 
+// After the editor's first frame, which measured where the picture is: "actor-menu" opens the
+// actor's own menu in the middle of it.
+void ApplyLater(const std::string& state, ui::DirectorUi* editor) {
+  if (state == "actor-menu") editor->RunAction("actor-menu");
+}
+
 // The "-opening" states open their window one frame before the shot, which catches it as it pops
 // out: depth of field's settings, the animation browser, Settings. False for any other state.
 bool OpenLate(const std::string& state, LabHost* host, ui::DirectorUi* editor) {
@@ -1509,6 +1678,24 @@ bool OpenLate(const std::string& state, LabHost* host, ui::DirectorUi* editor) {
     return false;
   }
   return true;
+}
+
+// The pointer's shape the editor asked for in its last frame, by the names the plugin's `ui state`
+// gives them (plugin/native_cursor.cpp).
+const char* CursorName(ImGuiMouseCursor cursor) {
+  switch (cursor) {
+    case ImGuiMouseCursor_None: return "none";
+    case ImGuiMouseCursor_Arrow: return "arrow";
+    case ImGuiMouseCursor_TextInput: return "text";
+    case ImGuiMouseCursor_ResizeAll: return "move";
+    case ImGuiMouseCursor_ResizeNS: return "resize-ns";
+    case ImGuiMouseCursor_ResizeEW: return "resize-ew";
+    case ImGuiMouseCursor_ResizeNESW: return "resize-nesw";
+    case ImGuiMouseCursor_ResizeNWSE: return "resize-nwse";
+    case ImGuiMouseCursor_Hand: return "hand";
+    case ImGuiMouseCursor_NotAllowed: return "not-allowed";
+    default: return "other";
+  }
 }
 
 bool ParseOptions(int argc, wchar_t** argv, Options* options) {
@@ -1526,6 +1713,10 @@ bool ParseOptions(int argc, wchar_t** argv, Options* options) {
       if (swscanf_s(argv[++i], L"%dx%d", &options->width, &options->height) != 2) return false;
     } else if (arg == L"--scale" && has_value) {
       options->scale = static_cast<float>(_wtof(argv[++i]));
+    } else if (arg == L"--dpi" && has_value) {
+      const int dpi = _wtoi(argv[++i]);
+      if (dpi < 48 || dpi > 480) return false;
+      options->dpi = static_cast<unsigned>(dpi);
     } else if (arg == L"--hover" && has_value) {
       if (swscanf_s(argv[++i], L"%f,%f", &options->hover_x, &options->hover_y) != 2) return false;
       options->hover = true;
@@ -1567,18 +1758,21 @@ int wmain(int argc, wchar_t** argv) {
   Options options;
   if (!ParseOptions(argc, argv, &options)) {
     std::fprintf(stderr,
-                 "usage: bf6-ui-lab [--shot out.png] [--size WxH] [--scale S] [--state name]\n"
+                 "usage: bf6-ui-lab [--shot out.png] [--size WxH] [--scale S] [--dpi 96|120|144|...] [--state name]\n"
                  "                  [--backdrop picture.png] [--hover x,y] [--click x,y]\n"
                  "                  [--script \"move x,y; down; up; wheel n; ctrl on|off; shift on|off; type <text>;\n"
-                 "                             run <action>; wait; scale n; and the keys enter esc left right\n"
-                 "                             arrow-up arrow-down, each let go of with ' up' after its name\"]\n"
+                 "                             rdown; rup; run <action>; wait; scale n; key <letter or delete>;\n"
+                 "                             and the keys enter esc left right arrow-up arrow-down, each\n"
+                 "                             key let go of with ' up' after its name\"]\n"
                  "                  [--accent RRGGBB or a name: amber lime cyan blue violet pink]\n"
                  "states: camera onkey eased update look look-dof look-settings look-grain world world-level\n"
                  "        world-level-stay world-level-refused actor browser browser-all browser-actor\n"
                  "        frozen window window-full window-resizing playing palette shortcuts clean collapsed empty toast\n"
                  "        settings settings-editor save-as label-off\n"
                  "        makes makes-busy catalog catalog-second catalog-cast catalog-preview\n"
-                 "        look-dof-opening browser-opening settings-opening\n");
+                 "        actor-cast actor-menu actor-time keep-pose browser-shelf browser-poses\n"
+                 "        look-dof-opening browser-opening settings-opening\n"
+                 "        camera-watch camera-follow camera-eyes camera-rig-own camera-rig-empty\n");
     return 2;
   }
   const bool offscreen = !options.shot.empty();
@@ -1612,6 +1806,12 @@ int wmain(int argc, wchar_t** argv) {
   io.IniFilename = nullptr;   // the lab keeps no window state
   ImGui_ImplWin32_Init(hwnd);
   ImGui_ImplDX11_Init(g_gpu.device, g_gpu.context);
+  if (offscreen) {
+    // A script's Ctrl+C in a text field copies to a clipboard of the lab's own, never the person's.
+    static std::string clipboard;
+    io.SetClipboardTextFn = [](void*, const char* text) { clipboard = text ? text : ""; };
+    io.GetClipboardTextFn = [](void*) { return clipboard.c_str(); };
+  }
 
   Document document(GameFilm());
   LabHost host;
@@ -1681,7 +1881,7 @@ int wmain(int argc, wchar_t** argv) {
   if (offscreen) {
     const float width = static_cast<float>(options.width);
     const float height = static_cast<float>(options.height);
-    set_scale(options.scale > 0 ? options.scale : EditorScale(AutoScale(width, height), host.interface_size()));
+    set_scale(options.scale > 0 ? options.scale : EditorScaleFor(options.dpi, host.interface_size(), width, height));
     ApplyState(options.state, &document, &host, &editor);
     // A few frames: scroll regions and popups take one to measure themselves. A script takes two
     // to begin with, one for each of its steps and three to come to rest.
@@ -1737,6 +1937,21 @@ int wmain(int argc, wchar_t** argv) {
           io.AddKeyEvent(ImGuiKey_UpArrow, step == "arrow-up");
         } else if (step == "arrow-down" || step == "arrow-down up") {
           io.AddKeyEvent(ImGuiKey_DownArrow, step == "arrow-down");
+        } else if (step.rfind("key ", 0) == 0) {
+          // A key by its letter, or delete: pressed, and let go of with " up" after it ("key d",
+          // "key d up"); with "ctrl on" before it, Ctrl+D.
+          std::string name = step.substr(4);
+          const bool up = name.size() > 3 && name.compare(name.size() - 3, 3, " up") == 0;
+          if (up) name.resize(name.size() - 3);
+          ImGuiKey key = ImGuiKey_None;
+          if (name.size() == 1 && name[0] >= 'a' && name[0] <= 'z') key = static_cast<ImGuiKey>(ImGuiKey_A + (name[0] - 'a'));
+          if (name == "delete") key = ImGuiKey_Delete;
+          if (key == ImGuiKey_None) {
+            std::fprintf(stderr, "not a key of a script: %s\n", step.c_str());
+            script_failed = true;
+          } else {
+            io.AddKeyEvent(key, !up);
+          }
         } else if (sscanf_s(step.c_str(), "wheel %f", &x) == 1) {
           io.AddMouseWheelEvent(0, x);
         } else if (sscanf_s(step.c_str(), "scale %f", &x) == 1 && x >= 0.5f && x <= 2.5f) {
@@ -1752,6 +1967,7 @@ int wmain(int argc, wchar_t** argv) {
         std::fprintf(stderr, "not an action of the editor: %s\n", run.c_str());
         script_failed = true;
       }
+      if (i == 1) ApplyLater(options.state, &editor);
       // "page-change": the Look page is chosen one frame before the shot and caught on its way
       // in, 60 ms later: the page fading up and the tab's raised face between the two tabs.
       const bool page_change = options.state == "page-change";
@@ -1793,12 +2009,20 @@ int wmain(int argc, wchar_t** argv) {
           // The film as the shot left it: where the playhead is, the keys of the camera in use
           // with how each is come to, and which of them are picked.
           std::string keys, eases, picked;
+          // And the actor it works with (core/camera_rig.h): how, whom, and how many of its keys are
+          // marked with where he was.
+          std::string rig = "own";
+          int subject = 0;
+          int anchored = 0;
           if (const Item* camera = document.selected(); camera && camera->kind == ItemKind::Camera) {
             for (size_t k = 0; k < camera->keys.size(); ++k) {
               keys += (k ? "," : "") + std::to_string(camera->keys[k]);
               const KeyEase ease = k < camera->views.size() ? camera->views[k].ease : KeyEase::Smooth;
               eases += std::string(k ? "," : "") + "\"" + KeyEaseName(ease) + "\"";
             }
+            rig = CameraRigName(camera->rig);
+            subject = camera->subject;
+            for (const CameraView& view : camera->views) anchored += view.anchored ? 1 : 0;
           }
           for (size_t k = 0; k < editor.key_picks().frames.size(); ++k) {
             picked += (k ? "," : "") + std::to_string(editor.key_picks().frames[k]);
@@ -1813,6 +2037,17 @@ int wmain(int argc, wchar_t** argv) {
                           static_cast<double>(r.w), static_cast<double>(r.h));
             return std::string(text);
           };
+          // The panels as the last frame laid them out, the sizes the person's drags kept (in units,
+          // 0 for the layout's own), the DPI the scale came from and the pointer's shape.
+          const Layout& laid = editor.layout();
+          char sizes[96];
+          std::snprintf(sizes, sizeof sizes, "[%.0f,%.0f,%.0f]", static_cast<double>(kept.panels.left),
+                        static_cast<double>(kept.panels.right), static_cast<double>(kept.panels.timeline));
+          const std::string panels = ",\"dpi\":" + std::to_string(options.dpi) + ",\"panel_sizes\":" + sizes +
+                                     ",\"outliner_at\":" + place(laid.left) + ",\"properties_at\":" + place(laid.right) +
+                                     ",\"timeline_at\":" + place(laid.timeline) + ",\"picture_at\":" + place(laid.picture) +
+                                     ",\"top_at\":" + place(laid.top) + ",\"cursor\":\"" + CursorName(ImGui::GetMouseCursor()) +
+                                     "\"";
           std::printf("{\"ok\":true,\"width\":%d,\"height\":%d,\"scale\":%.2f,\"state\":\"%s\",\"accent\":\"%s\","
                       "\"camera_label\":%s,\"interface_size\":%.2f,\"playhead\":%d,\"length\":%d,\"playing\":%s,\"frozen\":%s,"
                       "\"keys\":[%s],\"eases\":[%s],\"picked\":[%s],\"can_undo\":%s,\"can_redo\":%s,"
@@ -1824,7 +2059,9 @@ int wmain(int argc, wchar_t** argv) {
                       "\"record_take_at\":%s,\"took_for\":%d,\"recorded\":%s,"
                       "\"perform_at\":%s,\"cues_at\":%s,\"perform_open\":%s,"
                       "\"vehicles\":[%s],\"shown_vehicle\":%d,\"vehicle_following\":%s,\"placing_vehicle\":%d,"
-                      "\"vehicle_picker\":%s,\"vehicle_model\":%d,\"vehicle_models_at\":%s,\"vehicle_models_scroll\":%.1f}\n",
+                      "\"vehicle_picker\":%s,\"vehicle_model\":%d,\"vehicle_models_at\":%s,\"vehicle_models_scroll\":%.1f,"
+                      "\"rig\":\"%s\",\"subject\":%d,\"anchored\":%d,\"rig_mode_at\":%s,\"rig_actor_at\":%s,"
+                      "\"rig_list_at\":%s%s,",
                       options.width, options.height, static_cast<double>(scale), options.state.c_str(),
                       AccentText(kept.accent).c_str(), kept.camera_label ? "true" : "false",
                       static_cast<double>(kept.interface_size), document.playhead(), document.shot().length,
@@ -1844,7 +2081,34 @@ int wmain(int argc, wchar_t** argv) {
                       place(editor.perform_title()).c_str(), place(editor.cue_list()).c_str(), flag(kept.perform_open),
                       host.VehiclesJson(editor).c_str(), editor.shown_vehicle(), flag(editor.vehicle_following()),
                       editor.placing_vehicle(), flag(editor.vehicle_picker_open()), editor.vehicle_model(),
-                      place(editor.vehicle_models()).c_str(), static_cast<double>(editor.vehicle_models_scroll()));
+                      place(editor.vehicle_models()).c_str(), static_cast<double>(editor.vehicle_models_scroll()),
+                      rig.c_str(), subject, anchored, place(editor.rig_mode_well()).c_str(),
+                      place(editor.rig_actor_box()).c_str(), place(editor.rig_actor_list()).c_str(), panels.c_str());
+          // The actor's own menu and its small windows, the performances copied and the run picked, the
+          // shelf as the settings keep it, and where the controls named in DirectorUi::boxes stood.
+          const auto strings = [](const std::vector<std::string>& list) {
+            std::string out;
+            for (const std::string& one : list) out += (out.empty() ? "\"" : ",\"") + protocol::Escape(one) + "\"";
+            return "[" + out + "]";
+          };
+          std::string poses;
+          for (const Pose& pose : kept.shelf.poses) {
+            poses += std::string(poses.empty() ? "" : ",") + "{\"name\":\"" + protocol::Escape(pose.name) + "\",\"clip\":\"" +
+                     protocol::Escape(pose.clip) + "\",\"moment\":" + std::to_string(pose.moment) + "}";
+          }
+          std::string boxes;
+          for (const auto& [name, rect] : editor.boxes()) {
+            boxes += (boxes.empty() ? "\"" : ",\"") + protocol::Escape(name) + "\":" + place(rect);
+          }
+          std::printf("\"actor_menu\":%d,\"actor_menu_at\":%s,\"copied\":%d,\"clip_run\":[%d,%d,%d],\"time_open\":%s,"
+                      "\"keep_pose_open\":%s,\"keep_pose_at\":%s,\"shelf\":{\"poses\":[%s],\"favourites\":%s,\"recent\":%s},"
+                      "\"shelf_at\":%s,\"first_pose_at\":%s,\"typing\":%s,\"browser_open\":%s,\"boxes\":{%s}}\n",
+                      editor.actor_menu_item(), place(editor.actor_menu_rect()).c_str(),
+                      static_cast<int>(editor.copied_performances()), editor.picked_clip_item(), editor.picked_clip_first(),
+                      editor.picked_clip_last(), flag(editor.actor_time_open()), flag(editor.keep_pose_open()),
+                      place(editor.clip_timing().keep_pose).c_str(), poses.c_str(), strings(kept.shelf.favourites).c_str(),
+                      strings(kept.shelf.recent).c_str(), place(editor.shelf_rows()).c_str(),
+                      place(editor.first_pose_row()).c_str(), flag(editor.typing()), flag(editor.browser_open()), boxes.c_str());
           result = 0;
         } else {
           std::printf("{\"ok\":false,\"error\":\"cannot write the PNG\"}\n");
@@ -1882,7 +2146,7 @@ int wmain(int argc, wchar_t** argv) {
       Sleep(50);
       continue;
     }
-    set_scale(options.scale > 0 ? options.scale : EditorScale(AutoScale(width, height), host.interface_size()));
+    set_scale(options.scale > 0 ? options.scale : EditorScaleFor(GetDpiForWindow(hwnd), host.interface_size(), width, height));
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();

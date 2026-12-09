@@ -26,7 +26,11 @@ std::string FilmToText(const Film& film);
 // the later in the file wins; a camera has one view for each key, the n-th view of the file going
 // with the n-th key (a key without one gets a default view, a view without a key goes), and
 // nothing else has views; an id that is not positive, or that the film has used already, is given
-// a new one above the largest in the file. Strings are kept as they are. A film already in that
+// a new one above the largest in the file. A camera's rig of a name this version does not know is
+// its own path; a camera whose subject is not an actor of its shot flies its own path, with no
+// subject (a film from before rigs has neither, and so flies as it did). A view's anchor is read
+// only when it is four numbers (place, heading); anything else leaves the key unanchored.
+// Strings are kept as they are. A film already in that
 // form reads back exactly as it was written. Either pointer may be null.
 bool FilmFromText(std::string_view text, Film* film, std::string* error);
 

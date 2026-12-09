@@ -23,6 +23,12 @@ constexpr size_t kAllClips = 100000;
 // A section's or a folder's key among the unfolded ones: folders are folded section by section.
 std::string FoldKey(int section, const std::string& path) { return std::to_string(section) + "|" + path; }
 
+// A row with a button over it (a clip's star, a pose's x): the row takes no press while the pointer
+// was on that button in the frame before, so the button has it (regression, 2026-12-09: the clip row
+// took the star's click, and the star never lit).
+constexpr ImGuiButtonFlags kOverlapped =
+    static_cast<int>(ImGuiButtonFlags_MouseButtonLeft) | static_cast<int>(ImGuiButtonFlags_AllowItemOverlap);
+
 }  // namespace
 
 // --- what the host has ------------------------------------------------------------------------
@@ -253,7 +259,7 @@ void DirectorUi::PrepareBrowser() {
         if (slash == std::string::npos) break;
       }
     }
-    if (browser_section_ < 0 || (static_cast<int>(section) == browser_section_ && ClipInFolder(clip.name, browser_folder_))) {
+    if (browser_section_ == -1 || (static_cast<int>(section) == browser_section_ && ClipInFolder(clip.name, browser_folder_))) {
       browser_rows_.push_back(i);
     }
   }
@@ -356,7 +362,11 @@ void DirectorUi::DrawAnimBrowser() {
     ImGui::SetCursorScreenPos(ImVec2(clips_min.x + px(4), clips_min.y + px(4)));
     ImGui::BeginChild("##clips", ImVec2(clips_max.x - clips_min.x - px(8), clips_max.y - clips_min.y - px(8)), false,
                       ImGuiWindowFlags_NoBackground);
-    DrawClipRows(ImGui::GetContentRegionAvail().x);
+    if (browser_section_ <= kShelfFavourites) {
+      DrawShelfRows(ImGui::GetContentRegionAvail().x);   // the shelf's: Favourites, Recent, Poses
+    } else {
+      DrawClipRows(ImGui::GetContentRegionAvail().x);
+    }
     ImGui::EndChild();
   }
   DrawChosenClip(ImVec2(area.x, bottom + px(10)), ImVec2(area.right(), area.bottom()));
@@ -489,6 +499,18 @@ void DirectorUi::DrawFolderTree(float width) {
       }
     }
   };
+  // The person's shelf first (core/pose_shelf.h): what they starred, what they used last, and their
+  // poses, whatever level is loaded.
+  {
+    const ImVec2 first = ImGui::GetCursorScreenPos();
+    row(kShelfFavourites, {}, "Favourites", 0, settings_.shelf.favourites.size(), false);
+    row(kShelfRecent, {}, "Recent", 0, settings_.shelf.recent.size(), false);
+    row(kShelfPoses, {}, "Poses", 0, settings_.shelf.poses.size(), false);
+    const ImVec2 after = ImGui::GetCursorScreenPos();
+    shelf_rows_at_ = Rect{first.x, first.y, width, after.y - first.y};
+    EtchH(list, first.x + px(8), first.x + width - px(8), after.y + px(4));
+    ImGui::Dummy(ImVec2(width, px(9)));
+  }
   row(-1, {}, "Every clip", 0, browser_matching_, false);
   for (int s = 0; s < kClipSections && static_cast<size_t>(s) < browser_trees_.size(); ++s) {
     const std::vector<ClipFolderNode>& tree = browser_trees_[static_cast<size_t>(s)];
@@ -509,7 +531,6 @@ void DirectorUi::DrawFolderTree(float width) {
 }
 
 void DirectorUi::DrawClipRows(float width) {
-  ImDrawList* list = ImGui::GetWindowDrawList();
   const ImVec2 at = ImGui::GetCursorScreenPos();
   if (browser_rows_.empty()) {
     const bool narrowed = browser_fit_ < 2 && (!browser_rig_.rigs.empty() || !browser_rig_.dofs.empty());
@@ -528,51 +549,211 @@ void DirectorUi::DrawClipRows(float width) {
   while (clipper.Step()) {
     for (int r = clipper.DisplayStart; r < clipper.DisplayEnd; ++r) {
       const size_t index = browser_rows_[static_cast<size_t>(r)];
-      const AnimInfo& clip = anims_.shown[index];
-      const ImVec2 row = ImGui::GetCursorScreenPos();
-      ImGui::PushID(r);
-      const bool clicked = ImGui::InvisibleButton("##clip", ImVec2(width, height));
-      const bool hovered = ImGui::IsItemHovered();
-      // Dragged onto an actor's row of the timeline, it goes there (DrawTimeline).
-      if (ImGui::BeginDragDropSource()) {
-        ImGui::SetDragDropPayload(kClipPayload, &index, sizeof(index));
-        ImGui::TextUnformatted(TitleOf(clip.name).c_str());
-        ImGui::EndDragDropSource();
-      }
-      ImGui::PopID();
-      const bool chosen = clip.id == browser_chosen_.id;
-      RowPlate(list, ImVec2(row.x + px(2), row.y + px(1)), ImVec2(row.x + width - px(2), row.y + height - px(1)), chosen, hovered);
-      std::string length = ClipLengthText(clip.sixtieths);
-      if (length.empty()) length = ClipLength(clip.frames, clip.fps);
-      const float length_width = length.empty() ? 0.0f : TextWidth(fonts_.caption, length) + px(10);
-      DrawTextFit(list, fonts_.body, ImVec2(row.x + px(10), row.y + px(4)), width - px(20) - length_width,
-                  chosen ? color::Accent() : hovered ? color::kText : Hex(0xD0D0D0), TitleOf(clip.name));
-      if (!length.empty()) {
-        list->AddText(fonts_.caption, fonts_.caption->FontSize,
-                      ImVec2(row.x + width - px(10) - TextWidth(fonts_.caption, length), row.y + px(6)), color::kTextFaint,
-                      length.c_str());
-      }
-      // Under the name: whether it takes him somewhere, how it fits when not wholly, and its folder.
-      int travels = TravelsOf(clip.name, false);
-      if (travels == -1 && !asked && clip.loaded) {
-        asked = true;
-        travels = TravelsOf(clip.name, true);
-      }
-      const ClipFit fit = FitFor(clip);
-      std::string tags = travels == 1 ? "travels" : travels == 0 ? "in place" : "";
-      if (fit == ClipFit::Partial || fit == ClipFit::OtherRig || fit == ClipFit::Additive) tags += std::string(tags.empty() ? "" : " \xC2\xB7 ") + FitLabel(fit);
-      const float tags_width = tags.empty() ? 0.0f : TextWidth(fonts_.caption, tags) + px(10);
-      const float line_y = row.y + px(6) + fonts_.body->FontSize;
-      if (!tags.empty()) {
-        list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(row.x + width - px(10) - TextWidth(fonts_.caption, tags), line_y),
-                      travels == 1 ? color::Accent() : color::kTextFaint, tags.c_str());
-      }
-      DrawTextFit(list, fonts_.caption, ImVec2(row.x + px(10), line_y), width - px(20) - tags_width, color::kTextFaint,
-                  ClipFolder(clip.name));
-      if (hovered && !ImGui::IsMouseDragging(ImGuiMouseButton_Left)) Tooltip(clip.name + "\nDrag it onto an actor's row of the timeline", {});
-      if (clicked) ChooseClip(clip);
+      DrawClipRow(anims_.shown[index], index, r, width, height, &asked);
     }
   }
+}
+
+void DirectorUi::DrawClipRow(const AnimInfo& clip, size_t index, int r, float width, float height, bool* asked) {
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  const ImVec2 row = ImGui::GetCursorScreenPos();
+  ImGui::PushID(r);
+  const bool clicked = ImGui::InvisibleButton("##clip", ImVec2(width, height), kOverlapped);
+  ImGui::SetItemAllowOverlap();   // its star, at its right end, is a button of its own
+  const bool hovered = ImGui::IsItemHovered();
+  // Dragged onto an actor's row of the timeline, it goes there (DrawTimeline).
+  if (ImGui::BeginDragDropSource()) {
+    ImGui::SetDragDropPayload(kClipPayload, &index, sizeof(index));
+    ImGui::TextUnformatted(TitleOf(clip.name).c_str());
+    ImGui::EndDragDropSource();
+  }
+  const bool chosen = clip.id == browser_chosen_.id;
+  RowPlate(list, ImVec2(row.x + px(2), row.y + px(1)), ImVec2(row.x + width - px(2), row.y + height - px(1)), chosen, hovered);
+  // The star keeps it under Favourites (core/pose_shelf.h): lit when it is starred, there to click
+  // under the pointer. What is written at the row's right end stays clear of it.
+  const float star = px(26);
+  const bool starred = IsFavourite(settings_.shelf, clip.name);
+  const bool star_hovered = StarButton(clip.name, ImVec2(row.x + width - px(16), row.y + height * 0.5f), hovered || starred);
+  if (hovered || star_hovered) NoteBox("star");
+  const float right = row.x + width - star - px(4);
+  std::string length = ClipLengthText(clip.sixtieths);
+  if (length.empty()) length = ClipLength(clip.frames, clip.fps);
+  const float length_width = length.empty() ? 0.0f : TextWidth(fonts_.caption, length) + px(10);
+  DrawTextFit(list, fonts_.body, ImVec2(row.x + px(10), row.y + px(4)), right - row.x - px(10) - length_width,
+              chosen ? color::Accent() : hovered ? color::kText : Hex(0xD0D0D0), TitleOf(clip.name));
+  if (!length.empty()) {
+    list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(right - TextWidth(fonts_.caption, length), row.y + px(6)),
+                  color::kTextFaint, length.c_str());
+  }
+  // Under the name: whether it takes him somewhere, how it fits when not wholly, and its folder.
+  int travels = TravelsOf(clip.name, false);
+  if (travels == -1 && !*asked && clip.loaded) {
+    *asked = true;
+    travels = TravelsOf(clip.name, true);
+  }
+  const ClipFit fit = FitFor(clip);
+  std::string tags = travels == 1 ? "travels" : travels == 0 ? "in place" : "";
+  if (fit == ClipFit::Partial || fit == ClipFit::OtherRig || fit == ClipFit::Additive) tags += std::string(tags.empty() ? "" : " \xC2\xB7 ") + FitLabel(fit);
+  const float tags_width = tags.empty() ? 0.0f : TextWidth(fonts_.caption, tags) + px(10);
+  const float line_y = row.y + px(6) + fonts_.body->FontSize;
+  if (!tags.empty()) {
+    list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(right - TextWidth(fonts_.caption, tags), line_y),
+                  travels == 1 ? color::Accent() : color::kTextFaint, tags.c_str());
+  }
+  DrawTextFit(list, fonts_.caption, ImVec2(row.x + px(10), line_y), right - row.x - px(10) - tags_width, color::kTextFaint,
+              ClipFolder(clip.name));
+  if (hovered && !star_hovered && !ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+    Tooltip(clip.name + "\nDrag it onto an actor's row of the timeline" + (starred ? "" : "; the star keeps it under Favourites"), {});
+  }
+  ImGui::PopID();
+  ImGui::SetCursorScreenPos(ImVec2(row.x, row.y + height));
+  if (clicked && !star_hovered) ChooseClip(clip);
+}
+
+// A clip's star, centred at `centre` (drawn only when `shown`): a click stars it or takes its star
+// away, kept with the settings at once. True while the pointer is on it.
+bool DirectorUi::StarButton(const std::string& clip, ImVec2 centre, bool shown) {
+  const float size = px(24);
+  const ImVec2 back = ImGui::GetCursorScreenPos();
+  ImGui::SetCursorScreenPos(ImVec2(centre.x - size * 0.5f, centre.y - size * 0.5f));
+  const bool clicked = ImGui::InvisibleButton("##star", ImVec2(size, size));
+  const bool hovered = ImGui::IsItemHovered();
+  ImGui::SetCursorScreenPos(back);
+  const bool starred = IsFavourite(settings_.shelf, clip);
+  if (shown || hovered) {
+    DrawIcon(ImGui::GetWindowDrawList(), starred ? Icon::Star : Icon::StarOutline, centre, px(15),
+             starred ? color::Accent() : hovered ? color::kText : color::kTextFaint);
+  }
+  if (hovered) Tooltip(starred ? "Take its star away" : "Star it: it is kept under Favourites, at the top of the folders", {});
+  if (clicked) {
+    Settings next = settings_;
+    const bool now = ToggleFavourite(&next.shelf, clip);
+    ChangeSettings(next);
+    Notify(now ? TitleOf(clip) + " is starred: Favourites, at the top of the folders." : TitleOf(clip) + " is not starred now.",
+           now ? 1 : 0);
+  }
+  return hovered;
+}
+
+void DirectorUi::ShowShelf(int which) {
+  browser_section_ = which == 0 ? kShelfFavourites : which == 1 ? kShelfRecent : kShelfPoses;
+  browser_folder_.clear();
+}
+
+// The shelf's rows (core/pose_shelf.h): the starred clips or the recent ones, as many as this level
+// has, each as the list shows a clip; one it has not is greyed and says why. Or the poses: a click
+// puts one on the actor at the playhead, held; one whose clip cannot be posed here is greyed, with why.
+void DirectorUi::DrawShelfRows(float width) {
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  first_pose_at_ = Rect{};
+  const std::string filter = FilterWithChips(anim_filter_, browser_chips_);
+  const float height = px(40);
+  if (browser_section_ == kShelfPoses) {
+    const std::vector<Pose> poses = settings_.shelf.poses;   // a copy: a click changes the settings
+    if (poses.empty()) {
+      Note(fonts_.body, at.x + px(8), at.y + px(8), width - px(16),
+           "No poses yet. Pick a performance on the timeline, put the playhead on the moment, and click Keep as a pose "
+           "(the Actor page's Timing, beside Freeze frame).");
+      return;
+    }
+    const Item* actor = BrowserActor(nullptr);
+    const std::string who = actor ? actor->name : std::string("the actor");
+    std::string removed;
+    int drawn = 0;
+    for (size_t i = 0; i < poses.size(); ++i) {
+      const Pose& pose = poses[i];
+      if (!ClipMatches(pose.name + ' ' + pose.clip + ' ' + TitleOf(pose.clip), filter)) continue;
+      const ImVec2 row = ImGui::GetCursorScreenPos();
+      ImGui::PushID(static_cast<int>(i));
+      const bool clicked = ImGui::InvisibleButton("##pose", ImVec2(width, height), kOverlapped);
+      ImGui::SetItemAllowOverlap();
+      const bool hovered = ImGui::IsItemHovered();
+      const std::string absent = ClipAbsence(pose.clip);
+      RowPlate(list, ImVec2(row.x + px(2), row.y + px(1)), ImVec2(row.x + width - px(2), row.y + height - px(1)), false, hovered);
+      const float right = row.x + width - px(34);
+      DrawTextFit(list, fonts_.body, ImVec2(row.x + px(10), row.y + px(4)), right - row.x - px(10),
+                  !absent.empty() ? color::kTextFaint : hovered ? color::kText : Hex(0xD0D0D0), pose.name);
+      // Why it cannot be posed, in short: the part before the colon. All of it is in the tooltip.
+      const std::string line = absent.empty() ? TitleOf(pose.clip) + Format(" at %.2f s", static_cast<double>(pose.moment) / 60.0)
+                                              : absent.substr(0, absent.find(": "));
+      DrawTextFit(list, fonts_.caption, ImVec2(row.x + px(10), row.y + px(6) + fonts_.body->FontSize), right - row.x - px(10),
+                  color::kTextFaint, line);
+      // Under the pointer, the way to take it off the shelf.
+      bool remove_hovered = false;
+      if (hovered || ImGui::IsMouseHoveringRect(ImVec2(right, row.y), ImVec2(row.x + width, row.y + height))) {
+        if (IconButton("##remove-pose", Icon::Close, ImVec2(row.x + width - px(30), row.y + std::round((height - px(24)) * 0.5f)),
+                       px(24), "Take " + pose.name + " off the shelf", {})) {
+          removed = pose.name;
+        }
+        remove_hovered = ImGui::IsItemHovered();
+      }
+      if (hovered && !remove_hovered) {
+        Tooltip(absent.empty() ? "Click to put " + pose.name + " on " + who + " at the playhead, held as a freeze frame"
+                               : pose.name + ": " + absent,
+                {});
+      }
+      ImGui::PopID();
+      if (drawn == 0) first_pose_at_ = Rect{row.x, row.y, width, height};
+      ++drawn;
+      ImGui::SetCursorScreenPos(ImVec2(row.x, row.y + height));
+      if (clicked && !remove_hovered) PutPose(pose, 0);
+    }
+    ImGui::Dummy(ImVec2(0, 0));
+    if (drawn == 0) Note(fonts_.body, at.x + px(8), at.y + px(8), width - px(16), "No pose here has those words in its name.");
+    if (!removed.empty()) {
+      Settings next = settings_;
+      RemovePose(&next.shelf, removed);
+      ChangeSettings(next);
+      Notify("Took the pose " + removed + " off the shelf.");
+    }
+    return;
+  }
+  const bool favourites = browser_section_ == kShelfFavourites;
+  const std::vector<std::string> clips = favourites ? settings_.shelf.favourites : settings_.shelf.recent;
+  if (clips.empty()) {
+    Note(fonts_.body, at.x + px(8), at.y + px(8), width - px(16),
+         favourites ? "No starred clips yet. The star at the right of a clip keeps it here."
+                    : "The clips put on an actor's track show here, the last first.");
+    return;
+  }
+  if (browser_index_for_ != anims_version_) {
+    browser_index_for_ = anims_version_;
+    browser_index_.clear();
+    for (size_t i = 0; i < anims_.shown.size(); ++i) browser_index_.emplace(anims_.shown[i].name, i);
+  }
+  bool asked = false;
+  int drawn = 0;
+  for (size_t i = 0; i < clips.size(); ++i) {
+    const std::string& path = clips[i];
+    if (!ClipMatches(path + ' ' + TitleOf(path), filter)) continue;
+    const auto found = browser_index_.find(path);
+    if (found != browser_index_.end() && found->second < anims_.shown.size()) {
+      DrawClipRow(anims_.shown[found->second], found->second, static_cast<int>(i), width, height, &asked);
+      ++drawn;
+      continue;
+    }
+    // Not among this level's clips: greyed, and why; its star stays, to be taken away.
+    const ImVec2 row = ImGui::GetCursorScreenPos();
+    ImGui::PushID(static_cast<int>(i));
+    ImGui::InvisibleButton("##absent", ImVec2(width, height), kOverlapped);
+    ImGui::SetItemAllowOverlap();
+    const bool hovered = ImGui::IsItemHovered();
+    RowPlate(list, ImVec2(row.x + px(2), row.y + px(1)), ImVec2(row.x + width - px(2), row.y + height - px(1)), false, hovered);
+    const bool star_hovered = StarButton(path, ImVec2(row.x + width - px(16), row.y + height * 0.5f), favourites || hovered);
+    if (hovered || star_hovered) NoteBox("star");
+    const float right = row.x + width - px(30);
+    DrawTextFit(list, fonts_.body, ImVec2(row.x + px(10), row.y + px(4)), right - row.x - px(10), color::kTextFaint, TitleOf(path));
+    const std::string why = anims_.read ? "Not in this level" : "The level's clips are not read yet";
+    DrawTextFit(list, fonts_.caption, ImVec2(row.x + px(10), row.y + px(6) + fonts_.body->FontSize), right - row.x - px(10),
+                color::kTextFaint, why);
+    if (hovered && !star_hovered) Tooltip(path + "\n" + why + ": it cannot be put on an actor here", {});
+    ImGui::PopID();
+    ImGui::SetCursorScreenPos(ImVec2(row.x, row.y + height));
+    ++drawn;
+  }
+  ImGui::Dummy(ImVec2(0, 0));
+  if (drawn == 0) Note(fonts_.body, at.x + px(8), at.y + px(8), width - px(16), "No clip here has those words in its name.");
 }
 
 void DirectorUi::DrawChosenClip(ImVec2 min, ImVec2 max) {

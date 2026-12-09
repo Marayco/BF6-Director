@@ -15,6 +15,7 @@
 #include "core/still_settings.h"
 #include "core/performance.h"
 #include "core/png_writer.h"
+#include "core/pose_shelf.h"
 #include "core/pointer_census.h"
 #include "core/portrait.h"
 #include "core/video_writer.h"
@@ -1222,6 +1223,9 @@ std::string Ui(const Tokens& t) {
       .U64("buffers", state.buffers)
       .U64("format", state.format)
       .U64("thread", state.thread)
+      // The game's window's DPI and the editor's scale it gives (overlay::WantedScale).
+      .U64("dpi", state.dpi)
+      .Raw("ui_scale", Number(state.ui_scale))
       .Raw("monitor", "[" + Number(state.monitor[0]) + "," + Number(state.monitor[1]) + "," + Number(state.monitor[2]) +
                           "," + Number(state.monitor[3]) + "]")
       .Str("pointer", state.pointer)
@@ -1318,16 +1322,31 @@ std::string FilmReply() {
 // film clip remove <actor item> <index> | film clip set <actor item> <index> [speed <x>] [reverse on|off]
 // [in <60ths>] [hold on|off]: the actors' performances on the timeline (core/performance.h), as the +
 // beside a cue and Delete make and remove them, and the Actor page's Timing times them.
+// film clip copy <actor item> <first> [last] | film clip paste <actor item> [frame]: a run of his
+// performances copied and put on an actor from a frame (the playhead), as Ctrl+C and Ctrl+V do.
 std::string FilmClips(const Tokens& t) {
   const std::string usage =
       "usage: film clip list | film clip add <actor item> <start frame> <frames, 0: the cue's own> <cue> | "
       "film clip remove <actor item> <index> | "
-      "film clip set <actor item> <index> [speed <0.1 to 4>] [reverse on|off] [in <60ths>] [hold on|off]";
+      "film clip set <actor item> <index> [speed <0.1 to 4>] [reverse on|off] [in <60ths>] [hold on|off] | "
+      "film clip copy <actor item> <first index> [last index] | film clip paste <actor item> [frame, else the playhead]";
   std::string error;
   uint64_t item = 0;
   int a = 0;
   int b = 0;
-  if (t.size() >= 7 && t.size() % 2 == 1 && t[2] == "set") {
+  int copied = -1, pasted = -1;
+  if ((t.size() == 5 || t.size() == 6) && t[2] == "copy") {
+    // As Ctrl+C on a run of his performances: the commands' own copy, for film clip paste.
+    if (!protocol::ParseU64(t[3], &item) || !ParseFrame(t[4], &a) || (t.size() == 6 && !ParseFrame(t[5], &b))) {
+      return protocol::Error(usage);
+    }
+    copied = director::CopyActorClips(static_cast<int>(item), a, t.size() == 6 ? b : a, &error);
+    if (copied < 0) return protocol::Error(error);
+  } else if ((t.size() == 4 || t.size() == 5) && t[2] == "paste") {
+    if (!protocol::ParseU64(t[3], &item) || (t.size() == 5 && !ParseFrame(t[4], &a))) return protocol::Error(usage);
+    pasted = director::PasteActorClips(static_cast<int>(item), t.size() == 5 ? a : -1, &error);
+    if (pasted < 0) return protocol::Error(error);
+  } else if (t.size() >= 7 && t.size() % 2 == 1 && t[2] == "set") {
     if (!protocol::ParseU64(t[3], &item) || !ParseFrame(t[4], &a)) return protocol::Error(usage);
     const auto change = [&t, &usage](Clip* clip, std::string* why) {
       for (size_t i = 5; i + 1 < t.size(); i += 2) {
@@ -1382,7 +1401,11 @@ std::string FilmClips(const Tokens& t) {
                 .Done();
   }
   list.push_back(']');
-  return Reply().Bool("ok", true).Raw("clips", list).Done();
+  Reply reply;
+  reply.Bool("ok", true);
+  if (copied >= 0) reply.U64("copied", static_cast<uint64_t>(copied));
+  if (pasted >= 0) reply.U64("pasted", static_cast<uint64_t>(pasted));
+  return reply.Raw("clips", list).Done();
 }
 
 bool WritePng(const std::wstring& path, uint32_t width, uint32_t height, const std::vector<uint8_t>& pixels,
@@ -1596,15 +1619,95 @@ std::string CastCommand(const Tokens& t) {
       .Done();
 }
 
+// [x, y, z] as JSON.
+std::string Numbers3(const float* xyz) {
+  return "[" + Number(xyz[0]) + "," + Number(xyz[1]) + "," + Number(xyz[2]) + "]";
+}
+
+// film rig [state] | film rig at <frame> [video] | film rig own|watch|follow|eyes [<actor item>]: the
+// camera in use watching, riding with or seeing through the eyes of an actor (core/camera_rig.h), as
+// the Camera page's Actor section sets it, and what it sees at the playhead or a frame: as the
+// editor's view has it, or as a video would (`video`: the film's plan alone).
+std::string FilmRig(const Tokens& t) {
+  const std::string usage =
+      "usage: film rig [state] | film rig at <frame> [video] | film rig own|watch|follow|eyes [<actor item>]";
+  std::string error;
+  double frame = -1;
+  bool video = false;
+  if (t.size() == 2 || (t.size() == 3 && t[2] == "state")) {
+  } else if ((t.size() == 4 || t.size() == 5) && t[2] == "at") {
+    float at = 0;
+    if (!ParseNumber(t[3], &at) || at < 0) return protocol::Error("not a frame: " + t[3]);
+    frame = at;
+    if (t.size() == 5) {
+      if (t[4] != "video") return protocol::Error(usage);
+      video = true;
+    }
+  } else {
+    CameraRig rig = CameraRig::Own;
+    if (t.size() < 3 || t.size() > 4 || !CameraRigFromName(t[2], &rig)) return protocol::Error(usage);
+    uint64_t subject = 0;
+    if (t.size() == 4 && (!protocol::ParseU64(t[3], &subject) || subject == 0 || subject > 0x7FFFFFFF)) {
+      return protocol::Error("not an actor item: " + t[3]);
+    }
+    if (!director::SetRig(rig, static_cast<int>(subject), &error)) return protocol::Error(error);
+  }
+  director::RigState state;
+  if (!director::Rig(frame, video, &state, &error)) return protocol::Error(error);
+  Reply reply;
+  reply.Bool("ok", true)
+      .U64("camera", static_cast<uint64_t>(state.camera))
+      .Str("camera_name", state.camera_name)
+      .Str("rig", CameraRigName(state.rig))
+      .U64("subject", static_cast<uint64_t>(state.subject))
+      .Str("subject_name", state.subject_name)
+      .U64("anchored", state.anchored)
+      .Raw("frame", Number(state.frame))
+      .Str("plan", video ? "video" : "editor")
+      .Bool("known", state.known)
+      .Bool("planned", state.planned);
+  if (state.known) reply.Raw("at", Numbers3(state.at.position)).Raw("heading", Number(state.at.heading));
+  reply.Bool("seen", state.seen);
+  if (state.seen) {
+    reply.Raw("position", Numbers3(state.view.position))
+        .Raw("yaw", Number(state.view.yaw))
+        .Raw("pitch", Number(state.view.pitch))
+        .Raw("roll", Number(state.view.roll))
+        .Raw("fov", Number(state.view.fov));
+  }
+  return reply.Done();
+}
+
+// film actor <x> <y> <z> [degrees]: an actor with a mark and no soldier (the game never makes one for
+// it), for a test of the cameras that work with actors where there are no soldiers (the stand-in).
+std::string FilmActor(const Tokens& t) {
+  const std::string usage = "usage: film actor <x> <y> <z> [degrees]";
+  if (t.size() != 5 && t.size() != 6) return protocol::Error(usage);
+  float position[3] = {0, 0, 0};
+  float degrees = 0;
+  for (int i = 0; i < 3; ++i) {
+    if (!ParseNumber(t[2 + static_cast<size_t>(i)], &position[i])) return protocol::Error("not a place: " + t[2 + static_cast<size_t>(i)]);
+  }
+  if (t.size() == 6 && !ParseNumber(t[5], &degrees)) return protocol::Error("not a facing: " + t[5]);
+  std::string error;
+  const int id = director::AddMarkedActor(position, degrees, &error);
+  if (id == 0) return protocol::Error(error);
+  return Reply().Bool("ok", true).U64("item", static_cast<uint64_t>(id)).Done();
+}
+
 std::string FilmCommand(const Tokens& t) {
   const std::string usage = "usage: film state | film key | film unkey [frame] | film playhead <frame> | "
                             "film play [cinematic] | film stop | film pause | film clear | film length <frames> | "
                             "film move <from> <to> | film ease <frame> <smooth|ease|ease-in|ease-out|linear|hold> | "
                             "film speed <0.05 to 4> | film view camera|free | film clip list|add|remove | "
                             "film walk ... | film light list|add|key|use|remove | "
-                            "film vehicle list|add|move|turn|version|show|remove";
+                            "film vehicle list|add|move|turn|version|show|remove | "
+                            "film rig [state|at <frame> [video]|own|watch|follow|eyes [<actor item>]] | "
+                            "film actor <x> <y> <z> [degrees]";
   if (t.size() < 2) return protocol::Error(usage);
   if (t[1] == "clip") return FilmClips(t);
+  if (t[1] == "rig") return FilmRig(t);
+  if (t[1] == "actor") return FilmActor(t);
   if (t[1] == "walk") return walk_commands::Film(t);
   if (t[1] == "light") return light_commands::Film(t);
   if (t[1] == "vehicle") return vehicle_commands::Film(t);
@@ -1767,6 +1870,58 @@ std::string KeysCommand(const Tokens& t) {
   if (const char* name = AccentName(settings.accent)) reply.Str("accent_name", name);
   if (!written) reply.Str("not_written", written_error);
   return reply.Raw("bindings", list).Done();
+}
+
+// shelf list | shelf keep <actor> <performance index> [name] | shelf put <actor> <pose name> |
+// shelf remove <pose name> | shelf star <clip path>: the person's shelf (core/pose_shelf.h), kept with
+// the settings, as the animation browser shows it at the top of its folders: poses (a clip and a moment
+// of it, put on any actor held), starred clips and the ones used last. keep takes the moment at the
+// playhead, as Keep a pose does; star stars a clip or takes its star away.
+std::string ShelfCommand(const Tokens& t) {
+  const std::string usage =
+      "usage: shelf list | shelf keep <actor> <performance index> [name] | shelf put <actor> <pose name> | "
+      "shelf remove <pose name> | shelf star <clip path>";
+  std::string error;
+  std::string kept;
+  int starred = -1;
+  if (t.size() >= 4 && t[1] == "keep") {
+    uint64_t item = 0;
+    int index = 0;
+    if (!protocol::ParseU64(t[2], &item) || item > 0x7FFFFFFF || !ParseFrame(t[3], &index)) return protocol::Error(usage);
+    if (!director::KeepActorPose(static_cast<int>(item), index, Rest(t, 4), &kept, &error)) return protocol::Error(error);
+  } else if (t.size() >= 4 && t[1] == "put") {
+    uint64_t item = 0;
+    if (!protocol::ParseU64(t[2], &item) || item > 0x7FFFFFFF) return protocol::Error(usage);
+    if (!director::PutActorPose(static_cast<int>(item), Rest(t, 3), &error)) return protocol::Error(error);
+  } else if (t.size() >= 3 && t[1] == "remove") {
+    Settings settings = keys::Get();
+    if (!RemovePose(&settings.shelf, Rest(t, 2))) return protocol::Error("no pose " + Rest(t, 2) + " on the shelf");
+    if (!keys::Set(settings, &error)) return protocol::Error(error);
+  } else if (t.size() == 3 && t[1] == "star") {
+    if (!IsClipPath(t[2])) return protocol::Error("a clip is starred by its path (anim list)");
+    Settings settings = keys::Get();
+    starred = ToggleFavourite(&settings.shelf, t[2]) ? 1 : 0;
+    if (!keys::Set(settings, &error)) return protocol::Error(error);
+  } else if (t.size() != 2 || t[1] != "list") {
+    return protocol::Error(usage);
+  }
+  const Settings settings = keys::Get();
+  std::string poses = "[";
+  for (const Pose& pose : settings.shelf.poses) {
+    if (poses.size() > 1) poses.push_back(',');
+    poses += Reply().Str("name", pose.name).Str("clip", pose.clip).U64("moment", static_cast<uint64_t>(pose.moment)).Done();
+  }
+  poses.push_back(']');
+  const auto strings = [](const std::vector<std::string>& list) {
+    std::string out = "[";
+    for (const std::string& one : list) out += (out.size() > 1 ? ",\"" : "\"") + protocol::Escape(one) + "\"";
+    return out + "]";
+  };
+  Reply reply;
+  reply.Bool("ok", true);
+  if (!kept.empty()) reply.Str("kept", kept);
+  if (starred >= 0) reply.Bool("starred", starred == 1);
+  return reply.Raw("poses", poses).Raw("favourites", strings(settings.shelf.favourites)).Raw("recent", strings(settings.shelf.recent)).Done();
 }
 
 // actor list: the film's actors whose soldiers are in the level, as the editor's outliner shows
@@ -2217,8 +2372,34 @@ std::string Actor(const Tokens& t) {
   const std::string usage =
       "usage: actor list | actor soldiers | actor frame <soldier id> | actor show <actor> | actor hide <actor> | "
       "actor mark <actor> <x> <y> <z> | actor face <actor> <degrees> | actor free <actor> | "
-      "actor perform <actor> <cue number | clip path> | actor where <actor>";
+      "actor perform <actor> <cue number | clip path> | actor where <actor> | actor duplicate <actor> | "
+      "actor shift <actor> <frames, below 0 for earlier> | actor recast <actor> <kind number, stage kinds>";
   std::string error;
+  // His menu's Duplicate, Move in time and Recast as (core/actor_copy.h).
+  if (t.size() == 3 && t[1] == "duplicate") {
+    uint64_t item = 0;
+    if (!protocol::ParseU64(t[2], &item) || item > 0x7FFFFFFF) return protocol::Error(usage);
+    const int copy = director::DuplicateActor(static_cast<int>(item), &error);
+    if (copy == 0) return protocol::Error(error);
+    return Reply().Bool("ok", true).U64("item", static_cast<uint64_t>(copy)).Done();
+  }
+  if (t.size() == 4 && t[1] == "shift") {
+    uint64_t item = 0;
+    float frames = 0;
+    if (!protocol::ParseU64(t[2], &item) || item > 0x7FFFFFFF || !ParseNumber(t[3], &frames) ||
+        std::fabs(frames) > 1e6f || frames != std::floor(frames)) {
+      return protocol::Error(usage);
+    }
+    int moved = 0;
+    if (!director::ShiftActor(static_cast<int>(item), static_cast<int>(frames), &moved, &error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Raw("moved", std::to_string(moved)).Done();
+  }
+  if (t.size() == 4 && t[1] == "recast") {
+    uint64_t item = 0, kind = 0;
+    if (!protocol::ParseU64(t[2], &item) || item > 0x7FFFFFFF || !protocol::ParseU64(t[3], &kind)) return protocol::Error(usage);
+    if (!director::RecastActor(static_cast<int>(item), static_cast<size_t>(kind), &error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Done();
+  }
   if (t.size() == 3 && t[1] == "frame") {
     uint64_t id = 0;
     if (!protocol::ParseU64(t[2], &id)) return protocol::Error(usage);
@@ -3249,6 +3430,7 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "cast") return CastCommand(t);
   if (name == "look") return Look(t);
   if (name == "keys") return KeysCommand(t);
+  if (name == "shelf") return ShelfCommand(t);
   if (name == "actor") return Actor(t);
   if (name == "stage") return StageCommand(t);
   if (name == "ground") return GroundCommand(t);

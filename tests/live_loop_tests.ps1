@@ -111,6 +111,20 @@ function FlyStateWhen([int]$id, [scriptblock]$when) {
 
 function Near($a, $b) { $null -ne $a -and [math]::Abs([double]$a - [double]$b) -lt 0.001 }
 
+# What $Read returns once $Until holds of it, read every 50 ms for up to $Seconds (else the last
+# read). For what the plugin or the stand-in does at a tick or a frame of its own (a tick is 20 ms
+# and more; the stand-in looks at every fourth frame it presents): waited for instead of slept on, so
+# a quick machine does not sit idle and a busy one gets the time it needs. A wait that measures time,
+# or one in which something must not happen, stays a sleep of its own length.
+function ReadWhen([scriptblock]$Read, [scriptblock]$Until, [double]$Seconds = 3) {
+  $readDeadline = (Get-Date).AddSeconds($Seconds)
+  while ($true) {
+    $readValue = & $Read
+    if ((& $Until $readValue) -or (Get-Date) -gt $readDeadline) { return , $readValue }
+    Start-Sleep -Milliseconds 50
+  }
+}
+
 # `still state` once the still asked for is done (busy no more), looked at every 100 ms for up to 10 s.
 function StillWhenDone([int]$id) {
   $deadline = (Get-Date).AddSeconds(10)
@@ -271,7 +285,7 @@ try {
   Check 'seek refuses a second scan while one runs, or has finished already' ($r.code -eq 0 -or "$($r.json.error)" -match 'running')
   $deadline = (Get-Date).AddSeconds(60)
   do {
-    Start-Sleep -Milliseconds 200
+    Start-Sleep -Milliseconds 50
     $r = Tool cmd --pid $b.id seek state
   } while ($r.json.scanning -and (Get-Date) -lt $deadline)
   Check 'seek finishes and says what it read' ($r.code -eq 0 -and $r.json.done -eq $true -and $r.json.scanning -eq $false -and
@@ -288,7 +302,7 @@ try {
   $r = Tool cmd --pid $b.id seek $markerQword
   $deadline = (Get-Date).AddSeconds(60)
   do {
-    Start-Sleep -Milliseconds 200
+    Start-Sleep -Milliseconds 50
     $r = Tool cmd --pid $b.id seek state
   } while ($r.json.scanning -and (Get-Date) -lt $deadline)
   $r = Tool cmd --pid $b.id seek hits $markerQword 16
@@ -402,8 +416,7 @@ try {
   # in the game a per-frame update). It counts the passes and says which thread makes them.
   $r = Tool cmd --pid $b.id probe add $b.tick
   Check 'probe: installs on the stand-in''s tick' ($r.code -eq 0 -and $r.json.ok -eq $true)
-  Start-Sleep -Milliseconds 400
-  $r = Tool cmd --pid $b.id probe list
+  $r = ReadWhen { Tool cmd --pid $b.id probe list } { param($l) @($l.json.probes | Where-Object { $_.address -eq $b.tick -and $_.hits -ge 5 }).Count -gt 0 }
   $p = $r.json.probes | Where-Object { $_.address -eq $b.tick }
   Check 'probe: counts the passes' ($r.json.ok -eq $true -and $p -and $p.hits -ge 5)
   Check 'probe: names the thread that passes' ($p -and "$($p.thread)" -eq $b.thread)
@@ -450,9 +463,11 @@ try {
   Check 'vprobe: attaches to the stand-in''s object' ($r.code -eq 0 -and $r.json.ok -eq $true -and $r.json.slots -ge 3)
   Check 'vprobe: the object carries another table now' ($table -and (Tool cmd --pid $b.id r $b.object 8).json.hex -ne $table)
   $totalA = U64Of (Tool cmd --pid $b.id r $b.objectTotal 8)
-  Start-Sleep -Milliseconds 400
-  $totalB = U64Of (Tool cmd --pid $b.id r $b.objectTotal 8)
-  $r = Tool cmd --pid $b.id vprobe list
+  $got = ReadWhen { [pscustomobject]@{ total = U64Of (Tool cmd --pid $b.id r $b.objectTotal 8); list = Tool cmd --pid $b.id vprobe list } } {
+    param($x) $x.total -gt $totalA -and @(($x.list.json.probes | Where-Object { $_.object -eq $b.object }).passed |
+      Where-Object { $_.slot -eq 1 -and $_.hits -ge 5 }).Count -gt 0 }
+  $totalB = $got.total
+  $r = $got.list
   $o = $r.json.probes | Where-Object { $_.object -eq $b.object }
   $step = $o.passed | Where-Object { $_.slot -eq 1 }
   Check 'vprobe: counts the calls through a slot' ($r.json.ok -eq $true -and $step -and $step.hits -ge 5)
@@ -491,7 +506,7 @@ try {
   # it gets is the object's own address plus the 1 it passes.
   $objectPlusOne = [Convert]::ToUInt64($b.object.Substring(2), 16) + 1
   $r = Tool cmd --pid $b.id vprobe redirect $b.object 1 $b.add
-  Start-Sleep -Milliseconds 200
+  $null = ReadWhen { U64Of (Tool cmd --pid $b.id r $b.objectTotal 8) } { param($t) $t -eq $objectPlusOne }
   Check 'vprobe redirect: the host''s calls run the other function' ($r.code -eq 0 -and $r.json.ok -eq $true -and
     (U64Of (Tool cmd --pid $b.id r $b.objectTotal 8)) -eq $objectPlusOne)
   $o = (Tool cmd --pid $b.id vprobe list).json.probes | Where-Object { $_.object -eq $b.object }
@@ -502,10 +517,8 @@ try {
   $r = Tool cmd --pid $b.id vprobe redirect $b.object 900 $b.add
   Check 'vprobe redirect: a slot the probe does not have is refused' ($r.code -ne 0 -and $r.json.ok -eq $false)
   $r = Tool cmd --pid $b.id vprobe restore $b.object 1
-  Start-Sleep -Milliseconds 200
-  $totalA = U64Of (Tool cmd --pid $b.id r $b.objectTotal 8)
-  Start-Sleep -Milliseconds 200
-  $totalB = U64Of (Tool cmd --pid $b.id r $b.objectTotal 8)
+  $totalA = ReadWhen { U64Of (Tool cmd --pid $b.id r $b.objectTotal 8) } { param($t) $null -ne $t -and $t -ne $objectPlusOne }
+  $totalB = ReadWhen { U64Of (Tool cmd --pid $b.id r $b.objectTotal 8) } { param($t) $t -gt $totalA }
   Check 'vprobe restore: the slot runs its own function again' ($r.code -eq 0 -and $totalB -gt $totalA -and
     $totalA -ne $objectPlusOne -and ($totalB % 3) -eq 0)
   # Left pointing elsewhere for the removal below: taking the probe off must undo it too.
@@ -519,8 +532,7 @@ try {
   $r = Tool cmd --pid $b.id vcall $b.object 1 $b.add 1 2
   Check 'vcall: refused once its probe is gone' ($r.code -ne 0 -and $r.json.ok -eq $false)
   $totalA = U64Of (Tool cmd --pid $b.id r $b.objectTotal 8)
-  Start-Sleep -Milliseconds 200
-  $totalB = U64Of (Tool cmd --pid $b.id r $b.objectTotal 8)
+  $totalB = ReadWhen { U64Of (Tool cmd --pid $b.id r $b.objectTotal 8) } { param($t) $t -gt $totalA }
   Check 'vprobe: the host goes on calling its object after removal' ($totalB -gt $totalA -and ($totalB % 3) -eq 0)
   $r = Tool cmd --pid $b.id vprobe add $b.object
   Check 'vprobe: attaches again' ($r.code -eq 0 -and $r.json.ok -eq $true)
@@ -537,6 +549,7 @@ try {
   # person at this machine is doing), so this covers starting, holding still and stopping.
   $r = Tool cmd --pid $b.id fly on $b.camera
   Check 'fly: starts on a transform' ($r.code -eq 0 -and $r.json.ok -eq $true)
+  # Holding still: with no input the camera stays where the transform was for this long.
   Start-Sleep -Milliseconds 300
   $r = Tool cmd --pid $b.id fly state
   Check 'fly: reports that it is flying, from where the transform was' ($r.json.ok -eq $true -and $r.json.flying -eq $true -and
@@ -560,11 +573,12 @@ try {
   $r = Tool cmd --pid $b.id fly state
   Check 'fly: reports the field of view and a level camera' ([math]::Abs($r.json.fov - 55) -lt 0.001 -and [math]::Abs($r.json.roll) -lt 0.001)
   $r = Tool cmd --pid $b.id fly fov 40
-  Start-Sleep -Milliseconds 150
+  $null = ReadWhen { [pscustomobject]@{ hex = (Tool cmd --pid $b.id r $b.fov 4).json.hex; fov = (Tool cmd --pid $b.id fly state).json.fov } } {
+    param($x) $x.hex -eq '00002042' -and $null -ne $x.fov -and [math]::Abs($x.fov - 40) -lt 0.001 }
   Check 'fly: a field of view is written where the host keeps it' ($r.code -eq 0 -and
     (Tool cmd --pid $b.id r $b.fov 4).json.hex -eq '00002042' -and [math]::Abs((Tool cmd --pid $b.id fly state).json.fov - 40) -lt 0.001)
   $r = Tool cmd --pid $b.id fly fov 900
-  Start-Sleep -Milliseconds 150
+  $null = FlyStateWhen $b.id { param($f) [math]::Abs($f.fov - 150) -lt 0.001 }
   Check 'fly: the field of view stops at the widest lens' ([math]::Abs((Tool cmd --pid $b.id fly state).json.fov - 150) -lt 0.001)
 
   # The camera can be put somewhere by command, which is also how these tests move it.
@@ -604,7 +618,8 @@ try {
   $null = Tool cmd --pid $b.id path seconds 3
   $r = Tool cmd --pid $b.id path play
   Check 'path: plays' ($r.code -eq 0 -and $r.json.playing -eq $true)
-  Start-Sleep -Milliseconds 400
+  $null = ReadWhen { [pscustomobject]@{ p = (Tool cmd --pid $b.id path state).json; s = (Tool cmd --pid $b.id fly state).json } } {
+    param($x) $x.p.time -gt 0.2 -and $x.s.x -gt 0.2 }
   $s = (Tool cmd --pid $b.id fly state).json
   $p = (Tool cmd --pid $b.id path state).json
   Check 'path: the camera is on its way from the first key to the second' ($p.playing -eq $true -and $p.time -gt 0.2 -and
@@ -615,8 +630,7 @@ try {
   $t2 = (Tool cmd --pid $b.id path state).json
   Check 'path: a pause holds the flight where it is' ($t1.paused -eq $true -and $t2.playing -eq $true -and $t2.time -eq $t1.time)
   $null = Tool cmd --pid $b.id path resume
-  Start-Sleep -Milliseconds 150
-  $t3 = (Tool cmd --pid $b.id path state).json
+  $t3 = ReadWhen { (Tool cmd --pid $b.id path state).json } { param($t) $t.paused -eq $false -and $t.time -gt $t2.time }
   Check 'path: and it goes on from there' ($t3.paused -eq $false -and $t3.time -gt $t2.time)
   $r = Tool cmd --pid $b.id path stop
   $s = (Tool cmd --pid $b.id fly state).json
@@ -625,7 +639,7 @@ try {
   Check 'path: the last key can be taken away' ($r.code -eq 0 -and $r.json.keys -eq 2)
   $null = Tool cmd --pid $b.id path seconds 0.2
   $null = Tool cmd --pid $b.id fly fov 40
-  Start-Sleep -Milliseconds 150
+  $null = FlyStateWhen $b.id { param($f) [math]::Abs($f.fov - 40) -lt 0.01 }
   $null = Tool cmd --pid $b.id fly to 5 5 5
   $null = Tool cmd --pid $b.id path play
   $deadline = (Get-Date).AddSeconds(5)
@@ -717,13 +731,13 @@ try {
   $r = Tool cmd --pid $b.id film play cinematic
   Check 'film: two keys are not a cinematic yet' ($r.code -ne 0 -and $r.json.ok -eq $false)
   $null = Tool cmd --pid $b.id film playhead 15
-  Start-Sleep -Milliseconds 150
+  $null = FlyStateWhen $b.id { param($f) [math]::Abs($f.x - 5) -lt 0.01 }
   $r = Tool cmd --pid $b.id film key
   Check 'film: on a frame without a key, the key goes there' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0 15 30' -and
     $r.json.playhead -eq 15)
   $r = Tool cmd --pid $b.id film play cinematic
   Check 'film: the cinematic plays from the first key' ($r.code -eq 0 -and $r.json.playing -eq $true -and $r.json.playhead -eq 0)
-  Start-Sleep -Milliseconds 200
+  $null = ReadWhen { (Tool cmd --pid $b.id film state).json } { param($p) $p.time -gt 3 }
   $s = (Tool cmd --pid $b.id fly state).json
   $p = (Tool cmd --pid $b.id film state).json
   Check 'film: playing, the camera moves along on its own' ($p.playing -eq $true -and $s.x -gt 0.1 -and $s.x -lt 9.9)
@@ -774,7 +788,8 @@ try {
   $null = Tool cmd --pid $b.id film stop
   $null = Tool cmd --pid $b.id film playhead 15
   $null = Tool cmd --pid $b.id film play cinematic
-  Start-Sleep -Milliseconds 200
+  # A cinematic plays from its first key, wherever the playhead was: a few frames in, it is under way.
+  $null = ReadWhen { (Tool cmd --pid $b.id film state).json } { param($p) $p.time -gt 3 }
   $s = (Tool cmd --pid $b.id fly state).json
   Check 'film view free: a playing film carries the camera along' ($s.x -gt 0.05 -and $s.x -lt 9.95 -and -not (Near $s.y 2))
   $deadline = (Get-Date).AddSeconds(5)
@@ -813,6 +828,73 @@ try {
   $r = Tool cmd --pid $b.id film sideways
   Check 'film: an unknown word is an error' ($r.code -ne 0 -and $r.json.ok -eq $false)
 
+  # Cameras that work with an actor (core/camera_rig.h), from the film's own plan of him. The stand-in
+  # has no soldiers: `film actor` gives the film one on a mark, whom the game would never make.
+  $null = Tool cmd --pid $b.id film clear
+  $r = Tool cmd --pid $b.id film actor 0 0 -10 0
+  $actor = [int]$r.json.item
+  Check 'film actor: an actor on a mark, without a soldier' ($r.code -eq 0 -and $actor -gt 0)
+  $r = Tool cmd --pid $b.id film rig
+  Check 'film rig: a camera is its own at first, and sees nothing without keys' ($r.code -eq 0 -and $r.json.rig -eq 'own' -and
+    $r.json.subject -eq 0 -and $r.json.seen -eq $false)
+  $r = Tool cmd --pid $b.id film rig watch
+  Check 'film rig: watching needs an actor' ($r.code -ne 0 -and "$($r.json.error)" -match 'actor')
+  $r = Tool cmd --pid $b.id film rig watch 999
+  Check 'film rig: an actor the film does not have is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor')
+  $r = Tool cmd --pid $b.id film rig orbit $actor
+  Check 'film rig: a way it does not know is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
+  # Two keys looking straight at his chest (1.2 m over his mark at 0 0 -10): from 4 1.2 0 and from
+  # -4 1.2 -4. Halfway the camera's own path looks 0.1 rad off him; watching him it looks right at him.
+  $null = Tool cmd --pid $b.id film view camera
+  $null = Tool cmd --pid $b.id film playhead 0
+  $null = Tool cmd --pid $b.id fly to 4 1.2 0 0.380506 0 0
+  $s = FlyStateWhen $b.id { param($f) Near $f.x 4 }
+  $null = Tool cmd --pid $b.id film key
+  $null = Tool cmd --pid $b.id film playhead 60
+  Start-Sleep -Milliseconds 150
+  $null = Tool cmd --pid $b.id fly to -4 1.2 -4 -0.588003 0 0
+  $s = FlyStateWhen $b.id { param($f) Near $f.x -4 }
+  $r = Tool cmd --pid $b.id film key
+  Check 'film rig: two keys looking at him' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0 60')
+  $null = Tool cmd --pid $b.id film playhead 30
+  $own = FlyStateWhen $b.id { param($f) [math]::Abs($f.x) -lt 0.01 -and [math]::Abs($f.z + 2) -lt 0.01 }
+  $r = Tool cmd --pid $b.id film rig watch $actor
+  Check 'film rig watch: watches him, its keys marked where he stands' ($r.code -eq 0 -and $r.json.rig -eq 'watch' -and
+    $r.json.subject -eq $actor -and $r.json.anchored -eq 2 -and $r.json.known -eq $true -and $r.json.planned -eq $true)
+  $s = FlyStateWhen $b.id { param($f) [math]::Abs($f.yaw) -lt 0.002 }
+  if (-not ([math]::Abs($s.yaw) -lt 0.002)) { Write-Host "  watch: own path yaw $($own.yaw), watching $($s.yaw) at x $($s.x) z $($s.z)" }
+  Check 'film rig watch: halfway it flies its own path and turns to him' ([math]::Abs($own.yaw + 0.1037) -lt 0.01 -and
+    [math]::Abs($s.yaw) -lt 0.002 -and [math]::Abs($s.x) -lt 0.01 -and [math]::Abs($s.z + 2) -lt 0.01 -and [math]::Abs($s.pitch) -lt 0.002)
+  $v = (Tool cmd --pid $b.id film rig at 30 video).json
+  Check 'film rig at: a video sees what the editor sees' ($v.plan -eq 'video' -and $v.planned -eq $true -and $v.seen -eq $true -and
+    [math]::Abs($v.yaw - $s.yaw) -lt 0.002 -and [math]::Abs($v.position[0] - $s.x) -lt 0.01)
+  # His mark moved after the keys were set: on its first key it still has him in the middle.
+  $null = Tool cmd --pid $b.id actor mark $actor 3 0 -10
+  $null = Tool cmd --pid $b.id film playhead 0
+  $s = FlyStateWhen $b.id { param($f) [math]::Abs($f.yaw - 0.0997) -lt 0.002 }
+  Check 'film rig watch: his mark moved, the key keeps him framed' ((Near $s.x 4) -and [math]::Abs($s.yaw - 0.0997) -lt 0.002)
+  # Riding with him: the key's place and look kept to his, where he stood when it was set.
+  $r = Tool cmd --pid $b.id film rig follow
+  $s = FlyStateWhen $b.id { param($f) [math]::Abs($f.x - 7) -lt 0.01 }
+  Check 'film rig follow: rides with him, the key kept to his new mark' ($r.code -eq 0 -and $r.json.rig -eq 'follow' -and
+    $r.json.subject -eq $actor -and [math]::Abs($s.x - 7) -lt 0.01 -and [math]::Abs($s.z) -lt 0.01 -and [math]::Abs($s.yaw - 0.3805) -lt 0.002)
+  $null = Tool cmd --pid $b.id actor face $actor 90
+  $s = FlyStateWhen $b.id { param($f) [math]::Abs($f.x - 13) -lt 0.01 }
+  Check 'film rig follow: he turns a quarter, the camera goes round with him' ([math]::Abs($s.x - 13) -lt 0.01 -and
+    [math]::Abs($s.z + 14) -lt 0.01 -and [math]::Abs($s.yaw - 1.9513) -lt 0.002)
+  # Through his eyes: head height over his mark, a little ahead of it, the key's look turned with him.
+  $r = Tool cmd --pid $b.id film rig eyes
+  $s = FlyStateWhen $b.id { param($f) [math]::Abs($f.y - 1.62) -lt 0.01 }
+  Check 'film rig eyes: sees from his head' ($r.code -eq 0 -and $r.json.rig -eq 'eyes' -and [math]::Abs($s.x - 2.85) -lt 0.01 -and
+    [math]::Abs($s.y - 1.62) -lt 0.01 -and [math]::Abs($s.z + 10) -lt 0.01 -and [math]::Abs($s.yaw - 1.9513) -lt 0.002)
+  # Its own again: back on its path, the actor kept for later.
+  $r = Tool cmd --pid $b.id film rig own
+  $s = FlyStateWhen $b.id { param($f) Near $f.x 4 }
+  Check 'film rig own: back on its own path' ($r.code -eq 0 -and $r.json.rig -eq 'own' -and $r.json.subject -eq $actor -and
+    (Near $s.x 4) -and (Near $s.z 0) -and [math]::Abs($s.yaw - 0.3805) -lt 0.002)
+  $null = Tool cmd --pid $b.id film clear
+  $null = Tool cmd --pid $b.id film view camera
+
   # What the editor's pages change, by name. Outside the game only the camera's own reach.
   $r = Tool cmd --pid $b.id look state
   $fov = @($r.json.knobs | Where-Object { $_.name -eq 'fov' })[0]
@@ -820,7 +902,7 @@ try {
   Check 'look: lists what the pages change' ($r.code -eq 0 -and @($r.json.knobs).Count -ge 15 -and $fov.reached -eq $true -and
     $brightness.reached -eq $false)
   $r = Tool cmd --pid $b.id look set fov 50
-  Start-Sleep -Milliseconds 150
+  $null = FlyStateWhen $b.id { param($f) [math]::Abs($f.fov - 50) -lt 0.01 }
   Check 'look: sets the lens' ($r.code -eq 0 -and [math]::Abs((Tool cmd --pid $b.id fly state).json.fov - 50) -lt 0.01)
   $r = Tool cmd --pid $b.id look set brightness 1.2
   Check 'look: a setting the host does not have is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'reached')
@@ -864,6 +946,17 @@ try {
   Check 'actor: there is no lead actor any more' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
   $r = Tool cmd --pid $b.id actor hide
   Check 'actor: hide without an actor is a usage error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
+  # His menu's duplicate, move in time and recast (2026-12-09): refused for an actor the film does not have.
+  $r = Tool cmd --pid $b.id actor duplicate 4660
+  Check 'actor duplicate: no copy of an actor the film does not have' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor 4660')
+  $r = Tool cmd --pid $b.id actor shift 4660 30
+  Check 'actor shift: no actor, nothing moved' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor 4660')
+  $r = Tool cmd --pid $b.id actor shift 4660 1.5
+  Check 'actor shift: frames are whole' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
+  $r = Tool cmd --pid $b.id actor shift 1 x
+  Check 'actor shift: frames are a number' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
+  $r = Tool cmd --pid $b.id actor recast 4660 0
+  Check 'actor recast: no actor, no new kind' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor 4660')
 
   # The system's cursor is taken over only in the game's own window (plugin/native_cursor.h).
   $r = Tool cmd --pid $b.id cursor state
@@ -883,6 +976,21 @@ try {
   Check 'keys: the animations are on or off, nothing else' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
   $r = Tool cmd --pid $b.id keys set sideways 1 P
   Check 'keys: an unknown binding is an error' ($r.code -ne 0 -and $r.json.ok -eq $false)
+
+  # The person's shelf (poses, starred and recent clips), kept with the settings: only read here, and
+  # refused where it would be written, so the person's own shelf is never changed by a test.
+  $r = Tool cmd --pid $b.id shelf list
+  Check 'shelf: lists its poses, starred and recent clips' ($r.code -eq 0 -and $r.json.ok -eq $true -and
+    $r.json.PSObject.Properties.Name -contains 'poses' -and $r.json.PSObject.Properties.Name -contains 'favourites' -and
+    $r.json.PSObject.Properties.Name -contains 'recent')
+  $r = Tool cmd --pid $b.id shelf put 4660 Kneel
+  Check 'shelf put: no pose on an actor the film does not have' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor 4660')
+  $r = Tool cmd --pid $b.id shelf keep 4660 0
+  Check 'shelf keep: no pose from a performance the film does not have' ($r.code -ne 0 -and "$($r.json.error)" -match 'no such performance')
+  $r = Tool cmd --pid $b.id shelf star NotAPath
+  Check 'shelf star: a clip is starred by its path' ($r.code -ne 0 -and "$($r.json.error)" -match 'by its path')
+  $r = Tool cmd --pid $b.id shelf polish
+  Check 'shelf: an unknown word is a usage error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
 
   # The level's animation clips: read only in the supported build; the list is empty here.
   $r = Tool cmd --pid $b.id anim state
@@ -1021,9 +1129,20 @@ try {
   Start-Sleep -Milliseconds 300
   Check 'after eject: the probed code is back and the host still ticks' (-not $b.proc.HasExited)
 
+  # The kept film held open by someone else (a scanner, a sync client) as the new plugin comes: it
+  # cannot be read yet, and must be left for the next look, not deleted unread (regression,
+  # 2026-12-09, the audit of the rm24 -> rm25 swap that left no actors).
+  $hold = $null
+  if (Test-Path -LiteralPath $carried) { $hold = [IO.File]::Open($carried, 'Open', 'ReadWrite', 'ReadWrite, Delete') }
   $r = Tool reload --pid $b.id --dll $dll
   Check 'reload injects when nothing is loaded' ($r.code -eq 0 -and $r.json.ok -eq $true)
   $first = $r.json.module
+  Start-Sleep -Milliseconds 300
+  if ($hold) { $hold.Dispose() }
+  Check 'reload: a kept film that could not be read yet is left for the next look' (Test-Path -LiteralPath $carried)
+  Start-Sleep -Milliseconds 600
+  $r = Tool cmd --pid $b.id film state
+  Check 'reload: it is opened at the next look' ($r.code -eq 0 -and "$($r.json.keys)" -ne '' -and "$($r.json.keys)" -eq "$($filmBefore.keys)")
   $r = Tool reload --pid $b.id --dll $dll
   Check 'reload swaps a loaded plugin' ($r.code -eq 0 -and $r.json.ok -eq $true -and $r.json.module -ne $first)
   $r0module = $r.json.module
@@ -1038,8 +1157,7 @@ try {
   Check 'the object the table probe was on has its own table back' ((Tool cmd --pid $b.id r $b.object 8).json.hex -eq $table)
   Check 'the host has its own time scale back' ((Bytes $b.id $b.timeScale 4) -eq '0000803F')
   $totalA = U64Of (Tool cmd --pid $b.id r $b.objectTotal 8)
-  Start-Sleep -Milliseconds 200
-  $totalB = U64Of (Tool cmd --pid $b.id r $b.objectTotal 8)
+  $totalB = ReadWhen { U64Of (Tool cmd --pid $b.id r $b.objectTotal 8) } { param($t) $t -gt $totalA }
   Check 'the host goes on calling its object after the plugin left' ($totalB -gt $totalA -and ($totalB % 3) -eq 0)
 
   # A loaded plugin can bring in its own replacement, so swapping needs no access to the
@@ -1059,15 +1177,19 @@ try {
   $r = Tool cmd --pid $b.id load (Join-Path $env:WINDIR 'System32\version.dll')
   Check 'load: refuses a file from anywhere else' ($r.code -ne 0 -and $r.json.ok -eq $false)
   $r = Tool cmd --pid $b.id unload
-  Start-Sleep -Milliseconds 1500
-  $r = Tool cmd --pid $b.id mods
+  # The old copy leaves on a thread of its own; once it has, the new one answers for the pair.
+  $r = ReadWhen { Tool cmd --pid $b.id mods } {
+    param($m) $n = @($m.json.modules | Where-Object { $_.name -like 'bf6director*' } | ForEach-Object { $_.name })
+    $m.code -eq 0 -and $n.Count -eq 1 -and $n[0] -eq (Split-Path -Leaf $second) } 6
   $names = @($r.json.modules | Where-Object { $_.name -like 'bf6director*' } | ForEach-Object { $_.name })
   Check 'load: after the old copy leaves, the new one answers alone' ($r.code -eq 0 -and $names.Count -eq 1 -and $names[0] -eq (Split-Path -Leaf $second))
+  # The old copy's film is written as it leaves, and the new one looks for it twice a second: taken, the
+  # file is gone. (The film may match before then: the file the swap before left can hold the same keys.)
   $deadline = (Get-Date).AddSeconds(3)
   do {
     $r = Tool cmd --pid $b.id film state
-    if ("$($r.json.keys)" -eq "$($filmSwapped.keys)") { break }
-    Start-Sleep -Milliseconds 200
+    if ("$($r.json.keys)" -eq "$($filmSwapped.keys)" -and -not (Test-Path -LiteralPath $carried)) { break }
+    Start-Sleep -Milliseconds 50
   } while ((Get-Date) -lt $deadline)
   if ("$($r.json.keys)" -ne "$($filmSwapped.keys)") { Write-Host "  swapped film: keys $($r.json.keys), before $($filmSwapped.keys)" }
   Check 'load: the film goes to the new copy' ($r.code -eq 0 -and "$($r.json.keys)" -ne '' -and "$($r.json.keys)" -eq "$($filmSwapped.keys)")
@@ -1099,7 +1221,10 @@ try {
     Check 'ui: off to begin with, with nothing hooked' ($r.code -eq 0 -and $r.json.visible -eq $false -and $r.json.hooked -eq $false)
     $r = Tool cmd --pid $g.id ui on
     Check 'ui: switches on' ($r.code -eq 0 -and $r.json.ok -eq $true -and $r.json.hooked -eq $true -and $r.json.visible -eq $true)
-    Start-Sleep -Milliseconds 900
+    # Bound to the swap chain, a few frames drawn (the editor's windows take their size in their first
+    # frames), and a frame with them in it looked at by the stand-in.
+    $null = ReadWhen { [pscustomobject]@{ ui = (Tool cmd --pid $g.id ui state).json; drawn = U64Of (Tool cmd --pid $g.id r $g.drawnPixels 8) } } {
+      param($x) $x.ui.bound -eq $true -and $x.ui.frames -ge 5 -and $x.drawn -gt 500 } 5
     $s = (Tool cmd --pid $g.id ui state).json
     Check 'ui: found the swap chain the host presents with' ($s.bound -eq $true -and $s.swap_chain -eq $g.swap)
     Check 'ui: found the command queue that swap chain was made with' ($s.queue -eq $g.queue)
@@ -1119,9 +1244,10 @@ try {
     if ($m.Count -eq 4) {
       # A little inside the edges, away from its frame line.
       $null = Tool cmd --pid $g.id w $g.rect (FloatsHex @(($m[0] + 4), ($m[1] + 4), ($m[2] - 8), ($m[3] - 8)))
-      Start-Sleep -Milliseconds 500
-      $flat = U64Of (Tool cmd --pid $g.id r $g.rectFlat 8)
-      $total = U64Of (Tool cmd --pid $g.id r $g.rectTotal 8)
+      $got = ReadWhen { [pscustomobject]@{ flat = U64Of (Tool cmd --pid $g.id r $g.rectFlat 8); total = U64Of (Tool cmd --pid $g.id r $g.rectTotal 8) } } {
+        param($x) $x.total -gt 10000 -and $x.flat -gt 0.9 * $x.total }
+      $flat = $got.flat
+      $total = $got.total
       Check 'editor: its monitor shows the host''s picture' ($total -gt 10000 -and $flat -gt 0.9 * $total)
       if (-not ($total -gt 10000 -and $flat -gt 0.9 * $total)) { Write-Host "  monitor: $flat of $total pixels are the host's own" }
     }
@@ -1155,16 +1281,16 @@ try {
     Check 'ui page: the editor starts on the Camera page' ($r.code -eq 0 -and $r.json.page -eq 'camera')
     $r = Tool cmd --pid $g.id ui page actor
     Check 'ui page: asks for the Actor page' ($r.code -eq 0 -and $r.json.ok -eq $true -and $r.json.page -eq 'actor')
-    Start-Sleep -Milliseconds 300
+    $null = ReadWhen { (Tool cmd --pid $g.id ui state).json } { param($u) $u.page -eq 'actor' }
     $r = Tool cmd --pid $g.id ui state
     Check 'ui page: the editor shows it' ($r.code -eq 0 -and $r.json.page -eq 'actor')
     $r = Tool cmd --pid $g.id ui page sideways
     Check 'ui page: an unknown page is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'camera, look, world, actor or light')
     $r = Tool cmd --pid $g.id ui page light
-    Start-Sleep -Milliseconds 300
+    $null = ReadWhen { (Tool cmd --pid $g.id ui state).json } { param($u) $u.page -eq 'light' }
     Check 'ui page: the Light page, though the stand-in has no lights' ($r.code -eq 0 -and (Tool cmd --pid $g.id ui state).json.page -eq 'light')
     $r = Tool cmd --pid $g.id ui page camera
-    Start-Sleep -Milliseconds 300
+    $null = ReadWhen { (Tool cmd --pid $g.id ui state).json } { param($u) $u.page -eq 'camera' }
     Check 'ui page: back to the Camera page' ($r.code -eq 0 -and (Tool cmd --pid $g.id ui state).json.page -eq 'camera')
 
     # ui run: an action of the editor's, as its button or the palette would run it, in the
@@ -1173,7 +1299,7 @@ try {
     Check 'ui run: the animation browser starts closed' ($r.code -eq 0 -and $r.json.browser -eq $false)
     $r = Tool cmd --pid $g.id ui run animations
     Check 'ui run: runs an action' ($r.code -eq 0 -and $r.json.ok -eq $true -and $r.json.action -eq 'animations')
-    Start-Sleep -Milliseconds 300
+    $null = ReadWhen { (Tool cmd --pid $g.id ui state).json } { param($u) $u.browser -eq $true }
     $r = Tool cmd --pid $g.id ui state
     Check 'ui run: the animation browser is open' ($r.code -eq 0 -and $r.json.browser -eq $true)
     Check 'ui state: the browser is listed among the windows of their own' ((@($r.json.popouts) -join ',') -eq 'animations')
@@ -1189,14 +1315,15 @@ try {
     Check 'ui run: the browser is drawn with the editor' ($r.code -eq 0 -and $png -ne '' -and (Test-Path -LiteralPath $png))
     if ($png -ne '' -and (Test-Path -LiteralPath $png)) { Remove-Item -LiteralPath $png }
     $null = Tool cmd --pid $g.id ui run animations
-    Start-Sleep -Milliseconds 300
+    $null = ReadWhen { (Tool cmd --pid $g.id ui state).json } { param($u) $u.browser -eq $false -and @($u.popouts).Count -eq 0 }
     $r = Tool cmd --pid $g.id ui state
     Check 'ui run: the same action closes it' ($r.code -eq 0 -and $r.json.browser -eq $false)
     Check 'ui state: no window of its own is left open' (@($r.json.popouts).Count -eq 0)
     # The export window keeps every row inside its own edges (regression, 2026-12-08: the rows
     # under the first started at the window's edge, their labels cut off on the left).
     $r = Tool cmd --pid $g.id ui run export-video
-    Start-Sleep -Milliseconds 300
+    $null = ReadWhen { (Tool cmd --pid $g.id ui state).json } { param($u) $sp = $u.popout_spill.export
+      (@($u.popouts) -contains 'export') -and $null -ne $sp -and [double]$sp.left -le 1.5 -and [double]$sp.right -le 5.0 -and [double]$sp.bottom -le 5.0 }
     $r = Tool cmd --pid $g.id ui state
     $spill = $r.json.popout_spill.export
     Write-Host "  export window: past its content left $($spill.left), right $($spill.right), bottom $($spill.bottom) px"
@@ -1205,19 +1332,20 @@ try {
     Check 'export window: its rows stay inside it' ($r.code -eq 0 -and (@($r.json.popouts) -contains 'export') -and
       $null -ne $spill -and [double]$spill.left -le 1.5 -and [double]$spill.right -le 5.0 -and [double]$spill.bottom -le 5.0)
     $null = Tool cmd --pid $g.id ui run export-video
-    Start-Sleep -Milliseconds 200
+    $null = ReadWhen { (Tool cmd --pid $g.id ui state).json } { param($u) -not (@($u.popouts) -contains 'export') }
     $r = Tool cmd --pid $g.id ui state
     Check 'export window: the same action closes it' ($r.code -eq 0 -and -not (@($r.json.popouts) -contains 'export'))
     # File > Export still: a small window of its own too, its rows inside it.
     $null = Tool cmd --pid $g.id ui run export-still
-    Start-Sleep -Milliseconds 300
+    $null = ReadWhen { (Tool cmd --pid $g.id ui state).json } { param($u) $sp = $u.popout_spill.still
+      (@($u.popouts) -contains 'still') -and $null -ne $sp -and [double]$sp.left -le 1.5 -and [double]$sp.right -le 5.0 -and [double]$sp.bottom -le 5.0 }
     $r = Tool cmd --pid $g.id ui state
     $spill = $r.json.popout_spill.still
     Write-Host "  still window: past its content left $($spill.left), right $($spill.right), bottom $($spill.bottom) px"
     Check 'still window: it opens, its rows inside it' ($r.code -eq 0 -and (@($r.json.popouts) -contains 'still') -and
       $null -ne $spill -and [double]$spill.left -le 1.5 -and [double]$spill.right -le 5.0 -and [double]$spill.bottom -le 5.0)
     $null = Tool cmd --pid $g.id ui run export-still
-    Start-Sleep -Milliseconds 200
+    $null = ReadWhen { (Tool cmd --pid $g.id ui state).json } { param($u) -not (@($u.popouts) -contains 'still') }
     $r = Tool cmd --pid $g.id ui state
     Check 'still window: the same action closes it' ($r.code -eq 0 -and -not (@($r.json.popouts) -contains 'still'))
 
@@ -1270,9 +1398,9 @@ try {
     $r = Tool cmd --pid $g.id booth sheet $first
     Check 'booth sheet: takes a portrait from the frame' ($r.code -eq 0 -and $r.json.portraits_kept -eq ($packed + [Math]::Min(1, $free)))
     $null = Tool cmd --pid $g.id booth sheet $second
-    Start-Sleep -Milliseconds 400
-    $r = Tool cmd --pid $g.id booth state
     $kept = $packed + [Math]::Min(2, $free)
+    $null = ReadWhen { (Tool cmd --pid $g.id booth state).json } { param($o) $o.portraits_kept -eq $kept -and $o.portraits_drawn -eq $kept }
+    $r = Tool cmd --pid $g.id booth state
     Check 'booth sheet: the portraits are in the sheet the editor draws from' ($r.code -eq 0 -and $r.json.portraits_kept -eq $kept -and
       $r.json.portraits_drawn -eq $kept)
     $r = Tool cmd --pid $g.id booth sheet 99
@@ -1283,7 +1411,7 @@ try {
     $video = Join-Path $scratch 'loop video.mp4'
     Remove-Item -LiteralPath $video -ErrorAction SilentlyContinue
     $null = Tool cmd --pid $g.id video export $video
-    Start-Sleep -Milliseconds 300
+    $null = ReadWhen { (Tool cmd --pid $g.id video state).json } { param($v) $v.busy -eq $false -and $v.failed -eq $true }
     $r = Tool cmd --pid $g.id video state
     Check 'video: no video without a flight' ($r.code -eq 0 -and $r.json.busy -eq $false -and $r.json.failed -eq $true -and
       -not (Test-Path -LiteralPath $video))
@@ -1305,7 +1433,7 @@ try {
     Check 'video: one at a time' ($r2.code -ne 0 -and $r2.json.ok -eq $false)
     $deadline = (Get-Date).AddSeconds(30)
     do {
-      Start-Sleep -Milliseconds 200
+      Start-Sleep -Milliseconds 50
       $r = Tool cmd --pid $g.id video state
     } while ($r.json.busy -and (Get-Date) -lt $deadline)
     Check 'video: it finishes and says so' ($r.json.busy -eq $false -and $r.json.failed -eq $false -and $r.json.frame -eq 10 -and
@@ -1335,7 +1463,7 @@ try {
     Check 'video png16: an export starts' ($r.code -eq 0 -and $r.json.busy -eq $true)
     $deadline = (Get-Date).AddSeconds(30)
     do {
-      Start-Sleep -Milliseconds 200
+      Start-Sleep -Milliseconds 50
       $r = Tool cmd --pid $g.id video state
     } while ($r.json.busy -and (Get-Date) -lt $deadline)
     $pngs = @(Get-ChildItem -LiteralPath $frames -Filter *.png -File -ErrorAction SilentlyContinue)
@@ -1349,6 +1477,10 @@ try {
     Check 'film clip: no performances in a film without actors' ($r.code -eq 0 -and @($r.json.clips).Count -eq 0)
     $r = Tool cmd --pid $g.id film clip add 99 0 0 Some_Cue
     Check 'film clip: no performance for an actor the film does not have' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor')
+    $r = Tool cmd --pid $g.id film clip copy 99 0
+    Check 'film clip copy: nothing to copy from an actor the film does not have' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor')
+    $r = Tool cmd --pid $g.id film clip paste 99
+    Check 'film clip paste: nowhere to paste without the actor' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor')
     $r = Tool cmd --pid $g.id film walk list
     Check 'film walk: no walks in a film without actors' ($r.code -eq 0 -and @($r.json.walks).Count -eq 0)
     $r = Tool cmd --pid $g.id film walk add 99 0 walk 1 0 2
@@ -1394,7 +1526,7 @@ try {
     Check 'ui: on twice is still on' ($r.code -eq 0 -and $r.json.visible -eq $true)
     $r = Tool cmd --pid $g.id ui off
     Check 'ui: switches off' ($r.code -eq 0 -and $r.json.visible -eq $false)
-    Start-Sleep -Milliseconds 700
+    $null = ReadWhen { U64Of (Tool cmd --pid $g.id r $g.drawnPixels 8) } { param($d) $d -eq 0 }
     Check 'ui off: the host''s frame is its own again' ((U64Of (Tool cmd --pid $g.id r $g.drawnPixels 8)) -eq 0)
     $s1 = (Tool cmd --pid $g.id ui state).json
     Start-Sleep -Milliseconds 300
@@ -1410,7 +1542,7 @@ try {
     # A fault inside the editor, as the walk tool's on Ctrl+Z was (2026-12-08): the director's lock
     # is let go, the host's frame is not held, and a new editor is drawn.
     $null = Tool cmd --pid $g.id ui on
-    Start-Sleep -Milliseconds 700
+    $null = ReadWhen { U64Of (Tool cmd --pid $g.id r $g.drawnPixels 8) } { param($d) $d -gt 500 }
     $before = (Tool cmd --pid $g.id ui state).json
     $r = Tool cmd --pid $g.id ui fault
     Check 'ui fault: asked for' ($r.code -eq 0 -and $r.json.ok -eq $true)
@@ -1426,7 +1558,7 @@ try {
     # Leaving with the interface up: the present call is the host's own again, and the host
     # goes on presenting.
     $null = Tool cmd --pid $g.id ui on
-    Start-Sleep -Milliseconds 700
+    $null = ReadWhen { U64Of (Tool cmd --pid $g.id r $g.drawnPixels 8) } { param($d) $d -gt 500 }
     Check 'ui: on again' ((U64Of (Tool cmd --pid $g.id r $g.drawnPixels 8)) -gt 500)
     $r = Tool eject --pid $g.id
     Check 'ui: eject with the interface up succeeds' ($r.code -eq 0 -and $r.json.ok -eq $true)

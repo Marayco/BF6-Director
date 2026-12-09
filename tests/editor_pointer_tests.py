@@ -9,6 +9,10 @@ anything about the game: the lab stands in for it.
 
     py -3.12 tests/editor_pointer_tests.py
 
+The tests are independent of each other (each lab run is a process of its own, with a fixed time
+step a frame), so they run side by side, BF6_TEST_JOBS at a time (3 when it is not set; the build
+passes its -TestJobs on), and what each says is printed in the order of the tests.
+
 Where things are is measured off a shot of the lab at this size and scale (bf6-ui-lab --shot).
 When the editor's layout changes, take a new shot and put the numbers below right; the first
 checks fail clearly when they are off.
@@ -22,6 +26,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import traceback
+from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LAB = os.path.join(ROOT, "build", "ui", "bf6-ui-lab.exe")
@@ -62,14 +69,27 @@ KITS = [
 
 checks = 0
 failures = 0
+_counting = threading.Lock()
+_test = threading.local()
+
+
+def say(text: str) -> None:
+    """A line of the test that runs on this thread, printed with the rest of its lines at its turn."""
+    lines = getattr(_test, "lines", None)
+    if lines is None:
+        print(text)
+    else:
+        lines.append(text)
 
 
 def check(name: str, condition) -> None:
     global checks, failures
-    checks += 1
+    with _counting:
+        checks += 1
+        if not condition:
+            failures += 1
     if not condition:
-        failures += 1
-        print(f"FAIL {name}")
+        say(f"FAIL {name}")
 
 
 def row(index: int) -> str:
@@ -92,7 +112,7 @@ def lab(script: str, state: str = "camera", size: str = SIZE, scale: str = SCALE
             [LAB, "--size", size, "--scale", scale, "--state", state, "--shot", shot, "--script", script],
             capture_output=True, text=True, timeout=120)
     if done.returncode != 0:
-        print(f"FAIL the lab ended with {done.returncode} for: {script}\n{done.stderr.strip()}")
+        say(f"FAIL the lab ended with {done.returncode} for: {script}\n{done.stderr.strip()}")
         return {}
     return json.loads(done.stdout.strip().splitlines()[-1])
 
@@ -978,6 +998,439 @@ def test_vehicles_give_way() -> None:
     check("picking a light puts down the vehicle carried", carried.get("placing_vehicle") == 0 and len(vehicles(carried)) == 3)
 
 
+def test_the_panels_edges() -> None:
+    # The outliner's right edge, the properties panel's left edge and the timeline's top drag their
+    # panel's size; a double click gives it back to the layout. The top bar is the window's title
+    # bar and keeps its height.
+    start = lab("wait")
+    outliner, properties, timeline = box(start, "outliner_at"), box(start, "properties_at"), box(start, "timeline_at")
+    check("the panels are where the layout puts them, with no size of their own",
+          outliner[2] > 0 and properties[0] > outliner[2] and timeline[1] > 0 and start.get("panel_sizes") == [0, 0, 0])
+    scale = float(SCALE)
+    middle_y = (outliner[1] + outliner[3]) / 2
+    left_edge, right_edge, top_edge = outliner[2], properties[0], timeline[1]
+    picture_x = (outliner[2] + properties[0]) / 2
+    left_at = f"{left_edge + 1:.0f},{middle_y:.0f}"
+    right_at = f"{right_edge - 2:.0f},{middle_y:.0f}"
+    top_at = f"{picture_x:.0f},{top_edge + 2:.0f}"
+
+    # Under the pointer the edge says it can be dragged; elsewhere nothing changes.
+    check("over the outliner's edge the pointer is a sideways resize", lab(f"move {left_at}; wait").get("cursor") == "resize-ew")
+    check("over the properties' edge too", lab(f"move {right_at}; wait").get("cursor") == "resize-ew")
+    check("over the timeline's top the pointer resizes up and down", lab(f"move {top_at}; wait").get("cursor") == "resize-ns")
+    check("over the picture it is the arrow", lab(f"move {picture_x:.0f},{middle_y:.0f}; wait").get("cursor") == "arrow")
+
+    # A drag puts the edge where the pointer goes, live, and keeps the size in units when let go.
+    held = lab(f"move {left_at}; down; move {left_edge + 21:.0f},{middle_y:.0f}; move {left_edge + 41:.0f},{middle_y:.0f}")
+    check("the outliner follows the drag before it is let go", near(int(box(held, "outliner_at")[2]), int(left_edge + 40)))
+    check("and the pointer stays a resize while held", held.get("cursor") == "resize-ew")
+    left = lab(f"move {left_at}; down; move {left_edge + 21:.0f},{middle_y:.0f}; move {left_edge + 41:.0f},{middle_y:.0f}; up")
+    check("a dragged outliner keeps its width", near(int(box(left, "outliner_at")[2]), int(left_edge + 40)))
+    check("kept in units, at the editor's scale", near(left.get("panel_sizes", [0])[0], round((left_edge + 40) / scale)))
+    right = lab(f"move {right_at}; down; move {right_edge - 32:.0f},{middle_y:.0f}; move {right_edge - 62:.0f},{middle_y:.0f}; up")
+    wide = box(right, "properties_at")
+    check("a dragged properties panel keeps its width", near(int(wide[2] - wide[0]), int(properties[2] - properties[0] + 60)))
+    check("its size kept", near(right.get("panel_sizes", [0, 0])[1], round((properties[2] - properties[0] + 60) / scale)))
+    taller = lab(f"move {top_at}; down; move {picture_x:.0f},{top_edge - 28:.0f}; move {picture_x:.0f},{top_edge - 48:.0f}; up")
+    tall = box(taller, "timeline_at")
+    check("a dragged timeline keeps its height", near(int(tall[3] - tall[1]), int(timeline[3] - timeline[1] + 50)))
+    check("its size kept", near(taller.get("panel_sizes", [0, 0, 0])[2], round((timeline[3] - timeline[1] + 50) / scale)))
+    check("the timeline's edge is above its buttons: the playhead stays", taller.get("playhead") == start.get("playhead"))
+    check("the top bar keeps its height", box(taller, "top_at")[3] == box(start, "top_at")[3])
+
+    # A press that does not move is no drag; a drag stops where the panel's content needs it to.
+    still = lab(f"move {left_at}; down; up; wait")
+    check("a click on an edge leaves the size to the layout", still.get("panel_sizes") == [0, 0, 0])
+    least = lab(f"move {left_at}; down; move {left_edge - 40:.0f},{middle_y:.0f}; move 5,{middle_y:.0f}; up")
+    check("the outliner is no narrower than its rows need (200 units)",
+          least.get("panel_sizes", [0])[0] == 200 and near(int(box(least, "outliner_at")[2]), round(200 * scale)))
+    # The sides together take at most 55 percent of the width before the frame is fitted; the
+    # properties panel's drag stops there, the outliner as it was.
+    most = lab(f"move {right_at}; down; move {right_edge - 100:.0f},{middle_y:.0f}; move 5,{middle_y:.0f}; up")
+    room = math.floor(start.get("width", 0) * 0.55) - (outliner[2] - outliner[0])
+    check("a drag stops where the picture keeps its share of the width",
+          near(most.get("panel_sizes", [0, 0])[1], round(room / scale)))
+
+    # A double click on the edge gives the panel back the size it takes by itself.
+    moved = f"{left_edge + 41:.0f},{middle_y:.0f}"
+    reset = lab(f"move {left_at}; down; move {left_edge + 21:.0f},{middle_y:.0f}; move {moved}; up; wait; wait; wait; wait; "
+                f"wait; wait; wait; down; up; down; up; wait")
+    check("a double click on a sized edge gives its size back",
+          reset.get("panel_sizes") == [0, 0, 0] and near(int(box(reset, "outliner_at")[2]), int(left_edge)))
+
+
+def rig_choice(result: dict, index: int) -> str:
+    """The middle of a Mode choice of the Camera page's Actor section: 0 Own, 1 Watch, 2 Follow, 3 Eyes."""
+    return along(box(result, "rig_mode_at"), (index + 0.5) / 4)
+
+
+def rig_list_row(result: dict, index: int) -> str:
+    """The middle of a row of the list the actor's box opens: 0 None, then the film's actors."""
+    left, top, right, bottom = box(result, "rig_list_at")
+    rows = 3                     # None, Actor 1, Actor 2 in the lab's camera states
+    pad = 6 * float(SCALE)       # the list's padding, above and below
+    gap = 8 * float(SCALE)       # between its rows
+    height = (bottom - top - 2 * pad - (rows - 1) * gap) / rows
+    return f"{left + (right - left) * 0.3:.0f},{top + pad + index * (height + gap) + height / 2:.0f}"
+
+
+def test_a_camera_that_works_with_an_actor() -> None:
+    # Idea 7 of the actor ideas (2026-12-08): a camera that watches an actor, rides with him or sees
+    # through his eyes, chosen on the Camera page (core/camera_rig.h).
+    start = lab("wait", state="camera-rig-own")
+    first, second = (actor.get("id") for actor in actors(start)[:2])
+    check("the Camera page shows the Actor section",
+          box(start, "rig_mode_at")[2] > box(start, "rig_mode_at")[0] and box(start, "rig_actor_at")[3] > 0)
+    watched = lab(f"move {rig_choice(start, 1)}; down; up; wait", state="camera-rig-own")
+    check("Watch takes the film's actor with a mark", watched.get("rig") == "watch" and watched.get("subject") == first)
+    check("and marks each of its keys with where he stands", watched.get("anchored") == 4)
+    check("in one step of undo", watched.get("undo") == "Watch Actor 1")
+    undone = lab(f"move {rig_choice(start, 1)}; down; up; wait; run undo", state="camera-rig-own")
+    check("which an undo takes back",
+          undone.get("rig") == "own" and undone.get("subject") == 0 and undone.get("anchored") == 0)
+
+    shown = lab("wait", state="camera-watch")
+    follows = lab(f"move {rig_choice(shown, 2)}; down; up; wait", state="camera-watch")
+    check("Follow rides with the same actor, its keys marked as they were",
+          follows.get("rig") == "follow" and follows.get("subject") == first and follows.get("anchored") == 4)
+    eyes = lab(f"move {rig_choice(shown, 3)}; down; up; wait", state="camera-watch")
+    check("Eyes sees through his", eyes.get("rig") == "eyes" and eyes.get("subject") == first)
+    own = lab(f"move {rig_choice(shown, 0)}; down; up; wait", state="camera-watch")
+    check("Own flies its keys, and keeps the actor for later", own.get("rig") == "own" and own.get("subject") == first)
+
+    actor_box = middle_of(box(shown, "rig_actor_at"))
+    opened = lab(f"move {actor_box}; down; up; wait", state="camera-watch")
+    check("the actor's box opens a list of the film's actors", box(opened, "rig_list_at")[3] > box(opened, "rig_list_at")[1])
+    other = lab(f"move {actor_box}; down; up; wait; move {rig_list_row(opened, 2)}; down; up; wait", state="camera-watch")
+    check("a click on another actor watches him", other.get("rig") == "watch" and other.get("subject") == second)
+    check("and his keys are not marked where the film does not place him (Actor 2 has no mark)",
+          other.get("anchored") == 0)
+    nobody = lab(f"move {actor_box}; down; up; wait; move {rig_list_row(opened, 0)}; down; up; wait", state="camera-watch")
+    check("None makes it a camera of its own, with nobody",
+          nobody.get("rig") == "own" and nobody.get("subject") == 0)
+
+    empty = lab("wait", state="camera-rig-empty")
+    tried = lab(f"move {rig_choice(empty, 1)}; down; up; wait", state="camera-rig-empty")
+    check("without actors in the film the section does nothing", tried.get("rig") == "own" and tried.get("subject") == 0)
+
+    keyed = lab("run key; wait", state="camera-watch")
+    check("a key set while it watches him is marked with where he is",
+          keyed.get("keys") == [0, 150, 240, 330, 540] and keyed.get("anchored") == 5)
+
+
+# --- An actor's own menu, his copies, his performances copied and moved, recast, poses and stars
+# ---
+# "actor-cast": Actor 1, a new soldier of a kind (Enemy
+# Assault) on a mark with two performances (90 for 96 frames, 260 for 190), Actor 2 a soldier of the level
+# to the right; the playhead at 240 of 600; the stand-in makes soldiers. Its states "actor-menu", "actor-time",
+# "keep-pose", "browser-shelf" and "browser-poses" begin from it.
+
+def named(result: dict, name: str) -> tuple:
+    """A control the editor noted where it stood (DirectorUi::boxes), as (left, top, right, bottom)."""
+    x, y, w, h = (result.get("boxes") or {}).get(name) or [0, 0, 0, 0]
+    return (x, y, x + w, y + h)
+
+
+def on_him(result: dict) -> str:
+    """Actor 1 in the picture of "actor-cast"."""
+    return in_picture(result, 0.49, 0.56)
+
+
+def starts(actor: dict) -> list:
+    return [clip.get("start") for clip in actor.get("clips", [])]
+
+
+def block(result: dict, item: int, frame: float) -> str:
+    """A point of an actor's track on the timeline, at a frame."""
+    head = named(result, f"track:{item}")
+    return f"{LANE_X + LANE_FRAME * frame:.1f},{(head[1] + head[3]) / 2:.0f}"
+
+
+def test_an_actors_menu() -> None:
+    start = lab("wait", state="actor-cast")
+    one, two = (actors(start) + [{}, {}])[:2]
+    right_click = f"move {on_him(start)}; wait; rdown; rup; wait; wait"
+    opened = lab(right_click, state="actor-cast")
+    menu = box(opened, "actor_menu_at")
+    check("a right click on an actor in the picture opens his menu", opened.get("actor_menu") == one.get("id"))
+    check("small, beside the pointer and all on the screen",
+          0 < menu[2] - menu[0] < 320 and menu[0] >= 0 and menu[1] >= 0 and menu[2] <= 1551 and menu[3] <= 845)
+    rows = ("rename", "visible", "perform", "walk", "take", "duplicate", "copy", "paste", "time", "recast", "pose", "remove")
+    # (A menu row's box reaches a little past the menu's edges, into its padding.)
+    check("with his actions in it", all(within(named(opened, f"menu:{row}"), menu, slack=4) for row in rows))
+
+    held = lab(f"move {on_him(start)}; wait; rdown; wait; wait; wait; wait; wait; wait; wait; wait; rup; wait; wait",
+               state="actor-cast")
+    check("held down longer, the right button is the camera's flight: no menu", held.get("actor_menu") == 0)
+    x, y = (int(v) for v in on_him(start).split(","))
+    moved = lab(f"move {x},{y}; wait; rdown; move {x + 40},{y + 10}; rup; wait; wait", state="actor-cast")
+    check("moved while down, no menu either", moved.get("actor_menu") == 0)
+    nobody = lab(f"move {in_picture(start, 0.15, 0.25)}; wait; rdown; rup; wait; wait", state="actor-cast")
+    check("a right click on nobody opens nothing", nobody.get("actor_menu") == 0)
+
+    row = middle_of(named(start, f"outliner:{two.get('id')}"))
+    from_row = lab(f"move {row}; wait; rdown; rup; wait; wait", state="actor-cast")
+    check("a right click on his row of the outliner opens his menu", from_row.get("actor_menu") == two.get("id"))
+    head = middle_of(named(start, f"track:{one.get('id')}"))
+    from_track = lab(f"move {head}; wait; rdown; rup; wait; wait", state="actor-cast")
+    check("and on his track of the timeline", from_track.get("actor_menu") == one.get("id"))
+    lane = block(start, one.get("id", 0), 520)
+    from_lane = lab(f"move {lane}; wait; rdown; rup; wait; wait", state="actor-cast")
+    check("anywhere along it", from_lane.get("actor_menu") == one.get("id"))
+
+    hidden = lab(f"{right_click}; move {middle_of(named(opened, 'menu:visible'))}; down; up; wait; wait", state="actor-cast")
+    check("Visible hides him, one undo step",
+          bool(actors(hidden)) and actors(hidden)[0].get("hidden") is True and hidden.get("undo") == "Hide actor")
+    check("and the menu closes", hidden.get("actor_menu") == 0)
+    closed = lab(f"{right_click}; esc; esc up; wait; wait", state="actor-cast")
+    check("Esc closes it", closed.get("actor_menu") == 0 and closed.get("undo") == start.get("undo"))
+    # Regression (2026-12-09): Esc left an open menu up and closed what was behind it.
+    behind = lab(f"run animations; wait; {right_click}; esc; esc up; wait; wait", state="actor-cast")
+    check("and only it: the browser behind it stays open", behind.get("actor_menu") == 0 and behind.get("browser_open") is True)
+    removed = lab(f"{right_click}; move {middle_of(named(opened, 'menu:remove'))}; down; up; wait; wait", state="actor-cast")
+    check("Remove takes him out of the film, one undo step",
+          [a.get("name") for a in actors(removed)] == ["Actor 2"] and removed.get("undo") == "Remove Actor 1")
+    # The shown state: the menu opened in the middle of the picture.
+    shown = lab("wait", state="actor-menu")
+    check("the actor-menu state shows his menu", shown.get("actor_menu") == one.get("id"))
+    check("Paste and Put a pose are there, greyed: nothing is copied, no pose kept",
+          named(shown, "menu:paste")[2] > 0 and named(shown, "menu:pose")[2] > 0)
+
+
+def test_duplicating_an_actor() -> None:
+    start = lab("wait", state="actor-cast")
+    one = actors(start)[0] if actors(start) else {}
+    opened = lab(f"move {on_him(start)}; wait; rdown; rup; wait; wait", state="actor-cast")
+    duplicate = middle_of(named(opened, "menu:duplicate"))
+    made = lab(f"move {on_him(start)}; wait; rdown; rup; wait; wait; move {duplicate}; down; up; wait; {ARRIVE}; wait",
+               state="actor-cast")
+    cast = actors(made)
+    copy = cast[2] if len(cast) == 3 else {}
+    check("Duplicate adds a copy of him", len(cast) == 3 and copy.get("name") == "Actor 3")
+    check("of his kind", copy.get("kit") == one.get("kit") and bool(one.get("kit")))
+    check("with his performances", [(c.get("label"), c.get("start"), c.get("length")) for c in copy.get("clips", [])] ==
+          [(c.get("label"), c.get("start"), c.get("length")) for c in one.get("clips", [])] and len(one.get("clips", [])) == 2)
+    check("set down a metre beside him, on a mark", copy.get("marked") is True and 0.9 < apart(feet(copy), feet(one)) < 1.1)
+    check("a soldier of his kind is made on that mark", copy.get("soldier", "") != "" and made.get("made") == 2)
+    check("one undo step", made.get("undo") == "Duplicate actor")
+    undone = lab(f"move {on_him(start)}; wait; rdown; rup; wait; wait; move {duplicate}; down; up; wait; {ARRIVE}; "
+                 "run undo; wait", state="actor-cast")
+    check("which one undo takes away", [a.get("name") for a in actors(undone)] == ["Actor 1", "Actor 2"])
+
+    keyed = lab("ctrl on; key d; key d up; ctrl off; wait", state="actor-cast")
+    check("Ctrl+D duplicates the actor the Actor page shows", len(actors(keyed)) == 3 and actors(keyed)[2].get("kit") == one.get("kit"))
+    two = actors(start)[1] if len(actors(start)) > 1 else {}
+    level = lab(f"move {middle_of(named(start, 'outliner:' + str(two.get('id'))))}; down; up; wait; "
+                "ctrl on; key d; key d up; ctrl off; wait", state="actor-cast")
+    check("one of the level's own soldiers is not copied, and the editor says why",
+          len(actors(level)) == 2 and "level's own soldiers" in level.get("said", ""))
+
+
+def test_copying_performances() -> None:
+    start = lab("wait", state="actor-cast")
+    one, two = (actors(start) + [{}, {}])[:2]
+    first, second = block(start, one.get("id", 0), 138), block(start, one.get("id", 0), 355)
+    run = f"move {first}; down; up; wait; shift on; move {second}; down; up; shift off; wait"
+    picked = lab(run, state="actor-cast")
+    check("Shift+click picks a run of his performances", picked.get("clip_run") == [one.get("id"), 0, 1])
+    copied = lab(f"{run}; ctrl on; key c; key c up; ctrl off; wait", state="actor-cast")
+    check("Ctrl+C copies the run", copied.get("copied") == 2 and copied.get("said", "").startswith("Copied 2 performances"))
+    check("and changes nothing", copied.get("undo") == start.get("undo"))
+
+    row = middle_of(named(start, f"outliner:{two.get('id')}"))
+    paste = f"{run}; ctrl on; key c; key c up; ctrl off; wait; move {row}; down; up; wait; ctrl on; key v; key v up; ctrl off; wait"
+    pasted = lab(paste, state="actor-cast")
+    his = actors(pasted)[1] if len(actors(pasted)) > 1 else {}
+    check("Ctrl+V puts them on the picked actor from the playhead, as far apart as they were",
+          starts(his) == [240, 410] and [c.get("length") for c in his.get("clips", [])] == [96, 190])
+    check("the same performances", [c.get("label") for c in his.get("clips", [])] == [c.get("label") for c in one.get("clips", [])])
+    check("one undo step, the run pasted picked", pasted.get("undo") == "Paste performances"
+          and pasted.get("clip_run") == [two.get("id"), 0, 1])
+    undone = lab(f"{paste}; run undo; wait", state="actor-cast")
+    check("which one undo takes away", len(actors(undone)) > 1 and actors(undone)[1].get("clips") == [])
+    # Pasted again over them: the first begins where the one there ends, cut short at the next (as a clip
+    # dropped there does); the second finds no room, and the editor says so.
+    again = lab(f"{paste}; ctrl on; key v; key v up; ctrl off; wait", state="actor-cast")
+    check("pasted over his own, what finds no room is left out, and the editor says so",
+          len(actors(again)) > 1 and starts(actors(again)[1]) == [240, 336, 410] and "found no room" in again.get("said", ""))
+
+    gone = lab(f"{run}; key delete; key delete up; wait", state="actor-cast")
+    check("Delete takes the run away, one undo step", bool(actors(gone)) and actors(gone)[0].get("clips") == []
+          and gone.get("undo") == "Remove performances")
+
+    opened = lab(f"move {on_him(start)}; wait; rdown; rup; wait; wait", state="actor-cast")
+    by_menu = lab(f"move {on_him(start)}; wait; rdown; rup; wait; wait; move {middle_of(named(opened, 'menu:copy'))}; "
+                  "down; up; wait", state="actor-cast")
+    check("his menu's Copy his performances copies all of them", by_menu.get("copied") == 2)
+
+    # Regression (2026-12-09): Ctrl+C, Ctrl+V and Ctrl+Z while typing in a field were the editor's,
+    # not the field's (core/keymap.h FieldKeepsChord).
+    typing = lab("wait; ctrl on; key c; key c up; key z; key z up; ctrl off; wait", state="keep-pose")
+    check("while a field has the keyboard, Ctrl+C copies no performance", typing.get("typing") is True
+          and typing.get("copied") == 0)
+    check("and Ctrl+Z undoes nothing of the film", typing.get("undo") == lab("wait", state="keep-pose").get("undo"))
+
+
+def test_moving_an_actor_in_time() -> None:
+    start = lab("wait", state="actor-time")
+    check("Move in time is open for him", start.get("time_open") is True and starts(actors(start)[0]) == [90, 260])
+    click = lambda name: f"move {middle_of(named(start, name))}; down; up; wait"
+    later = lab(click("time:+1s"), state="actor-time")
+    check("+1 s moves all he does a second later, one undo step",
+          starts(actors(later)[0]) == [150, 320] and later.get("undo") == "Move performances in time")
+    check("and the other actor stays", actors(later)[1].get("clips") == [])
+    frame = lab(click("time:-1f"), state="actor-time")
+    check("-1 frame a frame earlier", starts(actors(frame)[0]) == [89, 259])
+    twice = lab(f"{click('time:-1s')}; {click('time:-1s')}", state="actor-time")
+    check("no earlier than the film's start", starts(actors(twice)[0]) == [0, 170])
+    thrice = lab(f"{click('time:-1s')}; {click('time:-1s')}; {click('time:-1s')}", state="actor-time")
+    check("and from there, the editor says so", starts(actors(thrice)[0]) == [0, 170] and "start already" in thrice.get("said", ""))
+    back = lab(f"{click('time:+1s')}; run undo; wait", state="actor-time")
+    check("one undo puts him back", starts(actors(back)[0]) == [90, 260])
+    end = lab(f"{click('time:+1s')}; {click('time:+1s')}; {click('time:+1s')}", state="actor-time")
+    check("moved past the film's end (600), the film grows with him",
+          end.get("length") == 630 and starts(actors(end)[0]) == [270, 440])
+
+    field = named(start, "time:field")
+    drag = (f"move {middle_of(field)}; down; move {field[0] + (field[2] - field[0]) * 0.5 + 20:.0f},{(field[1] + field[3]) / 2:.0f}; "
+            f"move {field[0] + (field[2] - field[0]) * 0.5 + 40:.0f},{(field[1] + field[3]) / 2:.0f}; wait; up; wait")
+    dragged = lab(drag, state="actor-time")
+    moved = starts(actors(dragged)[0])
+    check("dragging its field sideways moves him later", len(moved) == 2 and moved[0] > 90 and moved[1] - moved[0] == 170)
+    undone = lab(f"{drag}; run undo; wait", state="actor-time")
+    check("and the whole drag is one undo step", starts(actors(undone)[0]) == [90, 260])
+
+    cast = lab("wait", state="actor-cast")
+    opened = lab(f"move {on_him(cast)}; wait; rdown; rup; wait; wait", state="actor-cast")
+    by_menu = lab(f"move {on_him(cast)}; wait; rdown; rup; wait; wait; move {middle_of(named(opened, 'menu:time'))}; "
+                  "down; up; wait", state="actor-cast")
+    check("his menu's Move in time opens it", by_menu.get("time_open") is True)
+    closed = lab("esc; esc up; wait", state="actor-time")
+    check("Esc closes it", closed.get("time_open") is False)
+
+
+def test_recasting_an_actor() -> None:
+    start = lab("wait", state="actor-cast")
+    one = actors(start)[0] if actors(start) else {}
+    open_menu = f"move {on_him(start)}; wait; rdown; rup; wait; wait"
+    opened = lab(open_menu, state="actor-cast")
+    recast_row = middle_of(named(opened, "menu:recast"))
+    listed = lab(f"{open_menu}; move {recast_row}; wait; wait", state="actor-cast")
+    engineer = named(listed, "recast:3")   # the stand-in's fourth kind: Enemy Engineer
+    check("Recast as lists the kinds the level makes", engineer[2] > engineer[0] and named(listed, "recast:21")[2] > 0)
+    choose = f"{open_menu}; move {recast_row}; wait; wait; move {(engineer[0] + 20):.0f},{(engineer[1] + engineer[3]) / 2:.0f}; down; up; wait"
+    recast = lab(f"{choose}; {ARRIVE}; wait", state="actor-cast")
+    him = actors(recast)[0] if actors(recast) else {}
+    check("a kind chosen makes him that kind, one undo step",
+          him.get("kit", "").endswith("PDAISC_Enemy_Engineer_SP") and recast.get("undo") == "Recast actor")
+    check("played by a new soldier of it, on his mark",
+          him.get("soldier", "") not in ("", one.get("soldier")) and recast.get("made") == 2 and feet(him) == feet(one))
+    check("keeping his performances", him.get("clips") == one.get("clips"))
+    back = lab(f"{choose}; {ARRIVE}; wait; run undo; wait; {ARRIVE}; wait", state="actor-cast")
+    was = actors(back)[0] if actors(back) else {}
+    check("one undo makes him his kind again, played by a soldier of it",
+          was.get("kit") == one.get("kit") and was.get("soldier") == one.get("soldier") and back.get("made") == 2)
+
+    played_by = named(start, "played-by")
+    listed = lab(f"move {middle_of(played_by)}; down; up; wait; wait", state="actor-cast")
+    kind = named(listed, "played-by-kind:5")   # Friendlies Assault US
+    check("Played by lists the kinds too, under the level's soldiers", kind[2] > kind[0] and kind[1] > played_by[3])
+    chosen = lab(f"move {middle_of(played_by)}; down; up; wait; wait; move {middle_of(kind)}; down; up; wait; {ARRIVE}; wait",
+                 state="actor-cast")
+    him = actors(chosen)[0] if actors(chosen) else {}
+    check("and a kind chosen there recasts him", him.get("kit", "").endswith("PDAISC_Friendlies_Assault_US")
+          and chosen.get("undo") == "Recast actor" and him.get("soldier", "") != "")
+
+
+def test_poses() -> None:
+    kept = lab("enter; enter up; wait", state="keep-pose")
+    poses = (kept.get("shelf") or {}).get("poses", [])
+    check("Keep a pose keeps the moment at the playhead under the name offered",
+          poses == [{"name": "Pose 1", "clip": "AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Front_01", "moment": 30}])
+    check("and closes", kept.get("keep_pose_open") is False)
+    named_pose = lab("type Crouched aim; wait; enter; enter up; wait", state="keep-pose")
+    check("a name typed is its name", [p.get("name") for p in (named_pose.get("shelf") or {}).get("poses", [])] == ["Crouched aim"])
+    start = lab("wait", state="keep-pose")
+    button = lab(f"move {middle_of(named(start, 'keep-pose'))}; down; up; wait", state="keep-pose")
+    check("its button keeps it too", len((button.get("shelf") or {}).get("poses", [])) == 1)
+
+    cast = lab("wait", state="actor-cast")
+    first = block(cast, actors(cast)[0].get("id", 0), 138)
+    picked = lab(f"move {first}; down; up; wait; wait", state="actor-cast")
+    # Regression (2026-12-09, found in the lab's shot): on the clip's own line the button cut its name
+    # short ("Stumble from front 1, 1.6..."). It stands at the end of the Freeze frame row, past its switch.
+    keep, hold = box(picked, "keep_pose_at"), box(picked, "clip_hold_at")
+    check("Keep as a pose stands on the Freeze frame row, past its switch and its On or Off",
+          keep[2] > keep[0] and hold[1] <= (keep[1] + keep[3]) / 2 <= hold[3] and keep[0] >= hold[2] + 30)
+    # And on a narrower page (1600 by 900 at 100 %, found in the lab's shot) it went over the switch's
+    # Off ("Ofkeep as a pose"): where the row has no room for it, it has a line of its own under it.
+    sized = lab("wait", state="actor-cast", size="1600x900", scale="1")
+    there = block(sized, actors(sized)[0].get("id", 0), 138) if actors(sized) else "0,0"
+    narrow = lab(f"move {there}; down; up; wait; wait", state="actor-cast", size="1600x900", scale="1")
+    keep, hold = box(narrow, "keep_pose_at"), box(narrow, "clip_hold_at")
+    check("on a narrow page it is under the Freeze frame row, clear of its Off",
+          keep[2] > keep[0] and (keep[0] >= hold[2] + 40 or keep[1] >= hold[3]))
+    opened = lab(f"move {first}; down; up; wait; move {middle_of(box(picked, 'keep_pose_at'))}; down; up; wait", state="actor-cast")
+    check("the Actor page's Keep as a pose opens it for the picked performance", opened.get("keep_pose_open") is True)
+
+    shelf = lab("wait", state="browser-poses")
+    row = box(shelf, "first_pose_at")
+    high = row[3] - row[1]
+    put = lab(f"move {middle_of(row)}; down; up; wait", state="browser-poses")
+    his = actors(put)[0].get("clips", []) if actors(put) else []
+    check("a click on a pose puts it on the actor at the playhead, held",
+          len(his) == 3 and his[1].get("start") == 240 and his[1].get("hold") is True and his[1].get("in") == 30
+          and his[1].get("label", "").endswith("A_3P_Crouch_Idle_01"))
+    check("in one undo step", put.get("undo") == "Put pose")
+    door = f"{(row[0] + row[2]) / 2 - 40:.0f},{row[1] + high * 2.5:.0f}"
+    absent = lab(f"move {door}; down; up; wait", state="browser-poses")
+    check("a pose whose clip the level has not loaded puts nothing, and says why",
+          len(actors(absent)[0].get("clips", [])) == 2 and "Not in the level's memory now" in absent.get("said", ""))
+    remove = f"{row[2] - 18:.0f},{row[1] + high * 1.5:.0f}"
+    removed = lab(f"move {remove}; wait; down; up; wait", state="browser-poses")
+    check("its x takes a pose off the shelf",
+          [p.get("name") for p in (removed.get("shelf") or {}).get("poses", [])] == ["Kneel and watch", "Door half open"])
+
+    # "browser-poses" has three poses on the shelf: his menu, opened by a right click on him, lists them.
+    menu = lab(f"move {on_him(cast)}; wait; rdown; rup; wait; wait", state="browser-poses")
+    pose_row = middle_of(named(menu, "menu:pose"))
+    poses_open = lab(f"move {on_him(cast)}; wait; rdown; rup; wait; wait; move {pose_row}; wait; wait", state="browser-poses")
+    braced = named(poses_open, "pose:1")
+    check("his menu's Put a pose lists the shelf's poses", braced[2] > braced[0] and named(poses_open, "pose:2")[2] > 0)
+    on = lab(f"move {on_him(cast)}; wait; rdown; rup; wait; wait; move {pose_row}; wait; wait; "
+             f"move {braced[0] + 20:.0f},{(braced[1] + braced[3]) / 2:.0f}; down; up; wait", state="browser-poses")
+    clips = actors(on)[0].get("clips", []) if actors(on) else []
+    check("and one chosen there is put on him, held",
+          len(clips) == 3 and clips[1].get("label") == "AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Front_01"
+          and clips[1].get("hold") is True and clips[1].get("in") == 45)
+
+
+VAULT_HIGH_PATH = "Animations/Glacier/Assets/3P/Traversal/Vault/A_3P_Vault_High_01"
+
+
+def test_favourite_and_recent_clips() -> None:
+    hovered = lab(f"move {VAULT_HIGH}; wait; wait", state="browser-actor")
+    star = named(hovered, "star")
+    check("a clip's row has its star under the pointer", star[2] > star[0])
+    # Regression (2026-12-09): the row under the star took its click (chose the clip), and the star
+    # never lit. The row is drawn as one a button may overlap (anim_browser.cpp kOverlapped).
+    starred = lab(f"move {VAULT_HIGH}; wait; move {middle_of(star)}; down; up; wait", state="browser-actor")
+    check("a click on the star keeps the clip under Favourites", (starred.get("shelf") or {}).get("favourites") == [VAULT_HIGH_PATH])
+    check("without choosing it or putting it anywhere", his_clips(starred) == [])
+    twice = lab(f"move {VAULT_HIGH}; wait; move {middle_of(star)}; down; up; wait; down; up; wait", state="browser-actor")
+    check("a second click takes its star away", (twice.get("shelf") or {}).get("favourites") == [])
+    added = lab(f"move {VAULT_LOW}; down; up; wait; move {CLIP_ADD}; down; up; wait; wait", state="browser-actor")
+    check("a clip put on a track is the first of Recent",
+          (added.get("shelf") or {}).get("recent") == ["Animations/Glacier/Assets/3P/Traversal/Vault/A_3P_Vault_Low_01"])
+
+    shelf = lab("wait", state="browser-shelf")
+    rows = box(shelf, "shelf_at")
+    check("Favourites, Recent and Poses are at the top of the folders", rows[3] - rows[1] > 60 and rows[0] < 420)
+    poses = lab(f"move {(rows[0] + rows[2]) / 2:.0f},{rows[1] + (rows[3] - rows[1]) * 5 / 6:.0f}; down; up; wait; wait",
+                state="browser-shelf")
+    check("a click on Poses shows the poses", box(poses, "first_pose_at")[2] > 0 and box(shelf, "first_pose_at")[2] == 0)
+
+
 def main() -> int:
     if not os.path.exists(LAB):
         print("SKIP editor_pointer_tests: the UI lab is not built (bf6 build, or scripts/build.ps1 -Target ui)")
@@ -985,28 +1438,40 @@ def main() -> int:
     if stale():
         print("SKIP editor_pointer_tests: the UI lab is older than its sources (scripts/build.ps1 -Target ui)")
         return 0
-    test_the_key_list()
-    test_the_timeline()
-    test_the_ease()
-    test_the_editor_size()
-    test_pause()
-    test_placing_a_new_actor()
-    test_giving_a_new_actor_up()
-    test_the_catalogs_eye()
-    test_selecting_while_the_game_is_busy()
-    test_the_catalogs_cards()
-    test_removing_the_levels_soldiers()
-    test_the_animation_browser()
-    test_a_performances_timing()
-    test_removing_an_actor_by_its_action()
-    test_the_walk_tool()
-    test_recording_an_actors_take()
-    test_folding_perform()
-    test_vehicles_and_walks()
-    test_turning_a_vehicle()
-    test_dragging_a_vehicle()
-    test_the_vehicle_pickers_list()
-    test_vehicles_give_way()
+    tests = [test_the_key_list, test_the_timeline, test_the_ease, test_the_editor_size, test_pause,
+             test_placing_a_new_actor, test_giving_a_new_actor_up, test_the_catalogs_eye,
+             test_selecting_while_the_game_is_busy, test_the_catalogs_cards, test_removing_the_levels_soldiers,
+             test_the_animation_browser, test_a_performances_timing, test_removing_an_actor_by_its_action,
+             test_the_walk_tool, test_recording_an_actors_take, test_folding_perform, test_the_panels_edges,
+             test_a_camera_that_works_with_an_actor, test_an_actors_menu, test_duplicating_an_actor,
+             test_copying_performances, test_moving_an_actor_in_time, test_recasting_an_actor, test_poses,
+             test_favourite_and_recent_clips, test_vehicles_and_walks, test_turning_a_vehicle,
+             test_dragging_a_vehicle, test_the_vehicle_pickers_list, test_vehicles_give_way]
+    # The longest go first (the walk tool runs the lab 21 times, the key list and the timeline 13).
+    first = [test_the_walk_tool, test_the_key_list, test_the_timeline]
+    order = first + [test for test in tests if test not in first]
+
+    def run(test) -> list[str]:
+        # A test that raises is a failure: what it said before, and how it fell, are printed at its turn.
+        global failures
+        _test.lines = []
+        try:
+            test()
+        except Exception:
+            with _counting:
+                failures += 1
+            _test.lines.append(f"FAIL {test.__name__} raised\n{traceback.format_exc().rstrip()}")
+        return _test.lines
+
+    try:
+        workers = max(1, int(os.environ.get("BF6_TEST_JOBS", "3")))
+    except ValueError:
+        workers = 3
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        running = {test: pool.submit(run, test) for test in order}
+        for test in tests:
+            for line in running[test].result():
+                print(line)
     print(f"{'PASS' if failures == 0 else 'FAIL'} editor_pointer_tests ({checks} checks, {failures} failed)")
     return 1 if failures else 0
 

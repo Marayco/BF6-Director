@@ -90,6 +90,16 @@ const Choice kEases[] = {
 constexpr int kEaseChoices = sizeof(kEases) / sizeof(kEases[0]);
 static_assert(kEaseChoices == kKeyEaseCount, "one choice for each ease");
 
+// What a camera does about an actor (core/camera_rig.h), in the order of CameraRig.
+const Choice kRigs[] = {
+    {0.0f, "Own", "Flies its keys as they are"},
+    {1.0f, "Watch", "Its keys place it; its aim keeps the actor framed as each key framed him"},
+    {2.0f, "Follow", "Rides with the actor: its keys keep to where he is and the way he faces"},
+    {3.0f, "Eyes", "Sees from about where the actor's eyes are, turned with him"},
+};
+constexpr int kRigChoices = sizeof(kRigs) / sizeof(kRigs[0]);
+static_assert(kRigChoices == kCameraRigCount, "one choice for each rig");
+
 const char* EaseLabel(KeyEase ease) {
   const int index = static_cast<int>(ease);
   return index >= 0 && index < kEaseChoices ? kEases[index].label : "";
@@ -270,10 +280,20 @@ void DirectorUi::DrawOutliner() {
               px(1.5f));
     DrawIcon(list, Icon::Camera, ImVec2(at.x + px(36), at.y + height * 0.5f), px(17), current ? color::kText : color::kTextDim);
     const float text_x = at.x + px(54);
-    const float room = width - (text_x - at.x) - (hovered && cameras > 1 ? px(40) : px(12));
+    // A camera that watches, rides or sees through the eyes of an actor says whom, and a small mark
+    // at the row's end says it works with someone (core/camera_rig.h).
+    const Item* subject = RigSubject(doc_->shot(), item);
+    const bool marked = subject && !(hovered && cameras > 1);
+    const float room = width - (text_x - at.x) - (hovered && cameras > 1 ? px(40) : marked ? px(34) : px(12));
     DrawTextFit(list, fonts_.body, ImVec2(text_x, at.y + px(5)), room, current ? color::kText : Hex(0xD0D0D0), item.name);
+    std::string caption = KeyCount(item.keys.size());
+    if (subject) caption += " \xC2\xB7 " + RigCaption(item.rig, subject->name);
     DrawTextFit(list, fonts_.caption, ImVec2(text_x, at.y + px(6) + fonts_.body->FontSize + px(1)), room, color::kTextFaint,
-                KeyCount(item.keys.size()));
+                caption);
+    if (marked) {
+      DrawIcon(list, item.rig == CameraRig::Follow ? Icon::Actor : Icon::Eye,
+               ImVec2(at.x + width - px(22), at.y + height * 0.5f), px(14), current ? color::kTextDim : color::kTextFaint);
+    }
     if (hovered && cameras > 1) {
       if (IconButton("remove", Icon::Close, ImVec2(at.x + width - px(36), at.y + std::round((height - px(24)) * 0.5f)), px(24),
                      "Remove " + item.name, {})) {
@@ -475,7 +495,10 @@ void DirectorUi::DrawActorList(ImDrawList* list, float width) {
     ImGui::PushID(item.id);
     if (ImGui::InvisibleButton("##actor", ImVec2(width, height))) PickActor(item.id, ImGui::GetIO().KeyCtrl);
     ImGui::SetItemAllowOverlap();
+    NoteBox("outliner:" + std::to_string(item.id));
     const bool framed = ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+    // A right click opens his menu (actor_menu.cpp), as on him in the picture.
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) OpenActorMenu(item.id, ImGui::GetIO().MousePos);
     const bool hovered = ImGui::IsMouseHoveringRect(at, ImVec2(at.x + width, at.y + height));
     const bool current = picks_.count(item.id) > 0;
     RowPlate(list, ImVec2(at.x + px(6), at.y + px(1)), ImVec2(at.x + width - px(6), at.y + height - px(1)), current, hovered);
@@ -509,7 +532,9 @@ void DirectorUi::DrawActorList(ImDrawList* list, float width) {
         remove = item.id;
       }
       if (!ImGui::IsItemHovered() && info) {
-        Tooltip(item.name + ": click to pick it, Ctrl+click to pick more, double-click to bring the camera to it", {});
+        Tooltip(item.name + ": click to pick it, Ctrl+click to pick more, double-click to bring the camera to it, "
+                            "right-click for his menu",
+                {});
       }
     }
     ImGui::PopID();
@@ -757,7 +782,7 @@ bool DirectorUi::ToggleField(const char* label, bool* value) {
 // needs with room either side inside its box, as the page tabs are (TabCells,
 // core/ui_layout.h). When even the least room does not fit beside the label, the well takes a
 // line of its own under it.
-int DirectorUi::ChoiceField(const char* label, const Choice* choices, int count, float value) {
+int DirectorUi::ChoiceField(const char* label, const Choice* choices, int count, float value, Rect* well) {
   const ImVec2 at = ImGui::GetCursorScreenPos();
   const float height = px(28);
   std::vector<float> words(static_cast<size_t>(std::max(0, count)));
@@ -773,6 +798,7 @@ int DirectorUi::ChoiceField(const char* label, const Choice* choices, int count,
   }
   ImDrawList* list = ImGui::GetWindowDrawList();
   Recessed(list, box_min, ImVec2(box_min.x + width, box_min.y + height), px(5), color::kInset);
+  if (well) *well = Rect{box_min.x, box_min.y, width, height};
   const std::vector<float> cells = TabCells(words.data(), count, width, px(kCellRoomMost), px(kCellRoomLeast));
   // The face of the chosen one sits this far inside its cell: the box's inset and its seam.
   const float inset = px(2) + Pixel();
@@ -902,9 +928,11 @@ void DirectorUi::DrawPage(Page page) {
     any = true;
     DrawKnobRow(i, true);
   }
-  // The camera page ends with its path: how the camera comes to a key and leaves it.
+  // The camera page ends with its path (how the camera comes to a key and leaves it) and the actor it
+  // works with, below it so that the path's controls stay where they were.
   if (page == Page::Camera) {
     if (const Item* camera = Camera()) DrawKeyEase(*camera);
+    if (const Item* camera = Camera()) DrawCameraRig(*camera);
   }
   if (!any && page != Page::Camera) {
     const ImVec2 at = ImGui::GetCursorScreenPos();
@@ -1090,6 +1118,132 @@ void DirectorUi::DrawKeyEase(const Item& camera) {
   ImGui::Dummy(ImVec2(row_width_, 0));
   // Last: `camera` lies in the document, which this changes.
   if (chosen >= 0 && !frames.empty()) doc_->SetKeyEase(camera_id, frames, static_cast<KeyEase>(static_cast<int>(kEases[chosen].value)));
+}
+
+// A camera that watches, rides or sees through the eyes of an actor: the way it works with him, and
+// whom. Dimmed, saying why, while the film has no actor.
+void DirectorUi::DrawCameraRig(const Item& camera) {
+  Section("Actor", false);
+  const int camera_id = camera.id;
+  const CameraRig rig = camera.rig;
+  std::vector<const Item*> actors;
+  const Item* actor = nullptr;
+  for (const Item& item : doc_->shot().items) {
+    if (item.kind != ItemKind::Actor) continue;
+    actors.push_back(&item);
+    if (item.id == camera.subject) actor = &item;
+  }
+  const CameraRig shown = actor ? rig : CameraRig::Own;
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  const int first_vertex = list->VtxBuffer.Size;
+  ImGui::BeginDisabled(actors.empty());
+  rig_list_at_ = Rect{};
+  const int chosen = ChoiceField("Mode", kRigs, kRigChoices, static_cast<float>(static_cast<int>(shown)), &rig_mode_at_);
+
+  // Whom: the film's actors, in a list under the box.
+  int picked = -1;   // an actor's id, 0 for none
+  {
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    RowLabel("Actor");
+    const ImVec2 box_min = ImGui::GetCursorScreenPos();
+    const ImVec2 box_max(at.x + row_width_, box_min.y + px(28));
+    rig_actor_at_ = Rect{box_min.x, box_min.y, box_max.x - box_min.x, box_max.y - box_min.y};
+    ImGui::PushID("rig-actor");
+    const bool clicked = ImGui::InvisibleButton("##box", ImVec2(std::max(1.0f, box_max.x - box_min.x), px(28)));
+    const bool hovered = ImGui::IsItemHovered();
+    const bool open = ImGui::IsPopupOpen("##rig-actors");
+    Recessed(list, box_min, box_max, px(5), hovered || open ? color::kInsetHover : color::kInset);
+    const std::string label = actor ? actor->name : std::string(actors.empty() ? "No actors" : "Choose an actor");
+    DrawTextFit(list, fonts_.body, ImVec2(box_min.x + px(8), box_min.y + std::round((px(28) - fonts_.body->FontSize) * 0.5f)),
+                box_max.x - box_min.x - px(30), actor ? color::kText : color::kTextDim, label);
+    const ImVec2 tip(box_max.x - px(13), box_min.y + px(14));
+    list->AddTriangleFilled(ImVec2(tip.x - px(4), tip.y - px(2)), ImVec2(tip.x + px(4), tip.y - px(2)), ImVec2(tip.x, tip.y + px(3)),
+                            hovered || open ? color::kText : color::kTextDim);
+    if (hovered && !open) Tooltip("The actor " + camera.name + " watches, rides with or sees through", {});
+    if (clicked) ImGui::OpenPopup("##rig-actors");
+    ImGui::SetNextWindowPos(ImVec2(box_min.x, box_max.y + px(4)));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(box_max.x - box_min.x, 0), ImVec2(px(420), px(420)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(6), px(6)));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, px(7));
+    const bool shown_list = ImGui::BeginPopup("##rig-actors");
+    ImGui::PopStyleVar(2);
+    if (shown_list) {
+      const ImVec2 list_at = ImGui::GetWindowPos();
+      const ImVec2 list_size = ImGui::GetWindowSize();
+      rig_list_at_ = Rect{list_at.x, list_at.y, list_size.x, list_size.y};
+      ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(px(18), px(8)));
+      ImGui::PushFont(fonts_.body);
+      if (ImGui::MenuItem("None", nullptr, actor == nullptr) && actor) picked = 0;
+      for (const Item* one : actors) {
+        ImGui::PushID(one->id);
+        const bool mine = actor && actor->id == one->id;
+        if (ImGui::MenuItem(one->name.c_str(), one->marked ? nullptr : "no mark", mine) && !mine) picked = one->id;
+        ImGui::PopID();
+      }
+      ImGui::PopFont();
+      ImGui::PopStyleVar();
+      ImGui::EndPopup();
+    }
+    ImGui::PopID();
+    ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(34)));
+    ImGui::Dummy(ImVec2(row_width_, 0));
+  }
+  ImGui::EndDisabled();
+  if (actors.empty()) Fade(list, first_vertex, 0.4f);
+
+  // What it does, in a line.
+  std::string about;
+  if (actors.empty()) {
+    about = "Add an actor to the film for the camera to watch, ride with or see through.";
+  } else if (!actor || shown == CameraRig::Own) {
+    about = "Flies its keys as they are.";
+  } else if (!actor->marked) {
+    about = actor->name + " has no mark: the editor follows his soldier, a video flies the camera's own keys.";
+  } else if (shown == CameraRig::Watch) {
+    about = "Its keys place it; it turns to keep " + actor->name + " framed as each key framed him.";
+  } else if (shown == CameraRig::Follow) {
+    about = "Its keys ride with " + actor->name + ", kept to where he is and the way he faces.";
+  } else {
+    about = "Sees from about where " + actor->name +
+            "'s eyes are, turned with him; keys turn the look. His head is not read from the game.";
+  }
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  Note(fonts_.caption, at.x, at.y, row_width_, about.c_str());
+  ImGui::SetCursorScreenPos(ImVec2(at.x, ImGui::GetCursorScreenPos().y + px(6)));
+  ImGui::Dummy(ImVec2(row_width_, 0));
+
+  // Last: `camera` lies in the document, which these change. A way chosen without an actor takes the
+  // first with a mark; an actor chosen for a camera of its own is watched.
+  if (chosen >= 0 && chosen != static_cast<int>(shown)) {
+    const CameraRig want = static_cast<CameraRig>(chosen);
+    int who = actor ? actor->id : 0;
+    if (want != CameraRig::Own && who == 0) {
+      for (const Item* one : actors) {
+        if (one->marked) {
+          who = one->id;
+          break;
+        }
+      }
+      if (who == 0 && !actors.empty()) who = actors.front()->id;
+    }
+    SetRig(camera_id, want, want == CameraRig::Own ? camera.subject : who);
+  } else if (picked == 0) {
+    SetRig(camera_id, CameraRig::Own, 0);
+  } else if (picked > 0) {
+    SetRig(camera_id, shown == CameraRig::Own ? CameraRig::Watch : shown, picked);
+  }
+}
+
+SubjectPlan DirectorUi::RigPlanOf(const Item& camera) const {
+  PlanSource source = host_->CameraRigSource();
+  source.fps = std::max(1, doc_->film().fps);
+  return PlanOf(doc_->shot(), camera.subject, source);
+}
+
+void DirectorUi::SetRig(int camera_id, CameraRig rig, int subject) {
+  PlanSource source = host_->CameraRigSource();
+  source.fps = std::max(1, doc_->film().fps);
+  SetCameraRig(doc_, camera_id, rig, subject, source);
 }
 
 bool DirectorUi::HasSettings(Knob knob) const {
@@ -1346,11 +1500,26 @@ void DirectorUi::DrawActorPage() {
   const bool here = found != nullptr;
   const ActorInfo shown = here ? *found : ActorInfo();
 
-  list->AddText(fonts_.title, fonts_.title->FontSize, ImVec2(at.x, at.y + px(2)), color::kText, name.c_str());
-  const std::string caption = !here         ? "No soldier of this level plays it"
+  // His tape and his name, typed over as a camera's is (a click on it, or Rename in his menu).
+  TapeStrip(list, ImVec2(at.x, at.y + px(4)), ImVec2(at.x + px(5), at.y + px(46)), Tape(chosen->tape), px(1.5f));
+  {
+    ImGui::PushFont(fonts_.title);
+    std::string typed = name;
+    if (rename_actor_ == id) {
+      rename_actor_ = 0;
+      ImGui::SetKeyboardFocusHere();
+    }
+    if (TitleField("##actor-name", &typed, ImVec2(at.x + px(12), at.y + px(1)), row_width_ - px(12), px(30), px(6), px(5)) &&
+        !typed.empty()) {
+      if (Item* item = doc_->EditItem(id, "Rename " + name, "name")) item->name = typed;
+    }
+    if (ImGui::IsItemDeactivated()) doc_->EndGesture();
+    ImGui::PopFont();
+  }
+  const std::string caption = !here         ? "No soldier of this level plays him"
                               : shown.made ? "Played by " + shown.name + ", made for the film"
                                            : "Played by " + shown.name + " of the level";
-  DrawTextFit(list, fonts_.caption, ImVec2(at.x, at.y + px(30)), row_width_, color::kTextFaint, caption);
+  DrawTextFit(list, fonts_.caption, ImVec2(at.x + px(18), at.y + px(32)), row_width_ - px(18), color::kTextFaint, caption);
   ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(52)));
   ImGui::Dummy(ImVec2(row_width_, 0));
 
@@ -1385,6 +1554,7 @@ void DirectorUi::DrawPlayedBy(int item_id, const std::string& name, const ActorI
   ImGui::PushID("played-by");
   const bool clicked = ImGui::InvisibleButton("##box", ImVec2(std::max(1.0f, box_max.x - box_min.x), px(28)));
   const bool hovered = ImGui::IsItemHovered();
+  NoteBox("played-by");
   ImDrawList* list = ImGui::GetWindowDrawList();
   const bool open = ImGui::IsPopupOpen("##cast-list");
   Recessed(list, box_min, box_max, px(5), hovered || open ? color::kInsetHover : color::kInset);
@@ -1394,9 +1564,10 @@ void DirectorUi::DrawPlayedBy(int item_id, const std::string& name, const ActorI
   const ImVec2 tip(box_max.x - px(13), box_min.y + px(14));
   list->AddTriangleFilled(ImVec2(tip.x - px(4), tip.y - px(2)), ImVec2(tip.x + px(4), tip.y - px(2)), ImVec2(tip.x, tip.y + px(3)),
                           hovered || open ? color::kText : color::kTextDim);
-  if (hovered && !open) Tooltip("The soldier of the level who plays " + name, {});
+  if (hovered && !open) Tooltip("Who plays " + name + ": a soldier of the level, or a new one of a kind", {});
   if (clicked) {
     castable_ = host_->Castable();
+    recast_kinds_ = host_->SoldierKinds();
     ImGui::OpenPopup("##cast-list");
   }
   ImGui::SetNextWindowPos(ImVec2(box_min.x, box_max.y + px(4)));
@@ -1408,7 +1579,7 @@ void DirectorUi::DrawPlayedBy(int item_id, const std::string& name, const ActorI
   if (shown) {
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(px(18), px(8)));
     ImGui::PushFont(fonts_.body);
-    if (castable_.empty()) ImGui::MenuItem("No soldiers in this level", nullptr, false, false);
+    if (castable_.empty()) MenuRow("No soldiers in this level", nullptr, false, false);
     for (const SoldierChoice& choice : castable_) {
       std::string row = choice.name;
       const bool other = choice.actor != 0 && choice.actor != item_id;
@@ -1420,13 +1591,31 @@ void DirectorUi::DrawPlayedBy(int item_id, const std::string& name, const ActorI
       const std::string distance = choice.distance >= 0 ? Distance(choice.distance) : std::string();
       ImGui::PushID(static_cast<int>(choice.id & 0x7FFFFFFF));
       const bool mine = here && here->id == choice.id;
-      if (ImGui::MenuItem(row.c_str(), distance.empty() ? nullptr : distance.c_str(), mine, !other) && !mine) {
+      if (MenuRow(row.c_str(), distance.empty() ? nullptr : distance.c_str(), mine, !other) && !mine) {
         host_->GiveSoldier(item_id, choice.id);
         host_->MarksChanged();   // the new soldier goes to the actor's mark
         actors_ = host_->Actors();
         Notify(name + " is " + choice.name + " now.");
       }
       ImGui::PopID();
+    }
+    // Or a new soldier of a kind, made on his mark (actor_menu.cpp RecastActor): his performances
+    // and walks stay his.
+    if (!recast_kinds_.empty()) {
+      std::string kit;
+      for (const Item& item : doc_->shot().items) {
+        if (item.id == item_id) kit = item.kit;
+      }
+      ImGui::Separator();
+      MenuRow("A new soldier of a kind", nullptr, false, false);
+      for (size_t i = 0; i < recast_kinds_.size(); ++i) {
+        const SoldierKind kind = recast_kinds_[i];
+        const bool his = !kit.empty() && kind.kit == kit;
+        ImGui::PushID(static_cast<int>(i) + 0x10000);
+        if (MenuRow(kind.name.c_str(), nullptr, his, kind.ready || his) && !his) RecastActor(item_id, kind);
+        NoteBox("played-by-kind:" + std::to_string(i));
+        ImGui::PopID();
+      }
     }
     ImGui::PopFont();
     ImGui::PopStyleVar();
@@ -2125,9 +2314,13 @@ void DirectorUi::DrawTimeline() {
     ImGui::PushID(item.id);
     if (ImGui::InvisibleButton("##head", ImVec2(header, row))) PickActor(item.id, ImGui::GetIO().KeyCtrl);
     const bool head_hovered = ImGui::IsItemHovered();
+    NoteBox("track:" + std::to_string(item.id));
+    // A right click on his row opens his menu (actor_menu.cpp), as on him in the picture.
+    const bool head_menu = ImGui::IsItemClicked(ImGuiMouseButton_Right);
     ImGui::SameLine(0, 0);
     ImGui::InvisibleButton("##lane", ImVec2(area.w - header, row));
     const bool lane_hovered = ImGui::IsItemHovered();
+    if (head_menu || ImGui::IsItemClicked(ImGuiMouseButton_Right)) OpenActorMenu(item.id, ImGui::GetIO().MousePos);
     const bool activated = ImGui::IsItemActivated();
     const bool active = ImGui::IsItemActive();
     const bool deactivated = ImGui::IsItemDeactivated();
@@ -2166,9 +2359,19 @@ void DirectorUi::DrawTimeline() {
     const bool walk_bar = WalkBarInput(item, under >= 0, lane_x, lane_w, length, lane_hovered, activated, active, deactivated);
     if (activated && !walk_bar) {
       StopPlayback();
-      if (under >= 0) {
+      if (under >= 0 && ImGui::GetIO().KeyShift && clip_item_ == item.id && clip_index_ >= 0 &&
+          clip_index_ < static_cast<int>(item.clips.size())) {
+        // Shift+click: the run of his performances from the one picked to this one, to copy
+        // (Ctrl+C) or remove (Delete) together. Nothing is dragged.
+        clip_last_ = under;
+        clip_focus_ = true;
+        clip_drag_ = 3;
+        PickActor(item.id, false);
+        actor_focus_ = false;
+      } else if (under >= 0) {
         clip_item_ = item.id;
         clip_index_ = under;
+        clip_last_ = -1;
         clip_focus_ = true;
         clip_drag_ = on_end ? 2 : 1;
         clip_grab_ = x_frame(mouse.x) - item.clips[static_cast<size_t>(under)].start;
@@ -2177,12 +2380,13 @@ void DirectorUi::DrawTimeline() {
       } else {
         clip_item_ = 0;
         clip_index_ = -1;
+        clip_last_ = -1;
       }
     }
     const bool mine = clip_item_ == item.id && clip_index_ >= 0 && clip_index_ < static_cast<int>(item.clips.size());
     if (active && !walk_bar) {
       StopPlayback();
-      if (clip_drag_ != 0 && mine) {
+      if ((clip_drag_ == 1 || clip_drag_ == 2) && mine) {
         // Tried on a copy first: an undo step is made only for a change.
         std::vector<Clip> clips = item.clips;
         const int target = x_frame(mouse.x);
@@ -2207,6 +2411,7 @@ void DirectorUi::DrawTimeline() {
                                           "drag-clip")) {
             edit->clips = std::move(clips);
             clip_index_ = index;
+            clip_last_ = -1;   // one block moved: the run is that block alone
           }
         }
       } else if (clip_drag_ == 0) {
@@ -2217,7 +2422,7 @@ void DirectorUi::DrawTimeline() {
       doc_->EndGesture();
       clip_drag_ = 0;
     }
-    const bool dragging_clip = clip_drag_ != 0 && clip_item_ == item.id;
+    const bool dragging_clip = (clip_drag_ == 1 || clip_drag_ == 2) && clip_item_ == item.id;
     if (dragging_clip ? clip_drag_ == 2 : (under >= 0 && lane_hovered && on_end)) {
       ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
     } else if (dragging_clip || (under >= 0 && lane_hovered)) {
@@ -2228,8 +2433,8 @@ void DirectorUi::DrawTimeline() {
       const std::string timing = ClipTimingText(clip);
       Tooltip(TitleOf(clip.label) + ", " + Format("%.1f s", static_cast<double>(clip.length) / fps) +
                   (timing.empty() ? std::string() : ", " + timing) +
-                  ". Drag to move it, drag its end for how long it plays, Delete removes it. Its speed, direction and "
-                  "freeze frame are on the Actor page.",
+                  ". Drag to move it, drag its end for how long it plays, Delete removes it, Shift+click picks a run "
+                  "of them to copy with Ctrl+C. Its speed, direction and freeze frame are on the Actor page.",
               {});
     }
 
@@ -2259,9 +2464,11 @@ void DirectorUi::DrawTimeline() {
     // The clips: blocks in the actor's tape colour, each with its cue's name, over his walks' bars.
     rows->PushClipRect(lane_min, lane_max, true);
     DrawWalkBars(rows, item, at.y, row, lane_x, lane_w, length, lane_hovered && under < 0);
+    const int run_first = mine ? picked_clip_first() : -1;   // the picked block, or the picked run of them
+    const int run_last = mine ? picked_clip_last() : -1;
     for (size_t i = 0; i < item.clips.size(); ++i) {
       const Clip& clip = item.clips[i];
-      const bool picked = mine && static_cast<int>(i) == clip_index_;
+      const bool picked = mine && static_cast<int>(i) >= run_first && static_cast<int>(i) <= run_last;
       const bool lit = picked || (static_cast<int>(i) == under && lane_hovered);
       const ImVec2 min(clip_x0(clip), at.y + px(4));
       const ImVec2 max(std::max(min.x + px(3), clip_x1(clip)), at.y + row - px(5));

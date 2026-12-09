@@ -11,13 +11,15 @@
 #include "core/accent.h"
 #include "core/export_settings.h"
 #include "core/keymap.h"
+#include "core/pose_shelf.h"
 #include "core/still_settings.h"
+#include "core/ui_layout.h"
 
 namespace bf6d {
 
-// The size of the editor as a share of the size it takes by itself at the window's size. The
-// choices in Settings go from 0.75 to 1.5; a number of one's own may be anything in this range.
-// Not above 1.5: larger, the page tabs' words do not fit their boxes in a small window
+// The size of the editor as a share of the size Windows gives apps on its screen (Display >
+// Scale). The choices in Settings go from 0.75 to 1.5; a number of one's own may be anything in
+// this range. Not above 1.5: larger, the page tabs' words do not fit their boxes in a small window
 // (tests/ui_layout_tests.cpp TestPageTabsFitAtAnySize).
 constexpr float kInterfaceSizeLeast = 0.5f;
 constexpr float kInterfaceSizeMost = 1.5f;
@@ -39,13 +41,25 @@ struct Settings {
   ExportSettings video;
   // And of File > Export still (core/still_settings.h), "still" in the file.
   StillSettings still;
+  // The widths and the height the person dragged the panels' edges to, in units; 0 leaves one to
+  // the layout. "panels" in the file, naming only the sizes given.
+  PanelSizes panels;
+  // The animation browser's shelf: poses kept under a name, starred clips, the clips used last
+  // (core/pose_shelf.h), "shelf" in the file. The person's, whatever film is open.
+  Shelf shelf;
 };
 
-// The editor's scale: the one it takes by itself at the window's size (core/ui_layout.h
-// AutoScale) times the person's editor size (brought into its range), to the hundredth so that
-// a size of one's own is kept to the percent, and never below 0.6 (words still read) or above
-// 2.5.
-float EditorScale(float automatic, float interface_size);
+// The editor's scale: `base` (the window's DPI's, core/ui_layout.h DpiScale) times the person's
+// editor size (brought into its range), to the hundredth so that a size of one's own is kept to
+// the percent, and never below 0.6 (words still read) or above 2.5.
+float EditorScale(float base, float interface_size);
+
+// The scale the editor is drawn at in a `width` x `height` window on a screen of `dpi`: its
+// EditorScale for the DPI, but no larger than the window holds (core/ui_layout.h RoomScale), so a
+// small window shrinks the editor rather than its panels squeezing the picture. The window's own
+// size does not grow it: at 100 percent and the person's 1.0 the editor is 1.0 in any window from
+// 1200x675 up.
+float EditorScaleFor(unsigned dpi, float interface_size, float width, float height);
 
 // The editor's size as a person types it: a percentage, with or without its sign ("87", "87%"),
 // to the percent and brought into the range. False, with *size untouched, for what is no number.

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <map>
 #include <utility>
 
 #include "core/light_track.h"
@@ -22,6 +23,16 @@ Item MakeItem(int id, ItemKind kind, std::string name, std::string detail, int t
   item.detail = std::move(detail);
   item.tape = tape;
   return item;
+}
+
+// The first tape colour no item of the shot has; the last one when every colour is taken.
+int FreeTape(const Shot& shot) {
+  int tape = 0;
+  for (; tape < kTapeColours - 1; ++tape) {
+    const bool used = std::any_of(shot.items.begin(), shot.items.end(), [tape](const Item& item) { return item.tape == tape; });
+    if (!used) break;
+  }
+  return tape;
 }
 
 }  // namespace
@@ -430,7 +441,18 @@ bool Document::DuplicateShot() {
   Shot copy = shot();
   copy.id = next_id_++;
   copy.name += " copy";
-  for (Item& item : copy.items) item.id = next_id_++;
+  std::map<int, int> copied;   // an item's id in the shot, and its copy's
+  for (Item& item : copy.items) {
+    const int id = next_id_++;
+    copied[item.id] = id;
+    item.id = id;
+  }
+  // A camera of the copy works with the copy of its actor (core/camera_rig.h).
+  for (Item& item : copy.items) {
+    if (item.subject == 0) continue;
+    const auto found = copied.find(item.subject);
+    item.subject = found == copied.end() ? 0 : found->second;
+  }
   state_.film.shots.insert(state_.film.shots.begin() + state_.shot + 1, copy);
   ++state_.shot;
   state_.selected = 0;
@@ -456,13 +478,7 @@ int Document::AddItem(ItemKind kind, std::string name, std::string_view gesture,
                                                              : "world"),
             gesture);
   Shot& current = state_.film.shots[static_cast<size_t>(state_.shot)];
-  int tape = 0;
-  for (; tape < kTapeColours - 1; ++tape) {
-    const bool used = std::any_of(current.items.begin(), current.items.end(),
-                                  [tape](const Item& item) { return item.tape == tape; });
-    if (!used) break;
-  }
-  Item item = MakeItem(next_id_++, kind, std::move(name), {}, tape);
+  Item item = MakeItem(next_id_++, kind, std::move(name), {}, FreeTape(current));
   // New things go in before the world entry, which stays last.
   auto where = std::find_if(current.items.begin(), current.items.end(),
                             [](const Item& other) { return other.kind == ItemKind::World; });
@@ -470,6 +486,20 @@ int Document::AddItem(ItemKind kind, std::string name, std::string_view gesture,
   const int id = item.id;
   current.items.insert(where, std::move(item));
   if (select) state_.selected = id;
+  return id;
+}
+
+int Document::AddCopy(Item item, std::string_view label, std::string_view gesture) {
+  BeginEdit(label, gesture);
+  Shot& current = state_.film.shots[static_cast<size_t>(state_.shot)];
+  item.id = next_id_++;
+  item.tape = FreeTape(current);
+  auto where = std::find_if(current.items.begin(), current.items.end(),
+                            [](const Item& other) { return other.kind == ItemKind::World; });
+  if (item.kind == ItemKind::World) where = current.items.end();
+  const int id = item.id;
+  current.items.insert(where, std::move(item));
+  state_.selected = id;
   return id;
 }
 

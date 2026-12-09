@@ -27,11 +27,12 @@ const ScopeText kScopes[] = {
     {KeyScope::Editor, "In the editor", "Over the editor, while no text field has the keyboard."},
 };
 
-// The sizes the editor can be, as shares of the size it takes by itself.
+// The sizes the editor can be, as shares of the size Windows gives apps on the game's screen
+// (Display > Scale; core/settings_io.h EditorScaleFor).
 const Choice kSizes[] = {
     {0.75f, "75%", "Smaller: more of the picture at a low resolution"},
     {0.9f, "90%", "A little smaller"},
-    {1.0f, "100%", "The size the editor takes by itself at this window size"},
+    {1.0f, "100%", "The size Windows gives apps on this screen"},
     {1.15f, "115%", "A little larger"},
     {1.3f, "130%", "Larger"},
     {1.5f, "150%", "Largest: for a big screen seen from afar"},
@@ -582,9 +583,10 @@ void DirectorUi::DrawEditorPage(const Rect& area) {
     ImGui::SetCursorScreenPos(at);
   }
   Note(fonts_.caption, at.x, at.y + px(6), row_width_,
-       "The editor grows and shrinks with the game's window by itself; this makes it larger or smaller than that: one "
-       "of the six, or a percentage of your own. Smaller leaves more room for the picture at a low resolution; it "
-       "stops where its words could no longer be read.");
+       "The editor is the size Windows gives apps on the game's screen (Display > Scale), in a window as at full "
+       "screen; this makes it larger or smaller than that: one of the six, or a percentage of your own. A window too "
+       "small to hold it makes it smaller, down to where its words can still be read. Drag a panel's inner edge to "
+       "size the panel; a double click on the edge gives it back the size it takes by itself.");
 
   // The accent.
   ImGui::SetCursorScreenPos(ImVec2(at.x, ImGui::GetCursorScreenPos().y + px(18)));

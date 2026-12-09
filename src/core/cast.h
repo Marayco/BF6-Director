@@ -35,6 +35,28 @@ bool WantDrawn(const Cast& cast, Role role, bool actor_hidden);
 enum class CastWrite { None, Draw, Hide };
 CastWrite CastFor(bool want, bool drawn, bool hid);
 
+// The soldiers the director hid (`hidden`), after it draws all of them again but `stay`
+// (actors::ShowAllBut). `listed`: those a look at the game's lists found; `whole`: the look went
+// through every list to its end. A look cut short (the game changed a list under it) says nothing of
+// those it did not reach: they stay the director's hidden, to be drawn at the next look, since only a
+// soldier the director hid is ever drawn again (CastFor). One is forgotten only when a whole look
+// missed him: he left the level. Regression, 2026-12-09: one cut-short look lost a hidden soldier.
+struct ShowingAgain {
+  std::vector<uint64_t> draw;   // listed, hidden and not to stay: draw them now
+  std::vector<uint64_t> kept;   // still the director's hidden afterwards
+};
+ShowingAgain ShowAgain(const std::vector<uint64_t>& hidden, const std::vector<uint64_t>& listed, bool whole,
+                       const std::vector<uint64_t>& stay);
+// The same for one soldier (actors::SetVisible): forget him only if a whole look did not find him.
+bool ForgetHidden(bool found, bool whole);
+
+// The soldiers a clear of the level (the calm stage, Clear level) keeps: those the film's actors were
+// given (`leased`), those still carried over a swap, the one the catalog shows (0: none) and any actor
+// a look found (`looked`), once each. Not from a look alone: a wave spawning is when a look is cut
+// short, and an actor it missed went with the level's soldiers (regression, 2026-12-09).
+std::vector<uint64_t> KeptFromAClear(const std::vector<uint64_t>& leased, const std::vector<uint64_t>& carried,
+                                     uint64_t booth, const std::vector<uint64_t>& looked);
+
 // A soldier + may take: one of the level's, not the person's own and not an actor already.
 struct Candidate {
   uint64_t id = 0;
@@ -385,6 +407,14 @@ bool Fresh(const SpareWatch& watch, uint64_t soldier, double now);
 // camera flies, and while a take is recorded, so that a take beside an actor has him beside it
 // (regression, 2026-12-08: let go in a take, the level's Player state took them to the person).
 bool KeepsActors(bool flying, bool recording);
+
+// Whether an actor lets go of his soldier because he is to be of another kind now: `actor_kit` is
+// his kind (Item::kit), `made` whether the director made his soldier, `made_kit` the kind it was
+// made as (empty when not known). Only a soldier known to be of another kind is let go: the keeper
+// then gives him a spare of his kind or makes one (PlanCast), and an undo of the recast does the
+// same the other way. An actor of no kind, or one played by a soldier of the level's, keeps whoever
+// he has.
+bool LetGoOfSoldier(std::string_view actor_kit, bool made, std::string_view made_kit);
 
 // Who is drawn in a take, where the person plays in first person: their own soldier, the level's,
 // and the film's actors unless their row hides them (`actor_hidden`). A soldier the director made

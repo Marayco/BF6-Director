@@ -24,6 +24,10 @@ bool Same(const CameraView& a, const CameraView& b) {
   for (int i = 0; i < 3; ++i) {
     if (!Exact(a.position[i], b.position[i])) return false;
   }
+  if (a.anchored != b.anchored || !Exact(a.anchor_heading, b.anchor_heading)) return false;
+  for (int i = 0; i < 3; ++i) {
+    if (!Exact(a.anchor[i], b.anchor[i])) return false;
+  }
   return Exact(a.yaw, b.yaw) && Exact(a.pitch, b.pitch) && Exact(a.roll, b.roll) && Exact(a.fov, b.fov) &&
          a.ease == b.ease;
 }
@@ -55,7 +59,7 @@ bool Same(const Item& a, const Item& b) {
   if (a.id != b.id || a.kind != b.kind || a.name != b.name || a.detail != b.detail || a.tape != b.tape ||
       a.hidden != b.hidden || a.locked != b.locked || a.keys != b.keys || a.clips.size() != b.clips.size() ||
       a.views.size() != b.views.size() || a.animation != b.animation || a.hud != b.hud || a.kit != b.kit ||
-      a.walks.size() != b.walks.size()) {
+      a.walks.size() != b.walks.size() || a.rig != b.rig || a.subject != b.subject) {
     return false;
   }
   for (size_t i = 0; i < a.walks.size(); ++i) {
@@ -702,6 +706,81 @@ void TestAnEaseThatIsNoneIsSmooth() {
   }
 }
 
+// A camera that works with an actor (core/camera_rig.h): its way, its actor and where he stood at each
+// of its keys, written only where there is something to say.
+void TestACamerasRigIsWrittenAndRead() {
+  Film film = GameFilm();
+  Item actor = NewItem(50, ItemKind::Actor, "Actor 1");
+  actor.marked = true;
+  film.shots[0].items.push_back(actor);
+  Item& camera = film.shots[0].items[0];
+  const std::string own = FilmToText(film);
+  CHECK(!Has(own, "\"rig\"") && !Has(own, "\"subject\"") && !Has(own, "\"anchor\""));
+  camera.rig = CameraRig::Follow;
+  camera.subject = 50;
+  camera.keys = {0, 30};
+  camera.views = {Seen(1, 2, 3, 0.5f, -0.25f, 0, 50), Seen(4, 5, 6, 1, 0, 0, 40)};
+  camera.views[0].anchored = true;
+  camera.views[0].anchor[0] = -0.0f;
+  camera.views[0].anchor[1] = 1.5f;
+  camera.views[0].anchor[2] = -1234.5678f;
+  camera.views[0].anchor_heading = 2.75f;
+  const std::string text = FilmToText(film);
+  CHECK(Has(text, "\"rig\": \"follow\"") && Has(text, "\"subject\": 50") && Has(text, "\"anchor\": ["));
+  const Film back = Opened(text);
+  CHECK(Same(back, film));
+  const Item& read = ItemOf(back, 0, 0);
+  CHECK(read.rig == CameraRig::Follow && read.subject == 50 && read.views.size() == 2);
+  if (read.views.size() == 2) {
+    CHECK(read.views[0].anchored && !read.views[1].anchored);
+    CHECK(Exact(read.views[0].anchor[2], -1234.5678f) && Exact(read.views[0].anchor_heading, 2.75f));
+  }
+  for (CameraRig rig : {CameraRig::Watch, CameraRig::Eyes}) {
+    camera.rig = rig;
+    CHECK(ItemOf(Opened(FilmToText(film)), 0, 0).rig == rig);
+  }
+  // Its own camera that remembers its actor keeps him.
+  camera.rig = CameraRig::Own;
+  const Film kept = Opened(FilmToText(film));
+  CHECK(ItemOf(kept, 0, 0).rig == CameraRig::Own && ItemOf(kept, 0, 0).subject == 50);
+}
+
+void TestAFilmFromBeforeRigsFliesItsOwnPaths() {
+  const Film film = Opened(OneShot(
+      "{\"id\": 2, \"kind\": \"camera\", \"keys\": [0, 10], \"views\": [{\"fov\": 40}, {\"fov\": 41}]}, "
+      "{\"id\": 3, \"kind\": \"actor\", \"marked\": true}"));
+  const Item& camera = ItemOf(film, 0, 0);
+  CHECK(camera.rig == CameraRig::Own && camera.subject == 0 && camera.views.size() == 2);
+  if (camera.views.size() == 2) CHECK(!camera.views[0].anchored && !camera.views[1].anchored);
+}
+
+// A rig whose actor is not one of its shot's, or of a way no version knows, is a camera of its own; an
+// anchor that is not four numbers is none.
+void TestARigWithoutItsActorIsItsOwn() {
+  const Film film = Opened(
+      "{\"format\": \"bf6-director-film\", \"version\": 1, \"fps\": 60, \"shots\": ["
+      "{\"id\": 1, \"length\": 100, \"items\": ["
+      "{\"id\": 2, \"kind\": \"camera\", \"rig\": \"watch\", \"subject\": 3}, "
+      "{\"id\": 3, \"kind\": \"vehicle\"}, "
+      "{\"id\": 4, \"kind\": \"camera\", \"rig\": \"follow\", \"subject\": 9}, "
+      "{\"id\": 5, \"kind\": \"camera\", \"rig\": \"orbit\", \"subject\": 6}, "
+      "{\"id\": 6, \"kind\": \"actor\"}, "
+      "{\"id\": 7, \"kind\": \"camera\", \"rig\": \"eyes\", \"subject\": 8, \"keys\": [0, 10, 20], \"views\": ["
+      "{\"anchor\": [1, 2]}, {\"anchor\": [1, 2, \"x\", 4]}, {\"anchor\": [1, 2, 3, 0.5]}]}]}, "
+      "{\"id\": 10, \"length\": 100, \"items\": [{\"id\": 8, \"kind\": \"actor\"}]}]}");
+  CHECK(film.shots.size() == 2);
+  CHECK(ItemOf(film, 0, 0).rig == CameraRig::Own && ItemOf(film, 0, 0).subject == 0);   // a vehicle
+  CHECK(ItemOf(film, 0, 2).rig == CameraRig::Own && ItemOf(film, 0, 2).subject == 0);   // no one
+  CHECK(ItemOf(film, 0, 3).rig == CameraRig::Own && ItemOf(film, 0, 3).subject == 6);   // no such way
+  const Item& eyes = ItemOf(film, 0, 5);
+  CHECK(eyes.rig == CameraRig::Own && eyes.subject == 0);   // an actor of another shot
+  CHECK(eyes.views.size() == 3);
+  if (eyes.views.size() == 3) {
+    CHECK(!eyes.views[0].anchored && !eyes.views[1].anchored && eyes.views[2].anchored);
+    CHECK(eyes.views[2].anchor[2] == 3.0f && eyes.views[2].anchor_heading == 0.5f);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -728,5 +807,8 @@ int main() {
   TestWalksAreReadInOrderAndWhatIsNotAWalkIsLeftOut();
   TestAKeysEaseIsWrittenByName();
   TestAnEaseThatIsNoneIsSmooth();
+  TestACamerasRigIsWrittenAndRead();
+  TestAFilmFromBeforeRigsFliesItsOwnPaths();
+  TestARigWithoutItsActorIsItsOwn();
   return test::Finish("film_io_tests");
 }

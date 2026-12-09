@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "core/anim_names.h"
+#include "core/camera_rig.h"
 #include "core/clip_fit.h"
 #include "core/film.h"
 #include "core/key_picks.h"
@@ -330,6 +331,12 @@ class Host {
   // core/root_motion.h), and the way he faces there (radians): his ring is drawn there. False when he
   // stands on his mark.
   virtual bool StandsAt(int item, float out[3], float* heading) const { return false; }
+  // What the film's plan of an actor is read with (core/camera_rig.h PlanSource), for a camera that
+  // watches, rides or sees through the eyes of one: how far his clips' cues carry him, and what the
+  // film does not say (where an actor without a mark is, the way one without a facing of his own
+  // faces). A host without the game's cues carries him by none: his mark and his walks. The editor
+  // sets the rate.
+  virtual PlanSource CameraRigSource() const { return {}; }
   // The soldier of the level nearest the middle of the picture that the actor `item` may take (0:
   // an actor not added yet): not the person's own, nor another actor's. 0 when there is none,
   // with the reason as a sentence in `error`; `name` is the soldier's.
@@ -339,6 +346,10 @@ class Host {
   }
   // Gives the actor `item` that soldier, in place of the one it had.
   virtual void GiveSoldier(int item, uint64_t soldier) {}
+  // The actor `item` was recast as another kind (Item::kit): he lets go of the soldier he has, and
+  // the host gives him one of his kind, a spare or one made on his mark (core/cast.h PlanCast), as
+  // it does for an actor of a film just opened. The one let go goes as a spare does.
+  virtual void LetGoOfSoldier(int item) {}
   // What the line from `from` to `to` meets first of the level's ground and buildings (not its
   // soldiers): how the editor knows where the floor is. False when it meets nothing or the host
   // cannot tell; the editor then guesses from where the soldiers stand.
@@ -491,6 +502,7 @@ struct ClipTimingBoxes {
   Rect in;
   Rect hold;
   Rect fit;
+  Rect keep_pose;   // Keep pose: the moment at the playhead, kept on the browser's shelf
 };
 
 class DirectorUi {
@@ -563,6 +575,11 @@ class DirectorUi {
   // The Actor page's Record a take button, where it was drawn in the last frame; empty when it was not.
   const Rect& record_take_button() const { return record_take_at_; }
   const Rect& perform_title() const { return perform_at_; }
+  // The Camera page's Actor section, last frame: the well of its Mode choices, the box of its actor and
+  // the list that box opens (empty while shut).
+  const Rect& rig_mode_well() const { return rig_mode_at_; }
+  const Rect& rig_actor_box() const { return rig_actor_at_; }
+  const Rect& rig_actor_list() const { return rig_list_at_; }
   const Rect& cue_list() const { return cues_at_; }   // empty while Perform is folded
   // What the editor said last in its notices; empty when it has said nothing that still shows.
   std::string last_notice() const { return toasts_.empty() ? std::string() : toasts_.back().text; }
@@ -596,6 +613,36 @@ class DirectorUi {
   const std::string& capturing_key() const { return capturing_key_; }
   // Starts waiting for a new key for a binding's slot, as a click on it does: for the lab.
   void CaptureKey(const std::string& id, int slot);
+  // actor_menu.cpp, for the lab and for commands: an actor's own menu, as a right click on him opens
+  // it; the actor it is open for (0: none) and where it stood in the last frame.
+  void OpenActorMenu(int item_id, ImVec2 at);
+  int actor_menu_item() const { return actor_menu_shown_; }
+  const Rect& actor_menu_rect() const { return actor_menu_rect_; }
+  // The performances copied (Ctrl+C) and not yet put anywhere else, and whose they were.
+  size_t copied_performances() const { return copied_clips_.size(); }
+  // The picked run of performances on the timeline: the actor, and its first and last block (the
+  // same block for one; -1 for none).
+  int picked_clip_item() const { return clip_item_; }
+  int picked_clip_first() const;
+  int picked_clip_last() const;
+  // The small windows of an actor's menu: his performances moved in time, and a pose kept.
+  void OpenActorTime(int item_id);
+  bool actor_time_open() const { return time_open_; }
+  void OpenKeepPose();
+  bool keep_pose_open() const { return keep_pose_open_; }
+  // Where the animation browser's shelf rows stood in the last frame (Favourites, Recent, Poses at
+  // the top of its folders), and its first pose row; empty when not drawn.
+  const Rect& shelf_rows() const { return shelf_rows_at_; }
+  const Rect& first_pose_row() const { return first_pose_at_; }
+  // Shows the browser's Favourites (0), Recent (1) or Poses (2), as a click on its row does.
+  void ShowShelf(int which);
+  // Where some controls stood in the last frame, by a name of their own: the actor's menu rows
+  // ("menu:duplicate"), its Recast as and Put a pose rows ("recast:0", "pose:0"), Played by and its
+  // kinds ("played-by", "played-by-kind:0"), Move in time's field and steps ("time:field",
+  // "time:+1s"), Keep a pose's button ("keep-pose"), the star of the clip row under the pointer
+  // ("star"), an actor's row of the outliner and the head of his track ("outliner:4", "track:4", by
+  // his item's id). For the lab's checks, which click them.
+  const std::map<std::string, Rect>& boxes() const { return boxes_; }
 
  private:
   struct Action {
@@ -764,6 +811,9 @@ class DirectorUi {
   Rect field_box_;                     // the control of the last SliderField or ToggleField drawn
   Rect record_take_at_;                // the Actor page's Record a take button, last frame
   Rect perform_at_;                    // its Perform section's title row, and its list of cues
+  Rect rig_mode_at_;                   // the Camera page's Actor section (rig_mode_well and the rest)
+  Rect rig_actor_at_;
+  Rect rig_list_at_;
   Rect cues_at_;
   // Record mode for the actor `item_id`: the take is his (Host::RecordTake). Says why not when the
   // host cannot record.
@@ -926,6 +976,11 @@ class DirectorUi {
   void DrawMenu(int menu);
   // One action as a menu item: its title (or `label`) and its keys; runs it when chosen.
   bool MenuAction(const char* id, const char* label = nullptr, bool checked = false, bool enabled = true);
+  // ImGui::MenuItem and ImGui::BeginMenu, with a row that cannot be chosen now greyed: the style
+  // leaves dimming to the editor (ui_style.cpp DisabledAlpha), so a disabled row looked like any other
+  // (regression, 2026-12-09).
+  static bool MenuRow(const char* label, const char* keys = nullptr, bool checked = false, bool enabled = true);
+  static bool BeginMenuRow(const char* label, bool enabled = true);
 
   // film_files.cpp: the film as a file.
   enum class FilmDialog { None, Open, SaveAs };
@@ -976,6 +1031,13 @@ class DirectorUi {
   // In the game the editor is the whole window: its sides and corners resize it.
   void DrawWindowEdges();
   void DrawWindowOutline();
+  // The panels' inner edges (core/ui_layout.h SplitterBand): a drag sizes the panel, a double
+  // click gives its size back to the layout. FollowSplitter runs before the layout, so a drag's
+  // size is in the frame it is made in; HandleSplitters takes the presses, inside ##director and
+  // before the picture, whose items would take them first; DrawSplitters lights the edge.
+  void FollowSplitter();
+  void HandleSplitters();
+  void DrawSplitters();
 
   // director_panels.cpp
   void DrawOutliner();
@@ -1017,7 +1079,8 @@ class DirectorUi {
   bool SliderField(const char* label, float* value, float low, float high, const std::string& text);
   bool ToggleField(const char* label, bool* value);
   // A row of buttons, one lit: the choice whose value `value` is. The choice clicked, or -1.
-  int ChoiceField(const char* label, const Choice* choices, int count, float value);
+  // `well`, when given, is where its buttons were drawn.
+  int ChoiceField(const char* label, const Choice* choices, int count, float value, Rect* well = nullptr);
   // settings_window.cpp: the accent (core/accent.h). A swatch for each colour offered, set in one
   // well with the chosen one raised, as a row of choices is, and a field for a colour of one's
   // own as #RRGGBB, taken as soon as its six digits are there. True when the person chose a
@@ -1151,6 +1214,12 @@ class DirectorUi {
   int keys_note_level_ = 0;            // 0 note, 1 done, 2 problem
   bool reset_keys_armed_ = false;      // "Reset every key" was pressed once; the next press does it
   int edge_held_ = 0;                  // the window's sides being dragged (window_edge bits)
+  Splitter split_held_ = Splitter::None;   // the panel's edge being dragged
+  Splitter split_hovered_ = Splitter::None;   // the one under the pointer this frame
+  float split_grab_ = 0;               // from the edge to the pointer where it was taken hold of
+  float split_press_ = 0;              // the pointer where it was taken hold of, across the edge
+  bool split_moved_ = false;           // the drag has moved: its size is kept when it ends
+  PanelSizes split_live_;              // the sizes while the edge is dragged; kept when it ends
   WindowNow window_;                   // as the host gave it for this frame
 
   char length_text_[32] = {};
@@ -1185,6 +1254,12 @@ class DirectorUi {
   // the playhead; none when there is neither.
   std::vector<int> KeysToEase(const Item& camera) const;
   void DrawKeyEase(const Item& camera);
+  // The Camera page's Actor section: the way the camera works with an actor, and whom
+  // (core/camera_rig.h). SetRig makes it so, in one undo step.
+  void DrawCameraRig(const Item& camera);
+  void SetRig(int camera_id, CameraRig rig, int subject);
+  // The plan of the camera's actor, as the host reads it (Host::CameraRigSource).
+  SubjectPlan RigPlanOf(const Item& camera) const;
   // A section's header that folds what is under it away: an arrow, the title and, folded, how
   // much there is (`folded_note`). True when its + was clicked.
   bool FoldHeader(const char* title, bool* open, const std::string& folded_note, bool with_add, const char* add_tip);
@@ -1209,6 +1284,62 @@ class DirectorUi {
   void EndFollowing(bool keep);        // keep the turn, or put the actors back as they faced
   void RemovePickedActors();
   std::vector<SoldierChoice> castable_; // the Played-by list, as the host gave it when it opened
+  std::vector<SoldierKind> recast_kinds_; // and the kinds it offers to recast him as
+
+  // actor_menu.cpp: an actor's own menu, a right click on him in the picture or on his row, and
+  // what it offers beyond the Actor page: a copy of him beside him with what he does, his
+  // performances copied and put on another, all of them moved in time together, another kind of
+  // soldier for him, and a pose of the shelf put on him. Each is one undo step.
+  void DrawActorMenu();
+  // A copy of each picked actor (else of the one the Actor page shows) beside him: his kind, his
+  // performances and walks (core/actor_copy.h). The copies are picked afterwards.
+  void DuplicateActors();
+  // The picked run of performances (`all`: every one of the actor's) of `item_id` (0: the picked
+  // run, else the shown actor's), kept to be put on an actor with Ctrl+V.
+  void CopyPerformances(int item_id, bool all);
+  // What was copied, on `item_id` (0: the picked actor, else the shown one) at the playhead.
+  void PastePerformances(int item_id);
+  // An actor's performances and walks moved `frames` later together; the shot grows to hold them.
+  // Part of `gesture`'s step when it has one.
+  void ShiftActor(int item_id, int frames, const char* gesture);
+  // Another kind of soldier plays him; his mark, his performances and his walks stay his.
+  void RecastActor(int item_id, const SoldierKind& kind);
+  // A pose of the shelf on the actor (0: the browser's) at the playhead, as a freeze frame.
+  void PutPose(const Pose& pose, int item_id);
+  // Why a clip or a level's cue cannot be posed now ("Not in this level", ...); empty when it can.
+  std::string ClipAbsence(const std::string& label);
+  // The pose the picked performance shows at the playhead; false when none is picked.
+  bool PoseAtPlayhead(Pose* pose) const;
+  // A clip put on a track goes to the head of the browser's Recent.
+  void NoteRecentClip(const std::string& label);
+  void DrawActorTime();
+  void DrawKeepPose();
+  // anim_browser.cpp: the rows of the shelf's Favourites, Recent and Poses.
+  void DrawShelfRows(float width);
+  bool StarButton(const std::string& clip, ImVec2 centre, bool shown);   // true while the pointer is on it
+  int actor_menu_item_ = 0;            // the actor the menu is for
+  int actor_menu_shown_ = 0;           // and while it is open, as of the last frame
+  ImVec2 actor_menu_at_;               // where the right click was
+  bool actor_menu_request_ = false;    // it opens in its next frame
+  float actor_menu_in_ = 1;            // how far it has faded in
+  Rect actor_menu_rect_;
+  int right_press_actor_ = 0;          // the actor a right press in the picture began on
+  double right_press_at_ = 0;          // and when
+  std::vector<Clip> copied_clips_;     // Ctrl+C: starts counted from the first one's (CopyClips)
+  std::string copied_from_;
+  int clip_last_ = -1;                 // the other end of a run of picked clips (Shift+click); -1: clip_index_ alone
+  int time_item_ = 0;                  // the actor the Move in time window is for
+  bool time_open_ = false;
+  bool time_focus_ = false;
+  bool time_dragging_ = false;         // its field is held: one undo step for the drag
+  bool keep_pose_open_ = false;        // the Keep a pose window
+  bool keep_pose_focus_ = false;
+  std::string keep_pose_name_;
+  Pose keep_pose_;
+  int rename_actor_ = 0;               // the actor whose name field takes the keyboard in its next frame
+  std::map<std::string, std::pair<std::string, double>> clip_absence_;   // ClipAbsence's answers, and when
+  Rect shelf_rows_at_;
+  Rect first_pose_at_;
   struct DragFrom {
     int id;
     float position[3];
@@ -1230,7 +1361,16 @@ class DirectorUi {
   bool browser_open_ = false;
   bool browser_focus_ = false;         // the browser and its search take the keyboard in its next frame
   std::string anim_filter_;            // what the browser searches for
-  int browser_section_ = -1;           // the section it shows (core/anim_names ClipSection); -1 every clip
+  // The section it shows (core/anim_names ClipSection); -1 every clip; the shelf's (core/pose_shelf.h)
+  // below that: kShelfFavourites, kShelfRecent, kShelfPoses.
+  static constexpr int kShelfFavourites = -2;
+  static constexpr int kShelfRecent = -3;
+  static constexpr int kShelfPoses = -4;
+  int browser_section_ = -1;
+  std::map<std::string, size_t> browser_index_;   // of anims_.shown, by path: for the shelf's clips
+  unsigned browser_index_for_ = ~0u;   // the anims_version_ it was made for
+  // One clip's row of the list, the cursor at its top left; `r` its place in the list (its id).
+  void DrawClipRow(const AnimInfo& clip, size_t index, int r, float width, float height, bool* asked);
   std::string browser_folder_;         // the folder of that section it shows; "" the whole section
   std::set<std::string> browser_unfolded_;   // sections and folders of the tree that show what is in them
   AnimInfo browser_chosen_;            // the clip chosen in it; id 0 while none is
@@ -1277,6 +1417,9 @@ class DirectorUi {
   };
   std::unordered_map<ImGuiID, PopOutOpening> openings_;
   std::map<std::string, Spill> spills_;   // popout_spills()
+  std::map<std::string, Rect> boxes_;     // boxes(): emptied at each frame's start
+  // Notes where the last item drawn stood, under `name` (boxes()).
+  void NoteBox(const std::string& name);
 };
 
 }  // namespace bf6d::ui

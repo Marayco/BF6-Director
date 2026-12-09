@@ -62,6 +62,38 @@ bool TakeCarry(bool film_empty, int64_t taken, bool untouched, int64_t written);
 // there all along).
 std::vector<CarriedLease> GiveLeases(const std::vector<CarriedLease>& leases, const std::function<bool(const CarriedLease&)>& give);
 
+// A swap loads the new plugin before the old one leaves, and the old one writes its film only as it
+// leaves: with `load` and `unload` as two steps, that is often a minute or more later. The plugin that
+// came looks for a film kept for it twice a second for as long as it lives (a look is one check that a
+// file is there), and the actors of a film it took wait for the soldiers they had for
+// kLeaseWaitSeconds from the take, in that film only. Regression, 2026-12-09 (the rm24 -> rm25 swap
+// that left no actors and no walk): both were counted from the plugin's own start, two minutes and
+// 15 s, so a film written later was never opened, and one written after 15 s lost its soldiers at once.
+inline constexpr double kCarryLookSeconds = 0.5;
+inline constexpr double kLeaseWaitSeconds = 15.0;
+class CarryWatch {
+ public:
+  void Came(double now) { looked_ = now; }
+  // Whether to look now; true counts as a look.
+  bool Look(double now);
+  // A kept film was opened at `now` as the document `serial`.
+  void Taken(double now, uint64_t serial) {
+    taken_at_ = now;
+    serial_ = serial;
+    taken_ = true;
+  }
+  // Whether the carried actors still wait for their soldiers in the document `serial`: not in another
+  // film opened since (its actors may have the same numbers).
+  bool LeasesWait(double now, uint64_t serial) const {
+    return taken_ && serial == serial_ && now - taken_at_ <= kLeaseWaitSeconds;
+  }
+
+ private:
+  double looked_ = 0, taken_at_ = 0;
+  uint64_t serial_ = 0;
+  bool taken_ = false;
+};
+
 // A film kept on disk while one works, for after a crash (regression, 2026-12-08: the game crashed and
 // the person's film was lost; it lived only in the plugin). The game's plugin writes it a moment after
 // each change, in Documents\BF6 Director (not among the films); the plugin that comes into the next
