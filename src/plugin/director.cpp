@@ -1653,6 +1653,10 @@ int64_t NowSeconds() {
   return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
+// This copy wrote its own film for the next one: it never reads that back (it looks for a kept film
+// for as long as it lives, CarryFilmLater).
+bool g_carried_out = false;
+
 // The plugin goes: a film with anything in it is written for the next one, the time it was written on
 // its first line. With g_mutex held.
 void CarryFilmOut() {
@@ -1684,6 +1688,7 @@ void CarryFilmOut() {
     return;
   }
   stage::LeaveStanding(kept);
+  g_carried_out = true;
   log::Line("film: kept for the next plugin in %s (%zu actors, %zu of them made by the director)", path.c_str(),
             leases.size(), kept.size());
 }
@@ -1694,6 +1699,14 @@ std::string g_carry_taken_text;
 // Actors of the kept film whose soldiers this copy could not see yet: tried again while it looks for
 // kept films (CarryFilmLater).
 std::vector<CarriedLease> g_carry_leases;
+// When this copy looks for a kept film, and how long its actors wait (core/film_carry CarryWatch).
+CarryWatch g_carry_watch;
+// The last reason a kept film could not be read, said once (the file stays for the next look).
+std::string g_carry_unread;
+
+double SteadySeconds() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 // Gives each actor of the film the soldier he had, where the game has him and nobody else has
 // him already; returns those still to give. With g_mutex held.
@@ -1709,8 +1722,8 @@ std::vector<CarriedLease> GiveCarriedLeases(const std::vector<CarriedLease>& lea
 }
 
 // The plugin comes: the film the one before it kept, if it is fresh, is the film (core/film_carry
-// TakeCarry says when it replaces the one in hand). The file goes either way. With g_mutex held,
-// g_doc made.
+// TakeCarry says when it replaces the one in hand). The file goes either way once it was read; one
+// that cannot be read yet stays for the next look. With g_mutex held, g_doc made.
 void CarryFilmIn() {
   // Films other games kept and nobody took (the game closed with the plugin in) go once stale.
   if (const std::string home = ui::HomeFolder(); !home.empty()) {
@@ -1728,10 +1741,16 @@ void CarryFilmIn() {
   if (path.empty() || !ui::FileExists(path)) return;
   std::string text;
   std::string error;
-  const bool read = ui::ReadText(path, &text, &error);
+  if (!ui::ReadText(path, &text, &error)) {
+    // Held a moment by someone else (a scanner, a sync client): it stays for the next look, half a
+    // second on. It was removed unread, with no word, and the film was lost (the audit of 2026-12-09).
+    if (error != g_carry_unread) log::Line("film: the one kept by the plugin before cannot be read yet: %s", error.c_str());
+    g_carry_unread = error;
+    return;
+  }
+  g_carry_unread.clear();
   std::error_code ignored;
   std::filesystem::remove(std::filesystem::u8path(path), ignored);
-  if (!read) return;
   int64_t written = 0;
   std::vector<CarriedLease> leases;
   std::string_view film_text;
@@ -1751,6 +1770,7 @@ void CarryFilmIn() {
     return;
   }
   *g_doc = Document(std::move(film));
+  g_carry_watch.Taken(SteadySeconds(), g_doc->serial());
   // Each actor gets the soldier he had, where the game still has him (the level's own soldiers are
   // in no film; one the stage made is found again by his kind as well).
   CheckLeases();
@@ -1773,30 +1793,27 @@ void CarryFilmIn() {
 
 // A swap loads the new plugin before the old one leaves, and the new one makes its film on its first
 // frame: the old one's is written after that (regression, 2026-12-08: the first live swap with the
-// carry, the film stayed empty and its file lay there). So for its first two minutes, while its own
-// film is still empty, or still the kept one it opened untouched (a file left by the swap before may be
-// found first), the plugin looks for one kept for it, twice a second. With g_mutex held.
-constexpr auto kCarryWatch = std::chrono::seconds(120);
-constexpr auto kCarryLook = std::chrono::milliseconds(500);
-std::chrono::steady_clock::time_point g_carry_since{}, g_carry_looked{};
-
-// How long an actor waits for the soldier he had before he is given a new one.
-constexpr auto kLeaseWatch = std::chrono::seconds(15);
-
+// carry, the film stayed empty and its file lay there). So the plugin looks for one kept for it twice a
+// second for as long as it lives, and its actors wait for their soldiers from the take, in the film
+// taken only (core/film_carry CarryWatch; regression, 2026-12-09: both were counted from the plugin's
+// own start). A film in hand that is neither empty nor the kept one it opened untouched stays, and
+// CarryFilmIn says so. With g_mutex held.
 bool LeaseStillCarried(int item, uintptr_t soldier) {
+  if (!g_doc || !g_carry_watch.LeasesWait(SteadySeconds(), g_doc->serial())) return false;
   return std::any_of(g_carry_leases.begin(), g_carry_leases.end(), [&](const CarriedLease& lease) {
     return lease.item == item || (soldier != 0 && static_cast<uintptr_t>(lease.soldier) == soldier);
   });
 }
 
 void CarryFilmLater() {
-  const auto now = std::chrono::steady_clock::now();
-  if (!g_carry_leases.empty() && now - g_carry_since > kLeaseWatch) {
-    log::Line("film: %zu actors' soldiers were not found again; they are given new ones", g_carry_leases.size());
+  if (g_carried_out) return;
+  const double now = SteadySeconds();
+  if (!g_carry_leases.empty() && !g_carry_watch.LeasesWait(now, g_doc->serial())) {
+    log::Line("film: %zu actors' soldiers were not found again, or another film was opened; they are given new ones",
+              g_carry_leases.size());
     g_carry_leases.clear();
   }
-  if (now - g_carry_since > kCarryWatch || now - g_carry_looked < kCarryLook) return;
-  g_carry_looked = now;
+  if (!g_carry_watch.Look(now)) return;
   if (!g_carry_leases.empty()) {
     const size_t before = g_carry_leases.size();
     CheckLeases();
@@ -1806,7 +1823,8 @@ void CarryFilmLater() {
                 g_carry_leases.size());
     }
   }
-  if (FilmWorthCarrying(g_doc->film()) && g_carry_taken == 0) return;
+  // A film in hand of the person's own does not stop the look: CarryFilmIn says that it stays (it
+  // used to be passed over with no word, and the kept film lay there).
   const std::string path = CarryPath();
   if (!path.empty() && ui::FileExists(path)) CarryFilmIn();
 }
@@ -1910,7 +1928,7 @@ void Ensure() {
     return;
   }
   g_doc = std::make_unique<Document>(GameFilm());
-  g_carry_since = g_carry_looked = std::chrono::steady_clock::now();
+  g_carry_watch.Came(SteadySeconds());
   CarryFilmIn();
   KeptFilmIn();
 }

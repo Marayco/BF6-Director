@@ -1021,9 +1021,20 @@ try {
   Start-Sleep -Milliseconds 300
   Check 'after eject: the probed code is back and the host still ticks' (-not $b.proc.HasExited)
 
+  # The kept film held open by someone else (a scanner, a sync client) as the new plugin comes: it
+  # cannot be read yet, and must be left for the next look, not deleted unread (regression,
+  # 2026-12-09, the audit of the rm24 -> rm25 swap that left no actors).
+  $hold = $null
+  if (Test-Path -LiteralPath $carried) { $hold = [IO.File]::Open($carried, 'Open', 'ReadWrite', 'ReadWrite, Delete') }
   $r = Tool reload --pid $b.id --dll $dll
   Check 'reload injects when nothing is loaded' ($r.code -eq 0 -and $r.json.ok -eq $true)
   $first = $r.json.module
+  Start-Sleep -Milliseconds 300
+  if ($hold) { $hold.Dispose() }
+  Check 'reload: a kept film that could not be read yet is left for the next look' (Test-Path -LiteralPath $carried)
+  Start-Sleep -Milliseconds 600
+  $r = Tool cmd --pid $b.id film state
+  Check 'reload: it is opened at the next look' ($r.code -eq 0 -and "$($r.json.keys)" -ne '' -and "$($r.json.keys)" -eq "$($filmBefore.keys)")
   $r = Tool reload --pid $b.id --dll $dll
   Check 'reload swaps a loaded plugin' ($r.code -eq 0 -and $r.json.ok -eq $true -and $r.json.module -ne $first)
   $r0module = $r.json.module

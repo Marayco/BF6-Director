@@ -186,6 +186,41 @@ void AFilmIsKeptAMomentAfterAChange() {
   CHECK(kKeepEverySeconds <= 3.0);   // a crash loses at most a few seconds of work
 }
 
+// Regression (2026-12-09, the audit of open item (a): a swap from rm24 to rm25 left no actors and no
+// walk): the new copy looked for the film the old one kept for only two minutes from its own start,
+// and its actors waited for their soldiers 15 s from that start too. A swap is a `load`, then an
+// `unload` as a step of its own, often over a minute later: a film written after two minutes was never
+// opened (and nothing said so), and one written after 15 s had its actors' soldiers given up at once.
+void TheCarryIsLookedForAsLongAsThePluginLives() {
+  CarryWatch watch;
+  watch.Came(1000.0);   // it looks as it comes (CarryFilmIn), then
+  CHECK(!watch.Look(1000.0 + kCarryLookSeconds / 2));   // twice a second, not every frame
+  CHECK(watch.Look(1000.0 + kCarryLookSeconds));
+  CHECK(!watch.Look(1000.0 + kCarryLookSeconds * 1.5));
+  CHECK(watch.Look(1000.0 + kCarryLookSeconds * 2));
+  CHECK(watch.Look(1000.0 + 125.0));                    // past the old two minutes
+  CHECK(watch.Look(1000.0 + 3600.0));                   // and an hour on
+}
+
+void CarriedActorsWaitForTheirSoldiersFromTheTake() {
+  CarryWatch watch;
+  watch.Came(1000.0);
+  CHECK(!watch.LeasesWait(1000.0, 7));   // nothing taken: no actor waits
+  // The old copy left 125 s after this one came; its film opened as document 7.
+  watch.Taken(1125.0, 7);
+  CHECK(watch.LeasesWait(1125.0, 7));
+  CHECK(watch.LeasesWait(1125.0 + kLeaseWaitSeconds, 7));
+  CHECK(!watch.LeasesWait(1125.0 + kLeaseWaitSeconds + 0.1, 7));
+  CHECK(kLeaseWaitSeconds >= 15.0);
+  // Another film opened since (File > New, Open, `film clear`): the carried soldiers are not its actors',
+  // though its actors may have the same numbers.
+  CHECK(!watch.LeasesWait(1126.0, 8));
+  // A second carry taken later waits again from its own take.
+  watch.Taken(1200.0, 9);
+  CHECK(watch.LeasesWait(1210.0, 9));
+  CHECK(!watch.LeasesWait(1210.0, 7));
+}
+
 }  // namespace
 
 int main() {
@@ -197,5 +232,7 @@ int main() {
   TheLatestKeptFilmWins();
   ALeaseNotGivenIsKept();
   ASoldierTheDirectorMadeGoesAlongAsHis();
+  TheCarryIsLookedForAsLongAsThePluginLives();
+  CarriedActorsWaitForTheirSoldiersFromTheTake();
   return test::Finish("film_carry_tests");
 }
