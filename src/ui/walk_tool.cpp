@@ -63,7 +63,38 @@ void DirectorUi::StoreWalks(int item_id, std::vector<Walk> walks, const char* la
     if (Shot* shot = doc_->EditShot(label, step)) shot->length = end;
   }
   if (step != gesture) doc_->EndGesture();
+  // The tool's own change: FollowDrawnWalk takes the walk drawn as it now is.
+  walk_revision_ = doc_->revision();
   host_->MarksChanged();
+}
+
+void DirectorUi::FollowDrawnWalk() {
+  if (walk_drawn_ < 0) return;
+  const Item* actor = nullptr;
+  for (const Item& item : doc_->shot().items) {
+    if (item.id == walk_actor_ && item.kind == ItemKind::Actor) actor = &item;
+  }
+  const int count = actor ? static_cast<int>(actor->walks.size()) : 0;
+  int found = -1;
+  if (doc_->revision() == walk_revision_) {
+    // Nothing but the tool wrote since: its index holds.
+    found = walk_drawn_ < count ? walk_drawn_ : -1;
+  } else if (actor) {
+    const auto same = [&](const Walk& w) {
+      return w.gait == drawn_walk_.gait && w.points == drawn_walk_.points && w.name == drawn_walk_.name &&
+             w.take.size() == drawn_walk_.take.size();
+    };
+    found = walk_drawn_ < count && same(actor->walks[static_cast<size_t>(walk_drawn_)])
+                ? walk_drawn_
+                : IndexOfWalk(actor->walks, drawn_walk_, -1);
+  }
+  if (found != walk_drawn_ && walk_item_ == walk_actor_ && walk_index_ == walk_drawn_) {
+    walk_index_ = found;
+    if (found < 0) walk_point_ = -1;
+  }
+  walk_drawn_ = found;
+  walk_revision_ = doc_->revision();
+  if (found >= 0) drawn_walk_ = actor->walks[static_cast<size_t>(found)];
 }
 
 void DirectorUi::StartWalkTool(int item_id) {
@@ -92,6 +123,7 @@ void DirectorUi::EndWalkTool() {
 }
 
 void DirectorUi::RemovePickedWalk() {
+  FollowDrawnWalk();
   const Item* actor = nullptr;
   for (const Item& item : doc_->shot().items) {
     if (item.id == walk_item_ && item.kind == ItemKind::Actor) actor = &item;
@@ -190,7 +222,7 @@ bool DirectorUi::WalkInput(ImDrawList* list, const CameraView& view, float aspec
     if (item.id == walk_actor_ && item.kind == ItemKind::Actor && item.marked) drawing = &item;
   }
   if (walk_actor_ != 0 && !drawing) EndWalkTool();
-  if (walk_drawn_ >= 0 && drawing && walk_drawn_ >= static_cast<int>(drawing->walks.size())) walk_drawn_ = -1;
+  FollowDrawnWalk();
 
   // A point of a picked actor's walk under the pointer: picked, and dragged along the ground.
   const auto point_under = [&](int* item_id, WalkPick* pick) {
@@ -314,6 +346,7 @@ bool DirectorUi::WalkInput(ImDrawList* list, const CameraView& view, float aspec
 }
 
 void DirectorUi::DrawWalkTool(ImDrawList* list) {
+  FollowDrawnWalk();
   const Item* drawing = nullptr;
   for (const Item& item : doc_->shot().items) {
     if (item.id == walk_actor_ && item.kind == ItemKind::Actor && item.marked) drawing = &item;
@@ -356,6 +389,7 @@ void DirectorUi::DrawWalkTool(ImDrawList* list) {
 
 void DirectorUi::DrawWalkSection(int item_id, const std::string& name) {
   record_take_at_ = Rect{};
+  FollowDrawnWalk();
   const Item* actor = nullptr;
   for (const Item& item : doc_->shot().items) {
     if (item.id == item_id && item.kind == ItemKind::Actor) actor = &item;

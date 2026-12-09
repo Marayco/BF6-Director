@@ -715,6 +715,25 @@ def test_the_walk_tool() -> None:
 
     undone = lab(f"{draw_two}; esc; esc up; wait; run undo; wait", state="actor-mark")
     check("one undo takes the whole walk drawn away", walks(undone) == [])
+    # The user's Ctrl+Z of 2026-12-08 while the tool was still drawing: the tool kept the walk's place
+    # in his list, read past its end and the game hung.
+    mid = lab(f"{draw_two}; run undo; wait; wait", state="actor-mark")
+    check("undo while drawing takes the walk away and the editor goes on", bool(mid) and walks(mid) == [])
+    fresh = lab(f"{draw_two}; run undo; wait; move {c}; down; up; wait", state="actor-mark")
+    check("and the tool's next click starts a new walk", len(walks(fresh)) == 1 and walks(fresh)[0].get("points") == 1)
+    redone = lab(f"{draw_two}; run undo; wait; run redo; wait; move {c}; down; up; wait", state="actor-mark")
+    check("redo brings the walk back; the next click starts another after it",
+          len(walks(redone)) == 2 and walks(redone)[0].get("points") == 2 and walks(redone)[1].get("points") == 1)
+    clear = in_picture(start, 0.40, 0.86)   # ground with no walk point on it
+    second = lab(f"{draw_two}; esc; esc up; wait; run draw-walk; wait; move {c}; down; up; wait; run undo; wait; "
+                 f"move {clear}; down; up; wait", state="actor-mark")
+    check("undo of a second walk while drawing it leaves the first as it was",
+          len(walks(second)) == 2 and walks(second)[0].get("points") == 2 and walks(second)[1].get("points") == 1)
+    # A walk drawn from the start goes before the first one: undone, its place in his list is the other walk's.
+    before = lab(f"{draw_two}; esc; esc up; wait; run to-start; wait; run draw-walk; wait; move {clear}; down; up; "
+                 f"wait; run undo; wait; move {c}; down; up; wait", state="actor-mark")
+    check("undo of a walk drawn before another leaves that other one as it was",
+          sorted(w.get("points") for w in walks(before)) == [1, 2])
     deleted = lab(f"{draw_two}; run unkey; wait", state="actor-mark")
     check("Delete while drawing takes the last point back", len(walks(deleted)) == 1 and walks(deleted)[0].get("points") == 1)
     gone = lab(f"{draw_two}; run unkey; wait; run unkey; wait", state="actor-mark")

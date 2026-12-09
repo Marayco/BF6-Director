@@ -717,8 +717,14 @@ class DirectorUi {
   // Puts an actor's walks in order (SettleWalks), makes the shot long enough for them, and stores
   // them in the edit `label`, part of `gesture`'s step when it has one.
   void StoreWalks(int item_id, std::vector<Walk> walks, const char* label, const char* gesture);
+  // The walk being drawn, found again among his walks when the film changed under the tool (an undo,
+  // a redo, a command): -1 when it is gone, and the next click starts a new one. Called before
+  // anything reads walk_drawn_ (2026-12-08: Ctrl+Z while drawing read past the end of his walks).
+  void FollowDrawnWalk();
   int walk_actor_ = 0;                 // the actor the tool draws a walk for; 0: the tool is off
   int walk_drawn_ = -1;                // the walk it draws, once its first point is down
+  Walk drawn_walk_;                    // that walk as the tool last saw it
+  uint64_t walk_revision_ = 0;         // the film's revision when the tool last wrote it
   Gait walk_gait_ = Gait::Walk;        // what the walk drawn does
   int walk_item_ = 0;                  // the walk picked: its actor, the walk, and a point of it (-1 none)
   int walk_index_ = -1;

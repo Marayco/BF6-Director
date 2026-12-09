@@ -1,5 +1,6 @@
 #include "plugin/director.h"
 
+#include <excpt.h>   // __try's handler values only: windows.h would define near and far
 #include <process.h>
 
 #include <algorithm>
@@ -3827,7 +3828,45 @@ void FlightStarted() {
   }
 }
 
-void Frame(const ui::Fonts& fonts, const FrameArgs& args) {
+namespace {
+
+std::atomic<bool> g_fault_next{false};   // `ui fault`: the next editor frame faults (loop test)
+std::vector<ui::DirectorUi*> g_faulted;  // editors that faulted: never used nor taken apart again
+std::string g_fault_notice;              // said by the editor made after one faulted
+
+struct EditorFrameArgs {
+  const ui::Fonts* fonts = nullptr;
+  const FrameArgs* args = nullptr;
+};
+
+void EditorFrame(void* context);
+
+// On its own, so the structured exception handling has no C++ objects to unwind around it.
+// Under /EHsc a structured exception runs no destructor in the frames it leaves, so the lock
+// is held by the caller, above the handler, and EditorFrame holds nothing that must be let go.
+uint32_t RunGuarded(void (*body)(void*), void* context) {
+  __try {
+    body(context);
+    return 0;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return GetExceptionCode();
+  }
+}
+
+// Under g_mutex, after EditorFrame faulted.
+void EditorFaulted(uint32_t fault) {
+  g_in_frame = false;            // InFrame's destructor did not run
+  g_faulted.push_back(g_ui.release());
+  g_actions.clear();             // an action asked for by command may have been the cause
+  g_fault_notice = "The editor ran into an error and was started again. The film is as it was.";
+  log::Line("director: the editor faulted (0x%08X); a new one takes its place (%zu so far)", fault, g_faulted.size());
+}
+
+}  // namespace
+
+void FaultNextFrame() { g_fault_next.store(true); }
+
+uint32_t Frame(const ui::Fonts& fonts, const FrameArgs& args) {
   const int64_t started = overlay::Now();
   // The frame is drawn inside the game's present, on a thread of the game's: the ground can be
   // asked from here. A cast another thread waits for is made first, before the lock that thread
@@ -3836,7 +3875,28 @@ void Frame(const ui::Fonts& fonts, const FrameArgs& args) {
   ground::Pump();
   std::lock_guard<std::mutex> lock(g_mutex);
   Ensure();
+  EditorFrameArgs pass;
+  pass.fonts = &fonts;
+  pass.args = &args;
+  if (const uint32_t fault = RunGuarded(&EditorFrame, &pass)) {
+    EditorFaulted(fault);
+    return fault;
+  }
+  overlay::Took(overlay::Cost::Frame, started);
+  return 0;
+}
+
+namespace {
+
+// The editor's part of a frame, under g_mutex (Frame), through RunGuarded.
+void EditorFrame(void* context) {
+  const ui::Fonts& fonts = *static_cast<EditorFrameArgs*>(context)->fonts;
+  const FrameArgs& args = *static_cast<EditorFrameArgs*>(context)->args;
   if (!g_ui) g_ui = std::make_unique<ui::DirectorUi>(g_doc.get(), &g_host);
+  if (!g_fault_notice.empty()) {
+    g_ui->Notify(g_fault_notice, 2);
+    g_fault_notice.clear();
+  }
   if (!g_kept_notice.empty()) {
     g_ui->Notify(g_kept_notice, 1);
     g_kept_notice.clear();
@@ -3870,6 +3930,15 @@ void Frame(const ui::Fonts& fonts, const FrameArgs& args) {
     std::snprintf(said, sizeof(said), "Fly speed %.1f m/s", fly::Speed());
     g_ui->NotifyOf("fly-speed", said);
   }
+  if (g_fault_next.exchange(false)) {
+    // `ui fault`: a fault in the middle of a window, with a colour and a font pushed, as a bug of
+    // the editor's would leave it.
+    ImGui::Begin("##fault-test");
+    ImGui::PushStyleColor(ImGuiCol_Text, 0xFFFFFFFFu);
+    ImGui::PushFont(ImGui::GetFont());
+    volatile int* volatile nowhere = nullptr;
+    *nowhere = 1;
+  }
   g_ui->Frame(input);
   // The editor, and with it the top bar that stands in for the window's caption, is on the
   // screen: the window may go without its own frame now.
@@ -3882,8 +3951,9 @@ void Frame(const ui::Fonts& fonts, const FrameArgs& args) {
   g_monitor[3] = monitor.h;
   FollowTravel(args.dt);
   Apply();
-  overlay::Took(overlay::Cost::Frame, started);
 }
+
+}  // namespace
 
 bool Typing() { return g_typing.load(); }
 

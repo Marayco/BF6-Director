@@ -1184,8 +1184,13 @@ std::string Ui(const Tokens& t) {
     if (!director::RunAction(t[2], &error)) return protocol::Error(error);
     return Reply().Bool("ok", true).Str("action", t[2]).Done();
   }
+  if (t.size() == 2 && t[1] == "fault") {
+    // For the loop test: the editor's next frame faults as a bug of its own would (director.h).
+    director::FaultNextFrame();
+    return Reply().Bool("ok", true).Done();
+  }
   if (t.size() != 2 || (t[1] != "on" && t[1] != "off" && t[1] != "state")) {
-    return protocol::Error("usage: ui on | ui off | ui state | ui page <camera|look|world|actor> | ui run <action>");
+    return protocol::Error("usage: ui on | ui off | ui state | ui page <camera|look|world|actor> | ui run <action> | ui fault");
   }
   if (t[1] != "state") {
     std::string error;
@@ -1201,6 +1206,12 @@ std::string Ui(const Tokens& t) {
       .U64("presents", state.presents)
       .U64("frames", state.frames)
       .U64("skipped", state.skipped)
+      .U64("editor_faults", state.editor_faults)
+      .Str("editor_fault", [&] {
+        char code[16];
+        std::snprintf(code, sizeof(code), "0x%08X", state.editor_fault);
+        return std::string(code);
+      }())
       .Addr("swap_chain", state.swap_chain)
       .Addr("queue", state.queue)
       .U64("width", state.width)

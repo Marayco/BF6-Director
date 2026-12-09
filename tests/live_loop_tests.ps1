@@ -1387,6 +1387,22 @@ try {
     $s3 = (Tool cmd --pid $g.id ui state).json
     Check 'frame stats: draws nothing into the frame' ($s3.frames -eq $s2.frames -and (U64Of (Tool cmd --pid $g.id r $g.drawnPixels 8)) -eq 0)
 
+    # A fault inside the editor, as the walk tool's on Ctrl+Z was (2026-12-08): the director's lock
+    # is let go, the host's frame is not held, and a new editor is drawn.
+    $null = Tool cmd --pid $g.id ui on
+    Start-Sleep -Milliseconds 700
+    $before = (Tool cmd --pid $g.id ui state).json
+    $r = Tool cmd --pid $g.id ui fault
+    Check 'ui fault: asked for' ($r.code -eq 0 -and $r.json.ok -eq $true)
+    Start-Sleep -Milliseconds 700
+    $r = Tool cmd --pid $g.id film state --timeout 3000
+    Check 'ui fault: the director''s lock is let go (film state answers)' ($r.code -eq 0 -and $null -ne $r.json)
+    $after = (Tool cmd --pid $g.id ui state).json
+    Check 'ui fault: counted once, and the drawing is not switched off' ($after.editor_faults -eq ($before.editor_faults + 1) -and
+      $after.editor_fault -eq '0xC0000005' -and "$($after.problem)" -eq '')
+    Check 'ui fault: a new editor is drawn after it' ($after.frames -gt ($before.frames + 3) -and
+      (U64Of (Tool cmd --pid $g.id r $g.drawnPixels 8)) -gt 500)
+
     # Leaving with the interface up: the present call is the host's own again, and the host
     # goes on presenting.
     $null = Tool cmd --pid $g.id ui on

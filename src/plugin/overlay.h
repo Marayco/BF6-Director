@@ -34,6 +34,8 @@ struct State {
   uint64_t presents = 0;     // frames presented since the detour went in
   uint64_t frames = 0;       // frames the interface was drawn into
   uint64_t skipped = 0;      // frames it should have been drawn into and was not
+  uint32_t editor_faults = 0;   // times the editor faulted and a new one was made (director::Frame)
+  uint32_t editor_fault = 0;    // the last fault's code
   uintptr_t swap_chain = 0;
   uintptr_t queue = 0;       // the command queue it presents with, which the frames are drawn on
   uint32_t width = 0;

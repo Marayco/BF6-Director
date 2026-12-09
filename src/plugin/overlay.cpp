@@ -26,6 +26,7 @@
 #include "core/screen_pointer.h"
 #include "core/ui_layout.h"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "plugin/commands.h"
 #include "plugin/director.h"
 #include "plugin/fly.h"
@@ -181,6 +182,11 @@ std::atomic<bool> g_visible{false};
 std::atomic<bool> g_recording{false};   // record mode (SetRecording)
 std::atomic<bool> g_closing{false};
 std::atomic<bool> g_broken{false};    // drawing faulted once: it is never tried again
+// The editor faulted inside its frame (director::Frame): a new editor is drawn the next frame,
+// up to kEditorFaultsAllowed times; then the drawing is switched off like any other fault.
+constexpr uint32_t kEditorFaultsAllowed = 3;
+std::atomic<uint32_t> g_editor_faults{0};
+std::atomic<uint32_t> g_editor_fault{0};   // the last one's code
 std::atomic<uint64_t> g_presents{0};
 std::atomic<uint64_t> g_frames{0};
 std::atomic<uint64_t> g_skipped{0};
@@ -1401,6 +1407,23 @@ void TakeMeasure(Renderer& r, ID3D12Resource* buffer, FrameSlot& slot) {
   FinishMeasure(ok, stats, std::move(pixels), error, std::move(deep));
 }
 
+// The editor faulted inside the Dear ImGui frame (director::Frame) and left windows, colours and
+// fonts pushed. They are closed and the frame is ended without being drawn, so the next frame
+// begins clean. Past kEditorFaultsAllowed something is wrong beyond the editor: the drawing is
+// switched off (OnFrame's rule for a fault).
+void EditorFaulted(uint32_t fault) {
+  ImGui::ErrorCheckEndFrameRecover(nullptr);
+  GImGui->FontStack.resize(0);   // not among what the recovery pops; NewFrame sets the font again
+  ImGui::EndFrame();
+  g_editor_fault.store(fault);
+  const uint32_t count = g_editor_faults.fetch_add(1) + 1;
+  if (count < kEditorFaultsAllowed) return;
+  g_broken.store(true, std::memory_order_release);
+  char text[112];
+  sprintf_s(text, "the editor faulted %u times (last 0x%08X) and has been switched off", count, fault);
+  SetProblem(text);
+}
+
 bool DrawFrame(IDXGISwapChain* swap) {
   Renderer& r = g_renderer;
   IDXGISwapChain3* swap3 = nullptr;
@@ -1465,8 +1488,12 @@ bool DrawFrame(IDXGISwapChain* swap) {
   args.portraits = r.portraits ? PortraitsId(r) : nullptr;
   if (taking) {
     ui::DrawRecordBadge(r.fonts, args.width, args.height, r.scale, record::Get().elapsed, StopKey());
-  } else {
-    director::Frame(r.fonts, args);
+  } else if (const uint32_t fault = director::Frame(r.fonts, args)) {
+    // Nothing of this frame is drawn; the game's frame goes out as it is, and is let go.
+    EditorFaulted(fault);
+    if (after_editor) FinishMeasure(false, Stats{}, {}, "the editor faulted in that frame");
+    buffer->Release();
+    return false;
   }
   // The shape for the system's cursor: none while the right button flies the camera, an arrow
   // while the pointer is away from the picture, otherwise the one the editor wants. Posted to
@@ -1870,6 +1897,8 @@ State Get() {
   state.presents = g_presents.load();
   state.frames = g_frames.load();
   state.skipped = g_skipped.load();
+  state.editor_faults = g_editor_faults.load();
+  state.editor_fault = g_editor_fault.load();
   state.width = g_width.load();
   state.height = g_height.load();
   state.buffers = g_buffers.load();

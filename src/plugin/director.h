@@ -47,7 +47,15 @@ struct FrameArgs {
   float picture_aspect = 16.0f / 9.0f;
   ImTextureID portraits = nullptr;   // the sheet of the soldiers' portraits (overlay::SetPortrait)
 };
-void Frame(const ui::Fonts& fonts, const FrameArgs& args);
+// A fault inside the editor (an access violation: a bug of its own) is caught below the
+// director's lock, so the lock is let go (2026-12-08: one held after the walk tool faulted on
+// Ctrl+Z hung the person's game). The editor that faulted is put aside, never touched again, and
+// the next frame makes a new one on the same film. Returns the fault's code, 0 when the editor
+// ran through; after a fault the Dear ImGui frame still has the editor's windows open.
+uint32_t Frame(const ui::Fonts& fonts, const FrameArgs& args);
+// For the loop test (`ui fault`): the editor's next frame faults inside a window of its own, as
+// a bug of the editor's would.
+void FaultNextFrame();
 // True while a text field of the editor has the keyboard: letters are letters then.
 bool Typing();
 // The editor asked for the camera to be flown again (its Fly button). Read once.
