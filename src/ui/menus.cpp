@@ -134,6 +134,10 @@ void DirectorUi::DrawMenu(int menu) {
       ImGui::Separator();
       MenuAction("add-camera");
       MenuAction("remove-camera");
+      if (host_->CanLight()) {
+        ImGui::Separator();
+        MenuAction("add-light", picking_light_ ? "Stop picking a light" : "Add a light...", picking_light_);
+      }
       break;
     }
     case 2: {   // View
@@ -149,6 +153,7 @@ void DirectorUi::DrawMenu(int menu) {
       MenuAction("page-look", "Look page", panels_.right && page_ == Page::Look);
       MenuAction("page-world", "World page", panels_.right && page_ == Page::World);
       MenuAction("page-actor", "Actor page", panels_.right && page_ == Page::Actor);
+      MenuAction("page-light", "Light page", panels_.right && page_ == Page::Light);
       if (host_->HasWindow()) {
         ImGui::Separator();
         MenuAction("full-screen", "Full screen", window_.full_screen);

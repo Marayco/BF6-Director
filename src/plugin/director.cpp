@@ -33,6 +33,7 @@
 #include "core/grain_tint.h"
 #include "core/image_file.h"
 #include "core/json.h"
+#include "core/light_track.h"
 #include "core/night.h"
 #include "core/performance.h"
 #include "core/png_writer.h"
@@ -50,6 +51,7 @@
 #include "plugin/game_window.h"
 #include "plugin/ground.h"
 #include "plugin/keys.h"
+#include "plugin/lights.h"
 #include "plugin/log.h"
 #include "plugin/overlay.h"
 #include "plugin/settings.h"
@@ -2065,6 +2067,79 @@ void LeaveClips() {
   CarryWalks(g_walk_follower.Leave());
 }
 
+// The film's lights (core/light_track.h): the keeper (plugin/lights.h) holds each as its keys say at
+// `frame` while the free camera flies; outside it, or during a take, the level has them as it will.
+// `playing`: a lamp switched for a playing film fades as the level's own switches do. Returns the
+// keeper's serial for the wishes (lights::WaitKept).
+uint64_t FollowLights(int frame, bool playing) {
+  std::vector<LightWish> wishes;
+  if (g_supported && g_doc && fly::Get().flying && !g_taking) wishes = LightWishes(g_doc->shot(), frame);
+  return lights::Keep(std::move(wishes), playing);
+}
+
+float DistanceBetween(const float* a, const float* b) {
+  const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+  return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+// The film's light that is `light`: one of the same kind within lights::kFindReach of it; 0 for none.
+int FilmLightItemAt(LightKind kind, const float position[3]) {
+  if (!g_doc) return 0;
+  int best = 0;
+  float nearest = lights::kFindReach;
+  for (const Item& item : g_doc->shot().items) {
+    if (item.kind != ItemKind::Light || item.light != kind) continue;
+    const float distance = DistanceBetween(item.position, position);
+    if (distance <= nearest) {
+      nearest = distance;
+      best = item.id;
+    }
+  }
+  return best;
+}
+
+// The level's lights nearest the camera (Host::LevelLights). The lists are walked anew at each call
+// (a few hundred lamps and lights in the Prologue): the editor asks twice a second while picking.
+std::vector<ui::LightInfo> LevelLightsNear(float metres, size_t most) {
+  std::vector<ui::LightInfo> out;
+  if (!g_supported) return out;
+  const fly::State camera = fly::Get();
+  for (const lights::Light& light : lights::List()) {
+    ui::LightInfo info;
+    info.id = light.entity;
+    info.kind = light.kind;
+    for (int i = 0; i < 3; ++i) info.position[i] = light.position[i];
+    info.on = light.on;
+    info.distance = camera.flying ? DistanceBetween(camera.position, light.position) : -1.0f;
+    if (camera.flying && info.distance > metres) continue;
+    info.item = FilmLightItemAt(light.kind, light.position);
+    out.push_back(info);
+  }
+  std::sort(out.begin(), out.end(), [](const ui::LightInfo& a, const ui::LightInfo& b) { return a.distance < b.distance; });
+  if (out.size() > most) out.resize(most);
+  return out;
+}
+
+// How the keeper has the film's light `item` (Host::FilmLight).
+ui::FilmLightNow FilmLightOf(int item) {
+  ui::FilmLightNow out;
+  const lights::State state = lights::Get();
+  for (const lights::Held& held : state.held) {
+    if (held.item != item) continue;
+    out.looked = true;
+    out.found = held.entity != 0;
+    out.on = held.on;
+    out.held = held.held;
+    out.own = held.own;
+    out.fights = held.fights;
+    out.shared = held.shared;
+    const fly::State camera = fly::Get();
+    if (camera.flying) out.distance = DistanceBetween(camera.position, held.position);
+    break;
+  }
+  return out;
+}
+
 // --- the catalog's booth ---
 
 void Force(const float position[3], const float angles[3], float fov) {
@@ -2719,6 +2794,7 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
     }
     const double frame = std::min(static_cast<double>(plan.last), plan.first + i * plan.step);
     const Clock::time_point placed = Clock::now();
+    uint64_t lights_asked = 0;
     {
       std::lock_guard<std::mutex> lock(g_mutex);
       if (!fly::Get().flying) {
@@ -2740,7 +2816,11 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
       // The actors' clips, as when the film plays. The world runs slowed for a video (about 0.28 at
       // 30 frames a second), too slow for the game's cues: they are posed frame by frame then.
       FollowClips(frame, running ? RunningPace(world_time::Get()) : FilmPace::ThroughFrozen);
+      // The lights as the film has them at this frame, switched at once: a frame shows what the film
+      // says there, whatever came before.
+      lights_asked = FollowLights(static_cast<int>(std::floor(frame + 1e-6)), false);
     }
+    lights::WaitKept(lights_asked, 500);   // before the frames counted below: they show the switch
     const uint64_t placed_presents = overlay::Get().presents;
     // A frame that took longer than its share starts the clock again from here.
     if (Clock::now() > due + std::chrono::milliseconds(40)) due = Clock::now();
@@ -3498,6 +3578,25 @@ class GameHost : public ui::Host {
     listed_once_ = false;   // the distances changed
     return true;
   }
+  bool FramePoint(const float point[3], float metres) override {
+    const fly::State camera = fly::Get();
+    if (!camera.flying || !(metres >= 0)) return false;
+    const float forward[3] = {-std::sin(camera.yaw) * std::cos(camera.pitch), std::sin(camera.pitch),
+                              -std::cos(camera.yaw) * std::cos(camera.pitch)};
+    float position[3];
+    for (int i = 0; i < 3; ++i) position[i] = point[i] - forward[i] * metres;
+    const float angles[3] = {camera.yaw, camera.pitch, camera.roll};
+    fly::Place(position, angles, 0);
+    listed_once_ = false;
+    return true;
+  }
+
+  // The film's lights (plugin/lights.h): the keeper holds them; the editor shows how they are.
+  bool CanLight() const override { return g_supported; }
+  std::vector<ui::LightInfo> LevelLights(float metres, size_t most) const override {
+    return LevelLightsNear(metres, most);
+  }
+  ui::FilmLightNow FilmLight(int item) const override { return FilmLightOf(item); }
 
   ui::AnimListing Animations(const std::string& filter, size_t most) const override {
     ui::AnimListing out;
@@ -3736,6 +3835,7 @@ void Tick(float seconds) {
   if (g_doc->playing()) g_doc->Advance(seconds);
   FollowClips(g_doc->time(), PaceNow());
   Apply();
+  FollowLights(g_doc->playhead(), g_doc->playing());
 }
 
 std::string KnobName(Knob knob) {
@@ -3809,6 +3909,10 @@ void Shutdown() {
     if (kept.joinable()) kept.join();
   }
   RestoreLook();
+  // The lights are the level's again before the film is written for the next plugin: one that opened
+  // it while a light still stood as this film had it would take that for the level's own state, and
+  // leave the light so when its film let go (2026-12-09).
+  if (!lights::GiveBackAll(2500)) log::Line("lights: not every light was given back before the film was kept");
   std::lock_guard<std::mutex> lock(g_mutex);
   CarryFilmOut();
   g_ui.reset();
@@ -3831,6 +3935,7 @@ void RestoreLook() {
   DropHandCues();
   g_placed.clear();
   stage::KeepMarks({});   // and the actors are let go where they stand: the level is the person's again
+  lights::Keep({}, false);   // the lights go back to the level's state
 }
 
 void FlightStarted() {
@@ -4194,6 +4299,7 @@ constexpr std::pair<ui::DirectorUi::Page, const char*> kPages[] = {
     {ui::DirectorUi::Page::Look, "look"},
     {ui::DirectorUi::Page::World, "world"},
     {ui::DirectorUi::Page::Actor, "actor"},
+    {ui::DirectorUi::Page::Light, "light"},
 };
 }  // namespace
 
@@ -4209,7 +4315,7 @@ bool ShowPage(const std::string& name, std::string* error) {
     g_ui->ShowPage(page.first);
     return true;
   }
-  *error = "no such page: camera, look, world or actor";
+  *error = "no such page: camera, look, world, actor or light";
   return false;
 }
 
@@ -4899,6 +5005,120 @@ bool WalkStand(int item, double frame, Stand* out) {
   if (!actor) return false;
   *out = StandOf(*actor, frame, std::max(1, g_doc->film().fps), MeasuredGaits());
   return true;
+}
+
+namespace {
+
+const Item* LightItem(int item) {
+  for (const Item& one : g_doc->shot().items) {
+    if (one.id == item && one.kind == ItemKind::Light) return &one;
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+int AddLight(uintptr_t entity, std::string* error) {
+  lights::Light light;
+  if (!lights::Read(entity, &light)) {
+    *error = "that is no light of the level (light list shows them)";
+    return 0;
+  }
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  if (const int already = FilmLightItemAt(light.kind, light.position)) {
+    *error = "that light is the film's light " + std::to_string(already) + " already";
+    return 0;
+  }
+  int number = 1;
+  const auto used = [](const std::string& name) {
+    for (const Item& item : g_doc->shot().items) {
+      if (item.kind == ItemKind::Light && item.name == name) return true;
+    }
+    return false;
+  };
+  while (used("Light " + std::to_string(number))) ++number;
+  // As the editor's + does: one undo step, the selection left on its camera.
+  const int id = g_doc->AddItem(ItemKind::Light, "Light " + std::to_string(number), "add-light", false);
+  if (Item* item = g_doc->EditItem(id, "Add light", "add-light")) {
+    item->light = light.kind;
+    for (int i = 0; i < 3; ++i) item->position[i] = light.position[i];
+    item->detail = LightKindTitle(light.kind);
+  }
+  g_doc->EndGesture();
+  return id;
+}
+
+bool KeyLight(int item, int frame, bool on, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  if (!LightItem(item)) {
+    *error = "no light " + std::to_string(item) + " in the film";
+    return false;
+  }
+  // A key at another frame is put there as the editor puts it at the playhead, and the playhead (with
+  // a playing film's part of a frame) goes back where it was under the same lock.
+  const double time = g_doc->time();
+  if (frame >= 0) {
+    if (frame >= g_doc->shot().length) {
+      *error = "the film is " + std::to_string(g_doc->shot().length) + " frames long";
+      return false;
+    }
+    g_doc->SetPlayhead(frame);
+  }
+  const bool keyed = g_doc->KeyLight(item, on);
+  if (frame >= 0) g_doc->SetTime(time);
+  if (!keyed) {
+    *error = std::string("it is keyed ") + (on ? "on" : "off") + " there already";
+    return false;
+  }
+  return true;
+}
+
+bool RemoveLight(int item, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  if (!LightItem(item)) {
+    *error = "no light " + std::to_string(item) + " in the film";
+    return false;
+  }
+  Shot* shot = g_doc->EditShot("Remove light");
+  shot->items.erase(std::remove_if(shot->items.begin(), shot->items.end(), [&](const Item& one) { return one.id == item; }),
+                    shot->items.end());
+  return true;
+}
+
+bool UseLight(int item, bool used, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  if (!LightItem(item)) {
+    *error = "no light " + std::to_string(item) + " in the film";
+    return false;
+  }
+  g_doc->EditItem(item, used ? "Switch light by the film" : "Leave light to the level")->hidden = !used;
+  return true;
+}
+
+std::vector<LightState> FilmLights() {
+  std::vector<LightState> out;
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  for (const Item& item : g_doc->shot().items) {
+    if (item.kind != ItemKind::Light) continue;
+    LightState state;
+    state.item = item.id;
+    state.name = item.name;
+    state.kind = item.light;
+    for (int i = 0; i < 3; ++i) state.position[i] = item.position[i];
+    state.used = !item.hidden;
+    state.keys = item.keys;
+    state.switches = item.switches;
+    state.switches.resize(item.keys.size(), 1);
+    state.here = LightAt(item, g_doc->playhead());
+    state.now = FilmLightOf(item.id);
+    out.push_back(std::move(state));
+  }
+  return out;
 }
 
 bool ExportVideo(const std::string& path, const ExportSettings& settings, std::string* error) {

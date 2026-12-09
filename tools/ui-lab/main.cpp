@@ -25,7 +25,10 @@
 // (the stand-in makes soldiers, as the game does), makes-busy (and is busy with soldiers of its
 // own for its first frames), catalog (Select your actor, open), catalog-cast
 // (with actors in the film and a kind that cannot be made), catalog-preview (the one chosen shown
-// in the picture). look-dof-opening, browser-opening and settings-opening catch
+// in the picture), lights (two of the level's lights in the film, the Light page on the first,
+// keyed off where the playhead stands), lights-empty (the Light page with no light yet),
+// light-picking (the level's lights marked in the picture to pick one). look-dof-opening,
+// browser-opening and settings-opening catch
 // that window as it pops out, 30 ms after it opened.
 //
 // The picture is a stand-in (a drawn dawn street, or --backdrop). Nothing here talks to the
@@ -50,6 +53,7 @@
 #include "core/chord_reader.h"
 #include "core/film.h"
 #include "core/keymap.h"
+#include "core/light_track.h"
 #include "core/portrait.h"
 #include "core/portrait_pack.h"
 #include "core/protocol.h"
@@ -570,6 +574,79 @@ class LabHost : public ui::Host {
     }
     return false;
   }
+  bool FramePoint(const float point[3], float metres) override { return true; }
+  // The level's lights, as the plugin finds them (plugin/lights.h): a few lamps and lights about the
+  // stand-in street, some on and some off. A light of the film is held as its keys say at the playhead.
+  bool lights_ = false;
+  struct LabLight {
+    uint64_t id;
+    LightKind kind;
+    float position[3];
+    bool on;
+  };
+  std::vector<LabLight> lab_lights_ = {
+      {0x2001, LightKind::Lamp, {-962.5f, 202.6f, 168.0f}, true},
+      {0x2002, LightKind::Lamp, {-966.0f, 202.4f, 166.5f}, false},
+      {0x2003, LightKind::Spot, {-960.0f, 203.1f, 165.0f}, true},
+      {0x2004, LightKind::Sphere, {-967.5f, 200.4f, 170.0f}, true},
+      {0x2005, LightKind::Panel, {-958.5f, 201.8f, 169.5f}, false},
+      {0x2006, LightKind::Tube, {-964.0f, 203.4f, 162.0f}, true},
+  };
+  bool CanLight() const override { return lights_; }
+  const Item* FilmLightItem(const LabLight& light) const {
+    if (!film_) return nullptr;
+    for (const Item& item : film_->shot().items) {
+      if (item.kind != ItemKind::Light || item.light != light.kind) continue;
+      const float dx = item.position[0] - light.position[0], dy = item.position[1] - light.position[1],
+                  dz = item.position[2] - light.position[2];
+      if (dx * dx + dy * dy + dz * dz < 0.25f * 0.25f) return &item;
+    }
+    return nullptr;
+  }
+  float FromCamera(const float* position) const {
+    const float dx = position[0] - view_.position[0], dy = position[1] - view_.position[1],
+                dz = position[2] - view_.position[2];
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+  }
+  // On as the film has it at the playhead, else as the level has it.
+  bool LabLightOn(const LabLight& light) const {
+    const Item* item = FilmLightItem(light);
+    if (!item || item->hidden) return light.on;
+    const int wanted = LightAt(*item, film_->playhead());
+    return wanted == kLightAsTheLevelHasIt ? light.on : wanted == 1;
+  }
+  std::vector<ui::LightInfo> LevelLights(float metres, size_t most) const override {
+    std::vector<ui::LightInfo> out;
+    for (const LabLight& light : lab_lights_) {
+      ui::LightInfo info;
+      info.id = light.id;
+      info.kind = light.kind;
+      for (int i = 0; i < 3; ++i) info.position[i] = light.position[i];
+      info.on = LabLightOn(light);
+      info.distance = FromCamera(light.position);
+      if (info.distance > metres) continue;
+      const Item* item = FilmLightItem(light);
+      info.item = item ? item->id : 0;
+      out.push_back(info);
+    }
+    std::sort(out.begin(), out.end(), [](const ui::LightInfo& a, const ui::LightInfo& b) { return a.distance < b.distance; });
+    if (out.size() > most) out.resize(most);
+    return out;
+  }
+  ui::FilmLightNow FilmLight(int item_id) const override {
+    ui::FilmLightNow out;
+    out.looked = true;   // the stand-in knows its lights at once
+    for (const LabLight& light : lab_lights_) {
+      const Item* item = FilmLightItem(light);
+      if (!item || item->id != item_id) continue;
+      out.found = true;
+      out.on = LabLightOn(light);
+      out.held = !item->hidden && LightAt(*item, film_->playhead()) != kLightAsTheLevelHasIt;
+      out.own = light.on;
+      out.distance = FromCamera(light.position);
+    }
+    return out;
+  }
   Document* film_ = nullptr;
   ui::StageNow StageState() const override {
     ui::StageNow out;
@@ -1051,6 +1128,40 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     host->view_.roll = 0.0f;
   }
   if (state == "actor" || state == "actor-empty" || state == "actor-mark") editor->ShowPage(ui::DirectorUi::Page::Actor);
+  // "lights": two of the stand-in's lights in the film, the first keyed off and on again, the Light page
+  // on it with the playhead where it is off. "light-picking": the Lights' + clicked, the level's lights
+  // shown in the picture to pick from.
+  if (state == "lights" || state == "light-picking" || state == "lights-empty") host->lights_ = true;
+  if (state == "lights" || state == "light-picking") {
+    const int selected = doc->selected_id();
+    const int first = doc->AddItem(ItemKind::Light, "Light 1", "lab-lights", false);
+    Item* lamp = doc->EditItem(first, "Add light", "lab-lights");
+    lamp->light = LightKind::Lamp;
+    for (int i = 0; i < 3; ++i) lamp->position[i] = host->lab_lights_[0].position[i];
+    lamp->keys = {120, 300, 480};
+    lamp->switches = {0, 1, 0};
+    const int second = doc->AddItem(ItemKind::Light, "Light 2", "lab-lights", false);
+    Item* spot = doc->EditItem(second, "Add light", "lab-lights");
+    spot->light = LightKind::Spot;
+    for (int i = 0; i < 3; ++i) spot->position[i] = host->lab_lights_[2].position[i];
+    spot->keys = {60};
+    spot->switches = {1};
+    doc->EndGesture();
+    // An actor as well: the timeline lists cameras, actors and lights in the outliner's order.
+    host->GiveSoldier(doc->AddItem(ItemKind::Actor, "Actor 1"), 0x1001);
+    doc->EndGesture();
+    doc->Select(selected);
+    doc->SetPlayhead(200);
+    host->view_.position[0] = -963.0f;
+    host->view_.position[1] = 200.9f;
+    host->view_.position[2] = 177.0f;
+    host->view_.yaw = 0.0f;
+    host->view_.pitch = 0.08f;
+    host->view_.roll = 0.0f;
+    editor->RunAction("page-light");
+  }
+  if (state == "lights-empty") editor->RunAction("page-light");
+  if (state == "light-picking") editor->RunAction("add-light");
   if (state == "performance" || state == "performing" || state == "performance-timing") {
     // An actor with two performances on its track; in "performing", he plays one; in
     // "performance-timing" the first is picked, and the Actor page shows its timing.

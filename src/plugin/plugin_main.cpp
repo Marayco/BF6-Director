@@ -23,6 +23,7 @@
 #include "plugin/game_input.h"
 #include "plugin/game_window.h"
 #include "plugin/keys.h"
+#include "plugin/lights.h"
 #include "plugin/log.h"
 #include "plugin/overlay.h"
 #include "plugin/pipe_server.h"
@@ -88,6 +89,7 @@ DWORD WINAPI Worker(LPVOID) {
   stage::Init(context.build != nullptr);
   ground::Init(context.build != nullptr);
   anim_library::Init(context.build != nullptr);
+  lights::Init(context.build != nullptr);
   sl_tap::Init(context.build != nullptr);
   director::Init(context.build != nullptr);
   // Before the free camera: it comes on by itself within moments, and its first Block puts
@@ -115,6 +117,7 @@ DWORD WINAPI Worker(LPVOID) {
   const bool input_clean = game_input::Shutdown();
   tweaks::RestoreAll();
   director::Shutdown();
+  lights::Shutdown();  // the lights back to the level's state, through the game view's probe
   walker::Shutdown();  // its thread calls into the stage
   stage::Shutdown();  // before the seek: its thread waits on a scan
   seek::Shutdown();   // a scan's thread must not outlive the plugin

@@ -13,7 +13,12 @@
 
 namespace bf6d {
 
-enum class ItemKind { Actor, Vehicle, Camera, World };
+enum class ItemKind { Actor, Vehicle, Camera, World, Light };
+
+// The kinds of light a level has: a lamp (the game's light fixture: a ceiling tube, a lantern; it
+// may fade on and off) and the four kinds of light the engine draws by themselves (spot, sphere,
+// rectangle and tube).
+enum class LightKind : uint8_t { Lamp, Spot, Sphere, Panel, Tube };
 
 // What a camera sees from: where it is, the way it faces, and its lens. The angles are the
 // fly camera's (core/fly_camera.h), in radians; the field of view is in degrees. As a key of a
@@ -94,6 +99,12 @@ struct Item {
   float aperture = 2.8f;
   float focus_m = 5.0f;
   float shake = 0.0f;
+
+  // Light: one of the level's lights, found again by its kind and its place (`position`, metres),
+  // switched on and off at its keys. Before its first key it is as the level has it
+  // (core/light_track.h LightAt).
+  LightKind light = LightKind::Lamp;
+  std::vector<uint8_t> switches;   // at each of its keys, in the order of `keys`: 1 on, 0 off
 
   // World.
   float time_of_day = 12.0f;  // hours
@@ -181,6 +192,9 @@ class Document {
   bool KeyCamera(int item_id, const CameraView& view, std::string_view gesture = {});
   // The view of a camera's key at `frame`, or null when there is no such key.
   const CameraView* KeyView(int item_id, int frame) const;
+  // Keys a light at the playhead on or off: a new key, or the key there switched. False, and no undo
+  // step, for an item that is no light or a key that already says so.
+  bool KeyLight(int item_id, bool on, std::string_view gesture = {});
   bool RemoveKey(int item_id, int frame);
   // Moves a key to another frame of the shot; a camera's key keeps its view. False when
   // there is no key at `from`, when another key is at `to`, or when it would not move.

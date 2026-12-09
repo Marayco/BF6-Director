@@ -1159,7 +1159,10 @@ try {
     $r = Tool cmd --pid $g.id ui state
     Check 'ui page: the editor shows it' ($r.code -eq 0 -and $r.json.page -eq 'actor')
     $r = Tool cmd --pid $g.id ui page sideways
-    Check 'ui page: an unknown page is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'camera, look, world or actor')
+    Check 'ui page: an unknown page is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'camera, look, world, actor or light')
+    $r = Tool cmd --pid $g.id ui page light
+    Start-Sleep -Milliseconds 300
+    Check 'ui page: the Light page, though the stand-in has no lights' ($r.code -eq 0 -and (Tool cmd --pid $g.id ui state).json.page -eq 'light')
     $r = Tool cmd --pid $g.id ui page camera
     Start-Sleep -Milliseconds 300
     Check 'ui page: back to the Camera page' ($r.code -eq 0 -and (Tool cmd --pid $g.id ui state).json.page -eq 'camera')
@@ -1354,6 +1357,21 @@ try {
     Check 'film walk: a gait it does not know is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
     $r = Tool cmd --pid $g.id film walk at 99 10
     Check 'film walk at: no actor, no place' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor')
+    # light: the level's lights are found in the supported build only. In the stand-in there are none,
+    # the keeper does not run, and the film refuses a light the level does not have.
+    $r = Tool cmd --pid $g.id light state
+    Check 'light state: not supported in another program, the keeper not running' ($r.code -eq 0 -and
+      $r.json.supported -eq $false -and $r.json.running -eq $false -and $r.json.switches -eq 0 -and @($r.json.held).Count -eq 0)
+    $r = Tool cmd --pid $g.id light list
+    Check 'light list: no lights in another program' ($r.code -eq 0 -and $r.json.count -eq 0 -and @($r.json.lights).Count -eq 0)
+    $r = Tool cmd --pid $g.id light set 0x1000 off
+    Check 'light set: what is no light of the level is refused' ($r.code -ne 0 -and "$($r.json.error)" -match 'no light')
+    $r = Tool cmd --pid $g.id film light list
+    Check 'film light: no lights in a new film' ($r.code -eq 0 -and @($r.json.lights).Count -eq 0)
+    $r = Tool cmd --pid $g.id film light add 0x1000
+    Check 'film light add: refused where the level has no such light' ($r.code -ne 0 -and "$($r.json.error)" -match 'no light')
+    $r = Tool cmd --pid $g.id film light key 99 on
+    Check 'film light key: no key for a light the film does not have' ($r.code -ne 0 -and "$($r.json.error)" -match 'no light 99')
     $null = Tool cmd --pid $g.id fly off
     $null = Tool cmd --pid $g.id film clear
 

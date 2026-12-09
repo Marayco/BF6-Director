@@ -274,6 +274,27 @@ std::vector<WalkState> Walks();
 // Where the plan has the actor at `frame` (core/walk_plan.h StandAt). False for no such actor.
 bool WalkStand(int item, double frame, Stand* out);
 
+// The film's lights (core/light_track.h; the keeper is plugin/lights.h), for commands. AddLight takes
+// the level's light `entity` (lights::List) into the film and returns its item, 0 with the reason;
+// KeyLight keys a light on or off at `frame` (-1: the playhead).
+int AddLight(uintptr_t entity, std::string* error);
+bool KeyLight(int item, int frame, bool on, std::string* error);
+bool RemoveLight(int item, std::string* error);
+// Whether the film switches it (false: it is left as the level has it).
+bool UseLight(int item, bool used, std::string* error);
+struct LightState {
+  int item = 0;
+  std::string name;
+  LightKind kind = LightKind::Lamp;
+  float position[3] = {};
+  bool used = true;               // the film switches it (Item::hidden is false)
+  std::vector<int> keys;
+  std::vector<uint8_t> switches;  // one for each key: 1 on, 0 off
+  int here = -1;                  // as the film has it at the playhead: 1, 0, or -1 as the level has it
+  ui::FilmLightNow now;           // as the keeper has it
+};
+std::vector<LightState> FilmLights();
+
 // A video of the film as `settings` say (ui::Host::ExportVideo; core/export_settings.h). With no path
 // it goes to Documents\BF6 Director\Videos under the time: an MP4, or a folder of PNG frames. False
 // when one is being written; why the plan cannot be made is the outcome (VideoState).

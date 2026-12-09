@@ -129,6 +129,28 @@ struct ActorInfo {
   float distance = -1;        // metres from the camera; below 0 when there is no camera to measure from
 };
 
+// A light of the level (Host::LevelLights): what the Lights' + can take into the film.
+struct LightInfo {
+  uint64_t id = 0;            // the same for as long as the level is loaded
+  LightKind kind = LightKind::Lamp;
+  float position[3] = {};     // metres
+  bool on = false;            // as the game has it now
+  float distance = -1;        // metres from the camera; below 0 with none
+  int item = 0;               // the film's light that is it; 0 for none
+};
+
+// A light of the film as the host holds it (Host::FilmLight).
+struct FilmLightNow {
+  bool looked = false;        // the host has looked for it; until then (a few ms after an add) nothing is known
+  bool found = false;         // the level has it here
+  bool on = false;            // as the game has it now
+  bool held = false;          // the film holds it now; else it is as the level has it
+  bool own = true;            // on when the film first held it: what it goes back to
+  int fights = 0;             // times the level switched it back and the film switched it again
+  bool shared = false;        // another light of the film is the same light, and holds it
+  float distance = -1;        // metres from the camera; below 0 with none
+};
+
 // An animation clip of the level, as the animation browser lists it.
 struct AnimInfo {
   uint64_t id = 0;            // the same for as long as the level is loaded
@@ -340,6 +362,16 @@ class Host {
   // Moves the camera, keeping the way it faces, until the soldier stands in the middle of the
   // picture a few metres away. False when the soldier is gone or there is no camera to move.
   virtual bool FrameActor(uint64_t id) { return false; }
+  // The same for a point: the camera, facing the way it does, backs away from it to `metres`.
+  virtual bool FramePoint(const float point[3], float metres) { return false; }
+  // The level's lights (plugin/lights.h): lamps and lights by themselves, which a light of the film
+  // switches on and off at its keys. The host holds each light of the film as the film says at the
+  // playhead while the camera flies, and gives it back to the level's state when the film lets go
+  // of it. CanLight: it has lights at all.
+  virtual bool CanLight() const { return false; }
+  // Nearest the camera first, at most `most` of them within `metres`.
+  virtual std::vector<LightInfo> LevelLights(float metres, size_t most) const { return {}; }
+  virtual FilmLightNow FilmLight(int item) const { return {}; }
   // The stage (plugin/stage.h): an actor's soldier moved and cued through the game's own code.
   // All of it are requests: the host does them away from the drawing, and StageNow says how the
   // last one went. The cues are the level's ready-made performances (MotionMachine states).
@@ -438,7 +470,7 @@ struct ClipTimingBoxes {
 
 class DirectorUi {
  public:
-  enum class Page { Camera, Look, World, Actor };
+  enum class Page { Camera, Look, World, Actor, Light };
 
   DirectorUi(Document* document, Host* host);
 
@@ -513,6 +545,8 @@ class DirectorUi {
   const Layout& layout() const { return layout_; }
   // True from a kind's selection until the new actor is put down or given up.
   bool placing() const { return placing_; }
+  // True from the Lights' + until a light is taken or the picking given up.
+  bool picking_light() const { return picking_light_; }
   // The Settings window, a window of its own: the keys, each one changeable, and the editor.
   enum class SettingsPage { Keys, Editor };
   void OpenSettingsWindow(SettingsPage page);
@@ -754,6 +788,28 @@ class DirectorUi {
   double catalog_asked_at_ = -1;       // ImGui time the booth was last asked for a soldier
   uint64_t catalog_told_ = 0;          // the kind whose failure to be shown was told
   double catalog_wanted_until_ = -1;   // ImGui time until which it opens by itself once the soldiers are read
+  // lights_ui.cpp: the film's lights (core/light_track.h). The Lights' + shows the level's lights in
+  // the picture as markers, lit or dark as they are; a click on one takes it into the film (Esc gives
+  // up). A light's page keys it on or off at the playhead, its track on the timeline shows its keys
+  // and where the film has it on, and a double click in the outliner brings the camera to it.
+  void StartPickingLight();
+  void EndPickingLight();
+  void AddLightFrom(const LightInfo& light);
+  void DrawLightList(ImDrawList* list, float width);
+  void DrawLightPage();
+  // Markers over the level's lights while picking, and over the film's light shown on its page. True
+  // when the click was taken (picking).
+  bool LightsInPicture(ImDrawList* list, const CameraView& view, float aspect, bool hovered, bool flying);
+  void KeyShownLight(bool on);           // at the playhead
+  void RemoveLight(int item_id);
+  int ShownLight() const;                // the light the Light page shows: the chosen one, else the first; 0 none
+  bool lights_open_ = true;              // the outliner lists them
+  bool picking_light_ = false;           // the Lights' + was clicked: a click on a marker takes that light
+  uint64_t light_under_ = 0;             // the level's light under the pointer while picking
+  int light_ = 0;                        // the light the Light page shows
+  std::vector<LightInfo> level_lights_;  // as last read while picking
+  double level_lights_at_ = -1;          // ImGui time they were read
+
   // The World page's last row: the level's soldiers taken away, asked twice.
   void DrawClearLevel();
   Rect clear_rect_;                    // the button in the last frame; empty when it was not drawn

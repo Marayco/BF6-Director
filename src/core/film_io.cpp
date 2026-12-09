@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "core/json.h"
+#include "core/light_track.h"
 
 namespace bf6d {
 namespace {
@@ -27,11 +28,12 @@ const char* KindName(ItemKind kind) {
   if (kind == ItemKind::Vehicle) return "vehicle";
   if (kind == ItemKind::Camera) return "camera";
   if (kind == ItemKind::World) return "world";
+  if (kind == ItemKind::Light) return "light";
   return "actor";
 }
 
 bool KindFromName(const std::string& name, ItemKind* kind) {
-  for (const ItemKind known : {ItemKind::Actor, ItemKind::Vehicle, ItemKind::Camera, ItemKind::World}) {
+  for (const ItemKind known : {ItemKind::Actor, ItemKind::Vehicle, ItemKind::Camera, ItemKind::World, ItemKind::Light}) {
     if (name == KindName(known)) {
       *kind = known;
       return true;
@@ -105,6 +107,15 @@ Value ItemValue(const Item& item) {
   Value views = Value::Array();
   for (const CameraView& view : item.views) views.Push(ViewValue(view));
   out.Set("views", std::move(views));
+  // A light: which kind of the level's lights it is, and its switch at each key (1 on, 0 off).
+  if (item.kind == ItemKind::Light) {
+    out.Set("light", Value::String(LightKindName(item.light)));
+    Value switches = Value::Array();
+    for (size_t i = 0; i < item.keys.size(); ++i) {
+      switches.Push(Value::Number(i < item.switches.size() && item.switches[i] == 0 ? 0 : 1));
+    }
+    out.Set("switches", std::move(switches));
+  }
   Value clips = Value::Array();
   for (const Clip& clip : item.clips) {
     Value entry = Value::Object();
@@ -268,35 +279,46 @@ void ReadWalks(const Value& object, Item* item) {
 
 // An item's keys: in order of frame, one a frame, none before frame 0. A camera's keys keep the
 // views they came with, the n-th view of the file with the n-th key; a key without a view gets a
-// default one, and a view without a key goes. Of two keys on one frame, the later in the file wins.
+// default one, and a view without a key goes. A light's keys keep their switches the same way; a
+// key without one is on. Of two keys on one frame, the later in the file wins.
 void ReadKeys(const Value& object, Item* item) {
   struct Key {
     int frame;
     CameraView view;
+    uint8_t switched;
   };
   const bool camera = item->kind == ItemKind::Camera;
+  const bool light = item->kind == ItemKind::Light;
   const std::vector<Value>& frames = ListField(object, "keys");
   const std::vector<Value>& views = ListField(object, "views");
+  const std::vector<Value>& switches = ListField(object, "switches");
   std::vector<Key> found;
   for (size_t i = 0; i < frames.size(); ++i) {
     // A key that is not a frame a shot can have goes, and its view with it. The largest int is
     // left out too: the shot it would need is a frame longer than an int can count.
     const int frame = frames[i].as_int(-1);
     if (frame < 0 || frame == std::numeric_limits<int>::max()) continue;
-    Key key{frame, CameraView{}};
+    Key key{frame, CameraView{}, 1};
     if (camera && i < views.size()) key.view = ReadView(views[i]);
+    if (light && i < switches.size()) {
+      const Value& value = switches[i];
+      key.switched = value.is_bool() ? (value.as_bool() ? 1 : 0) : (value.as_number(1) == 0 ? 0 : 1);
+    }
     found.push_back(key);
   }
   std::stable_sort(found.begin(), found.end(), [](const Key& a, const Key& b) { return a.frame < b.frame; });
   item->keys.clear();
   item->views.clear();
+  item->switches.clear();
   for (const Key& key : found) {
     if (!item->keys.empty() && item->keys.back() == key.frame) {
       if (camera) item->views.back() = key.view;
+      if (light) item->switches.back() = key.switched;
       continue;
     }
     item->keys.push_back(key.frame);
     if (camera) item->views.push_back(key.view);
+    if (light) item->switches.push_back(key.switched);
   }
 }
 
@@ -309,6 +331,13 @@ void ReadItem(const Value& object, Item* item) {
   item->tape = IntField(object, "tape", defaults.tape);
   item->hidden = BoolField(object, "hidden", defaults.hidden);
   item->locked = BoolField(object, "locked", defaults.locked);
+  // An unknown kind of light is read as a lamp: the film still opens.
+  if (item->kind == ItemKind::Light) {
+    item->light = defaults.light;
+    if (const Value* light = object.Find("light"); light && light->is_string()) {
+      LightKindFromName(light->as_string(), &item->light);
+    }
+  }
   ReadKeys(object, item);
   for (const Value& clip : ListField(object, "clips")) {
     if (clip.is_object()) item->clips.push_back(ReadClip(clip));

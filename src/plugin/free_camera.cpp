@@ -15,6 +15,7 @@
 #include "plugin/fly.h"
 #include "plugin/game_input.h"
 #include "plugin/keys.h"
+#include "plugin/lights.h"
 #include "plugin/log.h"
 #include "plugin/overlay.h"
 #include "plugin/record.h"
@@ -534,6 +535,10 @@ bool Leave(std::string* error) {
   if (!world_time::Restore(&time_error)) log::Line("free camera off: %s", time_error.c_str());
   director::Stop();
   director::RestoreLook();
+  // The lights go back to the level's state before the view does: right after the view changes back the
+  // game passes no frame for about a second (seen at a swap's unload, 2026-12-09), and a give-back asked
+  // then waited for it, the next plugin's film already open.
+  if (!lights::GiveBackAll(1500)) log::Line("free camera off: not every light is the level's again yet");
   Objects objects;
   if (!Resolve(&objects, error)) return false;
   if (objects.mode != kModeGame && !SetMode(objects, kModeGame, error)) return false;

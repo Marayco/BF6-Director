@@ -263,6 +263,28 @@ void DirectorUi::BuildActions() {
     page_ = Page::Actor;
     panels_.right = true;
   });
+  add("page-light", "Show the light page", "View", ImGuiKey_None, 0, false, [this] {
+    page_ = Page::Light;
+    panels_.right = true;
+  });
+  // lights_ui.cpp: the film's lights.
+  add("add-light", "Add a light: click one of the level's lights in the picture", "Light", ImGuiKey_None, 0, false, [this] {
+    if (picking_light_) {
+      EndPickingLight();
+    } else {
+      StartPickingLight();
+    }
+  });
+  add("light-on", "Key the light on at the playhead", "Light", ImGuiKey_None, 0, false, [this] { KeyShownLight(true); });
+  add("light-off", "Key the light off at the playhead", "Light", ImGuiKey_None, 0, false, [this] { KeyShownLight(false); });
+  add("remove-light", "Remove this light", "Light", ImGuiKey_None, 0, false, [this] {
+    const int shown = ShownLight();
+    if (shown == 0) {
+      Notify("There is no light to remove.");
+      return;
+    }
+    RemoveLight(shown);
+  });
   add("look-game", "Look: the game's own", "Look", ImGuiKey_None, 0, false, [this] { ApplyPreset(LookPreset::Game); });
   add("look-natural", "Look: natural", "Look", ImGuiKey_None, 0, false, [this] { ApplyPreset(LookPreset::Natural); });
   add("look-film", "Look: film", "Look", ImGuiKey_None, 0, false, [this] { ApplyPreset(LookPreset::Film); });
@@ -497,7 +519,7 @@ void DirectorUi::FollowKeyPicks() {
   const std::vector<int> none;
   const std::vector<int>* keys = &none;
   for (const Item& item : doc_->shot().items) {
-    if (item.id == key_picks_.item && item.kind == ItemKind::Camera) keys = &item.keys;
+    if (item.id == key_picks_.item && (item.kind == ItemKind::Camera || item.kind == ItemKind::Light)) keys = &item.keys;
   }
   KeepPicks(&key_picks_, *keys);
   if (key_picks_.frames.empty()) key_focus_ = false;
@@ -1197,7 +1219,11 @@ void DirectorUi::DrawActorsInPicture() {
   bool click_taken = false;   // the click that ended a turn picks nobody
   // walk_tool.cpp: the walks' points, and the walk tool's clicks on the ground.
   if (placing_) EndWalkTool();
-  if (!placing_ && !following_ && WalkInput(list, view, aspect, u, v, hovered, flying)) click_taken = true;
+  if (placing_ && picking_light_) EndPickingLight();
+  // lights_ui.cpp: the level's lights while one is picked, and the one the Light page shows.
+  const bool lights_took = !placing_ && !following_ && LightsInPicture(list, view, aspect, hovered, flying);
+  if (lights_took) click_taken = true;
+  if (!placing_ && !following_ && !lights_took && WalkInput(list, view, aspect, u, v, hovered, flying)) click_taken = true;
   // A new actor being placed. Once his soldier is there the actor himself goes where the pointer is
   // on the ground, facing the camera, and a click puts him down; before that his outline shows the
   // place, and a click is where he comes to. One put down before he came is shown where until he
@@ -1456,6 +1482,8 @@ void DirectorUi::HandleShortcuts() {
   if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
     if (placing_) {
       EndPlacing(false);
+    } else if (picking_light_) {
+      EndPickingLight();   // lights_ui.cpp
     } else if (following_) {
       EndFollowing(false);
     } else if (walk_actor_ != 0) {

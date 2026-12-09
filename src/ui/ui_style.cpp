@@ -572,6 +572,12 @@ void DrawIcon(ImDrawList* list, Icon icon, ImVec2 center, float size, ImU32 colo
       }
       break;
     }
+    case Icon::Light:
+      // A bulb: the glass, its neck and the cap under it.
+      list->AddCircleFilled(p(8, 6.4f), 4.3f * u, colour, 20);
+      list->AddQuadFilled(p(5.6f, 9.2f), p(10.4f, 9.2f), p(9.6f, 11.4f), p(6.4f, 11.4f), colour);
+      list->AddRectFilled(p(6.3f, 12.1f), p(9.7f, 13.9f), colour, u * 0.6f);
+      break;
     case Icon::Shot:
       // A clapper: board and angled sticks.
       list->AddRectFilled(p(2.5f, 6.8f), p(13.5f, 13), colour, u * 1.2f);

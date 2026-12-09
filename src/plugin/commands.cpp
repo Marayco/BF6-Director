@@ -42,6 +42,7 @@
 #include "plugin/sl_tap.h"
 #include "plugin/tweaks.h"
 #include "plugin/vtable_probe.h"
+#include "plugin/light_commands.h"
 #include "plugin/walk_commands.h"
 #include "xhook/core/memory.hpp"
 
@@ -1190,7 +1191,7 @@ std::string Ui(const Tokens& t) {
     return Reply().Bool("ok", true).Done();
   }
   if (t.size() != 2 || (t[1] != "on" && t[1] != "off" && t[1] != "state")) {
-    return protocol::Error("usage: ui on | ui off | ui state | ui page <camera|look|world|actor> | ui run <action> | ui fault");
+    return protocol::Error("usage: ui on | ui off | ui state | ui page <camera|look|world|actor|light> | ui run <action> | ui fault");
   }
   if (t[1] != "state") {
     std::string error;
@@ -1597,10 +1598,12 @@ std::string FilmCommand(const Tokens& t) {
   const std::string usage = "usage: film state | film key | film unkey [frame] | film playhead <frame> | "
                             "film play [cinematic] | film stop | film pause | film clear | film length <frames> | "
                             "film move <from> <to> | film ease <frame> <smooth|ease|ease-in|ease-out|linear|hold> | "
-                            "film speed <0.05 to 4> | film view camera|free | film clip list|add|remove";
+                            "film speed <0.05 to 4> | film view camera|free | film clip list|add|remove | "
+                            "film walk ... | film light list|add|key|use|remove";
   if (t.size() < 2) return protocol::Error(usage);
   if (t[1] == "clip") return FilmClips(t);
   if (t[1] == "walk") return walk_commands::Film(t);
+  if (t[1] == "light") return light_commands::Film(t);
   std::string error;
   bool done = true;
   int a = 0;
@@ -3207,6 +3210,7 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "actor") return Actor(t);
   if (name == "stage") return StageCommand(t);
   if (name == "ground") return GroundCommand(t);
+  if (name == "light") return light_commands::Light(t);
   if (name == "anim") return Anim(t);
   if (name == "seek") return Seek(t);
   if (name == "watch") return Watch(t);

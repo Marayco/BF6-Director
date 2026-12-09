@@ -295,6 +295,7 @@ void DirectorUi::DrawOutliner() {
   in_use = Camera();
   if (in_use) DrawKeyList(list, width, fps, *in_use);   // removes a key only once its list is drawn
   DrawActorList(list, width);
+  DrawLightList(list, width);   // lights_ui.cpp
   ImGui::Dummy(ImVec2(width, px(12)));
   ImGui::EndChild();
   ImGui::PopStyleVar();
@@ -539,7 +540,8 @@ float DirectorUi::PageStrip(ImVec2 pos, float width) {
     Page page;
     const char* label;
   };
-  static const Tab tabs[] = {{Page::Camera, "Camera"}, {Page::Look, "Look"}, {Page::World, "World"}, {Page::Actor, "Actor"}};
+  static const Tab tabs[] = {{Page::Camera, "Camera"}, {Page::Look, "Look"}, {Page::World, "World"}, {Page::Actor, "Actor"},
+                             {Page::Light, "Light"}};
   constexpr int kTabs = static_cast<int>(sizeof(tabs) / sizeof(tabs[0]));
   const float height = px(32);
   // Words only, the page shown in amber. Each tab is as wide as its word needs with room either
@@ -842,6 +844,10 @@ void DirectorUi::DrawPage(Page page) {
 
   if (page == Page::Actor) {
     DrawActorPage();
+    return;
+  }
+  if (page == Page::Light) {
+    DrawLightPage();   // lights_ui.cpp
     return;
   }
   if (page == Page::Look && host_->Has(Knob::LookVignette)) PresetRow();
@@ -1903,12 +1909,23 @@ void DirectorUi::DrawTimeline() {
   const float row = px(30);
   const ImVec2 mouse = ImGui::GetIO().MousePos;
   const Item* in_use = Camera();
-  for (const Item& item : shot.items) {
-    if (item.kind != ItemKind::Camera) continue;
+  // The cameras' tracks here, the lights' (lights_ui.cpp) after the actors', in the outliner's order:
+  // their keys are picked, dragged and swept alike. A light is never selected, as the picture is seen
+  // through the selected camera: a click on its track shows it on the Light page instead.
+  const auto keyed_track = [&](const Item& item) {
+    const bool light = item.kind == ItemKind::Light;
     const ImVec2 at = ImGui::GetCursorScreenPos();
-    const bool current = in_use && item.id == in_use->id;
+    const bool current = light ? item.id == light_ : in_use && item.id == in_use->id;
     ImGui::PushID(item.id);
-    if (ImGui::InvisibleButton("##head", ImVec2(header, row))) doc_->Select(item.id);
+    if (ImGui::InvisibleButton("##head", ImVec2(header, row))) {
+      if (light) {
+        light_ = item.id;
+        page_ = Page::Light;
+        panels_.right = true;
+      } else {
+        doc_->Select(item.id);
+      }
+    }
     const bool head_hovered = ImGui::IsItemHovered();
     ImGui::SameLine(0, 0);
     ImGui::InvisibleButton("##lane", ImVec2(area.w - header, row));
@@ -1931,7 +1948,11 @@ void DirectorUi::DrawTimeline() {
     // that brings the playhead there.
     const ImGuiIO& io = ImGui::GetIO();
     if (ImGui::IsItemActivated()) {
-      doc_->Select(item.id);
+      if (light) {
+        light_ = item.id;
+      } else {
+        doc_->Select(item.id);
+      }
       drag_item_ = 0;
       lane_sweep_item_ = 0;
       if (under >= 0) {
@@ -2016,7 +2037,8 @@ void DirectorUi::DrawTimeline() {
     RowPlate(rows, ImVec2(at.x + px(6), at.y + px(1)), ImVec2(at.x + header - px(6), at.y + row - px(1)), current,
              head_hovered || lane_hovered);
     TapeStrip(rows, ImVec2(at.x + px(14), at.y + px(8)), ImVec2(at.x + px(19), at.y + row - px(8)), Tape(item.tape), px(1.5f));
-    DrawIcon(rows, Icon::Camera, ImVec2(at.x + px(34), at.y + row * 0.5f), px(15), current ? color::kText : color::kTextDim);
+    DrawIcon(rows, light ? Icon::Light : Icon::Camera, ImVec2(at.x + px(34), at.y + row * 0.5f), px(15),
+             current ? color::kText : color::kTextDim);
     DrawTextFit(rows, fonts_.body, ImVec2(at.x + px(50), at.y + std::round((row - fonts_.body->FontSize) * 0.5f)),
                 header - px(62), current ? color::kText : Hex(0xC8C8C8), item.name);
 
@@ -2030,9 +2052,27 @@ void DirectorUi::DrawTimeline() {
     }
     HLine(rows, lane_min.x, lane_max.x, at.y + row - Pixel(), Hex(0x0B0B0B));
 
-    // Where the camera moves: a band from its first key to its last.
     const float cy = at.y + row * 0.5f;
-    if (item.keys.size() >= 2) {
+    if (light) {
+      // When the film has the light on: a band in its tape from each key that switches it on to the
+      // next key, a thin dark line while it is off; before its first key, nothing (the level's own).
+      for (size_t i = 0; i < item.keys.size(); ++i) {
+        const bool on = i >= item.switches.size() || item.switches[i] != 0;
+        const float x0 = frame_x(item.keys[i]);
+        const float x1 = i + 1 < item.keys.size() ? frame_x(item.keys[i + 1]) : lane_x + lane_w;
+        if (on) {
+          rows->AddRectFilled(ImVec2(x0, cy - px(4)), ImVec2(x1, cy + px(4)), Tape(item.tape, current ? 150u : 95u), px(2));
+        } else {
+          rows->AddRectFilled(ImVec2(x0, cy - px(1)), ImVec2(x1, cy + px(1)), Hex(0x3C3C3C), px(1));
+        }
+      }
+      if (item.keys.empty() && (current || lane_hovered)) {
+        rows->AddText(fonts_.caption, fonts_.caption->FontSize,
+                      ImVec2(lane_x + px(4), at.y + std::round((row - fonts_.caption->FontSize) * 0.5f)), color::kTextFaint,
+                      "No keys yet: On or Off at the playhead on the Light page. Until its first key it is as the level has it");
+      }
+    } else if (item.keys.size() >= 2) {
+      // Where the camera moves: a band from its first key to its last.
       const float x0 = frame_x(item.keys.front());
       const float x1 = frame_x(item.keys.back());
       rows->AddRectFilled(ImVec2(x0, cy - px(2)), ImVec2(x1, cy + px(2)), Tape(item.tape, current ? 120u : 70u), px(2));
@@ -2044,7 +2084,8 @@ void DirectorUi::DrawTimeline() {
       rows->AddRectFilled(sweep_min, sweep_max, WithAlpha(color::Accent(), 34), px(2));
       rows->AddRect(sweep_min, sweep_max, WithAlpha(color::Accent(), 150), px(2), 0, Pixel());
     }
-    for (const int key : item.keys) {
+    for (size_t k = 0; k < item.keys.size(); ++k) {
+      const int key = item.keys[k];
       const bool here = key == doc_->playhead() && current;
       const bool picked = Picked(key_picks_, item.id, key);
       const bool lifted = dragging && picked;
@@ -2056,8 +2097,13 @@ void DirectorUi::DrawTimeline() {
         rows->AddQuadFilled(ImVec2(centre.x, centre.y - rim), ImVec2(centre.x + rim, centre.y), ImVec2(centre.x, centre.y + rim),
                             ImVec2(centre.x - rim, centre.y), color::Accent());
       }
-      KeyDiamond(rows, centre, r, here || lifted ? color::kText : Tape(item.tape));
+      // A light's key that switches it off is dark.
+      const bool off = light && k < item.switches.size() && item.switches[k] == 0;
+      KeyDiamond(rows, centre, r, here || lifted ? color::kText : off ? Hex(0x4A4A4A) : Tape(item.tape));
     }
+  };
+  for (const Item& item : shot.items) {
+    if (item.kind == ItemKind::Camera) keyed_track(item);
   }
 
   // The actors' tracks: what each performs, and when (core/performance.h). A clip is a cue of the
@@ -2235,6 +2281,9 @@ void DirectorUi::DrawTimeline() {
       }
     }
     rows->PopClipRect();
+  }
+  for (const Item& item : shot.items) {
+    if (item.kind == ItemKind::Light) keyed_track(item);
   }
   if (dropped_clip >= 0) {
     const AnimInfo& clip = anims_.shown[static_cast<size_t>(dropped_clip)];

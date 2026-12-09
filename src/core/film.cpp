@@ -5,6 +5,8 @@
 #include <cmath>
 #include <utility>
 
+#include "core/light_track.h"
+
 namespace bf6d {
 namespace {
 
@@ -208,9 +210,11 @@ Document::Document(Film film) {
   for (Shot& shot : state_.film.shots) {
     if (shot.id == 0) shot.id = next_id_++;
     if (shot.length < 1) shot.length = 1;
-    // Every key of a camera has a view, so the two lists can be walked together.
+    // Every key of a camera has a view, and every key of a light a switch (on, where one was lost),
+    // so the lists can be walked together.
     for (Item& item : shot.items) {
       if (item.kind == ItemKind::Camera) item.views.resize(item.keys.size());
+      if (item.kind == ItemKind::Light) item.switches.resize(item.keys.size(), 1);
     }
   }
 }
@@ -448,6 +452,7 @@ int Document::AddItem(ItemKind kind, std::string name, std::string_view gesture,
   BeginEdit("Add " + std::string(kind == ItemKind::Actor     ? "actor"
                                  : kind == ItemKind::Vehicle ? "vehicle"
                                  : kind == ItemKind::Camera  ? "camera"
+                                 : kind == ItemKind::Light   ? "light"
                                                              : "world"),
             gesture);
   Shot& current = state_.film.shots[static_cast<size_t>(state_.shot)];
@@ -486,12 +491,35 @@ bool Document::ToggleKey() {
   if (std::binary_search(current->keys.begin(), current->keys.end(), playhead_)) {
     return RemoveKey(state_.selected, playhead_);
   }
+  // A light's key is the other state than the film has it in there: off where it asks nothing yet.
+  const uint8_t switched = current->kind == ItemKind::Light && LightAt(*current, playhead_) == 0 ? 1 : 0;
   BeginEdit("Add key", {});
   Item* item = FindItem(state_.selected);
   const auto at = std::upper_bound(item->keys.begin(), item->keys.end(), playhead_);
   const auto index = at - item->keys.begin();
   item->keys.insert(at, playhead_);
   if (item->kind == ItemKind::Camera) item->views.insert(item->views.begin() + index, CameraView{});
+  if (item->kind == ItemKind::Light) item->switches.insert(item->switches.begin() + index, switched);
+  return true;
+}
+
+bool Document::KeyLight(int item_id, bool on, std::string_view gesture) {
+  const Item* current = FindItem(item_id);
+  if (!current || current->kind != ItemKind::Light) return false;
+  const auto found = std::lower_bound(current->keys.begin(), current->keys.end(), playhead_);
+  const size_t index = static_cast<size_t>(found - current->keys.begin());
+  const bool present = found != current->keys.end() && *found == playhead_;
+  const uint8_t value = on ? 1 : 0;
+  if (present && index < current->switches.size() && current->switches[index] == value) return false;
+  BeginEdit(on ? "Light on" : "Light off", gesture);
+  Item* item = FindItem(item_id);
+  item->switches.resize(item->keys.size(), 1);
+  if (present) {
+    item->switches[index] = value;
+  } else {
+    item->keys.insert(item->keys.begin() + static_cast<std::ptrdiff_t>(index), playhead_);
+    item->switches.insert(item->switches.begin() + static_cast<std::ptrdiff_t>(index), value);
+  }
   return true;
 }
 
@@ -533,6 +561,9 @@ bool Document::RemoveKey(int item_id, int frame) {
   const auto index = at - item->keys.begin();
   item->keys.erase(at);
   if (item->kind == ItemKind::Camera) item->views.erase(item->views.begin() + index);
+  if (item->kind == ItemKind::Light && static_cast<size_t>(index) < item->switches.size()) {
+    item->switches.erase(item->switches.begin() + index);
+  }
   return true;
 }
 
@@ -544,17 +575,25 @@ bool Document::MoveKey(int item_id, int from, int to, std::string_view gesture) 
   BeginEdit("Move key", gesture);
   Item* item = FindItem(item_id);
   const bool camera = item->kind == ItemKind::Camera;
+  const bool light = item->kind == ItemKind::Light;
+  if (light) item->switches.resize(item->keys.size(), 1);
   const auto old_index = std::lower_bound(item->keys.begin(), item->keys.end(), from) - item->keys.begin();
   CameraView view;
+  uint8_t switched = 1;
   if (camera) {
     view = item->views[static_cast<size_t>(old_index)];
     item->views.erase(item->views.begin() + old_index);
+  }
+  if (light) {
+    switched = item->switches[static_cast<size_t>(old_index)];
+    item->switches.erase(item->switches.begin() + old_index);
   }
   item->keys.erase(item->keys.begin() + old_index);
   const auto at = std::lower_bound(item->keys.begin(), item->keys.end(), to);
   const auto index = at - item->keys.begin();
   item->keys.insert(at, to);
   if (camera) item->views.insert(item->views.begin() + index, view);
+  if (light) item->switches.insert(item->switches.begin() + index, switched);
   return true;
 }
 
@@ -582,20 +621,25 @@ int Document::MoveKeys(int item_id, const std::vector<int>& frames, int delta, s
   BeginEdit(count == 1 ? "Move key" : "Move keys", gesture);
   Item* item = FindItem(item_id);
   const bool camera = item->kind == ItemKind::Camera;
+  const bool light = item->kind == ItemKind::Light;
+  if (light) item->switches.resize(item->keys.size(), 1);
   struct Key {
     int frame;
     CameraView view;
+    uint8_t switched;
   };
   std::vector<Key> keys;
   keys.reserve(item->keys.size());
   for (size_t i = 0; i < item->keys.size(); ++i) {
     const int frame = item->keys[i];
-    keys.push_back({asked(frame) ? frame + delta : frame, camera && i < item->views.size() ? item->views[i] : CameraView{}});
+    keys.push_back({asked(frame) ? frame + delta : frame, camera && i < item->views.size() ? item->views[i] : CameraView{},
+                    light ? item->switches[i] : uint8_t{1}});
   }
   std::stable_sort(keys.begin(), keys.end(), [](const Key& a, const Key& b) { return a.frame < b.frame; });
   for (size_t i = 0; i < keys.size(); ++i) {
     item->keys[i] = keys[i].frame;
     if (camera && i < item->views.size()) item->views[i] = keys[i].view;
+    if (light) item->switches[i] = keys[i].switched;
   }
   return delta;
 }
@@ -609,15 +653,19 @@ int Document::RemoveKeys(int item_id, const std::vector<int>& frames) {
   BeginEdit(count == 1 ? "Remove key" : "Remove keys", {});
   Item* item = FindItem(item_id);
   const bool camera = item->kind == ItemKind::Camera;
+  const bool light = item->kind == ItemKind::Light;
+  if (light) item->switches.resize(item->keys.size(), 1);
   size_t kept = 0;
   for (size_t i = 0; i < item->keys.size(); ++i) {
     if (asked(item->keys[i])) continue;
     item->keys[kept] = item->keys[i];
     if (camera && i < item->views.size() && kept < item->views.size()) item->views[kept] = item->views[i];
+    if (light) item->switches[kept] = item->switches[i];
     ++kept;
   }
   item->keys.resize(kept);
   if (camera) item->views.resize(kept);
+  if (light) item->switches.resize(kept);
   return count;
 }
 
