@@ -14,6 +14,7 @@
 #include "core/motion.h"
 #include "core/time_control.h"
 #include "core/timecode.h"
+#include "core/walk_plan.h"
 #include "core/window_frame.h"
 #include "imgui_internal.h"
 #include "ui/key_codes.h"
@@ -46,6 +47,10 @@ bool ChordPressed(const Chord& chord, bool repeat) {
 
 // The undo step a new actor is added and placed in while the pointer carries it.
 constexpr char kPlaceGesture[] = "place-actor";
+
+// How near a walk's dot a click picks it, of the picture's height: walk_tool.cpp's kPointReach, which
+// WalkInput picks with. The two must agree.
+constexpr float kWalkPointReach = 0.014f;
 
 // A heading in degrees, 0 up to 360, as an actor keeps its facing.
 float DegreesOf(float radians) {
@@ -670,6 +675,7 @@ void DirectorUi::RemovePickedClip() {
 // from there (DrawActorsInPicture) until a click puts him down.
 void DirectorUi::BeginPlacing(uint64_t kind, const std::string& kind_name, const std::string& kit) {
   if (following_) EndFollowing(true);
+  if (vehicle_following_) EndVehicleFollowing(true);   // vehicles_ui.cpp: no vehicle turns under a new actor
   placing_kind_ = kind;
   placing_name_ = kind_name;
   placing_kit_ = kit;
@@ -1116,6 +1122,17 @@ bool DirectorUi::ActorFeet(const Item& item, float out[3]) const {
   return true;
 }
 
+// As WalkInput's point_under picks (walk_tool.cpp): the walks of the picked actors and of the one the
+// walk tool draws for.
+bool DirectorUi::WalkPointUnder(const CameraView& view, float aspect, float u, float v) const {
+  for (const Item& item : doc_->shot().items) {
+    if (item.kind != ItemKind::Actor || item.hidden || item.walks.empty()) continue;
+    if (!picks_.count(item.id) && item.id != walk_actor_) continue;
+    if (WalkPointAt(item.walks, view, aspect, u, v, kWalkPointReach).walk >= 0) return true;
+  }
+  return false;
+}
+
 void DirectorUi::MarkActor(int item_id, const float position[3], const char* label, const char* gesture) {
   Item* item = doc_->EditItem(item_id, label, gesture);
   if (!item) return;
@@ -1268,10 +1285,11 @@ void DirectorUi::DrawActorsInPicture() {
   const bool lights_took = !placing_ && !following_ && LightsInPicture(list, view, aspect, hovered, flying);
   if (lights_took) click_taken = true;
   // vehicles_ui.cpp: the film's vehicles, a new one carried by the pointer, and their drags. An actor
-  // under the pointer keeps the click.
+  // under the pointer keeps the click, and so does a point of a walk (WalkInput, below).
   const bool over_actor = hovered && !candidates.empty() && SoldierAt(view, aspect, u, v, candidates, kReach) != 0;
+  const bool over_walk_point = hovered && WalkPointUnder(view, aspect, u, v);
   const bool vehicles_took = !placing_ && !following_ && !lights_took && !picking_light_ &&
-                             VehiclesInPicture(list, view, aspect, u, v, hovered, flying, over_actor);
+                             VehiclesInPicture(list, view, aspect, u, v, hovered, flying, over_actor, over_walk_point);
   if (vehicles_took) click_taken = true;
   if (!placing_ && !following_ && !lights_took && !vehicles_took && !placing_vehicle_ && !vehicle_following_ &&
       WalkInput(list, view, aspect, u, v, hovered, flying)) {
@@ -1575,7 +1593,8 @@ void DirectorUi::HandleShortcuts() {
       NotePopOut(front, false);
     } else if (panels_.clean) {
       panels_.clean = false;
-    } else if (turning_ && !dragging_) {
+    } else if (turning_ && !dragging_ && !vehicle_dragged_) {
+      // Not halfway through a drag that turns: it would go on as one that moves.
       turning_ = false;
       Notify("Moving: drag an actor to move the picked ones.");
     }

@@ -68,6 +68,7 @@ void DirectorUi::OpenCatalog() {
   }
   StopPlayback();
   if (following_) EndFollowing(true);
+  if (vehicle_following_) EndVehicleFollowing(true);   // vehicles_ui.cpp: it would turn as the pointer goes over the cards
   if (dragging_) doc_->EndGesture();
   dragging_ = false;
   palette_open_ = false;

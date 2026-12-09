@@ -805,6 +805,179 @@ def test_folding_perform() -> None:
     check("another click brings it back", unfolded.get("perform_open") is True and box(unfolded, "cues_at")[3] > 0)
 
 
+def vehicles(result: dict) -> list:
+    return result.get("vehicles") or []
+
+
+def vehicle(result: dict, name: str) -> dict:
+    for one in vehicles(result):
+        if one.get("name") == name:
+            return one
+    return {}
+
+
+def where(one: dict) -> tuple:
+    return (one.get("x", 0.0), one.get("y", 0.0), one.get("z", 0.0))
+
+
+def on_screen(one: dict, dx: float = 0.0, dy: float = 0.0) -> str:
+    """The middle of a vehicle's ground in the picture, `dx` and `dy` pixels off it."""
+    x, y = one.get("at") or [-1, -1]
+    return f"{x + dx:.0f},{y + dy:.0f}"
+
+
+def row_of(one: dict) -> str:
+    x, y, w, h = one.get("row") or [0, 0, 0, 0]
+    return f"{x + w / 2:.0f},{y + h / 2:.0f}"
+
+
+def same_place(a: dict, b: dict) -> bool:
+    return bool(a) and bool(b) and apart(where(a), where(b)) < 0.001
+
+
+def test_vehicles_and_walks() -> None:
+    # "vehicle-walk": Actor 1 on his mark, an M1 Abrams ahead to his right (2026-12-09 review: a click on a
+    # vehicle's ground was taken by the vehicle while the walk tool was on, and from a walk point on it).
+    start = lab("wait", state="vehicle-walk")
+    tank = vehicle(start, "M1 Abrams")
+    check("the lab shows the tank in the picture", (tank.get("at") or [-1])[0] > box(start, "monitor_at")[0])
+    on_tank = on_screen(tank)
+    clear = in_picture(start, 0.40, 0.86)   # ground with nothing on it, before him
+    beside = in_picture(start, 0.55, 0.80)
+    drawn = lab(f"run draw-walk; wait; move {on_tank}; down; up; wait; move {clear}; down; up; wait", state="vehicle-walk")
+    check("with the walk tool a click on a vehicle's ground adds a point to the walk",
+          len(walks(drawn)) == 1 and walks(drawn)[0].get("points") == 2)
+    check("and leaves the vehicle where it stands", same_place(vehicle(drawn, "M1 Abrams"), tank))
+
+    dragged = lab(f"run draw-walk; wait; move {on_tank}; down; up; wait; move {clear}; down; up; wait; esc; esc up; wait; "
+                  f"move {on_tank}; down; wait; move {beside}; wait; up; wait", state="vehicle-walk")
+    check("a walk point on a vehicle's ground is dragged, not the vehicle",
+          same_place(vehicle(dragged, "M1 Abrams"), tank) and dragged.get("undo") == "Move walk point")
+
+    # Delete goes to what the last click took (2026-12-09 review: a walk point picked before a vehicle was
+    # taken was removed, and the vehicle stayed).
+    removed = lab(f"run draw-walk; wait; move {clear}; down; up; wait; move {beside}; down; up; wait; esc; esc up; wait; "
+                  f"move {clear}; down; up; wait; move {on_tank}; down; up; wait; run unkey; wait", state="vehicle-walk")
+    check("Delete after a click on a vehicle removes the vehicle",
+          vehicles(removed) == [] and "Removed M1 Abrams" in removed.get("said", ""))
+    check("and not the walk point picked before it", len(walks(removed)) == 1 and walks(removed)[0].get("points") == 2)
+
+
+def test_turning_a_vehicle() -> None:
+    # "vehicles-apart": an M1 Abrams (heading 300) and a UH-60 (heading 30) farther off, the Vehicle page on the tank.
+    start = lab("wait", state="vehicles-apart")
+    tank, heli = vehicle(start, "M1 Abrams"), vehicle(start, "UH-60 Black Hawk")
+    check("the lab shows both vehicles", tank.get("heading") == 300 and heli.get("heading") == 30)
+    take_tank = f"move {on_screen(tank)}; down; up; wait"
+    follow = f"{take_tank}; run rotate-actors; wait; move {on_screen(tank, 60)}; wait"
+
+    turned = lab(follow, state="vehicles-apart")
+    check("R turns the vehicle taken last with the mouse",
+          turned.get("vehicle_following") is True and vehicle(turned, "M1 Abrams").get("heading") != 300)
+
+    # Esc gives the turn up whole, with nothing to redo (2026-12-09 review: Esc ran Undo, leaving the turn
+    # to redo and undoing only the last part of a turn split by another edit).
+    given_up = lab(f"{follow}; esc; esc up; wait", state="vehicles-apart")
+    check("Esc gives the turn up: it faces as before",
+          given_up.get("vehicle_following") is False and vehicle(given_up, "M1 Abrams").get("heading") == 300)
+    check("with nothing of it to undo or redo",
+          given_up.get("can_redo") is False and given_up.get("undo") == start.get("undo"))
+    split = lab(f"{follow}; run add-camera; wait; move {on_screen(tank, 120)}; wait; esc; esc up; wait", state="vehicles-apart")
+    check("a turn split by another edit is given up whole",
+          vehicle(split, "M1 Abrams").get("heading") == 300 and split.get("can_redo") is False)
+
+    # The turn is the vehicle's it began on (2026-12-09 review: R turned whichever vehicle the page showed).
+    other = lab(f"{follow}; move {row_of(heli)}; wait; down; up; wait; move {on_screen(tank, 200)}; wait", state="vehicles-apart")
+    check("the lab lays out the vehicles' rows", (heli.get("row") or [0, 0, 0, 0])[2] > 0)
+    check("showing another vehicle ends the turn, kept",
+          other.get("vehicle_following") is False and vehicle(other, "M1 Abrams").get("heading") != 300)
+    check("and leaves the other one as it faced", vehicle(other, "UH-60 Black Hawk").get("heading") == 30)
+
+    clear = in_picture(start, 0.85, 0.85)
+    farther = in_picture(start, 0.95, 0.85)
+    undone = lab(f"run place-vehicle; wait; move {clear}; wait; down; up; wait; run rotate-actors; wait; run undo; wait; "
+                 f"move {farther}; wait; move {clear}; wait", state="vehicles-apart")
+    check("an undo that takes the turned vehicle away ends the turn",
+          len(vehicles(undone)) == 2 and undone.get("vehicle_following") is False)
+    check("and turns no other", vehicle(undone, "M1 Abrams").get("heading") == 300
+          and vehicle(undone, "UH-60 Black Hawk").get("heading") == 30)
+
+    carried = lab(f"run place-vehicle; wait; move {clear}; wait; run rotate-actors; wait; esc; esc up; wait; "
+                  f"move {farther}; wait; move {clear}; wait", state="vehicles-apart")
+    check("R while a new vehicle is carried does not turn, and Esc gives it up",
+          len(vehicles(carried)) == 2 and carried.get("vehicle_following") is False and carried.get("placing_vehicle") == 0)
+    check("leaving the others as they faced", vehicle(carried, "M1 Abrams").get("heading") == 300
+          and vehicle(carried, "UH-60 Black Hawk").get("heading") == 30)
+
+
+def test_dragging_a_vehicle() -> None:
+    start = lab("wait", state="vehicles-drag-turn")
+    tank, heli = vehicle(start, "M1 Abrams"), vehicle(start, "UH-60 Black Hawk")
+    # Settings > Editor: R switches a drag to turning. Esc while the drag turns it (2026-12-09 review: Esc
+    # switched the drag to moving halfway, from a place the grab never wrote, and it jumped).
+    turning = (f"move {on_screen(tank)}; down; up; wait; run rotate-actors; wait; move {on_screen(tank)}; down; wait; "
+               f"move {on_screen(tank, 40)}; wait")
+    escaped = lab(f"{turning}; esc; esc up; wait; move {on_screen(tank, 80)}; wait; up; wait", state="vehicles-drag-turn")
+    turned = vehicle(escaped, "M1 Abrams")
+    check("a vehicle turned by a drag is turned", turned.get("heading") not in (None, 300))
+    check("and Esc while the drag is held leaves it where it stands", same_place(turned, tank))
+
+    # Let go inside another vehicle: back where it was, with no step left of it (2026-12-09 review: an undo step
+    # that changed nothing). "vehicles" has the helicopter near the tank.
+    near = lab("wait", state="vehicles")
+    tank, heli = vehicle(near, "M1 Abrams"), vehicle(near, "UH-60 Black Hawk")
+    into = lab(f"move {on_screen(tank)}; down; wait; move {on_screen(tank, -40, -10)}; wait; move {on_screen(heli)}; wait; "
+               f"up; wait", state="vehicles")
+    check("a vehicle let go inside another goes back", same_place(vehicle(into, "M1 Abrams"), tank)
+          and vehicle(into, "M1 Abrams").get("heading") == 300)
+    check("and leaves nothing to undo", into.get("undo") == near.get("undo") and into.get("can_redo") is False)
+    moved = lab(f"move {on_screen(tank)}; down; wait; move {on_screen(tank, 40, 15)}; wait; up; wait", state="vehicles")
+    check("a vehicle let go where it is clear stays there, one step",
+          not same_place(vehicle(moved, "M1 Abrams"), tank) and moved.get("undo") == "Move vehicle")
+
+
+def test_the_vehicle_pickers_list() -> None:
+    # "vehicle-picker-many": eleven tanks, seven rows shown (2026-12-09 review: the chosen one was scrolled back
+    # into view every frame, so the wheel and the scrollbar could not reach the rows past it).
+    start = lab("wait", state="vehicle-picker-many")
+    models = box(start, "vehicle_models_at")
+    check("the picker opens on the first tank", start.get("vehicle_picker") is True and start.get("vehicle_model") == 0)
+    check("its list is laid out", models[2] > models[0] and models[3] > models[1])
+    middle = middle_of(models)
+    wheeled = lab(f"move {middle}; wheel -10; wait; wait", state="vehicle-picker-many")
+    check("the wheel scrolls the list of models", wheeled.get("vehicle_models_scroll", 0) > 0)
+    last = lab(f"move {middle}; wheel -10; wait; wait; move {(models[0] + models[2]) / 2:.0f},{models[3] - 6:.0f}; down; up; wait",
+               state="vehicle-picker-many")
+    check("and a click on its last row chooses the last tank", last.get("vehicle_model") == 10)
+    keys = lab("; ".join(["arrow-down; arrow-down up"] * 10), state="vehicle-picker-many")
+    check("Down to the last tank brings it into view",
+          keys.get("vehicle_model") == 10 and keys.get("vehicle_models_scroll", 0) > 0)
+    back = lab("; ".join(["arrow-down; arrow-down up"] * 10 + ["arrow-up; arrow-up up"] * 10), state="vehicle-picker-many")
+    check("and Up back to the first", back.get("vehicle_model") == 0 and back.get("vehicle_models_scroll", 1) == 0)
+
+
+def test_vehicles_give_way() -> None:
+    # "vehicles-apart": the stand-in makes soldiers and has lights. Select your actor and picking a light end a
+    # vehicle's turn with the mouse and put down one carried (2026-12-09 review: the turn went on under them).
+    start = lab("wait", state="vehicles-apart")
+    tank = vehicle(start, "M1 Abrams")
+    follow = f"move {on_screen(tank)}; down; up; wait; run rotate-actors; wait; move {on_screen(tank, 60)}; wait"
+    opened = lab(f"{follow}; run add-actor; wait", state="vehicles-apart")
+    later = lab(f"{follow}; run add-actor; wait; move {on_screen(tank, 160)}; wait; move {on_screen(tank, 260)}; wait",
+                state="vehicles-apart")
+    check("Select your actor ends a vehicle's turn with the mouse",
+          opened.get("catalog") is True and opened.get("vehicle_following") is False)
+    check("which keeps the turn it had", vehicle(opened, "M1 Abrams").get("heading") != 300
+          and vehicle(later, "M1 Abrams").get("heading") == vehicle(opened, "M1 Abrams").get("heading"))
+    lit = lab(f"{follow}; run add-light; wait; move {on_screen(tank, 160)}; wait", state="vehicles-apart")
+    check("so does picking a light", lit.get("vehicle_following") is False
+          and vehicle(lit, "M1 Abrams").get("heading") == vehicle(opened, "M1 Abrams").get("heading"))
+    clear = in_picture(start, 0.85, 0.85)
+    carried = lab(f"run place-vehicle; wait; move {clear}; wait; run add-light; wait; move {in_picture(start, 0.95, 0.85)}; wait",
+                  state="vehicles-apart")
+    check("picking a light puts down the vehicle carried", carried.get("placing_vehicle") == 0 and len(vehicles(carried)) == 3)
+
+
 def main() -> int:
     if not os.path.exists(LAB):
         print("SKIP editor_pointer_tests: the UI lab is not built (bf6 build, or scripts/build.ps1 -Target ui)")
@@ -829,6 +1002,11 @@ def main() -> int:
     test_the_walk_tool()
     test_recording_an_actors_take()
     test_folding_perform()
+    test_vehicles_and_walks()
+    test_turning_a_vehicle()
+    test_dragging_a_vehicle()
+    test_the_vehicle_pickers_list()
+    test_vehicles_give_way()
     print(f"{'PASS' if failures == 0 else 'FAIL'} editor_pointer_tests ({checks} checks, {failures} failed)")
     return 1 if failures else 0
 

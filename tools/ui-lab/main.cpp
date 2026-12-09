@@ -28,8 +28,12 @@
 // in the picture), lights (two of the level's lights in the film, the Light page on the first,
 // keyed off where the playhead stands), lights-empty (the Light page with no light yet),
 // light-picking (the level's lights marked in the picture to pick one), vehicles (two vehicles in
-// the film, the Vehicle page on the first), vehicle-picker (the Vehicles' picker open on the tanks),
-// vehicle-picker-helis (on the helicopters), vehicle-placing (the M1 Abrams chosen: with
+// the film, the Vehicle page on the first), vehicles-apart (the two farther apart, and the stand-in
+// makes soldiers and has lights), vehicles-drag-turn (apart, and R switches a drag to turning, as
+// Settings > Editor can have it), vehicle-walk (an actor on his mark and a tank beside where his
+// walk goes), vehicle-picker (the Vehicles' picker open on the tanks), vehicle-picker-helis (on the
+// helicopters), vehicle-picker-many (on eleven tanks, more than it shows at once),
+// vehicle-placing (the M1 Abrams chosen: with
 // `--script "wait; run place-vehicle; move x,y"` one is carried by the pointer). look-dof-opening,
 // browser-opening and settings-opening catch
 // that window as it pops out, 30 ms after it opened.
@@ -46,6 +50,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <map>
 #include <string>
 #include <vector>
@@ -53,6 +58,7 @@
 #include "backends/imgui_impl_dx11.h"
 #include "backends/imgui_impl_win32.h"
 #include "core/anim_names.h"
+#include "core/cast.h"
 #include "core/chord_reader.h"
 #include "core/film.h"
 #include "core/keymap.h"
@@ -671,13 +677,52 @@ class LabHost : public ui::Host {
         "Stationary/Vehicle_M2MG_Enemy_SP",        "Stationary/Vehicle_GDF009_Enemy_SP",
         "Exotics/Vehicle_RHIB_SP",                 "Vehicle_Drone_SP",
     };
+    // "vehicle-picker-many": five tanks more, eleven in all, more than the picker shows at once.
+    static const char* const kMoreTanks[] = {
+        "CombatGround/Vehicle_Cheetah_Enemy_SP", "CombatGround/Vehicle_T90_Enemy_SP", "CombatGround/Vehicle_BMP3_Enemy_SP",
+        "CombatGround/Vehicle_Challenger_Team_SP", "CombatGround/Vehicle_M10Booker_Team_SP",
+    };
+    std::vector<const char*> paths(std::begin(kPaths), std::end(kPaths));
+    if (more_tanks_) paths.insert(paths.end(), std::begin(kMoreTanks), std::end(kMoreTanks));
     std::vector<VehicleKind> out;
     uint32_t id = 0x3000;
-    for (const char* path : kPaths) {
+    for (const char* path : paths) {
       VehicleKind kind;
       if (!ParseVehicleKind(std::string("Game/GlacierSP/Gameplay/Hardware/Vehicles/CustomazationAssets/") + path, &kind)) continue;
       kind.id = ++id;
       out.push_back(kind);
+    }
+    return out;
+  }
+  bool more_tanks_ = false;
+  // The film's vehicles as the shot left them, and where each stands in the picture (the middle of its
+  // ground, as x and y in pixels; -1 when it is not in front of the camera) and its row in the
+  // outliner.
+  std::string VehiclesJson(const ui::DirectorUi& editor) const {
+    std::string out;
+    if (!film_) return out;
+    CameraView view;
+    View(&view);
+    const Rect monitor = editor.monitor();
+    for (const Item& item : film_->shot().items) {
+      if (item.kind != ItemKind::Vehicle) continue;
+      float u = 0, v = 0;
+      float x = -1, y = -1;
+      if (monitor.w > 0 && monitor.h > 0 && PictureOf(view, monitor.w / monitor.h, item.position, &u, &v)) {
+        x = monitor.x + u * monitor.w;
+        y = monitor.y + v * monitor.h;
+      }
+      const Rect row = editor.vehicle_row(item.id);
+      char text[512];
+      std::snprintf(text, sizeof(text),
+                    "%s{\"id\":%d,\"name\":\"%s\",\"x\":%.3f,\"y\":%.3f,\"z\":%.3f,\"heading\":%.3f,\"hidden\":%s,"
+                    "\"at\":[%.1f,%.1f],\"row\":[%.1f,%.1f,%.1f,%.1f]}",
+                    out.empty() ? "" : ",", item.id, protocol::Escape(item.name).c_str(),
+                    static_cast<double>(item.position[0]), static_cast<double>(item.position[1]),
+                    static_cast<double>(item.position[2]), static_cast<double>(item.heading), item.hidden ? "true" : "false",
+                    static_cast<double>(x), static_cast<double>(y), static_cast<double>(row.x), static_cast<double>(row.y),
+                    static_cast<double>(row.w), static_cast<double>(row.h));
+      out += text;
     }
     return out;
   }
@@ -1209,8 +1254,13 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
   }
   if (state == "lights-empty") editor->RunAction("page-light");
   // "vehicles": a tank and a helicopter of the stand-in's in the film, the Vehicle page on the tank.
+  // "vehicles-apart": the same with the helicopter farther off, the stand-in making soldiers and having
+  // its lights. "vehicles-drag-turn": as "vehicles-apart", R switching a drag from moving to turning
+  // (Settings > Editor).
   // "vehicle-picker" and "vehicle-picker-helis": the Vehicles' + clicked, on the tanks (the M1 Abrams
-  // and its Team version chosen) or the helicopters. "vehicle-placing": a tank carried by the pointer.
+  // and its Enemy version chosen) or the helicopters; "vehicle-picker-many": on eleven tanks, the first
+  // chosen. "vehicle-placing": a tank carried by the pointer. "vehicle-walk": Actor 1 on his mark, a
+  // tank standing to his right ahead of the camera.
   if (state.rfind("vehicle", 0) == 0) {
     host->vehicles_ = true;
     host->view_.position[0] = -963.0f;
@@ -1220,7 +1270,7 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     host->view_.pitch = -0.10f;
     host->view_.roll = 0.0f;
   }
-  if (state == "vehicles") {
+  if (state == "vehicles" || state == "vehicles-drag-turn" || state == "vehicles-apart") {
     const int selected = doc->selected_id();
     const int first = doc->AddItem(ItemKind::Vehicle, "M1 Abrams", "lab-vehicles", false);
     Item* tank = doc->EditItem(first, "Add vehicle", "lab-vehicles");
@@ -1234,18 +1284,56 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     Item* heli = doc->EditItem(second, "Add vehicle", "lab-vehicles");
     heli->kit = "Game/GlacierSP/Gameplay/Hardware/Vehicles/CustomazationAssets/TransportAir/Vehicle_UH60_Enemy_SP";
     heli->detail = "Enemy";
-    heli->position[0] = -972.0f;
+    // Near the tank in "vehicles"; farther off in the others, out of the way of the tank turned any way.
+    const bool apart = state != "vehicles";
+    heli->position[0] = apart ? -985.0f : -972.0f;
     heli->position[1] = 199.1f;
-    heli->position[2] = 150.0f;
+    heli->position[2] = apart ? 140.0f : 150.0f;
     heli->heading = 30.0f;
     doc->EndGesture();
     doc->Select(selected);
     editor->RunAction("page-vehicle");
   }
-  if (state == "vehicle-picker" || state == "vehicle-picker-helis") {
+  if (state == "vehicles-drag-turn") {
+    Settings settings = host->GetSettings();
+    settings.turn_follows_mouse = false;
+    std::string ignored;
+    host->SetSettings(settings, &ignored);
+  }
+  if (state == "vehicles-apart") {
+    host->makes_ = true;
+    host->lights_ = true;
+  }
+  if (state == "vehicle-walk") {
+    // Actor 1 six metres ahead of the camera; the tank ten metres ahead and five to the right, its
+    // length along the line of sight, clear of him.
+    const int selected = doc->selected_id();
+    const int actor = doc->AddItem(ItemKind::Actor, "Actor 1");
+    host->GiveSoldier(actor, 0x1001);
+    Item* placed = doc->EditItem(actor, "Place actor");
+    placed->position[0] = -964.0f;
+    placed->position[1] = 199.1f;
+    placed->position[2] = 171.0f;
+    placed->marked = true;
+    const int tank_id = doc->AddItem(ItemKind::Vehicle, "M1 Abrams", "lab-vehicles", false);
+    Item* tank = doc->EditItem(tank_id, "Add vehicle", "lab-vehicles");
+    tank->kit = "Game/GlacierSP/Gameplay/Hardware/Vehicles/CustomazationAssets/CombatGround/Vehicle_Abrams_Team_SP";
+    tank->detail = "Team";
+    tank->position[0] = -958.0f;
+    tank->position[1] = 199.1f;
+    tank->position[2] = 167.0f;
+    tank->heading = 0.0f;
+    doc->EndGesture();
+    doc->Select(selected);
+    host->MarksChanged();
+    editor->ShowPage(ui::DirectorUi::Page::Actor);
+  }
+  if (state == "vehicle-picker-many") host->more_tanks_ = true;
+  if (state == "vehicle-picker" || state == "vehicle-picker-helis" || state == "vehicle-picker-many") {
     editor->RunAction("add-vehicle");
     if (state == "vehicle-picker") editor->ChooseVehicle(0, 4, 1);   // tanks by title: the M1 Abrams, its Enemy version
     if (state == "vehicle-picker-helis") editor->ChooseVehicle(1, 0, 0);
+    if (state == "vehicle-picker-many") editor->ChooseVehicle(0, 0, 0);
   }
   // "vehicle-placing": the M1 Abrams chosen; `--script "wait; run place-vehicle; move x,y"` then
   // carries one (the picture is only known once a frame has been drawn).
@@ -1734,7 +1822,9 @@ int wmain(int argc, wchar_t** argv) {
                       "\"clear_at\":%s,\"clears\":%d,\"level_soldiers\":%d,\"calm\":%s,\"monitor_at\":%s,\"said\":\"%s\",\"played\":\"%s\","
                       "\"clip_speed_at\":%s,\"clip_reverse_at\":%s,\"clip_in_at\":%s,\"clip_hold_at\":%s,\"clip_fit_at\":%s,"
                       "\"record_take_at\":%s,\"took_for\":%d,\"recorded\":%s,"
-                      "\"perform_at\":%s,\"cues_at\":%s,\"perform_open\":%s}\n",
+                      "\"perform_at\":%s,\"cues_at\":%s,\"perform_open\":%s,"
+                      "\"vehicles\":[%s],\"shown_vehicle\":%d,\"vehicle_following\":%s,\"placing_vehicle\":%d,"
+                      "\"vehicle_picker\":%s,\"vehicle_model\":%d,\"vehicle_models_at\":%s,\"vehicle_models_scroll\":%.1f}\n",
                       options.width, options.height, static_cast<double>(scale), options.state.c_str(),
                       AccentText(kept.accent).c_str(), kept.camera_label ? "true" : "false",
                       static_cast<double>(kept.interface_size), document.playhead(), document.shot().length,
@@ -1751,7 +1841,10 @@ int wmain(int argc, wchar_t** argv) {
                       place(editor.clip_timing().reverse).c_str(), place(editor.clip_timing().in).c_str(),
                       place(editor.clip_timing().hold).c_str(), place(editor.clip_timing().fit).c_str(),
                       place(editor.record_take_button()).c_str(), host.took_for_, flag(host.Recorded()),
-                      place(editor.perform_title()).c_str(), place(editor.cue_list()).c_str(), flag(kept.perform_open));
+                      place(editor.perform_title()).c_str(), place(editor.cue_list()).c_str(), flag(kept.perform_open),
+                      host.VehiclesJson(editor).c_str(), editor.shown_vehicle(), flag(editor.vehicle_following()),
+                      editor.placing_vehicle(), flag(editor.vehicle_picker_open()), editor.vehicle_model(),
+                      place(editor.vehicle_models()).c_str(), static_cast<double>(editor.vehicle_models_scroll()));
           result = 0;
         } else {
           std::printf("{\"ok\":false,\"error\":\"cannot write the PNG\"}\n");

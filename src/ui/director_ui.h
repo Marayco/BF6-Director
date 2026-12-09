@@ -578,6 +578,16 @@ class DirectorUi {
   const Rect& vehicle_picker() const { return vehicle_picker_rect_; }
   // For the lab and commands: the picker shows `tab` (a VehicleGroup), its `model` and `version`.
   void ChooseVehicle(int tab, int model, int version);
+  // The model chosen in the picker (of its tab's), and its list of models as it stood in the last
+  // frame and how far that list was scrolled; empty while the picker is closed.
+  int vehicle_model() const { return vehicle_model_; }
+  const Rect& vehicle_models() const { return vehicle_models_rect_; }
+  float vehicle_models_scroll() const { return vehicle_models_scroll_; }
+  // The vehicle the Vehicle page shows, and whether R turns it with the mouse.
+  int shown_vehicle() const { return ShownVehicle(); }
+  bool vehicle_following() const { return vehicle_following_; }
+  // A vehicle's row in the outliner as it was laid out in the last frame; empty when it was not.
+  Rect vehicle_row(int item_id) const;
   // The Settings window, a window of its own: the keys, each one changeable, and the editor.
   enum class SettingsPage { Keys, Editor };
   void OpenSettingsWindow(SettingsPage page);
@@ -772,6 +782,9 @@ class DirectorUi {
   void DrawWalksInPicture(ImDrawList* list, const CameraView& view, float aspect);
   // The picture's input for walks: a point added, picked or dragged. True when it took the click.
   bool WalkInput(ImDrawList* list, const CameraView& view, float aspect, float u, float v, bool hovered, bool flying);
+  // Whether a point of a walk WalkInput would pick (a picked actor's, or the walk tool's actor's) is at
+  // (u, v) of the picture (director_ui.cpp): the vehicles under it leave it the click.
+  bool WalkPointUnder(const CameraView& view, float aspect, float u, float v) const;
   // The walk tool's pop-up in the picture's corner (Walk, Run, Done): before the picture's input, so
   // its buttons are under the pointer rather than the picture.
   void DrawWalkTool(ImDrawList* list);
@@ -855,9 +868,11 @@ class DirectorUi {
   void DrawVehicleList(ImDrawList* list, float width);
   void DrawVehiclePage();
   // Rings at the film's vehicles, the one carried, and the drags that move and turn them. True when
-  // it took the click (`over_actor`: an actor is under the pointer, and the click is his).
+  // it took the click (`over_actor`: an actor is under the pointer, and the click is his;
+  // `over_walk_point`: a point of a walk is, and the click is the walk's, as it is anywhere while a walk
+  // is drawn).
   bool VehiclesInPicture(ImDrawList* list, const CameraView& view, float aspect, float u, float v, bool hovered,
-                         bool flying, bool over_actor);
+                         bool flying, bool over_actor, bool over_walk_point);
   void MoveVehicle(int item_id, const float position[3], const char* label, const char* gesture);
   void TurnVehicle(int item_id, float degrees, const char* label, const char* gesture);
   void RemoveVehicle(int item_id);
@@ -866,9 +881,13 @@ class DirectorUi {
   bool vehicle_picker_open_ = false;
   float vehicle_picker_age_ = 0;         // seconds since it opened
   Rect vehicle_picker_rect_;             // where it stood in the last frame; empty while closed
+  Rect vehicle_models_rect_;             // its list of models in the last frame; empty while closed
+  float vehicle_models_scroll_ = 0;      // and how far that list was scrolled
+  std::map<int, Rect> vehicle_rows_;     // the outliner's vehicle rows in the last frame, by item
   int vehicle_tab_ = 0;                  // a VehicleGroup
   int vehicle_model_ = 0;                // of the tab's models
   int vehicle_version_ = 0;              // of the model's versions
+  bool vehicle_scroll_to_ = false;       // the model just chosen is brought into view in the list, once
   std::vector<VehicleKind> vehicle_kinds_;   // as last read for the picker
   double vehicle_kinds_at_ = -1;
   int vehicle_ = 0;                      // the vehicle the Vehicle page shows
@@ -881,8 +900,10 @@ class DirectorUi {
   bool vehicle_drag_moved_ = false;
   bool vehicle_focus_ = false;           // the last click took a vehicle: Delete removes it, R turns it
   // R with turn_follows_mouse, a vehicle taken last: it turns as the pointer goes sideways, no button
-  // held, until R or a click keeps the turn (Esc puts it back), as actors do.
+  // held, until R or a click keeps the turn (Esc puts it back), as actors do. It is the vehicle it began
+  // on that turns, and the turn ends (kept) when that one is gone or another is shown.
   bool vehicle_following_ = false;
+  int vehicle_follow_id_ = 0;            // the vehicle that turns
   float vehicle_follow_last_x_ = 0;
   void ToggleVehicleTurning();
   void EndVehicleFollowing(bool keep);

@@ -31,6 +31,8 @@ constexpr double kKindsReadSeconds = 2.0;
 constexpr int kRowsShown = 7;             // the picker's rows of models before they scroll
 constexpr int kRowsLeast = 4;
 constexpr char kPlaceVehicleGesture[] = "place-vehicle";
+constexpr char kTurnVehicleGesture[] = "turn-vehicle";   // R: turned with the mouse
+constexpr char kDragVehicleGesture[] = "drag-vehicle";   // moved or turned by a drag in the picture
 constexpr float kPi = 3.14159265f;
 
 std::string Metres(float metres) {
@@ -56,6 +58,9 @@ std::string StateText(const Item& item, const FilmVehicleNow& now) {
 }
 
 float Radians(float degrees) { return degrees * kPi / 180.0f; }
+
+// Whether a vehicle faces otherwise than `degrees`.
+bool TurnedFrom(const Item& item, float degrees) { return std::fabs(std::remainder(item.heading - degrees, 360.0f)) > 0.001f; }
 
 // The film's shown vehicle, other than `item`, whose ground `item` would meet at `position` turned
 // `degrees` (core/vehicle_kinds VehiclesOverlap); null for none.
@@ -126,18 +131,27 @@ void DirectorUi::OpenVehiclePicker() {
   }
   vehicle_picker_open_ = true;
   vehicle_picker_age_ = 0;
+  vehicle_scroll_to_ = true;
 }
 
 void DirectorUi::CloseVehiclePicker() {
   if (!vehicle_picker_open_) return;
   vehicle_picker_open_ = false;
   vehicle_picker_rect_ = Rect{};
+  vehicle_models_rect_ = Rect{};
+  vehicle_models_scroll_ = 0;
+}
+
+Rect DirectorUi::vehicle_row(int item_id) const {
+  const auto found = vehicle_rows_.find(item_id);
+  return found == vehicle_rows_.end() ? Rect{} : found->second;
 }
 
 void DirectorUi::ChooseVehicle(int tab, int model, int version) {
   vehicle_tab_ = std::max(0, std::min(kVehicleGroups - 1, tab));
   vehicle_model_ = std::max(0, model);
   vehicle_version_ = std::max(0, version);
+  vehicle_scroll_to_ = true;
 }
 
 void DirectorUi::DrawVehiclePicker() {
@@ -275,6 +289,7 @@ void DirectorUi::DrawVehiclePicker() {
                       ImGuiWindowFlags_NoBackground |
                           (count > rows_shown ? 0 : ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse));
     ImGui::PopStyleVar();
+    vehicle_models_rect_ = Rect{ImGui::GetWindowPos().x, ImGui::GetWindowPos().y, ImGui::GetWindowSize().x, ImGui::GetWindowSize().y};
     {
       ImDrawList* rows = ImGui::GetWindowDrawList();
       const float row_w = inner - (count > rows_shown ? px(10) : 0.0f);
@@ -308,8 +323,10 @@ void DirectorUi::DrawVehiclePicker() {
             std::string("No ") + VehicleGroupTitle(static_cast<VehicleGroup>(vehicle_tab_)) + " in the game's catalog here.";
         Note(fonts_.caption, at.x + px(4), at.y + px(6), inner - px(8), none.c_str());
       }
-      // The one chosen comes into view when it was chosen by a key.
-      if (count > rows_shown) {
+      // The one chosen comes into view when it was just chosen (by a key, a tab, a command, or the
+      // picker opening), and only then: done at every frame, it held the list there against the wheel
+      // and the scrollbar, and the rows past the seventh could not be reached but by the keys.
+      if (vehicle_scroll_to_ && count > rows_shown) {
         const float row_top = static_cast<float>(vehicle_model_) * row_h;
         if (row_top < ImGui::GetScrollY()) {
           ImGui::SetScrollY(row_top);
@@ -317,12 +334,14 @@ void DirectorUi::DrawVehiclePicker() {
           ImGui::SetScrollY(row_top + row_h - rows_h);
         }
       }
+      vehicle_scroll_to_ = false;
       if (twice >= 0) {
         ChooseVehicle(vehicle_tab_, twice, 0);
         place = true;
         model = &models[static_cast<size_t>(twice)];
         chosen = model->versions.empty() ? nullptr : &model->versions.front();
       }
+      vehicle_models_scroll_ = ImGui::GetScrollY();
     }
     ImGui::EndChild();
 
@@ -390,6 +409,7 @@ void DirectorUi::PlaceVehicle(const VehicleKind& kind) {
     Notify("The free camera is off: there is no picture to place a vehicle in.", 2);
     return;
   }
+  if (vehicle_following_) EndVehicleFollowing(true);   // before the step that adds this one begins
   if (placing_vehicle_) EndPlacingVehicle(false);
   StopPlayback();
   std::vector<std::string> taken;
@@ -421,6 +441,7 @@ void DirectorUi::PlaceVehicle(const VehicleKind& kind) {
   placing_vehicle_ = id;
   vehicle_ = id;
   vehicle_focus_ = true;
+  walk_focus_ = false;   // Delete is the vehicle's now
   page_ = Page::Vehicle;
   panels_.right = true;
   vehicles_open_ = true;
@@ -429,6 +450,7 @@ void DirectorUi::PlaceVehicle(const VehicleKind& kind) {
 
 void DirectorUi::EndPlacingVehicle(bool keep) {
   if (!placing_vehicle_) return;
+  if (vehicle_following_) EndVehicleFollowing(true);   // nothing turns while one is carried: no step of its own
   const int item_id = placing_vehicle_;
   placing_vehicle_ = 0;
   const auto in_film = [&] {
@@ -452,6 +474,7 @@ void DirectorUi::EndPlacingVehicle(bool keep) {
     if (!in_film()) return;
     vehicle_ = item_id;
     vehicle_focus_ = true;   // R turns it, Delete removes it
+    walk_focus_ = false;
     for (const Item& item : doc_->shot().items) {
       if (item.id == item_id) Notify(item.name + " is placed. Drag it in the picture to move it, R turns it.", 1);
     }
@@ -520,7 +543,14 @@ void DirectorUi::ToggleVehicleTurning() {
     EndVehicleFollowing(true);
     return;
   }
+  // One carried by the pointer is put down first: Esc gives it up whole, and nothing of it would be left
+  // turning.
+  if (placing_vehicle_) {
+    Notify("Click to put " + item->name + " down first; then R turns it.");
+    return;
+  }
   vehicle_following_ = true;
+  vehicle_follow_id_ = item->id;
   vehicle_drag_moved_ = false;
   vehicle_dragged_ = 0;
   vehicle_drag_degrees_ = item->heading;
@@ -531,19 +561,37 @@ void DirectorUi::ToggleVehicleTurning() {
 void DirectorUi::EndVehicleFollowing(bool keep) {
   if (!vehicle_following_) return;
   vehicle_following_ = false;
-  if (keep && vehicle_drag_moved_) {
-    // Turned into another of the film's vehicles: given up, as Esc does.
+  const int id = vehicle_follow_id_;
+  vehicle_follow_id_ = 0;
+  if (!vehicle_drag_moved_) return;   // not turned yet: there is no step of the turn's to end
+  vehicle_drag_moved_ = false;
+  const auto find = [&]() -> const Item* {
     for (const Item& item : doc_->shot().items) {
-      if (item.id != ShownVehicle()) continue;
-      if (const Item* other = InTheWay(doc_->shot(), item, item.position, item.heading)) {
-        Notify(item.name + " would turn into " + other->name + ": the game wrecks vehicles made inside each other. Turned back.", 2);
+      if (item.id == id && item.kind == ItemKind::Vehicle) return &item;
+    }
+    return nullptr;
+  };
+  if (keep) {
+    // Turned into another of the film's vehicles: given up, as Esc does.
+    if (const Item* item = find()) {
+      if (const Item* other = InTheWay(doc_->shot(), *item, item->position, item->heading)) {
+        Notify(item->name + " would turn into " + other->name + ": the game wrecks vehicles made inside each other. Turned back.", 2);
         keep = false;
       }
     }
   }
-  doc_->EndGesture();
-  if (!keep && vehicle_drag_moved_) doc_->Undo();   // the turn was one step: taken back whole
-  vehicle_drag_moved_ = false;
+  if (keep) {
+    doc_->EndGesture();
+    return;
+  }
+  // Given up: the turn's step is dropped, with nothing of it left to redo. An edit in between ends that
+  // step and the turn goes on in a new one (it is written every frame), so a part of it can be left
+  // under that edit: the vehicle is turned back from that too, in a step of its own.
+  doc_->AbandonGesture(kTurnVehicleGesture);
+  if (const Item* item = find(); item && TurnedFrom(*item, vehicle_drag_degrees_)) {
+    TurnVehicle(id, vehicle_drag_degrees_, "Turn vehicle", kTurnVehicleGesture);
+    doc_->EndGesture();
+  }
 }
 
 // --- the outliner and the page ---------------------------------------------------------------------
@@ -551,6 +599,7 @@ void DirectorUi::EndVehicleFollowing(bool keep) {
 // The film's vehicles in the outliner: a click shows one on the Vehicle page, a double click also
 // brings the camera to it.
 void DirectorUi::DrawVehicleList(ImDrawList* list, float width) {
+  vehicle_rows_.clear();
   if (!host_->CanVehicle()) {
     bool any = false;
     for (const Item& item : doc_->shot().items) any = any || item.kind == ItemKind::Vehicle;
@@ -582,10 +631,12 @@ void DirectorUi::DrawVehicleList(ImDrawList* list, float width) {
     const FilmVehicleNow now = host_->FilmVehicle(item.id);
     const ImVec2 at = ImGui::GetCursorScreenPos();
     const float height = px(42);
+    vehicle_rows_[item.id] = Rect{at.x, at.y, width, height};
     ImGui::PushID(item.id);
     if (ImGui::InvisibleButton("##vehicle", ImVec2(width, height))) {
       vehicle_ = item.id;
       vehicle_focus_ = true;
+      walk_focus_ = false;   // Delete is the vehicle's now
       page_ = Page::Vehicle;
       panels_.right = true;
     }
@@ -867,7 +918,7 @@ void DirectorUi::DrawVehiclePage() {
 // --- the picture -------------------------------------------------------------------------------------
 
 bool DirectorUi::VehiclesInPicture(ImDrawList* list, const CameraView& view, float aspect, float u, float v, bool hovered,
-                                   bool flying, bool over_actor) {
+                                   bool flying, bool over_actor, bool over_walk_point) {
   const auto at = [&](const float world[3], ImVec2* out) {
     float pu = 0, pv = 0;
     if (!PictureOf(view, aspect, world, &pu, &pv)) return false;
@@ -880,10 +931,11 @@ bool DirectorUi::VehiclesInPicture(ImDrawList* list, const CameraView& view, flo
     }
     return nullptr;
   };
-  // One carried or dragged that an undo took out of the film: that is over.
+  // One carried or dragged that an undo took out of the film: that is over. So is a turn with the mouse
+  // whose vehicle is gone, or is no longer the one shown (another was clicked): the turn is kept.
   if (placing_vehicle_ && !find(placing_vehicle_)) placing_vehicle_ = 0;
   if (vehicle_dragged_ && !find(vehicle_dragged_)) vehicle_dragged_ = 0;
-  if (vehicle_following_ && !find(ShownVehicle())) EndVehicleFollowing(true);
+  if (vehicle_following_ && (!find(vehicle_follow_id_) || ShownVehicle() != vehicle_follow_id_)) EndVehicleFollowing(true);
 
   const ImGuiIO& io = ImGui::GetIO();
   float origin[3], direction[3];
@@ -1004,12 +1056,12 @@ bool DirectorUi::VehiclesInPicture(ImDrawList* list, const CameraView& view, flo
 
   // R with a vehicle taken last: it turns with the pointer, no button held.
   if (vehicle_following_) {
-    const int id = ShownVehicle();
+    const int id = vehicle_follow_id_;
     if (flying) {
       vehicle_drag_x_ += io.MousePos.x - vehicle_follow_last_x_;   // flying turns the camera, not it
     } else if (io.MousePos.x != vehicle_drag_x_ || vehicle_drag_moved_) {
       const float turn = -(io.MousePos.x - vehicle_drag_x_) / s_ * 0.5f;
-      TurnVehicle(id, vehicle_drag_degrees_ + turn, "Turn vehicle", "turn-vehicle");
+      TurnVehicle(id, vehicle_drag_degrees_ + turn, "Turn vehicle", kTurnVehicleGesture);
       vehicle_drag_moved_ = true;
     }
     vehicle_follow_last_x_ = io.MousePos.x;
@@ -1023,21 +1075,31 @@ bool DirectorUi::VehiclesInPicture(ImDrawList* list, const CameraView& view, flo
   }
 
   bool took = false;
+  // An actor under the pointer has the click, and so has a walk: a point of one (walk_tool.cpp drags it),
+  // or the ground anywhere while one is drawn (each click is a point of it).
+  const bool walks_click = over_walk_point || walk_actor_ != 0;
   // A press on a vehicle takes it: shown on its page, and dragged along the ground (or turned, while R
-  // turns things). An actor under the pointer has the click.
-  if (ImGui::IsItemActivated() && !flying && under && !over_actor) {
+  // turns things).
+  if (ImGui::IsItemActivated() && !flying && under && !over_actor && !walks_click) {
     const Item* item = find(under);
     vehicle_ = under;
     vehicle_focus_ = true;
+    walk_focus_ = false;   // Delete is the vehicle's now
     page_ = Page::Vehicle;
     panels_.right = true;
     took = true;
     if (item) {
       for (int i = 0; i < 3; ++i) vehicle_drag_from_[i] = item->position[i];
       vehicle_drag_degrees_ = item->heading;
+      // Where on the ground it was taken, even for a turn: a drag that turns it can become one that moves
+      // it, and from a place left over from an earlier drag it jumped.
       bool grounded = false;
-      const bool grabbed = turning_ || PlaceAt(view, aspect, u, v, item->position[1], vehicle_drag_origin_, &grounded) ||
-                           GroundAt(view, aspect, u, v, item->position[1], kFarthest, vehicle_drag_origin_);
+      const bool on_ground = PlaceAt(view, aspect, u, v, item->position[1], vehicle_drag_origin_, &grounded) ||
+                             GroundAt(view, aspect, u, v, item->position[1], kFarthest, vehicle_drag_origin_);
+      if (!on_ground) {
+        for (int i = 0; i < 3; ++i) vehicle_drag_origin_[i] = item->position[i];
+      }
+      const bool grabbed = turning_ || on_ground;
       if (grabbed) {
         vehicle_dragged_ = under;
         vehicle_drag_x_ = io.MousePos.x;
@@ -1050,7 +1112,7 @@ bool DirectorUi::VehiclesInPicture(ImDrawList* list, const CameraView& view, flo
     if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, px(3))) {
       if (turning_) {
         const float turn = -(io.MousePos.x - vehicle_drag_x_) / s_ * 0.5f;
-        TurnVehicle(vehicle_dragged_, vehicle_drag_degrees_ + turn, "Turn vehicle", "drag-vehicle");
+        TurnVehicle(vehicle_dragged_, vehicle_drag_degrees_ + turn, "Turn vehicle", kDragVehicleGesture);
         vehicle_drag_moved_ = true;
       } else {
         float now[3];
@@ -1062,20 +1124,32 @@ bool DirectorUi::VehiclesInPicture(ImDrawList* list, const CameraView& view, flo
                          vehicle_drag_from_[2] + now[2] - vehicle_drag_origin_[2]};
           float floor = 0;
           if (FloorUnder(to, &floor)) to[1] = floor;
-          MoveVehicle(vehicle_dragged_, to, "Move vehicle", "drag-vehicle");
+          MoveVehicle(vehicle_dragged_, to, "Move vehicle", kDragVehicleGesture);
           vehicle_drag_moved_ = true;
         }
       }
     }
     if (!ImGui::IsItemActive()) {
       if (vehicle_drag_moved_) {
-        // Let go inside another of the film's vehicles: back where the drag began, in the same step.
+        // Let go inside another of the film's vehicles: back where the drag began, with no step left of
+        // the drag (put back in its own step, it was one that changed nothing and cleared what Ctrl+Y had).
+        std::string inside;
         if (const Item* item = find(vehicle_dragged_)) {
           if (const Item* other = InTheWay(doc_->shot(), *item, item->position, item->heading)) {
-            Notify(item->name + " would stand inside " + other->name +
-                   ": the game wrecks vehicles made inside each other. Put back.", 2);
-            MoveVehicle(vehicle_dragged_, vehicle_drag_from_, "Move vehicle", "drag-vehicle");
-            TurnVehicle(vehicle_dragged_, vehicle_drag_degrees_, "Move vehicle", "drag-vehicle");
+            inside = item->name + " would stand inside " + other->name;
+          }
+        }
+        if (!inside.empty()) {
+          Notify(inside + ": the game wrecks vehicles made inside each other. Put back.", 2);
+          doc_->AbandonGesture(kDragVehicleGesture);
+          // A drag another edit split keeps what went before that edit: put back from that as well.
+          if (const Item* item = find(vehicle_dragged_)) {
+            const float dx = item->position[0] - vehicle_drag_from_[0], dy = item->position[1] - vehicle_drag_from_[1],
+                        dz = item->position[2] - vehicle_drag_from_[2];
+            if (dx * dx + dy * dy + dz * dz > 0.001f * 0.001f || TurnedFrom(*item, vehicle_drag_degrees_)) {
+              MoveVehicle(vehicle_dragged_, vehicle_drag_from_, "Move vehicle", kDragVehicleGesture);
+              TurnVehicle(vehicle_dragged_, vehicle_drag_degrees_, "Move vehicle", kDragVehicleGesture);
+            }
           }
         }
         doc_->EndGesture();
@@ -1084,7 +1158,7 @@ bool DirectorUi::VehiclesInPicture(ImDrawList* list, const CameraView& view, flo
       vehicle_drag_moved_ = false;
     }
     ImGui::SetMouseCursor(turning_ ? ImGuiMouseCursor_ResizeEW : ImGuiMouseCursor_ResizeAll);
-  } else if (under && !over_actor && !flying && !dragging_) {
+  } else if (under && !over_actor && !walks_click && !flying && !dragging_) {
     ImGui::SetMouseCursor(turning_ ? ImGuiMouseCursor_ResizeEW : ImGuiMouseCursor_Hand);
     for (const Item& item : doc_->shot().items) {
       if (item.id != under) continue;
