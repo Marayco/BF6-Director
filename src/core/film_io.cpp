@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/camera_rig.h"
 #include "core/json.h"
 #include "core/light_track.h"
 
@@ -58,6 +59,12 @@ Value ViewValue(const CameraView& view) {
   out.Set("roll", Value::Number(view.roll));
   out.Set("fov", Value::Number(view.fov));
   out.Set("ease", Value::String(KeyEaseName(view.ease)));
+  // Where its camera's actor stood when it was set (core/camera_rig.h): [x, y, z, heading]. A view
+  // without one is written as views were before.
+  if (view.anchored) {
+    const float anchor[4] = {view.anchor[0], view.anchor[1], view.anchor[2], view.anchor_heading};
+    out.Set("anchor", Numbers(anchor, 4));
+  }
   return out;
 }
 
@@ -107,6 +114,12 @@ Value ItemValue(const Item& item) {
   Value views = Value::Array();
   for (const CameraView& view : item.views) views.Push(ViewValue(view));
   out.Set("views", std::move(views));
+  // A camera that works with an actor (core/camera_rig.h): how, and whom. One of its own with none is
+  // written as cameras were before.
+  if (item.kind == ItemKind::Camera) {
+    if (item.rig != CameraRig::Own) out.Set("rig", Value::String(CameraRigName(item.rig)));
+    if (item.subject != 0) out.Set("subject", Value::Number(item.subject));
+  }
   // A light: which kind of the level's lights it is, and its switch at each key (1 on, 0 off).
   if (item.kind == ItemKind::Light) {
     out.Set("light", Value::String(LightKindName(item.light)));
@@ -222,6 +235,13 @@ CameraView ReadView(const Value& object) {
   // flown as keys always were.
   const Value* ease = object.Find("ease");
   if (ease && ease->is_string()) KeyEaseFromName(ease->as_string(), &view.ease);
+  // Where its actor stood: four numbers, or none.
+  const std::vector<Value>& anchor = ListField(object, "anchor");
+  if (anchor.size() == 4 && std::all_of(anchor.begin(), anchor.end(), [](const Value& v) { return v.is_number(); })) {
+    view.anchored = true;
+    for (int i = 0; i < 3; ++i) view.anchor[i] = ToFloat(&anchor[static_cast<size_t>(i)], 0.0f);
+    view.anchor_heading = ToFloat(&anchor[3], 0.0f);
+  }
   return view;
 }
 
@@ -339,6 +359,12 @@ void ReadItem(const Value& object, Item* item) {
     }
   }
   ReadKeys(object, item);
+  // A way of working with an actor this version does not know is a camera of its own (its actor is
+  // kept for the person to choose another way); whom is seen to once every item has its id (Rigs).
+  if (item->kind == ItemKind::Camera) {
+    if (const Value* rig = object.Find("rig"); rig && rig->is_string()) CameraRigFromName(rig->as_string(), &item->rig);
+    item->subject = std::max(0, IntField(object, "subject", defaults.subject));
+  }
   for (const Value& clip : ListField(object, "clips")) {
     if (clip.is_object()) item->clips.push_back(ReadClip(clip));
   }
@@ -387,6 +413,22 @@ void GiveIds(Film* film) {
   for (Shot& shot : film->shots) {
     give(&shot.id);
     for (Item& item : shot.items) give(&item.id);
+  }
+}
+
+// A camera works with an actor of its own shot: one whose actor is not one is a camera of its own.
+void Rigs(Film* film) {
+  for (Shot& shot : film->shots) {
+    for (Item& camera : shot.items) {
+      if (camera.kind != ItemKind::Camera || camera.subject == 0) continue;
+      const bool actor = std::any_of(shot.items.begin(), shot.items.end(), [&](const Item& item) {
+        return item.id == camera.subject && item.kind == ItemKind::Actor;
+      });
+      if (!actor) {
+        camera.subject = 0;
+        camera.rig = CameraRig::Own;
+      }
+    }
   }
 }
 
@@ -467,6 +509,7 @@ bool FilmFromText(std::string_view text, Film* film, std::string* error) {
     result.shots.push_back(std::move(shot));
   }
   GiveIds(&result);
+  Rigs(&result);
   if (film) *film = std::move(result);
   return true;
 }

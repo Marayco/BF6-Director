@@ -90,6 +90,16 @@ const Choice kEases[] = {
 constexpr int kEaseChoices = sizeof(kEases) / sizeof(kEases[0]);
 static_assert(kEaseChoices == kKeyEaseCount, "one choice for each ease");
 
+// What a camera does about an actor (core/camera_rig.h), in the order of CameraRig.
+const Choice kRigs[] = {
+    {0.0f, "Own", "Flies its keys as they are"},
+    {1.0f, "Watch", "Its keys place it; its aim keeps the actor framed as each key framed him"},
+    {2.0f, "Follow", "Rides with the actor: its keys keep to where he is and the way he faces"},
+    {3.0f, "Eyes", "Sees from about where the actor's eyes are, turned with him"},
+};
+constexpr int kRigChoices = sizeof(kRigs) / sizeof(kRigs[0]);
+static_assert(kRigChoices == kCameraRigCount, "one choice for each rig");
+
 const char* EaseLabel(KeyEase ease) {
   const int index = static_cast<int>(ease);
   return index >= 0 && index < kEaseChoices ? kEases[index].label : "";
@@ -270,10 +280,20 @@ void DirectorUi::DrawOutliner() {
               px(1.5f));
     DrawIcon(list, Icon::Camera, ImVec2(at.x + px(36), at.y + height * 0.5f), px(17), current ? color::kText : color::kTextDim);
     const float text_x = at.x + px(54);
-    const float room = width - (text_x - at.x) - (hovered && cameras > 1 ? px(40) : px(12));
+    // A camera that watches, rides or sees through the eyes of an actor says whom, and a small mark
+    // at the row's end says it works with someone (core/camera_rig.h).
+    const Item* subject = RigSubject(doc_->shot(), item);
+    const bool marked = subject && !(hovered && cameras > 1);
+    const float room = width - (text_x - at.x) - (hovered && cameras > 1 ? px(40) : marked ? px(34) : px(12));
     DrawTextFit(list, fonts_.body, ImVec2(text_x, at.y + px(5)), room, current ? color::kText : Hex(0xD0D0D0), item.name);
+    std::string caption = KeyCount(item.keys.size());
+    if (subject) caption += " \xC2\xB7 " + RigCaption(item.rig, subject->name);
     DrawTextFit(list, fonts_.caption, ImVec2(text_x, at.y + px(6) + fonts_.body->FontSize + px(1)), room, color::kTextFaint,
-                KeyCount(item.keys.size()));
+                caption);
+    if (marked) {
+      DrawIcon(list, item.rig == CameraRig::Follow ? Icon::Actor : Icon::Eye,
+               ImVec2(at.x + width - px(22), at.y + height * 0.5f), px(14), current ? color::kTextDim : color::kTextFaint);
+    }
     if (hovered && cameras > 1) {
       if (IconButton("remove", Icon::Close, ImVec2(at.x + width - px(36), at.y + std::round((height - px(24)) * 0.5f)), px(24),
                      "Remove " + item.name, {})) {
@@ -756,7 +776,7 @@ bool DirectorUi::ToggleField(const char* label, bool* value) {
 // needs with room either side inside its box, as the page tabs are (TabCells,
 // core/ui_layout.h). When even the least room does not fit beside the label, the well takes a
 // line of its own under it.
-int DirectorUi::ChoiceField(const char* label, const Choice* choices, int count, float value) {
+int DirectorUi::ChoiceField(const char* label, const Choice* choices, int count, float value, Rect* well) {
   const ImVec2 at = ImGui::GetCursorScreenPos();
   const float height = px(28);
   std::vector<float> words(static_cast<size_t>(std::max(0, count)));
@@ -772,6 +792,7 @@ int DirectorUi::ChoiceField(const char* label, const Choice* choices, int count,
   }
   ImDrawList* list = ImGui::GetWindowDrawList();
   Recessed(list, box_min, ImVec2(box_min.x + width, box_min.y + height), px(5), color::kInset);
+  if (well) *well = Rect{box_min.x, box_min.y, width, height};
   const std::vector<float> cells = TabCells(words.data(), count, width, px(kCellRoomMost), px(kCellRoomLeast));
   // The face of the chosen one sits this far inside its cell: the box's inset and its seam.
   const float inset = px(2) + Pixel();
@@ -897,9 +918,11 @@ void DirectorUi::DrawPage(Page page) {
     any = true;
     DrawKnobRow(i, true);
   }
-  // The camera page ends with its path: how the camera comes to a key and leaves it.
+  // The camera page ends with its path (how the camera comes to a key and leaves it) and the actor it
+  // works with, below it so that the path's controls stay where they were.
   if (page == Page::Camera) {
     if (const Item* camera = Camera()) DrawKeyEase(*camera);
+    if (const Item* camera = Camera()) DrawCameraRig(*camera);
   }
   if (!any && page != Page::Camera) {
     const ImVec2 at = ImGui::GetCursorScreenPos();
@@ -1085,6 +1108,132 @@ void DirectorUi::DrawKeyEase(const Item& camera) {
   ImGui::Dummy(ImVec2(row_width_, 0));
   // Last: `camera` lies in the document, which this changes.
   if (chosen >= 0 && !frames.empty()) doc_->SetKeyEase(camera_id, frames, static_cast<KeyEase>(static_cast<int>(kEases[chosen].value)));
+}
+
+// A camera that watches, rides or sees through the eyes of an actor: the way it works with him, and
+// whom. Dimmed, saying why, while the film has no actor.
+void DirectorUi::DrawCameraRig(const Item& camera) {
+  Section("Actor", false);
+  const int camera_id = camera.id;
+  const CameraRig rig = camera.rig;
+  std::vector<const Item*> actors;
+  const Item* actor = nullptr;
+  for (const Item& item : doc_->shot().items) {
+    if (item.kind != ItemKind::Actor) continue;
+    actors.push_back(&item);
+    if (item.id == camera.subject) actor = &item;
+  }
+  const CameraRig shown = actor ? rig : CameraRig::Own;
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  const int first_vertex = list->VtxBuffer.Size;
+  ImGui::BeginDisabled(actors.empty());
+  rig_list_at_ = Rect{};
+  const int chosen = ChoiceField("Mode", kRigs, kRigChoices, static_cast<float>(static_cast<int>(shown)), &rig_mode_at_);
+
+  // Whom: the film's actors, in a list under the box.
+  int picked = -1;   // an actor's id, 0 for none
+  {
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    RowLabel("Actor");
+    const ImVec2 box_min = ImGui::GetCursorScreenPos();
+    const ImVec2 box_max(at.x + row_width_, box_min.y + px(28));
+    rig_actor_at_ = Rect{box_min.x, box_min.y, box_max.x - box_min.x, box_max.y - box_min.y};
+    ImGui::PushID("rig-actor");
+    const bool clicked = ImGui::InvisibleButton("##box", ImVec2(std::max(1.0f, box_max.x - box_min.x), px(28)));
+    const bool hovered = ImGui::IsItemHovered();
+    const bool open = ImGui::IsPopupOpen("##rig-actors");
+    Recessed(list, box_min, box_max, px(5), hovered || open ? color::kInsetHover : color::kInset);
+    const std::string label = actor ? actor->name : std::string(actors.empty() ? "No actors" : "Choose an actor");
+    DrawTextFit(list, fonts_.body, ImVec2(box_min.x + px(8), box_min.y + std::round((px(28) - fonts_.body->FontSize) * 0.5f)),
+                box_max.x - box_min.x - px(30), actor ? color::kText : color::kTextDim, label);
+    const ImVec2 tip(box_max.x - px(13), box_min.y + px(14));
+    list->AddTriangleFilled(ImVec2(tip.x - px(4), tip.y - px(2)), ImVec2(tip.x + px(4), tip.y - px(2)), ImVec2(tip.x, tip.y + px(3)),
+                            hovered || open ? color::kText : color::kTextDim);
+    if (hovered && !open) Tooltip("The actor " + camera.name + " watches, rides with or sees through", {});
+    if (clicked) ImGui::OpenPopup("##rig-actors");
+    ImGui::SetNextWindowPos(ImVec2(box_min.x, box_max.y + px(4)));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(box_max.x - box_min.x, 0), ImVec2(px(420), px(420)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(6), px(6)));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, px(7));
+    const bool shown_list = ImGui::BeginPopup("##rig-actors");
+    ImGui::PopStyleVar(2);
+    if (shown_list) {
+      const ImVec2 list_at = ImGui::GetWindowPos();
+      const ImVec2 list_size = ImGui::GetWindowSize();
+      rig_list_at_ = Rect{list_at.x, list_at.y, list_size.x, list_size.y};
+      ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(px(18), px(8)));
+      ImGui::PushFont(fonts_.body);
+      if (ImGui::MenuItem("None", nullptr, actor == nullptr) && actor) picked = 0;
+      for (const Item* one : actors) {
+        ImGui::PushID(one->id);
+        const bool mine = actor && actor->id == one->id;
+        if (ImGui::MenuItem(one->name.c_str(), one->marked ? nullptr : "no mark", mine) && !mine) picked = one->id;
+        ImGui::PopID();
+      }
+      ImGui::PopFont();
+      ImGui::PopStyleVar();
+      ImGui::EndPopup();
+    }
+    ImGui::PopID();
+    ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(34)));
+    ImGui::Dummy(ImVec2(row_width_, 0));
+  }
+  ImGui::EndDisabled();
+  if (actors.empty()) Fade(list, first_vertex, 0.4f);
+
+  // What it does, in a line.
+  std::string about;
+  if (actors.empty()) {
+    about = "Add an actor to the film for the camera to watch, ride with or see through.";
+  } else if (!actor || shown == CameraRig::Own) {
+    about = "Flies its keys as they are.";
+  } else if (!actor->marked) {
+    about = actor->name + " has no mark: the editor follows his soldier, a video flies the camera's own keys.";
+  } else if (shown == CameraRig::Watch) {
+    about = "Its keys place it; it turns to keep " + actor->name + " framed as each key framed him.";
+  } else if (shown == CameraRig::Follow) {
+    about = "Its keys ride with " + actor->name + ", kept to where he is and the way he faces.";
+  } else {
+    about = "Sees from about where " + actor->name +
+            "'s eyes are, turned with him; keys turn the look. His head is not read from the game.";
+  }
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  Note(fonts_.caption, at.x, at.y, row_width_, about.c_str());
+  ImGui::SetCursorScreenPos(ImVec2(at.x, ImGui::GetCursorScreenPos().y + px(6)));
+  ImGui::Dummy(ImVec2(row_width_, 0));
+
+  // Last: `camera` lies in the document, which these change. A way chosen without an actor takes the
+  // first with a mark; an actor chosen for a camera of its own is watched.
+  if (chosen >= 0 && chosen != static_cast<int>(shown)) {
+    const CameraRig want = static_cast<CameraRig>(chosen);
+    int who = actor ? actor->id : 0;
+    if (want != CameraRig::Own && who == 0) {
+      for (const Item* one : actors) {
+        if (one->marked) {
+          who = one->id;
+          break;
+        }
+      }
+      if (who == 0 && !actors.empty()) who = actors.front()->id;
+    }
+    SetRig(camera_id, want, want == CameraRig::Own ? camera.subject : who);
+  } else if (picked == 0) {
+    SetRig(camera_id, CameraRig::Own, 0);
+  } else if (picked > 0) {
+    SetRig(camera_id, shown == CameraRig::Own ? CameraRig::Watch : shown, picked);
+  }
+}
+
+SubjectPlan DirectorUi::RigPlanOf(const Item& camera) const {
+  PlanSource source = host_->CameraRigSource();
+  source.fps = std::max(1, doc_->film().fps);
+  return PlanOf(doc_->shot(), camera.subject, source);
+}
+
+void DirectorUi::SetRig(int camera_id, CameraRig rig, int subject) {
+  PlanSource source = host_->CameraRigSource();
+  source.fps = std::max(1, doc_->film().fps);
+  SetCameraRig(doc_, camera_id, rig, subject, source);
 }
 
 bool DirectorUi::HasSettings(Knob knob) const {

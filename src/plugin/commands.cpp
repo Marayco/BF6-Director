@@ -1597,14 +1597,94 @@ std::string CastCommand(const Tokens& t) {
       .Done();
 }
 
+// [x, y, z] as JSON.
+std::string Numbers3(const float* xyz) {
+  return "[" + Number(xyz[0]) + "," + Number(xyz[1]) + "," + Number(xyz[2]) + "]";
+}
+
+// film rig [state] | film rig at <frame> [video] | film rig own|watch|follow|eyes [<actor item>]: the
+// camera in use watching, riding with or seeing through the eyes of an actor (core/camera_rig.h), as
+// the Camera page's Actor section sets it, and what it sees at the playhead or a frame: as the
+// editor's view has it, or as a video would (`video`: the film's plan alone).
+std::string FilmRig(const Tokens& t) {
+  const std::string usage =
+      "usage: film rig [state] | film rig at <frame> [video] | film rig own|watch|follow|eyes [<actor item>]";
+  std::string error;
+  double frame = -1;
+  bool video = false;
+  if (t.size() == 2 || (t.size() == 3 && t[2] == "state")) {
+  } else if ((t.size() == 4 || t.size() == 5) && t[2] == "at") {
+    float at = 0;
+    if (!ParseNumber(t[3], &at) || at < 0) return protocol::Error("not a frame: " + t[3]);
+    frame = at;
+    if (t.size() == 5) {
+      if (t[4] != "video") return protocol::Error(usage);
+      video = true;
+    }
+  } else {
+    CameraRig rig = CameraRig::Own;
+    if (t.size() < 3 || t.size() > 4 || !CameraRigFromName(t[2], &rig)) return protocol::Error(usage);
+    uint64_t subject = 0;
+    if (t.size() == 4 && (!protocol::ParseU64(t[3], &subject) || subject == 0 || subject > 0x7FFFFFFF)) {
+      return protocol::Error("not an actor item: " + t[3]);
+    }
+    if (!director::SetRig(rig, static_cast<int>(subject), &error)) return protocol::Error(error);
+  }
+  director::RigState state;
+  if (!director::Rig(frame, video, &state, &error)) return protocol::Error(error);
+  Reply reply;
+  reply.Bool("ok", true)
+      .U64("camera", static_cast<uint64_t>(state.camera))
+      .Str("camera_name", state.camera_name)
+      .Str("rig", CameraRigName(state.rig))
+      .U64("subject", static_cast<uint64_t>(state.subject))
+      .Str("subject_name", state.subject_name)
+      .U64("anchored", state.anchored)
+      .Raw("frame", Number(state.frame))
+      .Str("plan", video ? "video" : "editor")
+      .Bool("known", state.known)
+      .Bool("planned", state.planned);
+  if (state.known) reply.Raw("at", Numbers3(state.at.position)).Raw("heading", Number(state.at.heading));
+  reply.Bool("seen", state.seen);
+  if (state.seen) {
+    reply.Raw("position", Numbers3(state.view.position))
+        .Raw("yaw", Number(state.view.yaw))
+        .Raw("pitch", Number(state.view.pitch))
+        .Raw("roll", Number(state.view.roll))
+        .Raw("fov", Number(state.view.fov));
+  }
+  return reply.Done();
+}
+
+// film actor <x> <y> <z> [degrees]: an actor with a mark and no soldier (the game never makes one for
+// it), for a test of the cameras that work with actors where there are no soldiers (the stand-in).
+std::string FilmActor(const Tokens& t) {
+  const std::string usage = "usage: film actor <x> <y> <z> [degrees]";
+  if (t.size() != 5 && t.size() != 6) return protocol::Error(usage);
+  float position[3] = {0, 0, 0};
+  float degrees = 0;
+  for (int i = 0; i < 3; ++i) {
+    if (!ParseNumber(t[2 + static_cast<size_t>(i)], &position[i])) return protocol::Error("not a place: " + t[2 + static_cast<size_t>(i)]);
+  }
+  if (t.size() == 6 && !ParseNumber(t[5], &degrees)) return protocol::Error("not a facing: " + t[5]);
+  std::string error;
+  const int id = director::AddMarkedActor(position, degrees, &error);
+  if (id == 0) return protocol::Error(error);
+  return Reply().Bool("ok", true).U64("item", static_cast<uint64_t>(id)).Done();
+}
+
 std::string FilmCommand(const Tokens& t) {
   const std::string usage = "usage: film state | film key | film unkey [frame] | film playhead <frame> | "
                             "film play [cinematic] | film stop | film pause | film clear | film length <frames> | "
                             "film move <from> <to> | film ease <frame> <smooth|ease|ease-in|ease-out|linear|hold> | "
                             "film speed <0.05 to 4> | film view camera|free | film clip list|add|remove | "
-                            "film walk ... | film light list|add|key|use|remove";
+                            "film walk ... | film light list|add|key|use|remove | "
+                            "film rig [state|at <frame> [video]|own|watch|follow|eyes [<actor item>]] | "
+                            "film actor <x> <y> <z> [degrees]";
   if (t.size() < 2) return protocol::Error(usage);
   if (t[1] == "clip") return FilmClips(t);
+  if (t[1] == "rig") return FilmRig(t);
+  if (t[1] == "actor") return FilmActor(t);
   if (t[1] == "walk") return walk_commands::Film(t);
   if (t[1] == "light") return light_commands::Film(t);
   std::string error;

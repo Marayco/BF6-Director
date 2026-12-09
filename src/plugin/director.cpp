@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "core/calm.h"
+#include "core/camera_rig.h"
 #include "core/camera_track.h"
 #include "core/cast.h"
 #include "core/export_settings.h"
@@ -997,6 +998,62 @@ bool PlacementOf(const Item& item, uintptr_t soldier, Placement* out) {
   return true;
 }
 
+// --- cameras that watch, ride or see through the eyes of an actor (core/camera_rig.h) ---
+//
+// Where the actor is comes from the film's plan of him at the film's time (his mark, his walks, his
+// clips' cues: PlannedSubject), so scrubbing, Play cinematic and a video see the same shot. What the
+// plan does not say, the editor's view takes from the game (RigFill::Preview): where an actor without
+// a mark is (his soldier), the way one without a facing of his own faces (the heading his cues travel
+// from, else his soldier's), and a cue played by hand from the Actor page (its carry, as PlacementOf).
+// A video takes only the facing, read once as it starts and the same for every frame (WriteVideo).
+
+enum class RigFill { Preview, Video };
+
+// Where an actor's soldier is now, as the game has him.
+bool SoldierPlace(int item, Placement* out) {
+  const auto lease = g_leases.find(item);
+  if (lease == g_leases.end()) return false;
+  actors::Actor actor;
+  if (!actors::Find(lease->second.soldier, &actor)) return false;
+  for (int i = 0; i < 3; ++i) out->position[i] = actor.position[i];
+  out->heading = actor.heading;
+  return true;
+}
+
+PlanSource RigSource(RigFill fill) {
+  PlanSource source;
+  source.fps = std::max(1, g_doc->film().fps);
+  source.travel_of = [](const std::string& cue) { return CueTravelOf(cue); };
+  source.facing = [](int item, float* heading) {
+    const auto from = g_travel_from.find(item);
+    if (from != g_travel_from.end()) {
+      *heading = from->second;
+      return true;
+    }
+    Placement place;
+    if (!SoldierPlace(item, &place)) return false;
+    *heading = place.heading;
+    return true;
+  };
+  if (fill == RigFill::Preview) {
+    source.unmarked = [](int item, Placement* out) { return SoldierPlace(item, out); };
+    source.carried = [](int item, Placement* place) {
+      const auto hand = g_hand_cues.find(item);
+      if (hand == g_hand_cues.end() || !hand->second.begun) return false;
+      const CueTravel* travel = CueTravelOf(hand->second.cue);
+      if (!travel) return false;
+      *place = Moved(*place, TravelInto(*travel, hand->second.seconds));
+      return true;
+    };
+  }
+  return source;
+}
+
+// The plan of a camera's actor; none when it has none in the shot.
+SubjectPlan RigPlan(const Item& camera, RigFill fill) {
+  return PlanOf(g_doc->shot(), camera.subject, RigSource(fill));
+}
+
 // The film's actors that have a mark (Item::marked) are kept on it by the stage, while the free
 // camera flies; outside it the level is the person's, and every soldier is let go.
 void KeepMarks() {
@@ -1613,6 +1670,29 @@ void CinematicOver(const Document& doc) {
   g_free_pose.kept = false;
 }
 
+// What a camera that works with an actor (core/camera_rig.h) was last put to see. Its view follows
+// him, so it is put there again when what it sees changes (he is carried on while the film stands),
+// not only when the playhead or its keys do; otherwise the person may fly from it, as from any camera.
+CameraView g_rig_placed;
+bool g_rig_was_placed = false;
+// The camera's rig and actor as Apply last saw them: a change places it anew, as new keys do.
+CameraRig g_rig_kind = CameraRig::Own;
+int g_rig_subject = 0;
+
+void ApplyRig(const Item& camera, double time, bool changed, bool place) {
+  const bool moved_on = changed || time != g_placed_time;
+  g_placed_time = time;
+  if (moved_on) g_rig_was_placed = false;
+  if (!place || ForcedNow() || !FliesThePath(*g_doc)) return;
+  CameraView view;
+  if (!CameraViewAt(camera, time, std::max(1, g_doc->film().fps), RigPlan(camera, RigFill::Preview), &view)) return;
+  if (g_rig_was_placed && SameView(view, g_rig_placed)) return;
+  g_rig_placed = view;
+  g_rig_was_placed = true;
+  const float angles[3] = {view.yaw, view.pitch, view.roll};
+  fly::Place(view.position, angles, view.fov);
+}
+
 // Brings the camera to the film: when the playhead or the camera's keys changed since the
 // last time, the camera is put where its path is at the playhead. `place` false only notes
 // where things are, so that a new flight starts where it is.
@@ -1637,7 +1717,16 @@ void Apply(bool place = true) {
     g_path_camera = id;
   }
   const double time = doc.time();
-  if (!changed && time == g_placed_time) return;
+  if (camera && RigsSubject(*camera)) {
+    ApplyRig(*camera, time, changed || camera->rig != g_rig_kind || camera->subject != g_rig_subject, place);
+    g_rig_kind = camera->rig;
+    g_rig_subject = camera->subject;
+    return;
+  }
+  const bool rig_left = g_rig_kind != CameraRig::Own;   // it was watching someone: back to its path
+  g_rig_kind = CameraRig::Own;
+  g_rig_subject = 0;
+  if (!changed && !rig_left && time == g_placed_time) return;
   g_placed_time = time;
   if (!place || g_path.size() == 0) return;
   if (ForcedNow()) return;   // the booth or a video has the camera
@@ -2731,6 +2820,12 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
   double speed = 1.0;   // of the film: at 0.25 each frame of the video is a quarter of one of the film
   double time_before = 0;
   bool on_path = false; // the camera has keys: it is put on its path at each frame
+  // A camera that works with an actor (core/camera_rig.h): put where the film's plan of him has it at
+  // each frame. `rig_note` says when the plan does not place him and the camera flies its own path.
+  bool rigged = false;
+  Item rig_camera;
+  SubjectPlan rig_plan;
+  std::string rig_note;
   FreePose own;         // the director's own camera, to go back to when the view is not the film's
   bool interface_hidden = false;
   bool scaled = false;  // drawn larger (ExportSettings::supersample) until the end
@@ -2767,6 +2862,27 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
       film_fps = source.film_fps;
       speed = source.film_speed;
       on_path = !source.camera_keys.empty();
+      if (camera && RigsSubject(*camera)) {
+        // The plan alone, and the facing of an actor without one of his own as it is now, for every
+        // frame: the video is the same shot however often it is made.
+        PlanSource rig_source = RigSource(RigFill::Video);
+        float facing = 0;
+        const bool faces = rig_source.facing(camera->subject, &facing);
+        const int subject = camera->subject;
+        rig_source.facing = [subject, faces, facing](int item, float* heading) {
+          if (!faces || item != subject) return false;
+          *heading = facing;
+          return true;
+        };
+        rig_camera = *camera;
+        rig_plan = PlanOf(g_doc->shot(), subject, rig_source);
+        rigged = rig_plan && rig_plan(plan.first).known && CameraHasView(rig_camera, film_fps, rig_plan);
+        if (rigged) {
+          on_path = true;
+        } else {
+          rig_note = " " + camera->name + "'s actor has no mark: it flew its own path.";
+        }
+      }
       time_before = g_doc->time();
       g_doc->Stop();
       Apply(false);   // the path, as the keys are now
@@ -2855,7 +2971,15 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
         error = "the free camera was left";
         break;
       }
-      if (on_path) {
+      if (rigged) {
+        CameraView view;
+        if (!CameraViewAt(rig_camera, frame, film_fps, rig_plan, &view)) {
+          error = "the camera's view of its actor could not be read";
+          break;
+        }
+        const float angles[3] = {view.yaw, view.pitch, view.roll};
+        Force(view.position, angles, view.fov);
+      } else if (on_path) {
         FlyPose pose;
         float fov = 0;
         if (!g_path.Sample(static_cast<float>(frame / film_fps), &pose, &fov)) {
@@ -2998,7 +3122,7 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
     std::snprintf(text, sizeof(text), " (%d frames, %ux%u, %d fps, %.1f s%s%s; it took %.0f s)", written, out.width, out.height,
                   plan.fps, static_cast<double>(written) / plan.fps, out.deep ? ", 16 bits a channel" : "",
                   scaled ? (supersample >= 2.0f ? ", drawn at 2x" : ", drawn at 1.5x") : "", took);
-    VideoDone(true, (out.png ? "Saved the frames in " : "Saved the video ") + file + " " + where + text + ".");
+    VideoDone(true, (out.png ? "Saved the frames in " : "Saved the video ") + file + " " + where + text + "." + rig_note);
   }
 }
 
@@ -3759,6 +3883,8 @@ class GameHost : public ui::Host {
     return true;
   }
 
+  PlanSource CameraRigSource() const override { return RigSource(RigFill::Preview); }
+
   std::vector<ui::SoldierChoice> Castable() const override {
     std::vector<ui::SoldierChoice> out;
     if (!g_supported) return out;
@@ -4448,6 +4574,7 @@ bool KeyHere(std::string* error) {
     return false;
   }
   const int id = camera->id;
+  const Item kept = *camera;   // as it is before the edits below
   Document& doc = *g_doc;
   // A playing film plays on. On the playhead; a key already there takes the new view.
   const int frame = doc.playhead();
@@ -4455,7 +4582,8 @@ bool KeyHere(std::string* error) {
   constexpr char kGesture[] = "flight-key";
   if (frame >= doc.shot().length) doc.EditShot("Add key", kGesture)->length = frame + 1;
   if (!doc.playing()) doc.SetPlayhead(frame);
-  doc.KeyCamera(id, view, kGesture);
+  // A camera with an actor marks the key with where he is then (core/camera_rig.h AnchoredView).
+  doc.KeyCamera(id, AnchoredView(kept, view, frame, RigPlan(kept, RigFill::Preview)), kGesture);
   doc.EndGesture();
   Apply();
   return true;
@@ -4628,6 +4756,95 @@ void Clear() {
   g_path = CameraPath();
   g_path_camera = 0;
   Apply(false);
+}
+
+bool SetRig(CameraRig rig, int subject, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* camera = CameraInUse();
+  if (!camera) {
+    *error = "the film has no camera";
+    return false;
+  }
+  const int id = camera->id;
+  const int who = subject != 0 ? subject : camera->subject;
+  if (rig != CameraRig::Own && who == 0) {
+    *error = "name the actor: film rig " + std::string(CameraRigName(rig)) + " <actor item>";
+    return false;
+  }
+  if (who != 0) {
+    const Item* actor = ActorItem(who);
+    if (!actor) {
+      *error = "no actor " + std::to_string(who) + " in this shot";
+      return false;
+    }
+  }
+  if (camera->rig == rig && camera->subject == who) return true;   // as asked already
+  if (!SetCameraRig(g_doc.get(), id, rig, who, RigSource(RigFill::Preview))) {
+    *error = "the camera could not be changed";
+    return false;
+  }
+  Apply();
+  return true;
+}
+
+bool Rig(double frame, bool video, RigState* out, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* camera = CameraInUse();
+  if (!camera) {
+    *error = "the film has no camera";
+    return false;
+  }
+  RigState state;
+  state.camera = camera->id;
+  state.camera_name = camera->name;
+  state.rig = camera->rig;
+  state.subject = camera->subject;
+  state.frame = frame >= 0 ? frame : g_doc->time();
+  if (const Item* actor = ActorItem(camera->subject)) state.subject_name = actor->name;
+  for (const CameraView& view : camera->views) state.anchored += view.anchored ? 1 : 0;
+  const SubjectPlan plan = RigPlan(*camera, video ? RigFill::Video : RigFill::Preview);
+  if (plan) {
+    const SubjectAt at = plan(state.frame);
+    state.known = at.known;
+    state.planned = at.planned;
+    state.at = at.place;
+  }
+  state.seen = CameraViewAt(*camera, state.frame, std::max(1, g_doc->film().fps), plan, &state.view);
+  *out = state;
+  return true;
+}
+
+int AddMarkedActor(const float position[3], float degrees, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  for (int i = 0; i < 3; ++i) {
+    if (!std::isfinite(position[i])) {
+      *error = "not a place";
+      return 0;
+    }
+  }
+  if (!std::isfinite(degrees)) {
+    *error = "not a facing";
+    return 0;
+  }
+  int actors = 0;
+  for (const Item& item : g_doc->shot().items) actors += item.kind == ItemKind::Actor ? 1 : 0;
+  constexpr char kGesture[] = "add-marked-actor";
+  const int id = g_doc->AddItem(ItemKind::Actor, "Actor " + std::to_string(actors + 1), kGesture, false);
+  Item* item = g_doc->EditItem(id, "Add actor", kGesture);
+  if (!item) {
+    g_doc->EndGesture();
+    *error = "the actor could not be added";
+    return 0;
+  }
+  for (int i = 0; i < 3; ++i) item->position[i] = position[i];
+  item->marked = true;
+  item->heading = degrees;
+  item->faced = true;
+  g_doc->EndGesture();
+  return id;
 }
 
 std::vector<KnobState> Knobs() {

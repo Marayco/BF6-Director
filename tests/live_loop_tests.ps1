@@ -828,6 +828,73 @@ try {
   $r = Tool cmd --pid $b.id film sideways
   Check 'film: an unknown word is an error' ($r.code -ne 0 -and $r.json.ok -eq $false)
 
+  # Cameras that work with an actor (core/camera_rig.h), from the film's own plan of him. The stand-in
+  # has no soldiers: `film actor` gives the film one on a mark, whom the game would never make.
+  $null = Tool cmd --pid $b.id film clear
+  $r = Tool cmd --pid $b.id film actor 0 0 -10 0
+  $actor = [int]$r.json.item
+  Check 'film actor: an actor on a mark, without a soldier' ($r.code -eq 0 -and $actor -gt 0)
+  $r = Tool cmd --pid $b.id film rig
+  Check 'film rig: a camera is its own at first, and sees nothing without keys' ($r.code -eq 0 -and $r.json.rig -eq 'own' -and
+    $r.json.subject -eq 0 -and $r.json.seen -eq $false)
+  $r = Tool cmd --pid $b.id film rig watch
+  Check 'film rig: watching needs an actor' ($r.code -ne 0 -and "$($r.json.error)" -match 'actor')
+  $r = Tool cmd --pid $b.id film rig watch 999
+  Check 'film rig: an actor the film does not have is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor')
+  $r = Tool cmd --pid $b.id film rig orbit $actor
+  Check 'film rig: a way it does not know is an error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
+  # Two keys looking straight at his chest (1.2 m over his mark at 0 0 -10): from 4 1.2 0 and from
+  # -4 1.2 -4. Halfway the camera's own path looks 0.1 rad off him; watching him it looks right at him.
+  $null = Tool cmd --pid $b.id film view camera
+  $null = Tool cmd --pid $b.id film playhead 0
+  $null = Tool cmd --pid $b.id fly to 4 1.2 0 0.380506 0 0
+  $s = FlyStateWhen $b.id { param($f) Near $f.x 4 }
+  $null = Tool cmd --pid $b.id film key
+  $null = Tool cmd --pid $b.id film playhead 60
+  Start-Sleep -Milliseconds 150
+  $null = Tool cmd --pid $b.id fly to -4 1.2 -4 -0.588003 0 0
+  $s = FlyStateWhen $b.id { param($f) Near $f.x -4 }
+  $r = Tool cmd --pid $b.id film key
+  Check 'film rig: two keys looking at him' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0 60')
+  $null = Tool cmd --pid $b.id film playhead 30
+  $own = FlyStateWhen $b.id { param($f) [math]::Abs($f.x) -lt 0.01 -and [math]::Abs($f.z + 2) -lt 0.01 }
+  $r = Tool cmd --pid $b.id film rig watch $actor
+  Check 'film rig watch: watches him, its keys marked where he stands' ($r.code -eq 0 -and $r.json.rig -eq 'watch' -and
+    $r.json.subject -eq $actor -and $r.json.anchored -eq 2 -and $r.json.known -eq $true -and $r.json.planned -eq $true)
+  $s = FlyStateWhen $b.id { param($f) [math]::Abs($f.yaw) -lt 0.002 }
+  if (-not ([math]::Abs($s.yaw) -lt 0.002)) { Write-Host "  watch: own path yaw $($own.yaw), watching $($s.yaw) at x $($s.x) z $($s.z)" }
+  Check 'film rig watch: halfway it flies its own path and turns to him' ([math]::Abs($own.yaw + 0.1037) -lt 0.01 -and
+    [math]::Abs($s.yaw) -lt 0.002 -and [math]::Abs($s.x) -lt 0.01 -and [math]::Abs($s.z + 2) -lt 0.01 -and [math]::Abs($s.pitch) -lt 0.002)
+  $v = (Tool cmd --pid $b.id film rig at 30 video).json
+  Check 'film rig at: a video sees what the editor sees' ($v.plan -eq 'video' -and $v.planned -eq $true -and $v.seen -eq $true -and
+    [math]::Abs($v.yaw - $s.yaw) -lt 0.002 -and [math]::Abs($v.position[0] - $s.x) -lt 0.01)
+  # His mark moved after the keys were set: on its first key it still has him in the middle.
+  $null = Tool cmd --pid $b.id actor mark $actor 3 0 -10
+  $null = Tool cmd --pid $b.id film playhead 0
+  $s = FlyStateWhen $b.id { param($f) [math]::Abs($f.yaw - 0.0997) -lt 0.002 }
+  Check 'film rig watch: his mark moved, the key keeps him framed' ((Near $s.x 4) -and [math]::Abs($s.yaw - 0.0997) -lt 0.002)
+  # Riding with him: the key's place and look kept to his, where he stood when it was set.
+  $r = Tool cmd --pid $b.id film rig follow
+  $s = FlyStateWhen $b.id { param($f) [math]::Abs($f.x - 7) -lt 0.01 }
+  Check 'film rig follow: rides with him, the key kept to his new mark' ($r.code -eq 0 -and $r.json.rig -eq 'follow' -and
+    $r.json.subject -eq $actor -and [math]::Abs($s.x - 7) -lt 0.01 -and [math]::Abs($s.z) -lt 0.01 -and [math]::Abs($s.yaw - 0.3805) -lt 0.002)
+  $null = Tool cmd --pid $b.id actor face $actor 90
+  $s = FlyStateWhen $b.id { param($f) [math]::Abs($f.x - 13) -lt 0.01 }
+  Check 'film rig follow: he turns a quarter, the camera goes round with him' ([math]::Abs($s.x - 13) -lt 0.01 -and
+    [math]::Abs($s.z + 14) -lt 0.01 -and [math]::Abs($s.yaw - 1.9513) -lt 0.002)
+  # Through his eyes: head height over his mark, a little ahead of it, the key's look turned with him.
+  $r = Tool cmd --pid $b.id film rig eyes
+  $s = FlyStateWhen $b.id { param($f) [math]::Abs($f.y - 1.62) -lt 0.01 }
+  Check 'film rig eyes: sees from his head' ($r.code -eq 0 -and $r.json.rig -eq 'eyes' -and [math]::Abs($s.x - 2.85) -lt 0.01 -and
+    [math]::Abs($s.y - 1.62) -lt 0.01 -and [math]::Abs($s.z + 10) -lt 0.01 -and [math]::Abs($s.yaw - 1.9513) -lt 0.002)
+  # Its own again: back on its path, the actor kept for later.
+  $r = Tool cmd --pid $b.id film rig own
+  $s = FlyStateWhen $b.id { param($f) Near $f.x 4 }
+  Check 'film rig own: back on its own path' ($r.code -eq 0 -and $r.json.rig -eq 'own' -and $r.json.subject -eq $actor -and
+    (Near $s.x 4) -and (Near $s.z 0) -and [math]::Abs($s.yaw - 0.3805) -lt 0.002)
+  $null = Tool cmd --pid $b.id film clear
+  $null = Tool cmd --pid $b.id film view camera
+
   # What the editor's pages change, by name. Outside the game only the camera's own reach.
   $r = Tool cmd --pid $b.id look state
   $fov = @($r.json.knobs | Where-Object { $_.name -eq 'fov' })[0]
