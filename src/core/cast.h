@@ -35,6 +35,21 @@ bool WantDrawn(const Cast& cast, Role role, bool actor_hidden);
 enum class CastWrite { None, Draw, Hide };
 CastWrite CastFor(bool want, bool drawn, bool hid);
 
+// The soldiers the director hid (`hidden`), after it draws all of them again but `stay`
+// (actors::ShowAllBut). `listed`: those a look at the game's lists found; `whole`: the look went
+// through every list to its end. A look cut short (the game changed a list under it) says nothing of
+// those it did not reach: they stay the director's hidden, to be drawn at the next look, since only a
+// soldier the director hid is ever drawn again (CastFor). One is forgotten only when a whole look
+// missed him: he left the level. Regression, 2026-12-09: one cut-short look lost a hidden soldier.
+struct ShowingAgain {
+  std::vector<uint64_t> draw;   // listed, hidden and not to stay: draw them now
+  std::vector<uint64_t> kept;   // still the director's hidden afterwards
+};
+ShowingAgain ShowAgain(const std::vector<uint64_t>& hidden, const std::vector<uint64_t>& listed, bool whole,
+                       const std::vector<uint64_t>& stay);
+// The same for one soldier (actors::SetVisible): forget him only if a whole look did not find him.
+bool ForgetHidden(bool found, bool whole);
+
 // A soldier + may take: one of the level's, not the person's own and not an actor already.
 struct Candidate {
   uint64_t id = 0;

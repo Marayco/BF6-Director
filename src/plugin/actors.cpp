@@ -66,20 +66,34 @@ bool ReadPlace(uintptr_t entity, Actor* actor) {
   return true;
 }
 
-// Every entity in one class's list. The walk stops at anything that does not link back.
+// Every entity in one class's list. The walk stops at anything that does not link back. True when it
+// went to the list's end; false when it stopped short, and then it says nothing of those it did not
+// reach (core/cast ShowAgain).
 template <typename Visit>
-void Walk(uintptr_t class_info, Visit visit) {
+bool Walk(uintptr_t class_info, Visit visit) {
   uintptr_t back = class_info + kListHead;
   uintptr_t link = 0;
-  if (!ReadWord(back, &link)) return;
+  if (!ReadWord(back, &link)) return false;
   for (size_t n = 0; link && n < kMostInAList; ++n) {
     uintptr_t pair[2] = {};
-    if (!Plausible(link) || !xhook::memory::ReadSafe(link, pair, sizeof(pair))) return;
-    if (pair[1] != back) return;   // not this list's link: the list changed under the walk
+    if (!Plausible(link) || !xhook::memory::ReadSafe(link, pair, sizeof(pair))) return false;
+    if (pair[1] != back) return false;   // not this list's link: the list changed under the walk
     visit(link - kLink);
     back = link;
     link = pair[0];
   }
+  return link == 0;
+}
+
+// Every soldier in the game's lists, whether his place reads or not (under the lock). True when
+// every list was read to its end.
+bool SoldiersLocked(std::vector<uint64_t>* out) {
+  if (!g_supported) return true;
+  bool whole = true;
+  for (const uintptr_t class_info : kSoldierClasses) {
+    whole = Walk(class_info, [&](uintptr_t entity) { out->push_back(entity); }) && whole;
+  }
+  return whole;
 }
 
 // The person's own soldier (core/cast OwnSoldier): the one the game names, else the only one of
@@ -126,11 +140,14 @@ std::vector<Actor> ListLocked() {
   return out;
 }
 
-bool InListLocked(uintptr_t entity) {
+// Whether `entity` is in the game's lists now. `whole` says whether a "no" is to be believed: false
+// when a list changed under the look.
+bool InListLocked(uintptr_t entity, bool* whole) {
+  *whole = true;
   if (!g_supported || !Plausible(entity)) return false;
   bool found = false;
   for (const uintptr_t class_info : kSoldierClasses) {
-    Walk(class_info, [&](uintptr_t candidate) { found = found || candidate == entity; });
+    *whole = Walk(class_info, [&](uintptr_t candidate) { found = found || candidate == entity; }) && *whole;
     if (found) return true;
   }
   return false;
@@ -175,9 +192,11 @@ bool Place(uintptr_t entity, float position[3], float* heading) {
 bool SetVisible(uintptr_t entity, bool visible) {
   std::lock_guard<std::mutex> lock(g_mutex);
   // A soldier that left the level may have left its memory to something else: only one in
-  // the game's lists now is written.
-  if (!InListLocked(entity)) {
-    g_hidden.erase(entity);
+  // the game's lists now is written. A look cut short does not prove he left: one the director hid
+  // stays its own to draw again (core/cast ForgetHidden).
+  bool whole = true;
+  if (!InListLocked(entity, &whole)) {
+    if (ForgetHidden(false, whole)) g_hidden.erase(entity);
     return false;
   }
   const uint8_t drawn = visible ? 1 : 0;
@@ -194,21 +213,23 @@ void ShowAll() { ShowAllBut({}); }
 
 void ShowAllBut(const std::vector<uintptr_t>& stay_hidden) {
   std::lock_guard<std::mutex> lock(g_mutex);
-  if (g_hidden.empty()) return;
   const uint8_t drawn = 1;
-  std::set<uintptr_t> left;
-  for (const Actor& actor : ListLocked()) {
-    if (!g_hidden.count(actor.entity)) continue;
-    bool stays = false;
-    for (const uintptr_t one : stay_hidden) stays = stays || one == actor.entity;
-    if (stays) {
-      left.insert(actor.entity);
-    } else {
-      xhook::memory::WriteSafe(actor.entity + kDrawn, &drawn, sizeof(drawn));
+  const std::vector<uint64_t> stay(stay_hidden.begin(), stay_hidden.end());
+  // A look the game cut short (it changed a list under the walk) is tried again; those it still does
+  // not reach stay the director's hidden, drawn at its next look (core/cast ShowAgain). One forgotten
+  // here was never drawn again (regression, 2026-12-09).
+  constexpr int kLooks = 3;
+  for (int look = 0; look < kLooks && !g_hidden.empty(); ++look) {
+    std::vector<uint64_t> listed;
+    const bool whole = SoldiersLocked(&listed);
+    const ShowingAgain again = ShowAgain(std::vector<uint64_t>(g_hidden.begin(), g_hidden.end()), listed, whole, stay);
+    std::set<uintptr_t> left(again.kept.begin(), again.kept.end());
+    for (const uint64_t one : again.draw) {
+      if (!xhook::memory::WriteSafe(static_cast<uintptr_t>(one) + kDrawn, &drawn, sizeof(drawn))) left.insert(one);
     }
+    g_hidden = std::move(left);
+    if (whole) break;
   }
-  // One that left the level is forgotten with the rest.
-  g_hidden = std::move(left);
 }
 
 size_t HiddenCount() {

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <vector>
@@ -63,6 +64,35 @@ void TestOnlyASoldierTheDirectorHidIsDrawnAgain() {
   CHECK(CastFor(false, true, false) == CastWrite::Hide);
   CHECK(CastFor(false, false, true) == CastWrite::None);
   CHECK(CastFor(false, false, false) == CastWrite::None);
+}
+
+bool Holds(const std::vector<uint64_t>& list, uint64_t one) { return std::find(list.begin(), list.end(), one) != list.end(); }
+
+// Regression (2026-12-09, open item of 2026-12-08: "actors::ShowAllBut can lose a hidden soldier to a look
+// cut short"): drawing everyone again walked the game's lists once, and a soldier the walk did not reach
+// (the game changed a list under it) was forgotten without being drawn. Since only a soldier the director
+// hid is drawn again (CastFor), he stayed out of the picture for good, after the plugin left too.
+void TestASoldierALookCutShortDidNotReachStaysTheDirectorsToDraw() {
+  // Soldiers 1, 2 and 3 are hidden; a look cut short reached only 1.
+  ShowingAgain cut = ShowAgain({1, 2, 3}, {1}, false, {});
+  CHECK(cut.draw.size() == 1 && Holds(cut.draw, 1));
+  CHECK(cut.kept.size() == 2 && Holds(cut.kept, 2) && Holds(cut.kept, 3));
+  // A whole look that did not find them: they left the level.
+  ShowingAgain whole = ShowAgain({1, 2, 3}, {1}, true, {});
+  CHECK(whole.draw.size() == 1 && Holds(whole.draw, 1));
+  CHECK(whole.kept.empty());
+  // Those that stay hidden stay the director's, and are not drawn.
+  ShowingAgain stay = ShowAgain({1, 2, 3}, {1, 2, 3, 4}, true, {2, 4});
+  CHECK(stay.draw.size() == 2 && Holds(stay.draw, 1) && Holds(stay.draw, 3));
+  CHECK(stay.kept.size() == 1 && Holds(stay.kept, 2));   // 4 was never the director's
+  // One to stay hidden whom a cut look missed is still the director's; a whole look forgets him.
+  CHECK(Holds(ShowAgain({2}, {}, false, {2}).kept, 2));
+  CHECK(ShowAgain({2}, {}, true, {2}).kept.empty());
+  // The same for one soldier drawn or hidden by himself (actors::SetVisible).
+  CHECK(!ForgetHidden(false, false));   // not found by a look cut short: kept
+  CHECK(ForgetHidden(false, true));     // a whole look did not find him: he left the level
+  CHECK(!ForgetHidden(true, false));
+  CHECK(!ForgetHidden(true, true));
 }
 
 Candidate Soldier(uint64_t id, float x, float y, float z) {
@@ -1376,6 +1406,7 @@ int main() {
   TestAnActorHiddenOnItsRowIsNotDrawn();
   TestThePersonsOwnSoldierFollowsItsSwitchOnly();
   TestOnlyASoldierTheDirectorHidIsDrawnAgain();
+  TestASoldierALookCutShortDidNotReachStaysTheDirectorsToDraw();
   TestPlusTakesTheSoldierInTheMiddleOfThePicture();
   TestASoldierOutOfThePictureIsNotTaken();
   TestOfTwoInTheMiddleTheNearerIsTaken();

@@ -37,6 +37,25 @@ CastWrite CastFor(bool want, bool drawn, bool hid) {
   return hid ? CastWrite::Draw : CastWrite::None;
 }
 
+ShowingAgain ShowAgain(const std::vector<uint64_t>& hidden, const std::vector<uint64_t>& listed, bool whole,
+                       const std::vector<uint64_t>& stay) {
+  const auto holds = [](const std::vector<uint64_t>& list, uint64_t one) {
+    return std::find(list.begin(), list.end(), one) != list.end();
+  };
+  ShowingAgain out;
+  for (const uint64_t one : hidden) {
+    const bool found = holds(listed, one);
+    if (found && !holds(stay, one)) {
+      out.draw.push_back(one);
+    } else if (!ForgetHidden(found, whole)) {
+      out.kept.push_back(one);   // stays hidden, or a cut look did not reach him: draw him later
+    }
+  }
+  return out;
+}
+
+bool ForgetHidden(bool found, bool whole) { return !found && whole; }
+
 uint64_t SoldierInTheMiddle(const CameraView& view, float aspect, const std::vector<Candidate>& soldiers) {
   // The view's axes, as the fly camera has them (core/fly_camera.h): it looks along -back.
   const float sy = std::sin(view.yaw), cy = std::cos(view.yaw);
