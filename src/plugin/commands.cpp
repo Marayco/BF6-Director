@@ -1726,7 +1726,7 @@ std::string KeysCommand(const Tokens& t) {
 // client soldier's id, as `actor soldiers` gives it. stage kinds: the kinds of soldier the game has
 // loaded; stage spawn takes one by its place in that list. stage spawners: the level's spawners and
 // what each is known to give; stage unspawn <spawner>: it takes all its soldiers away; stage clear:
-// every spawner does (stage cleared: how that went).
+// every spawner does (stage cleared: how that went); stage calm on|off|state: the World page's Calm stage.
 // The clips of the browser's played through cues of the level's (stage.h ClipSwaps), for stage state.
 std::string SwapList() {
   std::string list = "[";
@@ -1767,7 +1767,7 @@ std::string StageCommand(const Tokens& t) {
       "stage parts <soldier> | stage play <soldier> <cue> | stage stop <soldier> | stage hold <soldier> on|off | "
       "stage pose <soldier> <cue> <sixtieths> [parts to a 60th] | stage from <soldier> <cue> <sixtieths> | stage end <soldier> | "
       "stage kinds | stage spawn <x> <y> <z> [heading [kind]] | stage made | stage spawners | "
-      "stage unspawn <spawner> | stage clear | stage cleared | stage clip <soldier> <clip path> <sixtieths> [run] | "
+      "stage unspawn <spawner> | stage clear | stage cleared | stage calm on|off|state | stage clip <soldier> <clip path> <sixtieths> [run] | "
       "stage unclip <soldier> | stage walk|walking|halt <soldier> ...";
   if (t.size() >= 2 && walk_commands::IsStageWalk(t[1])) return walk_commands::Stage(t);
   std::string error;
@@ -1929,6 +1929,23 @@ std::string StageCommand(const Tokens& t) {
   if (t.size() == 2 && t[1] == "clear") {
     if (!stage::ClearLevelLater()) return protocol::Error("the stage is at work: try again in a moment");
     return Reply().Bool("ok", true).Bool("started", true).Done();
+  }
+  // stage calm on|off|state: the World page's Calm stage (director.h CalmState).
+  if (t.size() == 3 && t[1] == "calm") {
+    if (t[2] == "on" || t[2] == "off") {
+      if (!director::SetCalm(t[2] == "on", &error)) return protocol::Error(error);
+    } else if (t[2] != "state") {
+      return protocol::Error("usage: stage calm on|off|state");
+    }
+    const director::CalmState calm = director::CalmNow();
+    return Reply()
+        .Bool("ok", true)
+        .Bool("on", calm.on)
+        .Bool("known", calm.known)
+        .U64("left", calm.left)
+        .Bool("waiting", calm.waiting)
+        .U64("clears", calm.clears)
+        .Done();
   }
   if (t.size() == 2 && t[1] == "cleared") {
     const stage::Cleared last = stage::LastClear();

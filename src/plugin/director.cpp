@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/calm.h"
 #include "core/camera_track.h"
 #include "core/cast.h"
 #include "core/export_settings.h"
@@ -262,6 +263,16 @@ float g_grain_saturation = 0;      // 0 to 1
 float g_grain_hue = kGrainHueDefault;
 // The World page's night (core/night.h): the sun and the exposure shift it changed, to put back.
 Night g_night;
+// Calm stage (core/calm.h): whether a clear it asked for is awaited, the stage's count of finished
+// clears when it was asked, and how many it has asked for since it was switched on.
+Calm g_calm;
+bool g_calm_waiting = false;
+uint64_t g_calm_serial = 0;
+size_t g_calm_clears = 0;
+
+double CalmSeconds() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 bool g_in_frame = false;          // the editor's frame is being drawn: the host answers from g_snap
 std::atomic<bool> g_typing{false};
 std::atomic<bool> g_fly_request{false};
@@ -3166,6 +3177,7 @@ class GameHost : public ui::Host {
     EnsureCast(all);   // an actor without his soldier gets one; a soldier of no actor's goes
     if (ApplyCast(all)) all = actors::List();
     soldiers_ = all.size();
+    KeepCalm(all);
     const fly::State camera = fly::Get();
     for (const auto& [item, lease] : g_leases) {
       if (!ActorItem(item)) continue;
@@ -3324,6 +3336,7 @@ class GameHost : public ui::Host {
     out.taken = static_cast<int>(last.soldiers);
     out.left = static_cast<int>(last.left);
     out.note = last.why;
+    out.calm_clears = g_calm.on ? static_cast<int>(g_calm_clears) : 0;
     return out;
   }
   bool ClearLevel(std::string* error) override {
@@ -3345,6 +3358,65 @@ class GameHost : public ui::Host {
     clearing_ = true;
     listed_once_ = false;
     return true;
+  }
+
+  bool CalmOn() const override { return g_calm.on; }
+  bool SetCalm(bool on, std::string* error) override {
+    if (!on) {
+      if (g_calm.on) log::Line("calm stage: off after %zu clears", g_calm_clears);
+      CalmSwitch(&g_calm, false);
+      g_calm_waiting = false;
+      return true;
+    }
+    const uint64_t before = stage::LastClear().serial;
+    if (!ClearLevel(error)) return false;
+    CalmSwitch(&g_calm, true);
+    CalmAsked(&g_calm, CalmSeconds());
+    g_calm_waiting = true;
+    g_calm_serial = before;
+    g_calm_clears = 1;
+    g_interface_shown = false;   // a calm stage has no game interface over it
+    HideInterfaceUnlessShown();
+    log::Line("calm stage: on");
+    return true;
+  }
+
+  // The calm stage (core/calm.h), each time the level's soldiers are read: the result of the clear it
+  // asked for, and a new clear when the level has more soldiers than that clear left (a wave a beat
+  // spawned). The film's actors' soldiers, the one the catalog shows and the director's own spares
+  // are not the level's.
+  void KeepCalm(const std::vector<actors::Actor>& all) const {
+    if (!g_calm.on) return;
+    const stage::Cleared last = stage::LastClear();
+    if (g_calm_waiting && !last.busy && last.serial != g_calm_serial) {
+      CalmCleared(&g_calm, last.left);
+      g_calm_waiting = false;
+      log::Line("calm stage: %zu soldiers taken away, %zu left", last.soldiers, last.left);
+    }
+    const std::vector<stage::Made> made = stage::MadeSoldiers();
+    std::vector<uintptr_t> keep;
+    size_t level = 0;
+    for (const actors::Actor& soldier : all) {
+      bool hidden = false;
+      const Role role = RoleOf(soldier, &hidden);
+      if (role == Role::Actor || (g_booth.open && soldier.entity == g_booth.soldier)) {
+        keep.push_back(soldier.entity);
+      } else if (role == Role::Level && std::none_of(made.begin(), made.end(), [&](const stage::Made& one) {
+                   return one.client_soldier == soldier.entity;
+                 })) {
+        ++level;
+      }
+    }
+    const double now = CalmSeconds();
+    if (!CalmClearsNow(g_calm, level, last.busy || g_calm_waiting, now)) return;
+    if (!stage::ClearLevelLater(keep)) return;
+    CalmAsked(&g_calm, now);
+    g_calm_waiting = true;
+    g_calm_serial = last.serial;
+    ++g_calm_clears;
+    clear_asked_ = last.serial;   // the World page shows the stage at work
+    clearing_ = true;
+    log::Line("calm stage: %zu soldiers of the level (the last clear left %zu): taking them away", level, g_calm.left);
   }
 
   ui::BoothNow BoothState() const override { return BoothNowLocked(); }
@@ -3580,7 +3652,7 @@ class GameHost : public ui::Host {
   mutable std::chrono::steady_clock::time_point kinds_at_{};
   mutable bool kinds_once_ = false;
   mutable bool clearing_ = false;      // the stage was asked to take the level's soldiers away
-  uint64_t clear_asked_ = 0;           // stage::LastClear().serial when it was
+  mutable uint64_t clear_asked_ = 0;   // stage::LastClear().serial when it was
 };
 
 GameHost g_host;
@@ -3711,6 +3783,8 @@ void RestoreLook() {
   g_grain_hue = kGrainHueDefault;
   g_grain_lent = false;
   g_night = Night{};   // the sun and the exposure shift went back with the fields
+  CalmSwitch(&g_calm, false);   // the level is the person's again: nobody is taken away while they play
+  g_calm_waiting = false;
   CloseBoothLocked(false);  // the catalog's booth goes with the free camera
   ShowEveryone();   // every soldier the plugin hid is drawn again, the person's own too
   LeaveClips();     // what the film's clips had the actors at ends
@@ -4164,6 +4238,7 @@ std::vector<KnobState> Knobs() {
     // The grain's colour is changed while the grain has one, or a hue other than its first.
     if (knob == Knob::LookGrainSaturation) state.changed = state.reached && state.value > 0;
     if (knob == Knob::LookGrainHue) state.changed = state.reached && std::fabs(state.value - kGrainHueDefault) >= 0.5f;
+    if (knob == Knob::WorldNight) state.changed = state.reached && state.value > 0.5f;
     out.push_back(state);
   }
   return out;
@@ -4184,6 +4259,23 @@ bool SetKnob(const std::string& name, float value, std::string* error) {
   }
   g_host.Set(knob, value);
   return true;
+}
+
+bool SetCalm(bool on, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  return g_host.SetCalm(on, error);
+}
+
+CalmState CalmNow() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_host.Actors();   // the calm stage looks at the level's soldiers when they are read
+  CalmState state;
+  state.on = g_calm.on;
+  state.known = g_calm.known;
+  state.left = g_calm.left;
+  state.waiting = g_calm_waiting;
+  state.clears = g_calm_clears;
+  return state;
 }
 
 bool ResetKnob(const std::string& name, std::string* error) {

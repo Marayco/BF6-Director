@@ -513,6 +513,11 @@ def test_removing_the_levels_soldiers() -> None:
     twice = lab(f"move {on}; down; up; wait; down; up; {ARRIVE}; wait; wait", state="world-level")
     check("a second click takes them away", twice.get("clears") == 1 and twice.get("level_soldiers") == 0)
     check("and the editor says how many went", "12 soldiers" in twice.get("said", ""))
+    # It is the Calm stage: the second click switches it on.
+    check("the stage is calm after the second click", twice.get("calm") is True and once.get("calm") is False)
+    stopped = lab(f"move {on}; down; up; wait; down; up; {ARRIVE}; wait; wait; down; up; wait; wait", state="world-level")
+    check("one click on a calm stage stops it, and asks nothing", stopped.get("calm") is False and stopped.get("clears") == 1
+          and "Calm stage is off" in stopped.get("said", ""))
 
     # Some stay (the stand-in's "world-level-stay": three have no spawner): the editor says so.
     some = lab(f"move {on}; down; up; wait; down; up; {ARRIVE}; wait; wait", state="world-level-stay")
@@ -522,6 +527,15 @@ def test_removing_the_levels_soldiers() -> None:
     refused = lab(f"move {on}; down; up; wait; down; up; {ARRIVE}; wait; wait", state="world-level-refused")
     check("a request the game cannot take is told of, and nobody goes",
           refused.get("level_soldiers") == 12 and "try again" in refused.get("said", ""))
+    check("and the stage is not calm", refused.get("calm") is False)
+
+    # Calm switched on without the button (a command, "world-level-calm"): its first clear is the
+    # level's soldiers, not ones the mission brought (seen live 2026-12-08: "28 soldiers the mission
+    # brought were taken away" right after `stage calm on`).
+    commanded = lab(f"{ARRIVE}; wait; wait", state="world-level-calm")
+    check("calm by command: the first clear is told of as the level's",
+          commanded.get("calm") is True and "12 soldiers of the level were taken away" in commanded.get("said", "")
+          and "mission brought" not in commanded.get("said", ""))
 
 
 # The animation browser of "browser-actor": open on 3P/Traversal with A_3P_Vault_High_01 chosen, and

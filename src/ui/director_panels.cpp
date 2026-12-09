@@ -877,48 +877,70 @@ void DirectorUi::DrawPage(Page page) {
   if (page == Page::World) DrawClearLevel();
 }
 
-// The level's own soldiers taken away for good. No switch puts them back, so it is asked twice: the
-// first click arms the button, a second on it takes them away, and the pointer leaving lets go.
+// Calm stage: the level's own soldiers taken away for good, and again whenever the mission brings
+// new ones, until it is switched off. Nothing puts them back, so switching it on is asked twice:
+// the first click arms the button, a second on it takes them away, and the pointer leaving lets go.
 void DirectorUi::DrawClearLevel() {
   clear_rect_ = Rect{};
   const ClearNow now = host_->ClearState();
-  // The host's answer to the last request, on whatever page it comes.
-  if (clear_asked_ && !now.busy && now.serial != clear_serial_) {
-    clear_asked_ = false;
-    const auto soldiers = [](int count) { return count == 1 ? std::string("1 soldier") : std::to_string(count) + " soldiers"; };
+  const bool calm = host_->CalmOn();
+  const auto soldiers = [](int count) { return count == 1 ? std::string("1 soldier") : std::to_string(count) + " soldiers"; };
+  const auto tell = [&] {
     std::string said = now.taken > 0 ? soldiers(now.taken) + " of the level " + (now.taken == 1 ? "was" : "were") + " taken away."
                                      : std::string("No soldier of the level was taken away.");
     if (now.left > 0) {
       said += " " + soldiers(now.left) + (now.left == 1 ? " stays" : " stay") + (now.note.empty() ? "." : ": " + now.note + ".");
     }
     Notify(said, now.left > 0 ? 0 : 1);
+  };
+  // The host's answer to the last request, on whatever page it comes.
+  if (clear_asked_ && !now.busy && now.serial != clear_serial_) {
+    clear_asked_ = false;
+    calm_seen_ = now.serial;
+    tell();
+  } else if (calm && !clear_asked_ && !now.busy && now.serial != calm_seen_) {
+    // Asked by the calm stage itself: its first (switched on other than by this button) is the
+    // level's soldiers, a later one those the mission brought since.
+    calm_seen_ = now.serial;
+    if (now.calm_clears <= 1) {
+      tell();
+    } else if (now.taken > 0) {
+      Notify("Calm stage: " + soldiers(now.taken) + " the mission brought " + (now.taken == 1 ? "was" : "were") + " taken away.", 1);
+    }
   }
   if (!now.can) {
     clear_armed_ = false;
     return;
   }
+  if (calm) clear_armed_ = false;
   Section("Level", false);
   const ImVec2 at = ImGui::GetCursorScreenPos();
   const ImVec2 min(at.x, at.y + px(4));
   const ImVec2 max(at.x + row_width_, at.y + px(34));
   clear_rect_ = Rect{min.x, min.y, max.x - min.x, max.y - min.y};
   const char* label = now.busy      ? "Taking them away\xE2\x80\xA6"
+                      : calm         ? "Calm stage is on: click to stop"
                       : clear_armed_ ? "Click again: they go for good"
-                                     : "Remove the level's soldiers";
+                                     : "Calm stage";
+  const char* tip = calm ? "The soldiers the mission brings are taken away as they come. Stopping brings back none "
+                           "of those that went"
+                         : "Takes every soldier of the level away for good: enemies, friends and bystanders, and "
+                           "those the mission brings later. The film's actors stay, and the game's interface is "
+                           "hidden. They come back when the level is loaded again";
   ImDrawList* list = ImGui::GetWindowDrawList();
   const int first = list->VtxBuffer.Size;
   ImGui::BeginDisabled(now.busy);
-  const bool clicked = TextButton("##clear-level", label, min, max,
-                                  "Takes every soldier of the level away: enemies, friends and bystanders. The film's "
-                                  "actors stay. They come back when the level is loaded again");
+  const bool clicked = TextButton("##clear-level", label, min, max, tip);
   ImGui::EndDisabled();
   const bool over = ImGui::IsMouseHoveringRect(min, max);
   if (now.busy) Fade(list, first, 0.4f);
   if (clicked && !now.busy) {
-    if (clear_armed_) {
+    std::string error;
+    if (calm) {
+      if (host_->SetCalm(false, &error)) Notify("Calm stage is off. The soldiers that went stay away.", 1);
+    } else if (clear_armed_) {
       clear_armed_ = false;
-      std::string error;
-      if (host_->ClearLevel(&error)) {
+      if (host_->SetCalm(true, &error)) {
         clear_asked_ = true;
         clear_serial_ = now.serial;
       } else {

@@ -680,6 +680,7 @@ class LabHost : public ui::Host {
     ui::ClearNow now = cleared_;
     now.can = level_soldiers_ >= 0;
     now.busy = clearing_ > 0;
+    now.calm_clears = calm_ ? 1 : 0;   // the stand-in's mission brings nobody: only the first
     return now;
   }
   bool clear_refused_ = false;   // the stand-in is at work on something else: it takes no request
@@ -690,6 +691,15 @@ class LabHost : public ui::Host {
     }
     ++clears_;
     clearing_ = kArrival;
+    return true;
+  }
+  // The calm stage: on, the level's soldiers are taken away as ClearLevel does it (the stand-in's
+  // mission brings no new ones).
+  bool calm_ = false;
+  bool CalmOn() const override { return calm_; }
+  bool SetCalm(bool on, std::string* error) override {
+    if (on && !ClearLevel(error)) return false;
+    calm_ = on;
     return true;
   }
   // Once a frame: the soldier asked for is a frame nearer, and there on the last.
@@ -971,6 +981,11 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
   if (state.rfind("world-level", 0) == 0) host->level_soldiers_ = 12;
   if (state == "world-level-stay") host->level_stays_ = 3;
   if (state == "world-level-refused") host->clear_refused_ = true;
+  // "world-level-calm": the calm stage switched on before the editor's first frame, as a command does.
+  if (state == "world-level-calm") {
+    std::string error;
+    host->SetCalm(true, &error);
+  }
   if (state == "actor" || state == "actors") {
     // Two actors taken into the film, the second hidden on its page; the selection stays on the
     // camera, as adding one leaves it.
@@ -1483,7 +1498,7 @@ int wmain(int argc, wchar_t** argv) {
                       "\"undo\":\"%s\",\"redo\":\"%s\",\"actors\":[%s],\"placing\":%s,\"catalog\":%s,\"chosen\":%d,"
                       "\"catalog_at\":%s,\"cards_at\":%s,\"chosen_at\":%s,\"status_at\":%s,"
                       "\"booth\":%s,\"made\":%d,\"catalog_preview\":%s,"
-                      "\"clear_at\":%s,\"clears\":%d,\"level_soldiers\":%d,\"monitor_at\":%s,\"said\":\"%s\",\"played\":\"%s\"}\n",
+                      "\"clear_at\":%s,\"clears\":%d,\"level_soldiers\":%d,\"calm\":%s,\"monitor_at\":%s,\"said\":\"%s\",\"played\":\"%s\"}\n",
                       options.width, options.height, static_cast<double>(scale), options.state.c_str(),
                       AccentText(kept.accent).c_str(), kept.camera_label ? "true" : "false",
                       static_cast<double>(kept.interface_size), document.playhead(), document.shot().length,
@@ -1494,7 +1509,7 @@ int wmain(int argc, wchar_t** argv) {
                       place(editor.catalog_rect()).c_str(), place(editor.catalog_cards()).c_str(),
                       place(editor.catalog_chosen()).c_str(), place(editor.layout().status).c_str(), flag(host.booth_open_),
                       static_cast<int>(host.made()), flag(kept.catalog_preview),
-                      place(editor.clear_button()).c_str(), host.clears_, host.level_soldiers_,
+                      place(editor.clear_button()).c_str(), host.clears_, host.level_soldiers_, flag(host.calm_),
                       place(editor.monitor()).c_str(), protocol::Escape(editor.last_notice()).c_str(),
                       protocol::Escape(host.played_clip_).c_str());
           result = 0;

@@ -230,6 +230,7 @@ struct ClearNow {
   int taken = 0;              // soldiers the last request took away
   int left = 0;               // soldiers of the level that stayed
   std::string note;           // why those stayed, as a sentence
+  int calm_clears = 0;        // requests the calm stage made since it was switched on (1: its first)
 };
 
 // How the last still went (Host::StillState).
@@ -318,6 +319,15 @@ class Host {
   virtual ClearNow ClearState() const { return {}; }
   virtual bool ClearLevel(std::string* error) {
     *error = "The level's soldiers cannot be taken away here";
+    return false;
+  }
+  // Calm stage: switched on, the level's soldiers are taken away at once (a ClearLevel request,
+  // told of by ClearState) and again whenever the mission brings new ones, until it is switched
+  // off; the game's interface is hidden. Off brings nobody back. False, with the reason as a
+  // sentence, when it could not be switched on.
+  virtual bool CalmOn() const { return false; }
+  virtual bool SetCalm(bool on, std::string* error) {
+    *error = "The stage cannot be kept calm here";
     return false;
   }
   // The film changed whom it draws (an actor shown, hidden or taken away): the host draws them
@@ -695,6 +705,7 @@ class DirectorUi {
   bool clear_armed_ = false;           // clicked once: the next click on it takes them away
   bool clear_asked_ = false;           // the host was asked, and its answer is awaited
   uint64_t clear_serial_ = 0;          // the host's count of finished requests when it was
+  uint64_t calm_seen_ = 0;             // that count as last told of while the stage is calm
 
   Rect catalog_rect_;                  // where it stood in the last frame; empty while closed
   Rect catalog_cards_;                 // the room its cards show in

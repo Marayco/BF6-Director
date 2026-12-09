@@ -165,6 +165,17 @@ std::vector<KnobState> Knobs();
 bool SetKnob(const std::string& name, float value, std::string* error);
 bool ResetKnob(const std::string& name, std::string* error);
 
+// The calm stage (World > Level, core/calm.h), for commands: switched as its button does it.
+struct CalmState {
+  bool on = false;
+  bool known = false;     // a clear it asked for has finished
+  size_t left = 0;        // the level's soldiers that clear left
+  bool waiting = false;   // a clear it asked for is awaited
+  size_t clears = 0;      // clears asked for since it was switched on
+};
+bool SetCalm(bool on, std::string* error);
+CalmState CalmNow();
+
 // The film's actors whose soldiers are in the level, as the editor's outliner shows them, and
 // the camera brought to one of them (by its soldier's id).
 std::vector<ui::ActorInfo> Actors();
