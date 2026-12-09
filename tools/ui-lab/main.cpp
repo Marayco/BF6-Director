@@ -410,7 +410,9 @@ class LabHost : public ui::Host {
                               1.0f, 1.0f,                             // occlusion, reflections
                               0.0f, 12.0f, 0.5f,                      // depth of field
                               0.0f, 1.0f,                             // frozen, speed
-                              0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0.0f,     // interface, canvas, ground, particles, sky, soldiers: as the director starts
+                              0.0f, 0.0f, 1.0f, 1.0f, 1.0f,           // interface, canvas, ground, particles, sky
+                              1.0f, 0.0f,                             // sun, night
+                              0.0f,                                   // level soldiers: as the director starts
                               0.0f};                                  // the person's own soldier: hidden, as the director starts
     static_assert(sizeof(defaults) / sizeof(defaults[0]) == static_cast<size_t>(ui::Knob::Count), "one default a knob");
     for (size_t i = 0; i < kCount; ++i) defaults_[i] = values_[i] = defaults[i];

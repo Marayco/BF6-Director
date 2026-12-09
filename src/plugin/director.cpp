@@ -31,6 +31,7 @@
 #include "core/grain_tint.h"
 #include "core/image_file.h"
 #include "core/json.h"
+#include "core/night.h"
 #include "core/performance.h"
 #include "core/png_writer.h"
 #include "core/portrait.h"
@@ -176,6 +177,7 @@ const Field kFields[] = {
     {Knob::WorldGround, "ground", "VisualTerrain", 0x1A8, Kind::Bool},         // DrawEnable
     {Knob::WorldParticles, "particles", "EmitterSystem", 0x15A, Kind::Bool},   // EnableRendering
     {Knob::WorldSky, "sky", "WorldRender", 0x237, Kind::Bool},                 // SkyRenderEnable
+    {Knob::WorldSun, "sun", "WorldRender", 0x793, Kind::Bool},                 // OutdoorLightEnable
 };
 constexpr size_t kFieldCount = sizeof(kFields) / sizeof(kFields[0]);
 
@@ -193,6 +195,7 @@ const Named kOwnKnobs[] = {
     {Knob::WorldFrozen, "frozen"}, {Knob::WorldSpeed, "world-speed"},   {Knob::WorldCanvas, "canvas"},
     {Knob::WorldSoldiers, "soldiers"}, {Knob::WorldOwnSoldier, "own-soldier"},
     {Knob::LookGrainSaturation, "grain-saturation"}, {Knob::LookGrainHue, "grain-hue"},
+    {Knob::WorldNight, "night"},
 };
 
 constexpr size_t kLargestField = 12;   // three floats
@@ -257,7 +260,9 @@ Snapshot g_snap;
 // read it from: no grain at all, or grey grain for the hue.
 float g_grain_saturation = 0;      // 0 to 1
 float g_grain_hue = kGrainHueDefault;
-bool g_in_frame = false;           // the editor's frame is being drawn: the host answers from g_snap
+// The World page's night (core/night.h): the sun and the exposure shift it changed, to put back.
+Night g_night;
+bool g_in_frame = false;          // the editor's frame is being drawn: the host answers from g_snap
 std::atomic<bool> g_typing{false};
 std::atomic<bool> g_fly_request{false};
 std::atomic<bool> g_record_request{false};   // the editor's Record button, for the free camera's watcher
@@ -2889,6 +2894,8 @@ class GameHost : public ui::Host {
         size_t i = 0;
         return FieldOf(Knob::LookGrainAmount, &i) && g_instance[i] != 0;
       }
+      case Knob::WorldNight:       // the sun and the exposure shift
+        return Has(Knob::WorldSun) && Has(Knob::LookExposureShift);
       default: {
         size_t i = 0;
         return FieldOf(knob, &i) && g_instance[i] != 0;
@@ -2908,6 +2915,7 @@ class GameHost : public ui::Host {
       case Knob::WorldOwnSoldier: return g_cast.own_hidden ? 0.0f : 1.0f;
       case Knob::LookGrainSaturation: return GrainNow().saturation * 100.0f;
       case Knob::LookGrainHue: return GrainNow().hue;
+      case Knob::WorldNight: return IsNight(Get(Knob::WorldSun) > 0.5f, g_night) ? 1.0f : 0.0f;
       default: {
         size_t i = 0;
         float value = 0;
@@ -2963,6 +2971,25 @@ class GameHost : public ui::Host {
         SetOwnHidden(value < 0.5f);
         listed_once_ = false;
         return;
+      case Knob::WorldNight: {
+        if (!Has(Knob::WorldNight) || std::isnan(value)) return;
+        const float shift_now = Get(Knob::LookExposureShift);
+        const bool night = value > 0.5f;
+        const LightWrites writes = night ? NightComes(&g_night, shift_now) : DayComes(&g_night, shift_now);
+        // The day gives back the game's own sun, and its own metering when the shift was none.
+        if (writes.sun) {
+          Reset(Knob::WorldSun);
+        } else {
+          Set(Knob::WorldSun, 0.0f);
+        }
+        if (!night && writes.shift == 0.0f) {
+          Reset(Knob::LookExposureShift);
+        } else {
+          Set(Knob::LookExposureShift, writes.shift);
+        }
+        log::Line("world: %s (exposure shift %+.2f EV)", night ? "night" : "day", writes.shift);
+        return;
+      }
       case Knob::WorldInterface: {
         size_t i = 0;
         if (!FieldOf(knob, &i)) return;
@@ -3084,6 +3111,9 @@ class GameHost : public ui::Host {
         }
         return;
       }
+      case Knob::WorldNight:
+        Set(Knob::WorldNight, 0.0f);   // the day, as the night found it
+        return;
       default: {
         size_t i = 0;
         if (!FieldOf(knob, &i)) return;
@@ -3680,7 +3710,8 @@ void RestoreLook() {
   g_grain_saturation = 0;
   g_grain_hue = kGrainHueDefault;
   g_grain_lent = false;
-  CloseBoothLocked(false);   // the catalog's booth goes with the free camera
+  g_night = Night{};   // the sun and the exposure shift went back with the fields
+  CloseBoothLocked(false);  // the catalog's booth goes with the free camera
   ShowEveryone();   // every soldier the plugin hid is drawn again, the person's own too
   LeaveClips();     // what the film's clips had the actors at ends
   DropHandCues();

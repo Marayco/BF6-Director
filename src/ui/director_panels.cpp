@@ -142,6 +142,8 @@ const KnobRow kRows[] = {
     {Page::Look, "Light", Knob::LookReflections, "Reflections", 0, 0, nullptr, kNone},
     {Page::World, "Time", Knob::WorldFrozen, "Frozen", 0, 0, nullptr, kNone},
     {Page::World, "Time", Knob::WorldSpeed, "Speed", 0.0f, 2.0f, "%.2f\xC3\x97", kNone},
+    {Page::World, "Light", Knob::WorldNight, "Night", 0, 0, nullptr, kNone},
+    {Page::World, "Light", Knob::WorldSun, "Sun", 0, 0, nullptr, kNone},
     {Page::World, "Interface", Knob::WorldInterface, "Game interface", 0, 0, nullptr, kNone},
     {Page::World, "Scene", Knob::WorldCanvas, "Blank canvas", 0, 0, nullptr, kNone},
     {Page::World, "Scene", Knob::WorldGround, "Ground", 0, 0, nullptr, kNone},

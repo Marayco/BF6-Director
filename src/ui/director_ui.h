@@ -82,6 +82,8 @@ enum class Knob {
   WorldGround,        // switch: the terrain
   WorldParticles,     // switch: smoke, dust, sparks and other particle effects
   WorldSky,           // switch: the sky; without it the background is black
+  WorldSun,           // switch: the sun's light; without it the whole level is in shade
+  WorldNight,         // switch: night: the sun off and the exposure shift 1.5 EV lower (core/night.h)
   WorldSoldiers,      // switch: the level's soldiers that are not the film's actors are drawn
   WorldOwnSoldier,    // switch: the person's own soldier is drawn; the director starts with it hidden, Reset hides it
   Count,
