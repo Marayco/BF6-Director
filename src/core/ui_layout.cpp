@@ -8,17 +8,19 @@ namespace {
 
 float Clamp(float value, float low, float high) { return std::max(low, std::min(high, value)); }
 
-// The editor is drawn for this window at scale 1.
-constexpr float kReferenceWidth = 1920.0f;
-constexpr float kReferenceHeight = 1080.0f;
-// Scales come in steps, so a window a few pixels larger or smaller does not make the fonts again.
+// The room's scales come in steps, so a window a few pixels larger or smaller does not make the
+// fonts again.
 constexpr float kScaleStep = 0.05f;
-// At 0.7 the smallest face, the 13-unit caption, is 9 pixels, body text 11 and titles 13. One
-// step lower the captions drop to 8 pixels and blur, and the status line and the ruler are
-// set in captions.
-constexpr float kMinScale = 0.7f;
-// The fonts are rasterised at the scale: above this the atlas grows large for little gain.
-constexpr float kMaxScale = 2.5f;
+// The side panels together take at most this share of the width; the picture keeps the rest.
+constexpr float kSidesShare = 0.55f;
+// The timeline takes at most this share of the height under the top bar.
+constexpr float kTimelineShare = 0.6f;
+
+// One device pixel at scale 1, two from 1.5: the width of a seam (ui::Pixel).
+float SeamPixel(float scale) { return scale >= 1.5f ? std::round(scale) : 1.0f; }
+// How far a panel's edge can be taken hold of beyond its seam (the window's sides have as much,
+// DirectorUi::DrawWindowEdges).
+float GripPixels(float scale) { return std::max(4.0f, std::round(5.0f * scale)); }
 
 // The monitor in a picture's region: the region less `inset` pixels on each side, cut to
 // `aspect` when one is given.
@@ -60,10 +62,16 @@ void WidenNarrowest(std::vector<float>* cells, float width) {
 
 }  // namespace
 
-float AutoScale(float width, float height) {
-  // The tighter side decides, so a narrow or a very wide window keeps the 1080p proportions.
-  const float fit = std::min(width / kReferenceWidth, height / kReferenceHeight);
-  return Clamp(std::round(fit / kScaleStep) * kScaleStep, kMinScale, kMaxScale);
+float DpiScale(unsigned dpi) {
+  return static_cast<float>(dpi == 0 ? kBaseDpi : dpi) / static_cast<float>(kBaseDpi);
+}
+
+float RoomScale(float width, float height) {
+  if (!(width > 0) || !(height > 0)) return kMinScale;
+  // The tighter side decides. A hair over the step counts as the step, so a window exactly the
+  // room's size is not a step smaller for a float's rounding.
+  const float fit = std::min(width / kRoomWidth, height / kRoomHeight);
+  return Clamp(std::floor(fit / kScaleStep + 1e-3f) * kScaleStep, kMinScale, kMaxScale);
 }
 
 Layout ComputeLayout(float width, float height, float scale, const PanelState& panels, float aspect, float pad) {
@@ -77,6 +85,13 @@ Layout ComputeLayout(float width, float height, float scale, const PanelState& p
     return out;
   }
   const auto px = [scale](float units) { return std::round(units * scale); };
+  // A size the person gave, in pixels, held at the panel's least; 0 for none.
+  const auto sized = [&](bool shown, float units, float least) {
+    return shown && units > 0 ? px(Clamp(units, least, kPanelMost)) : 0.0f;
+  };
+  const float sized_left = sized(panels.left, panels.sized.left, kOutlinerLeast);
+  const float sized_right = sized(panels.right, panels.sized.right, kPropertiesLeast);
+  const float sized_timeline = sized(panels.timeline, panels.sized.timeline, kTimelineLeast);
 
   // The top bar is the window's title bar in the game, so it is as thin as the caption Windows 11
   // gives a window.
@@ -85,26 +100,42 @@ Layout ComputeLayout(float width, float height, float scale, const PanelState& p
   float timeline = panels.timeline ? std::round(Clamp(0.25f * height, px(200), px(300))) : px(40);
   float left = panels.left ? std::round(Clamp(0.15f * width, px(240), px(280))) : 0;
   float right = panels.right ? std::round(Clamp(0.18f * width, px(300), px(360))) : 0;
+  if (sized_left > 0) left = sized_left;
+  if (sized_right > 0) right = sized_right;
+  if (sized_timeline > 0) timeline = sized_timeline;
 
-  // A small window: the panels give way before the picture does.
-  const float max_sides = std::floor(width * 0.55f);
+  // A small window: the panels give way before the picture does. The widths the person gave go
+  // first, down to their least, so that a side the layout sizes keeps its own.
+  const float max_sides = std::floor(width * kSidesShare);
+  if (left + right > max_sides && (sized_left > 0 || sized_right > 0)) {
+    const float give_left = sized_left > 0 ? std::max(0.0f, left - px(kOutlinerLeast)) : 0.0f;
+    const float give_right = sized_right > 0 ? std::max(0.0f, right - px(kPropertiesLeast)) : 0.0f;
+    const float can = give_left + give_right;
+    if (can > 0) {
+      const float taken = std::min(left + right - max_sides, can);
+      const float from_left = std::round(taken * give_left / can);
+      left -= from_left;
+      right -= taken - from_left;
+    }
+  }
   if (left + right > max_sides && left + right > 0) {
     const float ratio = max_sides / (left + right);
     left = std::floor(left * ratio);
     right = std::floor(right * ratio);
   }
-  const float max_timeline = std::max(px(40), std::floor((height - top - status) * 0.6f));
+  const float max_timeline = std::max(px(40), std::floor((height - top - status) * kTimelineShare));
   timeline = std::max(0.0f, std::min({timeline, max_timeline, height - top - status}));
 
   // Cut to the frame's aspect: the monitor, `pad` in from each side, fills the picture's
   // region. The timeline gives or takes the height first; the side panels take the width the
   // picture cannot use when the timeline is at its smallest. A window too tall for its width
-  // keeps bars above and below: nothing narrows to make room.
+  // keeps bars above and below: nothing narrows to make room. Only what the layout sizes gives
+  // or takes: a size the person gave stays.
   if (aspect > 0) {
     const float margin = px(pad) * 2;
     const float room = std::max(0.0f, height - top - status);   // shared by the picture and the timeline
     const float across = width - left - right;
-    if (panels.timeline && across > margin) {
+    if (panels.timeline && sized_timeline <= 0 && across > margin) {
       const float wanted = std::round((across - margin) / aspect) + margin;
       const float smallest = std::min(px(140), max_timeline);
       timeline = std::min(Clamp(room - wanted, smallest, max_timeline), room);
@@ -113,13 +144,15 @@ Layout ComputeLayout(float width, float height, float scale, const PanelState& p
     if (tall > margin) {
       const float fit = std::round((tall - margin) * aspect) + margin;
       const float spare = across - fit;
-      if (spare > 0 && left > 0 && right > 0) {
+      const bool grow_left = left > 0 && sized_left <= 0;
+      const bool grow_right = right > 0 && sized_right <= 0;
+      if (spare > 0 && grow_left && grow_right) {
         const float half = std::floor(spare / 2);
         left += half;
         right += spare - half;
-      } else if (spare > 0 && left > 0) {
+      } else if (spare > 0 && grow_left) {
         left += spare;
-      } else if (spare > 0 && right > 0) {
+      } else if (spare > 0 && grow_right) {
         right += spare;
       }
     }
@@ -134,6 +167,57 @@ Layout ComputeLayout(float width, float height, float scale, const PanelState& p
   out.picture = {left, top, width - left - right, middle};
   out.monitor = MonitorIn(out.picture, px(pad), aspect);
   return out;
+}
+
+Rect SplitterBand(const Layout& layout, const PanelState& panels, Splitter which) {
+  if (panels.clean) return {};
+  const float pixel = SeamPixel(layout.scale);
+  const float grip = GripPixels(layout.scale);
+  switch (which) {
+    case Splitter::Left:
+      if (!panels.left || layout.left.w <= 0) return {};
+      return {layout.left.right() - pixel, layout.left.y, grip + pixel, layout.left.h};
+    case Splitter::Right:
+      if (!panels.right || layout.right.w <= 0) return {};
+      return {layout.right.x - grip, layout.right.y, grip + pixel, layout.right.h};
+    case Splitter::Timeline:
+      if (!panels.timeline || layout.timeline.h <= 0) return {};
+      return {layout.timeline.x, layout.timeline.y, layout.timeline.w, std::min(grip + pixel, layout.timeline.h)};
+    case Splitter::None:
+      break;
+  }
+  return {};
+}
+
+float SplitterSize(Splitter which, float edge, const Layout& now, float width, float height) {
+  const float scale = now.scale > 0 ? now.scale : 1.0f;
+  const auto px = [scale](float units) { return std::round(units * scale); };
+  const float sides = std::floor(std::floor(std::max(0.0f, width)) * kSidesShare);
+  float wanted = 0;
+  float least = 0;
+  float most = 0;
+  switch (which) {
+    case Splitter::Left:
+      wanted = edge - now.left.x;
+      least = px(kOutlinerLeast);
+      most = std::min(px(kPanelMost), sides - now.right.w);
+      break;
+    case Splitter::Right:
+      wanted = now.right.right() - edge;
+      least = px(kPropertiesLeast);
+      most = std::min(px(kPanelMost), sides - now.left.w);
+      break;
+    case Splitter::Timeline: {
+      wanted = now.timeline.bottom() - edge;
+      least = px(kTimelineLeast);
+      const float under_top = std::floor(std::max(0.0f, height)) - now.top.h - now.status.h;
+      most = std::min(px(kPanelMost), std::max(px(40), std::floor(under_top * kTimelineShare)));
+      break;
+    }
+    case Splitter::None:
+      return 0;
+  }
+  return std::round(Clamp(std::round(wanted), least, most) / scale);
 }
 
 Rect FitAspect(const Rect& area, float aspect) {

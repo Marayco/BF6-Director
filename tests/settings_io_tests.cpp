@@ -131,6 +131,53 @@ void TestTheInterfaceSizeStaysInItsRange() {
   CHECK(Read(R"({"format": "bf6-director-settings", "interface_size": "big"})").interface_size == 1.0f);
 }
 
+// The panels' sizes the person dragged (2026-12-09: "can we make it possible to change the size of
+// top left right bottom timeline/sidebars ?"), in units, come back as they were left; a panel the
+// layout sizes (0) is not named in the file.
+void TestPanelSizesComeBack() {
+  const Settings defaults;
+  CHECK(defaults.panels.left == 0 && defaults.panels.right == 0 && defaults.panels.timeline == 0);
+  Settings settings;
+  settings.panels = {312, 405, 260};
+  bool ok = false;
+  Settings back = Read(SettingsToText(settings), &ok);
+  CHECK(ok);
+  CHECK(back.panels.left == 312 && back.panels.right == 405 && back.panels.timeline == 260);
+  const std::string text = SettingsToText(settings);
+  CHECK(text.find("\"panels\"") != std::string::npos && text.find("\"outliner\": 312") != std::string::npos &&
+        text.find("\"properties\": 405") != std::string::npos && text.find("\"timeline\": 260") != std::string::npos);
+
+  settings.panels = {0, 405, 0};
+  back = Read(SettingsToText(settings), &ok);
+  CHECK(ok && back.panels.left == 0 && back.panels.right == 405 && back.panels.timeline == 0);
+  CHECK(SettingsToText(settings).find("\"outliner\"") == std::string::npos);
+  CHECK(SettingsToText(Settings()).find("\"outliner\"") == std::string::npos);
+
+  // Kept to the unit.
+  settings.panels = {312.4f, 0, 0};
+  CHECK(Read(SettingsToText(settings)).panels.left == 312);
+}
+
+// A file from before the panels could be sized leaves them to the layout; a size that cannot be
+// read is passed over; one past what a panel can be is brought into its range.
+void TestPanelSizesFromAnOlderOrAHandMadeFile() {
+  bool ok = false;
+  Settings back = Read(R"({"format": "bf6-director-settings", "version": 2, "interface_size": 0.9})", &ok);
+  CHECK(ok && back.interface_size == 0.9f);
+  CHECK(back.panels.left == 0 && back.panels.right == 0 && back.panels.timeline == 0);
+  back = Read(R"({"format": "bf6-director-settings",
+                  "panels": {"outliner": 20, "properties": 99999, "timeline": "tall", "other": 5}})",
+              &ok);
+  CHECK(ok);
+  CHECK(back.panels.left == kOutlinerLeast);
+  CHECK(back.panels.right == kPanelMost);
+  CHECK(back.panels.timeline == 0);
+  back = Read(R"({"format": "bf6-director-settings", "panels": {"outliner": 0, "properties": -40, "timeline": 150}})", &ok);
+  CHECK(ok && back.panels.left == 0 && back.panels.right == 0 && back.panels.timeline == 150);
+  back = Read(R"({"format": "bf6-director-settings", "panels": [1, 2, 3]})", &ok);
+  CHECK(ok && back.panels.left == 0 && back.panels.right == 0 && back.panels.timeline == 0);
+}
+
 // The camera's label on the picture and the editor's small motions are on unless switched off
 // (Settings > Editor), and come back as they were left.
 void TestTheLabelAndTheMotionsComeBack() {
@@ -361,6 +408,8 @@ int main() {
   TestAKeyGivenTwiceGoesToTheLaterBinding();
   TestAnOlderFilesFreezeKeyIsThePauseKey();
   TestTheInterfaceSizeStaysInItsRange();
+  TestPanelSizesComeBack();
+  TestPanelSizesFromAnOlderOrAHandMadeFile();
   TestWhatIsNotSettingsIsRefused();
   TestTheEditorSizeScalesTheEditor();
   TestASizeOfOnesOwnIsKeptToThePercent();

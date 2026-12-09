@@ -16,12 +16,32 @@ struct Rect {
   float bottom() const { return y + h; }
 };
 
+// The sizes the person gave the panels by dragging their inner edges, in units, so that they follow
+// the scale. 0 leaves a panel's size to the layout.
+struct PanelSizes {
+  float left = 0;       // the outliner's width
+  float right = 0;      // the properties panel's width
+  float timeline = 0;   // the timeline's height
+};
+
 struct PanelState {
   bool left = true;       // the outliner: cameras and their keys
   bool right = true;      // properties
   bool timeline = true;   // false leaves the transport strip only
   bool clean = false;     // nothing but the picture
+  PanelSizes sized;       // kept while a panel is hidden, for when it comes back
 };
+
+// The least a panel the person sized keeps, in units: what its content needs. The outliner's rows
+// keep their number, timecode and remove button; the properties panel is no narrower than the
+// layout ever makes it by itself, where its page tabs keep their words (ui_layout_tests
+// TestPageTabsFitInPanelsSizedByHand) and its rows their controls; the timeline keeps its
+// transport strip, its ruler and a track or two, as the smallest the layout gives it.
+constexpr float kOutlinerLeast = 200.0f;
+constexpr float kPropertiesLeast = 300.0f;
+constexpr float kTimelineLeast = 140.0f;
+// The most a size is taken as, in units: more is a mistake in the settings file.
+constexpr float kPanelMost = 4000.0f;
 
 struct Layout {
   float scale = 1.0f;
@@ -45,11 +65,34 @@ constexpr float kWellPad = 14.0f;
 constexpr float kCellRoomMost = 13.0f;
 constexpr float kCellRoomLeast = 9.0f;
 
-// The interface scale for a window: 1.0 at 1920x1080, and otherwise the tighter of width and
-// height against that, in steps of 0.05, so the editor takes the share of the window it takes
-// at 1080p. Never below 0.7, where the smallest text is 9 pixels (1280x720 and anything
-// smaller get 0.7), nor above 2.5.
-float AutoScale(float width, float height);
+// The editor's scale is the size of its units in pixels. At 1 the editor is as it was drawn for a
+// 1920x1080 picture: its top bar 32 pixels high, its body text 15.
+//
+// Its fonts are rasterised at the scale: above kMaxScale the atlas grows large for little gain.
+// At kMinScale the smallest face, the 13-unit caption, is 9 pixels, body text 11 and titles 13;
+// one step lower the captions drop to 8 pixels and blur, and the status line and the ruler are
+// set in captions.
+constexpr float kMinScale = 0.7f;
+constexpr float kMaxScale = 2.5f;
+
+// The Windows DPI of a screen at 100 percent in Display settings.
+constexpr unsigned kBaseDpi = 96;
+
+// The scale a window's DPI gives the editor before the person's editor size: as Windows gives an
+// app its size, 1 at 96 DPI (100 percent), 1.25 at 120, 1.5 at 144, so the editor has the same size
+// on the screen whatever the size of the game's window. A DPI that cannot be read (0) counts as 96.
+float DpiScale(unsigned dpi);
+
+// The room the editor needs, in units: a window this large or larger holds it at its least
+// widths with more than half the width for the picture (the side panels' least is 540 units).
+constexpr float kRoomWidth = 1200.0f;
+constexpr float kRoomHeight = 675.0f;
+
+// The largest scale at which a window holds the editor's room: the tighter of width and height
+// against kRoomWidth x kRoomHeight, in steps of 0.05 rounded down (a drag of the window's side
+// does not make the fonts again at every pixel), between kMinScale and kMaxScale. 1.05 at
+// 1280x720, 0.8 at 960x540, 1.5 at 1920x1030.
+float RoomScale(float width, float height);
 
 // Regions in whole pixels that tile the window exactly.
 //
@@ -60,8 +103,33 @@ float AutoScale(float width, float height);
 // cannot use. Only a window too tall for its width, or a collapsed timeline, leaves bars,
 // above and below. Without it, the regions are the 1080p proportions scaled to the window and
 // the monitor is the whole region less the pad.
+//
+// A panel the person sized (panels.sized) keeps its size instead, held at its least (kOutlinerLeast
+// and kin) and where the picture keeps its share: the side panels together at most 55 percent of
+// the width, the timeline at most 60 percent of the height under the top bar. Where the sides
+// have to give way, the widths the person gave give way first, each in proportion to what it has
+// above its least, so a side the layout sizes keeps its own. Only the panels the layout sizes
+// take the height or width the frame does not need: two sized sides leave bars beside the
+// picture, and a timeline sized lower than the frame needs leaves them above and below.
 Layout ComputeLayout(float width, float height, float scale, const PanelState& panels, float aspect = 0,
                      float pad = 0);
+
+// The inner edges of the panels, which drag their sizes: the outliner's right edge, the properties
+// panel's left edge and the timeline's top. The top bar is the window's title bar and keeps the
+// height of a Windows caption, so it has none.
+enum class Splitter { None, Left, Right, Timeline };
+
+// The band where an edge is taken hold of: its seam, and on the far side of the panel a grip of
+// max(4, 5 units) pixels: into the picture's well for the sides (the panel keeps every pixel of
+// its scroll bar), into the timeline's transport strip, above its buttons, for the timeline (the
+// panels beside the picture keep their last rows). The sides' bands stop where the timeline's
+// begins. Empty for a hidden panel, a collapsed timeline and clean view.
+Rect SplitterBand(const Layout& layout, const PanelState& panels, Splitter which);
+
+// The size, in whole units, that puts the dragged edge at `edge` (an x for the sides, a y for the
+// timeline) in a `width` x `height` window laid out as `now`: held at the panel's least and where
+// the picture keeps its share, with the other panels as they are in `now`. 0 for Splitter::None.
+float SplitterSize(Splitter which, float edge, const Layout& now, float width, float height);
 
 // The largest rectangle of the given aspect ratio centred in `area`, in whole pixels.
 Rect FitAspect(const Rect& area, float aspect);
