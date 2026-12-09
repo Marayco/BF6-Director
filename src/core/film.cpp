@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <map>
 #include <utility>
 
 #include "core/light_track.h"
@@ -430,7 +431,18 @@ bool Document::DuplicateShot() {
   Shot copy = shot();
   copy.id = next_id_++;
   copy.name += " copy";
-  for (Item& item : copy.items) item.id = next_id_++;
+  std::map<int, int> copied;   // an item's id in the shot, and its copy's
+  for (Item& item : copy.items) {
+    const int id = next_id_++;
+    copied[item.id] = id;
+    item.id = id;
+  }
+  // A camera of the copy works with the copy of its actor (core/camera_rig.h).
+  for (Item& item : copy.items) {
+    if (item.subject == 0) continue;
+    const auto found = copied.find(item.subject);
+    item.subject = found == copied.end() ? 0 : found->second;
+  }
   state_.film.shots.insert(state_.film.shots.begin() + state_.shot + 1, copy);
   ++state_.shot;
   state_.selected = 0;

@@ -1128,6 +1128,35 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     host->view_.roll = 0.0f;
   }
   if (state == "actor" || state == "actor-empty" || state == "actor-mark") editor->ShowPage(ui::DirectorUi::Page::Actor);
+  // Cameras that work with an actor (core/camera_rig.h), on the Camera page: Actor 1 on a mark ahead of
+  // Camera 1's keys, Actor 2 without one. "camera-watch", "camera-follow", "camera-eyes": Camera 1 works
+  // with Actor 1 so. "camera-rig-own": the actors are there, the camera is its own. "camera-rig-empty":
+  // no actors in the film, the section dimmed.
+  if (state.rfind("camera-", 0) == 0 && state != "camera-rig-empty") {
+    const int camera = doc->selected_id();
+    const int first = doc->AddItem(ItemKind::Actor, "Actor 1");
+    host->GiveSoldier(first, 0x1001);
+    const int second = doc->AddItem(ItemKind::Actor, "Actor 2");
+    host->GiveSoldier(second, 0x1002);
+    Item* placed = doc->EditItem(first, "Place actor");
+    placed->position[0] = 6.0f;
+    placed->position[1] = 0.0f;
+    placed->position[2] = -12.0f;
+    placed->marked = true;
+    placed->faced = true;
+    placed->heading = 20.0f;
+    doc->Select(camera);
+    doc->EndGesture();
+    host->MarksChanged();
+    const CameraRig rig = state == "camera-watch"    ? CameraRig::Watch
+                          : state == "camera-follow" ? CameraRig::Follow
+                          : state == "camera-eyes"   ? CameraRig::Eyes
+                                                     : CameraRig::Own;
+    PlanSource source;
+    source.fps = doc->film().fps;
+    if (rig != CameraRig::Own) SetCameraRig(doc, camera, rig, first, source);
+  }
+  if (state.rfind("camera-", 0) == 0) editor->ShowPage(ui::DirectorUi::Page::Camera);
   // "lights": two of the stand-in's lights in the film, the first keyed off and on again, the Light page
   // on it with the playhead where it is off. "light-picking": the Lights' + clicked, the level's lights
   // shown in the picture to pick from.
@@ -1401,7 +1430,8 @@ int wmain(int argc, wchar_t** argv) {
                  "        frozen window window-full window-resizing playing palette shortcuts clean collapsed empty toast\n"
                  "        settings settings-editor save-as label-off\n"
                  "        makes makes-busy catalog catalog-second catalog-cast catalog-preview\n"
-                 "        look-dof-opening browser-opening settings-opening\n");
+                 "        look-dof-opening browser-opening settings-opening\n"
+                 "        camera-watch camera-follow camera-eyes camera-rig-own camera-rig-empty\n");
     return 2;
   }
   const bool offscreen = !options.shot.empty();
@@ -1616,12 +1646,20 @@ int wmain(int argc, wchar_t** argv) {
           // The film as the shot left it: where the playhead is, the keys of the camera in use
           // with how each is come to, and which of them are picked.
           std::string keys, eases, picked;
+          // And the actor it works with (core/camera_rig.h): how, whom, and how many of its keys are
+          // marked with where he was.
+          std::string rig = "own";
+          int subject = 0;
+          int anchored = 0;
           if (const Item* camera = document.selected(); camera && camera->kind == ItemKind::Camera) {
             for (size_t k = 0; k < camera->keys.size(); ++k) {
               keys += (k ? "," : "") + std::to_string(camera->keys[k]);
               const KeyEase ease = k < camera->views.size() ? camera->views[k].ease : KeyEase::Smooth;
               eases += std::string(k ? "," : "") + "\"" + KeyEaseName(ease) + "\"";
             }
+            rig = CameraRigName(camera->rig);
+            subject = camera->subject;
+            for (const CameraView& view : camera->views) anchored += view.anchored ? 1 : 0;
           }
           for (size_t k = 0; k < editor.key_picks().frames.size(); ++k) {
             picked += (k ? "," : "") + std::to_string(editor.key_picks().frames[k]);
@@ -1645,7 +1683,9 @@ int wmain(int argc, wchar_t** argv) {
                       "\"clear_at\":%s,\"clears\":%d,\"level_soldiers\":%d,\"calm\":%s,\"monitor_at\":%s,\"said\":\"%s\",\"played\":\"%s\","
                       "\"clip_speed_at\":%s,\"clip_reverse_at\":%s,\"clip_in_at\":%s,\"clip_hold_at\":%s,\"clip_fit_at\":%s,"
                       "\"record_take_at\":%s,\"took_for\":%d,\"recorded\":%s,"
-                      "\"perform_at\":%s,\"cues_at\":%s,\"perform_open\":%s}\n",
+                      "\"perform_at\":%s,\"cues_at\":%s,\"perform_open\":%s,"
+                      "\"rig\":\"%s\",\"subject\":%d,\"anchored\":%d,\"rig_mode_at\":%s,\"rig_actor_at\":%s,"
+                      "\"rig_list_at\":%s}\n",
                       options.width, options.height, static_cast<double>(scale), options.state.c_str(),
                       AccentText(kept.accent).c_str(), kept.camera_label ? "true" : "false",
                       static_cast<double>(kept.interface_size), document.playhead(), document.shot().length,
@@ -1662,7 +1702,9 @@ int wmain(int argc, wchar_t** argv) {
                       place(editor.clip_timing().reverse).c_str(), place(editor.clip_timing().in).c_str(),
                       place(editor.clip_timing().hold).c_str(), place(editor.clip_timing().fit).c_str(),
                       place(editor.record_take_button()).c_str(), host.took_for_, flag(host.Recorded()),
-                      place(editor.perform_title()).c_str(), place(editor.cue_list()).c_str(), flag(kept.perform_open));
+                      place(editor.perform_title()).c_str(), place(editor.cue_list()).c_str(), flag(kept.perform_open),
+                      rig.c_str(), subject, anchored, place(editor.rig_mode_well()).c_str(),
+                      place(editor.rig_actor_box()).c_str(), place(editor.rig_actor_list()).c_str());
           result = 0;
         } else {
           std::printf("{\"ok\":false,\"error\":\"cannot write the PNG\"}\n");

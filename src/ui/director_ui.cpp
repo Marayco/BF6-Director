@@ -490,7 +490,10 @@ void DirectorUi::KeyCamera() {
   }
   // A playing film plays on.
   const bool update = doc_->KeyView(camera->id, doc_->playhead()) != nullptr;
-  if (doc_->KeyCamera(camera->id, view)) Notify(update ? "Key updated from the view." : "Key added.", 1);
+  // A camera with an actor marks the key with where he is then (core/camera_rig.h AnchoredView).
+  const Item kept = *camera;
+  const CameraView keyed = AnchoredView(kept, view, doc_->playhead(), RigPlanOf(kept));
+  if (doc_->KeyCamera(kept.id, keyed)) Notify(update ? "Key updated from the view." : "Key added.", 1);
 }
 
 void DirectorUi::RemoveKeyAtPlayhead() {

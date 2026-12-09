@@ -31,7 +31,22 @@ struct CameraView {
   float roll = 0;
   float fov = 55.0f;
   KeyEase ease = KeyEase::Smooth;
+  // As a key of a camera that watches or rides an actor (Item::rig, Item::subject): where that actor
+  // stood when the key was set, his feet and the way he faced (radians, core/cast.h). The camera keeps
+  // the framing it had of him then, wherever the film has him later (core/camera_rig.h). A key without
+  // one takes where the film has him at the key's own time. Not part of the picture: SameView leaves it
+  // out.
+  bool anchored = false;
+  float anchor[3] = {0, 0, 0};
+  float anchor_heading = 0;
 };
+
+// What a camera does about one of the film's actors (core/camera_rig.h): nothing (Own: it flies its
+// keys as they are), Watch (its keys place it, its aim keeps him framed as each key framed him),
+// Follow (its keys ride with him, kept to his place and facing), Eyes (it sees from about where his
+// eyes are, turned with his facing).
+enum class CameraRig : uint8_t { Own, Watch, Follow, Eyes };
+inline constexpr int kCameraRigCount = 4;
 
 // True when two views are the same picture: less than a millimetre and a hundredth of a
 // degree apart.
@@ -95,6 +110,8 @@ struct Item {
   float speed = 1.0f;
 
   // Camera.
+  CameraRig rig = CameraRig::Own;
+  int subject = 0;           // the actor it watches or rides (an item of the shot); 0 for none
   float focal_mm = 35.0f;
   float aperture = 2.8f;
   float focus_m = 5.0f;

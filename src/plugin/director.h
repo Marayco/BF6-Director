@@ -183,6 +183,31 @@ bool EaseKey(int frame, KeyEase ease, std::string* error);
 bool SetLength(int frames, std::string* error);
 void Clear();
 
+// A camera that watches, rides or sees through the eyes of an actor (core/camera_rig.h), for commands:
+// the camera in use made to work with the actor item `subject` of the shot that way (0 keeps the one it
+// has), or to be its own (Own; its actor is kept). One undo step, as the Camera page does it.
+bool SetRig(CameraRig rig, int subject, std::string* error);
+struct RigState {
+  int camera = 0;
+  std::string camera_name;
+  CameraRig rig = CameraRig::Own;
+  int subject = 0;
+  std::string subject_name;
+  double frame = 0;
+  bool known = false;        // where the actor is, at that frame
+  bool planned = false;      // all of it from the film (else the game filled in: core/camera_rig.h)
+  Placement at;
+  bool seen = false;         // what the camera sees at that frame
+  CameraView view;
+  size_t anchored = 0;       // of its keys, those marked with where the actor was
+};
+// At `frame` (the playhead when negative): as the editor's view has it, or as a video would
+// (`video`: the film's plan alone). False with the reason when there is no camera.
+bool Rig(double frame, bool video, RigState* out, std::string* error);
+// An actor item with a mark (and a facing) and no soldier: the game never makes one for it (it has no
+// kind). For tests against the stand-in, where there are no soldiers. Its id, 0 with the reason.
+int AddMarkedActor(const float position[3], float degrees, std::string* error);
+
 // The values the editor's pages show, by name ("fov", "brightness", "hud"...).
 struct KnobState {
   std::string name;

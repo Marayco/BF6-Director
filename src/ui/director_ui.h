@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "core/anim_names.h"
+#include "core/camera_rig.h"
 #include "core/clip_fit.h"
 #include "core/film.h"
 #include "core/key_picks.h"
@@ -314,6 +315,12 @@ class Host {
   // core/root_motion.h), and the way he faces there (radians): his ring is drawn there. False when he
   // stands on his mark.
   virtual bool StandsAt(int item, float out[3], float* heading) const { return false; }
+  // What the film's plan of an actor is read with (core/camera_rig.h PlanSource), for a camera that
+  // watches, rides or sees through the eyes of one: how far his clips' cues carry him, and what the
+  // film does not say (where an actor without a mark is, the way one without a facing of his own
+  // faces). A host without the game's cues carries him by none: his mark and his walks. The editor
+  // sets the rate.
+  virtual PlanSource CameraRigSource() const { return {}; }
   // The soldier of the level nearest the middle of the picture that the actor `item` may take (0:
   // an actor not added yet): not the person's own, nor another actor's. 0 when there is none,
   // with the reason as a sentence in `error`; `name` is the soldier's.
@@ -538,6 +545,11 @@ class DirectorUi {
   // The Actor page's Record a take button, where it was drawn in the last frame; empty when it was not.
   const Rect& record_take_button() const { return record_take_at_; }
   const Rect& perform_title() const { return perform_at_; }
+  // The Camera page's Actor section, last frame: the well of its Mode choices, the box of its actor and
+  // the list that box opens (empty while shut).
+  const Rect& rig_mode_well() const { return rig_mode_at_; }
+  const Rect& rig_actor_box() const { return rig_actor_at_; }
+  const Rect& rig_actor_list() const { return rig_list_at_; }
   const Rect& cue_list() const { return cues_at_; }   // empty while Perform is folded
   // What the editor said last in its notices; empty when it has said nothing that still shows.
   std::string last_notice() const { return toasts_.empty() ? std::string() : toasts_.back().text; }
@@ -723,6 +735,9 @@ class DirectorUi {
   Rect field_box_;                     // the control of the last SliderField or ToggleField drawn
   Rect record_take_at_;                // the Actor page's Record a take button, last frame
   Rect perform_at_;                    // its Perform section's title row, and its list of cues
+  Rect rig_mode_at_;                   // the Camera page's Actor section (rig_mode_well and the rest)
+  Rect rig_actor_at_;
+  Rect rig_list_at_;
   Rect cues_at_;
   // Record mode for the actor `item_id`: the take is his (Host::RecordTake). Says why not when the
   // host cannot record.
@@ -918,7 +933,8 @@ class DirectorUi {
   bool SliderField(const char* label, float* value, float low, float high, const std::string& text);
   bool ToggleField(const char* label, bool* value);
   // A row of buttons, one lit: the choice whose value `value` is. The choice clicked, or -1.
-  int ChoiceField(const char* label, const Choice* choices, int count, float value);
+  // `well`, when given, is where its buttons were drawn.
+  int ChoiceField(const char* label, const Choice* choices, int count, float value, Rect* well = nullptr);
   // settings_window.cpp: the accent (core/accent.h). A swatch for each colour offered, set in one
   // well with the chosen one raised, as a row of choices is, and a field for a colour of one's
   // own as #RRGGBB, taken as soon as its six digits are there. True when the person chose a
@@ -1086,6 +1102,12 @@ class DirectorUi {
   // the playhead; none when there is neither.
   std::vector<int> KeysToEase(const Item& camera) const;
   void DrawKeyEase(const Item& camera);
+  // The Camera page's Actor section: the way the camera works with an actor, and whom
+  // (core/camera_rig.h). SetRig makes it so, in one undo step.
+  void DrawCameraRig(const Item& camera);
+  void SetRig(int camera_id, CameraRig rig, int subject);
+  // The plan of the camera's actor, as the host reads it (Host::CameraRigSource).
+  SubjectPlan RigPlanOf(const Item& camera) const;
   // A section's header that folds what is under it away: an arrow, the title and, folded, how
   // much there is (`folded_note`). True when its + was clicked.
   bool FoldHeader(const char* title, bool* open, const std::string& folded_note, bool with_add, const char* add_tip);

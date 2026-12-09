@@ -805,6 +805,65 @@ def test_folding_perform() -> None:
     check("another click brings it back", unfolded.get("perform_open") is True and box(unfolded, "cues_at")[3] > 0)
 
 
+def rig_choice(result: dict, index: int) -> str:
+    """The middle of a Mode choice of the Camera page's Actor section: 0 Own, 1 Watch, 2 Follow, 3 Eyes."""
+    return along(box(result, "rig_mode_at"), (index + 0.5) / 4)
+
+
+def rig_list_row(result: dict, index: int) -> str:
+    """The middle of a row of the list the actor's box opens: 0 None, then the film's actors."""
+    left, top, right, bottom = box(result, "rig_list_at")
+    rows = 3                     # None, Actor 1, Actor 2 in the lab's camera states
+    pad = 6 * float(SCALE)       # the list's padding, above and below
+    gap = 8 * float(SCALE)       # between its rows
+    height = (bottom - top - 2 * pad - (rows - 1) * gap) / rows
+    return f"{left + (right - left) * 0.3:.0f},{top + pad + index * (height + gap) + height / 2:.0f}"
+
+
+def test_a_camera_that_works_with_an_actor() -> None:
+    # Idea 7 of the actor ideas (2026-12-08): a camera that watches an actor, rides with him or sees
+    # through his eyes, chosen on the Camera page (core/camera_rig.h).
+    start = lab("wait", state="camera-rig-own")
+    first, second = (actor.get("id") for actor in actors(start)[:2])
+    check("the Camera page shows the Actor section",
+          box(start, "rig_mode_at")[2] > box(start, "rig_mode_at")[0] and box(start, "rig_actor_at")[3] > 0)
+    watched = lab(f"move {rig_choice(start, 1)}; down; up; wait", state="camera-rig-own")
+    check("Watch takes the film's actor with a mark", watched.get("rig") == "watch" and watched.get("subject") == first)
+    check("and marks each of its keys with where he stands", watched.get("anchored") == 4)
+    check("in one step of undo", watched.get("undo") == "Watch Actor 1")
+    undone = lab(f"move {rig_choice(start, 1)}; down; up; wait; run undo", state="camera-rig-own")
+    check("which an undo takes back",
+          undone.get("rig") == "own" and undone.get("subject") == 0 and undone.get("anchored") == 0)
+
+    shown = lab("wait", state="camera-watch")
+    follows = lab(f"move {rig_choice(shown, 2)}; down; up; wait", state="camera-watch")
+    check("Follow rides with the same actor, its keys marked as they were",
+          follows.get("rig") == "follow" and follows.get("subject") == first and follows.get("anchored") == 4)
+    eyes = lab(f"move {rig_choice(shown, 3)}; down; up; wait", state="camera-watch")
+    check("Eyes sees through his", eyes.get("rig") == "eyes" and eyes.get("subject") == first)
+    own = lab(f"move {rig_choice(shown, 0)}; down; up; wait", state="camera-watch")
+    check("Own flies its keys, and keeps the actor for later", own.get("rig") == "own" and own.get("subject") == first)
+
+    actor_box = middle_of(box(shown, "rig_actor_at"))
+    opened = lab(f"move {actor_box}; down; up; wait", state="camera-watch")
+    check("the actor's box opens a list of the film's actors", box(opened, "rig_list_at")[3] > box(opened, "rig_list_at")[1])
+    other = lab(f"move {actor_box}; down; up; wait; move {rig_list_row(opened, 2)}; down; up; wait", state="camera-watch")
+    check("a click on another actor watches him", other.get("rig") == "watch" and other.get("subject") == second)
+    check("and his keys are not marked where the film does not place him (Actor 2 has no mark)",
+          other.get("anchored") == 0)
+    nobody = lab(f"move {actor_box}; down; up; wait; move {rig_list_row(opened, 0)}; down; up; wait", state="camera-watch")
+    check("None makes it a camera of its own, with nobody",
+          nobody.get("rig") == "own" and nobody.get("subject") == 0)
+
+    empty = lab("wait", state="camera-rig-empty")
+    tried = lab(f"move {rig_choice(empty, 1)}; down; up; wait", state="camera-rig-empty")
+    check("without actors in the film the section does nothing", tried.get("rig") == "own" and tried.get("subject") == 0)
+
+    keyed = lab("run key; wait", state="camera-watch")
+    check("a key set while it watches him is marked with where he is",
+          keyed.get("keys") == [0, 150, 240, 330, 540] and keyed.get("anchored") == 5)
+
+
 def main() -> int:
     if not os.path.exists(LAB):
         print("SKIP editor_pointer_tests: the UI lab is not built (bf6 build, or scripts/build.ps1 -Target ui)")
@@ -829,6 +888,7 @@ def main() -> int:
     test_the_walk_tool()
     test_recording_an_actors_take()
     test_folding_perform()
+    test_a_camera_that_works_with_an_actor()
     print(f"{'PASS' if failures == 0 else 'FAIL'} editor_pointer_tests ({checks} checks, {failures} failed)")
     return 1 if failures else 0
 
