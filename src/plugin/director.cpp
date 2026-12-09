@@ -1814,6 +1814,21 @@ bool LeaseStillCarried(int item, uintptr_t soldier) {
   });
 }
 
+// The soldiers a clear of the level keeps (core/cast KeptFromAClear): the actors' by their leases,
+// those still carried over a swap, the one the catalog shows, and the actors a look found. With
+// g_mutex held.
+std::vector<uintptr_t> KeptFromAClearNow(const std::vector<uintptr_t>& looked) {
+  std::vector<uint64_t> leased, carried;
+  for (const uintptr_t one : ActorsSoldiers()) leased.push_back(one);
+  if (g_doc && g_carry_watch.LeasesWait(SteadySeconds(), g_doc->serial())) {
+    for (const CarriedLease& lease : g_carry_leases) carried.push_back(lease.soldier);
+  }
+  const uint64_t booth = g_booth.open ? static_cast<uint64_t>(g_booth.soldier) : 0;
+  const std::vector<uint64_t> keep =
+      KeptFromAClear(leased, carried, booth, std::vector<uint64_t>(looked.begin(), looked.end()));
+  return std::vector<uintptr_t>(keep.begin(), keep.end());
+}
+
 void CarryFilmLater() {
   if (g_carried_out) return;
   const double now = SteadySeconds();
@@ -3504,10 +3519,12 @@ class GameHost : public ui::Host {
       return false;
     }
     CheckLeases();
-    std::vector<uintptr_t> keep;
+    // Kept by what the actors were given, not by one look alone (KeptFromAClearNow).
+    std::vector<uintptr_t> looked;
     for (const actors::Actor& soldier : actors::List()) {
-      if (ActorOf(soldier.entity) || (g_booth.open && soldier.entity == g_booth.soldier)) keep.push_back(soldier.entity);
+      if (ActorOf(soldier.entity)) looked.push_back(soldier.entity);
     }
+    const std::vector<uintptr_t> keep = KeptFromAClearNow(looked);
     const uint64_t before = stage::LastClear().serial;
     if (!stage::ClearLevelLater(keep)) {
       *error = "A soldier is being made or taken away: try again in a moment";
@@ -3553,14 +3570,15 @@ class GameHost : public ui::Host {
       log::Line("calm stage: %zu soldiers taken away, %zu left", last.soldiers, last.left);
     }
     const std::vector<stage::Made> made = stage::MadeSoldiers();
-    std::vector<uintptr_t> keep;
+    std::vector<uintptr_t> looked;
     size_t level = 0;
     for (const actors::Actor& soldier : all) {
       bool hidden = false;
       const Role role = RoleOf(soldier, &hidden);
-      if (role == Role::Actor || (g_booth.open && soldier.entity == g_booth.soldier)) {
-        keep.push_back(soldier.entity);
-      } else if (role == Role::Level && std::none_of(made.begin(), made.end(), [&](const stage::Made& one) {
+      if (role == Role::Actor) {
+        looked.push_back(soldier.entity);
+      } else if (role == Role::Level && soldier.entity != (g_booth.open ? g_booth.soldier : 0) &&
+                 std::none_of(made.begin(), made.end(), [&](const stage::Made& one) {
                    return one.client_soldier == soldier.entity;
                  })) {
         ++level;
@@ -3568,7 +3586,8 @@ class GameHost : public ui::Host {
     }
     const double now = CalmSeconds();
     if (!CalmClearsNow(g_calm, level, last.busy || g_calm_waiting, now)) return;
-    if (!stage::ClearLevelLater(keep)) return;
+    // Kept by what the actors were given, not by this one look alone (KeptFromAClearNow).
+    if (!stage::ClearLevelLater(KeptFromAClearNow(looked))) return;
     CalmAsked(&g_calm, now);
     g_calm_waiting = true;
     g_calm_serial = last.serial;

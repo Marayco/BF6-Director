@@ -95,6 +95,20 @@ void TestASoldierALookCutShortDidNotReachStaysTheDirectorsToDraw() {
   CHECK(!ForgetHidden(true, true));
 }
 
+// Regression (2026-12-09, found in the actor stability audit): the calm stage and Clear level kept
+// the soldiers one look at the game's lists found to be actors'. A wave spawning is when a look is cut
+// short, and an actor the look missed was taken away with the level's soldiers. The soldiers kept are
+// those the film's actors were given, those still carried over a swap and the one the catalog shows,
+// whatever a look finds.
+void TestAClearKeepsEveryActorsSoldierWhateverALookFound() {
+  // Actors' soldiers 10 and 11; 12 still carried over a swap; the catalog shows 13. A look cut short
+  // found only 11 of them, and 11 twice.
+  const std::vector<uint64_t> keep = KeptFromAClear({10, 11}, {12}, 13, {11, 11});
+  CHECK(keep.size() == 4 && Holds(keep, 10) && Holds(keep, 11) && Holds(keep, 12) && Holds(keep, 13));
+  CHECK(KeptFromAClear({}, {}, 0, {}).empty());   // no catalog open: no soldier 0
+  CHECK(KeptFromAClear({}, {}, 0, {5}).size() == 1);   // an actor only a look knows of is kept too
+}
+
 Candidate Soldier(uint64_t id, float x, float y, float z) {
   Candidate soldier;
   soldier.id = id;
@@ -1407,6 +1421,7 @@ int main() {
   TestThePersonsOwnSoldierFollowsItsSwitchOnly();
   TestOnlyASoldierTheDirectorHidIsDrawnAgain();
   TestASoldierALookCutShortDidNotReachStaysTheDirectorsToDraw();
+  TestAClearKeepsEveryActorsSoldierWhateverALookFound();
   TestPlusTakesTheSoldierInTheMiddleOfThePicture();
   TestASoldierOutOfThePictureIsNotTaken();
   TestOfTwoInTheMiddleTheNearerIsTaken();

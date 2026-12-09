@@ -50,6 +50,13 @@ ShowingAgain ShowAgain(const std::vector<uint64_t>& hidden, const std::vector<ui
 // The same for one soldier (actors::SetVisible): forget him only if a whole look did not find him.
 bool ForgetHidden(bool found, bool whole);
 
+// The soldiers a clear of the level (the calm stage, Clear level) keeps: those the film's actors were
+// given (`leased`), those still carried over a swap, the one the catalog shows (0: none) and any actor
+// a look found (`looked`), once each. Not from a look alone: a wave spawning is when a look is cut
+// short, and an actor it missed went with the level's soldiers (regression, 2026-12-09).
+std::vector<uint64_t> KeptFromAClear(const std::vector<uint64_t>& leased, const std::vector<uint64_t>& carried,
+                                     uint64_t booth, const std::vector<uint64_t>& looked);
+
 // A soldier + may take: one of the level's, not the person's own and not an actor already.
 struct Candidate {
   uint64_t id = 0;

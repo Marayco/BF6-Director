@@ -3733,11 +3733,28 @@ bool ClearLevelLater(const std::vector<uintptr_t>& keep) {
     WaitFor(20000, [] { return !Get().scanning; });
     // The spawners of the soldiers that are to stay keep all they have: a spawner takes all its
     // soldiers away or none. One of the level's that shares his spawner with a kept one stays too.
+    // A kept soldier's spawner is told by the stage's own record of him (one it made), else by his
+    // paired server half, and only then by a look: a look can miss him while a wave spawns, and his
+    // spawner then went with the level's (the audit of 2026-12-09).
     std::vector<uintptr_t> spared;
     for (uintptr_t client : keep) {
-      const uintptr_t server = ServerOf(client);
-      const uintptr_t spawner = server ? Word(server + 0x130) : 0;
-      if (IsSpawner(spawner)) spared.push_back(spawner);
+      uintptr_t spawner = 0, server = 0;
+      {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        for (const Made& one : g_made) {
+          if (one.client_soldier == client && one.spawner) spawner = one.spawner;
+        }
+        if (const auto pair = g_pairs.find(client); pair != g_pairs.end()) server = pair->second;
+      }
+      if (!IsSpawner(spawner)) {
+        if (!server) server = ServerOf(client);
+        spawner = server ? Word(server + 0x130) : 0;
+      }
+      if (IsSpawner(spawner)) {
+        spared.push_back(spawner);
+      } else {
+        log::Line("stage: the spawner of kept soldier %p is not known: the clear may take him", reinterpret_cast<void*>(client));
+      }
     }
     size_t spawners = 0, soldiers = 0;
     std::string error;

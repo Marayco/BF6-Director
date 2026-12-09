@@ -56,6 +56,19 @@ ShowingAgain ShowAgain(const std::vector<uint64_t>& hidden, const std::vector<ui
 
 bool ForgetHidden(bool found, bool whole) { return !found && whole; }
 
+std::vector<uint64_t> KeptFromAClear(const std::vector<uint64_t>& leased, const std::vector<uint64_t>& carried,
+                                     uint64_t booth, const std::vector<uint64_t>& looked) {
+  std::vector<uint64_t> keep;
+  const auto add = [&](uint64_t one) {
+    if (one != 0 && std::find(keep.begin(), keep.end(), one) == keep.end()) keep.push_back(one);
+  };
+  for (const uint64_t one : leased) add(one);
+  for (const uint64_t one : carried) add(one);
+  add(booth);
+  for (const uint64_t one : looked) add(one);
+  return keep;
+}
+
 uint64_t SoldierInTheMiddle(const CameraView& view, float aspect, const std::vector<Candidate>& soldiers) {
   // The view's axes, as the fly camera has them (core/fly_camera.h): it looks along -back.
   const float sy = std::sin(view.yaw), cy = std::cos(view.yaw);
