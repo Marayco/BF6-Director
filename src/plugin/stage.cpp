@@ -819,7 +819,6 @@ void Scan() {
     it = std::binary_search(g_spawners.begin(), g_spawners.end(), *it) ? std::next(it) : g_walks.erase(it);
   }
   g_cues = std::move(cues);
-  g_status.scanning = false;
   g_status.ready = true;
   g_scanned_at = std::chrono::steady_clock::now();
   g_status.soldiers = g_soldiers.size();
@@ -832,6 +831,12 @@ void Scan() {
             g_status.cues, seconds);
   }
   Learn();
+  // The scan is over only now. Refresh joins the thread before it under g_mutex, and Learn takes
+  // that lock: a scan said to be over before Learn let a Refresh in that waited for Learn, which
+  // waited for it (found in the audit of 2026-12-09; it would have frozen the game's thread that
+  // asked, the Stage page's Refresh among them). After this the thread takes the lock no more.
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_status.scanning = false;
 }
 
 // One call into the game at a time: the editor's requests, the keeper of the marks and the making
@@ -1007,6 +1012,8 @@ bool Refresh(std::string* error) {
     *error = "another scan (seek) is running";
     return false;
   }
+  // The scan before said it was over as its last use of g_mutex (Scan), so this join cannot wait for
+  // a thread that waits for the lock.
   if (g_worker.joinable()) g_worker.join();
   g_status.scanning = true;
   g_stop = false;
