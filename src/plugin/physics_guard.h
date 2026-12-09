@@ -44,6 +44,11 @@ struct State {
   uint64_t stepped = 0;
   uint64_t refused = 0;
   std::vector<Saved> saved;
+  // The fault guard's own gate (core/handler_gate, in front of core/fault_skip's handler): closed
+  // once the guard is out, so an exception after the plugin is gone never reaches its code.
+  uintptr_t handler_gate = 0;        // its code: 0 until the guard first went in
+  bool handler_gate_open = false;    // a call coming into it now would reach the handler
+  uint64_t handler_reached = 0;      // calls it let through to the handler since the guard went in
   bool gated = false;            // the descriptor points at the gate
   bool adopted = false;          // the gate was one a plugin before this one put in
   uintptr_t gate = 0;

@@ -461,6 +461,43 @@ try {
   $r = Tool cmd --pid $b.id call $b.tick $b.add 1 2
   Check 'call: works again after a fault' ($r.code -eq 0 -and $r.json.value -eq '0x3')
 
+  # watch: which code writes an address (plugin/data_watch.h), here the total the stand-in's object
+  # writes every tick. Windows calls the watch's handler through a gate (core/handler_gate) that `watch
+  # stop`, and the plugin's unload, close and take out of the chain of vectored handlers: a gate left
+  # open and in would send the host's next exception, once the plugin is gone, into code that is no
+  # longer there. The call that faults (the probe on the tick is still in) is such an exception.
+  $r = Tool cmd --pid $b.id watch $b.objectTotal size 8
+  Check 'watch: gives the stand-in''s threads the breakpoint' ($r.code -eq 0 -and $r.json.ok -eq $true -and $r.json.threads -ge 1)
+  $w = ReadWhen { (Tool cmd --pid $b.id watch state).json } { param($s) $s.total -ge 3 }
+  $hit = @($w.hits) | Select-Object -First 1
+  Check 'watch: sees the stand-in''s writes, made by its own thread' ($w.on -eq $true -and $w.total -ge 3 -and $hit -and
+    "$($hit.thread)" -eq $b.thread)
+  Check 'watch: its gate is open and in the chain while it watches' ($w.gate_open -eq $true -and $w.gate_in_chain -eq $true -and
+    "$($w.gate)" -ne '0x0' -and $w.reached -ge 1)
+  $gateCode = "$($w.gate)"
+  $r = Tool cmd --pid $b.id watch stop
+  Check 'watch stop: answers' ($r.code -eq 0 -and $r.json.ok -eq $true)
+  $w = (Tool cmd --pid $b.id watch state).json
+  Check 'watch stop: the gate is closed and out of the chain' ($w.on -eq $false -and $w.gate_open -eq $false -and
+    $w.gate_in_chain -eq $false -and "$($w.gate)" -eq $gateCode)
+  $r = Tool cmd --pid $b.id call $b.tick 0x10
+  $after = (Tool cmd --pid $b.id watch state).json
+  Check 'watch stop: the host''s next exception does not reach the handler' ($r.code -ne 0 -and "$($r.json.error)" -match 'fault' -and
+    $null -ne $after.reached -and $after.reached -eq $w.reached)
+  Check 'watch stop: the writes are not watched any more' ($after.total -eq $w.total)
+  $r = Tool cmd --pid $b.id watch $b.objectTotal size 8
+  $w = ReadWhen { (Tool cmd --pid $b.id watch state).json } { param($s) $s.total -ge 1 }
+  Check 'watch: starts again on the same gate' ($r.code -eq 0 -and $w.gate_open -eq $true -and $w.gate_in_chain -eq $true -and
+    "$($w.gate)" -eq $gateCode -and $w.total -ge 1)
+  $null = Tool cmd --pid $b.id watch stop
+  Check 'stand-in survived the watch' (-not $b.proc.HasExited)
+
+  # guard state: the physics guard goes in only in the supported build (plugin/physics_guard.h), so in
+  # the stand-in its fault guard's gate was never made and lets nothing through.
+  $r = Tool cmd --pid $b.id guard state
+  Check 'guard: the fault guard stays out of a build it does not know' ($r.code -eq 0 -and $r.json.on -eq $false -and
+    $r.json.handler_gate_open -eq $false -and "$($r.json.handler_gate)" -eq '0x0' -and $r.json.handler_reached -eq 0)
+
   $r = Tool cmd --pid $b.id probe remove $b.tick
   Check 'probe: removes' ($r.code -eq 0 -and $r.json.ok -eq $true)
   $r = Tool cmd --pid $b.id probe list

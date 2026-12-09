@@ -2640,6 +2640,9 @@ std::string Guard(const Tokens& t) {
       .U64("stepped", s.stepped)
       .U64("refused", s.refused)
       .Raw("saved", saved)
+      .Addr("handler_gate", s.handler_gate)
+      .Bool("handler_gate_open", s.handler_gate_open)
+      .U64("handler_reached", s.handler_reached)
       .Bool("gated", s.gated)
       .Bool("gate_adopted", s.adopted)
       .Addr("gate", s.gate)
@@ -2692,7 +2695,18 @@ std::string Watch(const Tokens& t) {
                   .Done();
     }
     hits.push_back(']');
-    return Reply().Bool("ok", true).Bool("on", s.on).U64("threads", s.threads).U64("total", s.total).Raw("hits", hits).Done();
+    // The handler's gate (core/handler_gate): after `watch stop`, closed and out of the chain.
+    return Reply()
+        .Bool("ok", true)
+        .Bool("on", s.on)
+        .U64("threads", s.threads)
+        .U64("total", s.total)
+        .Raw("hits", hits)
+        .Addr("gate", s.gate)
+        .Bool("gate_open", s.gate_open)
+        .Bool("gate_in_chain", s.gate_in_chain)
+        .U64("reached", s.reached)
+        .Done();
   }
   std::vector<uintptr_t> addresses;
   uint64_t size = 4;

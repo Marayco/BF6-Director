@@ -32,6 +32,9 @@ struct Slot {
 };
 Slot g_slots[kMaxHits];
 std::atomic<uint64_t> g_total{0};
+// Every call the gate let through, single step or not: a call into a closed gate, or one out of the
+// chain, never gets this far, and `watch state` shows it.
+std::atomic<uint64_t> g_reached{0};
 
 void Note(const CONTEXT* context, uint32_t which) {
   g_total.fetch_add(1, std::memory_order_relaxed);
@@ -67,6 +70,7 @@ void Note(const CONTEXT* context, uint32_t which) {
 }
 
 LONG CALLBACK Handler(EXCEPTION_POINTERS* info) {
+  g_reached.fetch_add(1, std::memory_order_relaxed);
   if (info->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
   CONTEXT* context = info->ContextRecord;
   const DWORD64 dr6 = context->Dr6;
@@ -153,6 +157,7 @@ bool Start(const std::vector<uintptr_t>& addresses, uint32_t size, std::string* 
     slot.rip = 0;
   }
   g_total = 0;
+  g_reached = 0;
   if (!g_gate.in_chain() && !g_gate.Install(&Handler, true)) {
     *error = "no exception handler";
     return false;
@@ -181,6 +186,10 @@ State Get() {
   state.addresses = g_addresses;
   state.threads = g_threads;
   state.total = g_total;
+  state.gate = g_gate.code();
+  state.gate_open = g_gate.open();
+  state.gate_in_chain = g_gate.in_chain();
+  state.reached = g_reached.load();
   for (const Slot& slot : g_slots) {
     if (!slot.ready.load(std::memory_order_acquire)) continue;
     Hit hit = slot.first;

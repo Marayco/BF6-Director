@@ -27,6 +27,13 @@ struct State {
   uint32_t threads = 0;     // threads given the breakpoints
   uint64_t total = 0;       // writes seen
   std::vector<Hit> hits;    // by instruction
+  // The gate Windows calls in the handler's place. Once Stop has returned it must read closed and
+  // out of the chain: left open and in, the game's next exception after the plugin is unmapped
+  // would be sent through it into code that is no longer there.
+  uintptr_t gate = 0;          // its code: 0 until the first Start, then the same for good
+  bool gate_open = false;      // a call coming into the gate now would reach the handler
+  bool gate_in_chain = false;  // the gate is in the chain of vectored handlers
+  uint64_t reached = 0;        // calls the gate let through to the handler since Start
 };
 
 bool Start(const std::vector<uintptr_t>& addresses, uint32_t size, std::string* error);

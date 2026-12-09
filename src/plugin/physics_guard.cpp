@@ -328,6 +328,9 @@ State Get() {
   state.on = skip.on;
   state.stepped = skip.stepped;
   state.refused = skip.refused;
+  state.handler_gate = skip.gate;
+  state.handler_gate_open = skip.gate_open;
+  state.handler_reached = skip.reached;
   for (const fault_skip::Trip& trip : skip.trips) state.saved.push_back(Describe(trip));
   std::lock_guard<std::mutex> lock(g_mutex);
   state.gated = g_gate.gated && Word(kUpdateSlot) == g_gate.code;
