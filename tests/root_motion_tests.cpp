@@ -174,6 +174,125 @@ void AClipWithNoFrameListHasAKeyOnEveryFrame() {
   CHECK(Near(t.keys[2].position[2], 2));
 }
 
+// 383 of the body's clips (walks, runs, sprints, starts and stops of the LMG and others) are kept
+// raw, not DCT: they played in place. A raw clip keeps its moving channels whole at every key
+// (rotations, then vectors, then floats, four floats each but one for a float, each key padded to
+// four) and its still channels once; each channel's place among them is listed (ChannelIndices),
+// the moving ones first. Channel 0 (a rotation) and the first vector channel are the trajectory, as
+// in a DCT clip.
+struct RawBlob {
+  std::vector<uint16_t> places;
+  std::vector<float> keys;
+  std::vector<float> still;
+  RawClip Clip(uint16_t mf, uint16_t mv, uint16_t mr, uint16_t sf, uint16_t sv, uint16_t sr) const {
+    RawClip clip;
+    clip.moving_floats = mf;
+    clip.moving_vectors = mv;
+    clip.moving_rotations = mr;
+    clip.still_floats = sf;
+    clip.still_vectors = sv;
+    clip.still_rotations = sr;
+    clip.places = places.data();
+    clip.place_count = places.size();
+    clip.keys = keys.data();
+    clip.key_floats = keys.size();
+    clip.still = still.data();
+    clip.still_floats_stored = still.size();
+    return clip;
+  }
+};
+
+void ARawClipsTrajectoryIsReadKeyByKey() {
+  // Channels: 0 rotation (still, a quarter turn), 1 rotation (moving), 2 vector (moving: the
+  // trajectory's place), 3 float (moving). Moving places: rotation 1 -> 0, vector 2 -> 1, float 3 -> 2;
+  // still: rotation 0 -> 3.
+  RawBlob blob;
+  blob.places = {3, 0, 1, 2};
+  const float s = std::sin(Deg(90) / 2), c = std::cos(Deg(90) / 2);
+  for (int k = 0; k < 3; ++k) {
+    const float key[12] = {0, 0, 0, 1,                                    // rotation 1
+                           0.5f * k, 0, 1.25f * k, 0,                     // vector 2
+                           7.0f,                                          // float 3
+                           0, 0, 0};                                      // padding to four
+    blob.keys.insert(blob.keys.end(), key, key + 12);
+  }
+  blob.still = {0, s, 0, c};
+  Trajectory t;
+  std::string error;
+  CHECK(DecodeRawTrajectory(blob.Clip(1, 1, 1, 0, 0, 1), 30.0f, &t, &error));
+  CHECK(error.empty());
+  CHECK(Near(t.rate, 30));
+  CHECK(t.keys.size() == 3);
+  if (t.keys.size() != 3) return;
+  CHECK(Near(t.keys[0].frame, 0) && Near(t.keys[2].frame, 2));
+  CHECK(Near(t.keys[2].position[0], 1.0f) && Near(t.keys[2].position[2], 2.5f));
+  CHECK(Near(t.keys[1].rotation[1], s) && Near(t.keys[1].rotation[3], c));
+}
+
+void ARawClipsMovingTurnAndItsFrameList() {
+  // Channel 0 a moving rotation, channel 1 a still vector: the root turns in place. Keys at frames
+  // 0 and 10 (a list).
+  RawBlob blob;
+  blob.places = {0, 1};
+  const float s = std::sin(Deg(40) / 2), c = std::cos(Deg(40) / 2);
+  blob.keys = {0, 0, 0, 1, 0, s, 0, c};
+  blob.still = {2, 0, 3, 0};
+  const uint16_t frames[2] = {0, 10};
+  RawClip clip = blob.Clip(0, 0, 1, 0, 1, 0);
+  clip.frames = frames;
+  clip.frame_count = 2;
+  Trajectory t;
+  std::string error;
+  CHECK(DecodeRawTrajectory(clip, 60.0f, &t, &error));
+  CHECK(t.keys.size() == 2);
+  if (t.keys.size() != 2) return;
+  CHECK(Near(t.keys[1].frame, 10));
+  CHECK(Near(t.keys[1].rotation[1], s));
+  CHECK(Near(t.keys[0].position[0], 2) && Near(t.keys[1].position[2], 3));
+  CHECK(Near(TravelAt(t, 10.0 / 60).turn, Deg(40), 1e-3));
+}
+
+void RawDataThatDoesNotAddUpIsRefused() {
+  RawBlob blob;
+  blob.places = {0, 1};
+  blob.keys = {0, 0, 0, 1, 1, 2, 3, 0};
+  std::string error;
+  Trajectory t;
+  // Fine as it is: one key of a moving rotation and a moving vector.
+  CHECK(DecodeRawTrajectory(blob.Clip(0, 1, 1, 0, 0, 0), 60.0f, &t, &error));
+  // A place past the channels stored.
+  blob.places = {0, 5};
+  CHECK(!DecodeRawTrajectory(blob.Clip(0, 1, 1, 0, 0, 0), 60.0f, &t, &error));
+  CHECK(!error.empty());
+  blob.places = {0, 1};
+  // Keys that are not whole.
+  blob.keys.push_back(0);
+  error.clear();
+  CHECK(!DecodeRawTrajectory(blob.Clip(0, 1, 1, 0, 0, 0), 60.0f, &t, &error));
+  CHECK(!error.empty());
+  blob.keys.pop_back();
+  // No vector channel: no trajectory.
+  blob.places = {0};
+  error.clear();
+  CHECK(!DecodeRawTrajectory(blob.Clip(0, 0, 1, 0, 0, 0), 60.0f, &t, &error));
+  // No keys at all.
+  blob.places = {0, 1};
+  RawClip clip = blob.Clip(0, 1, 1, 0, 0, 0);
+  clip.keys = nullptr;
+  clip.key_floats = 0;
+  error.clear();
+  CHECK(!DecodeRawTrajectory(clip, 60.0f, &t, &error));
+  // A frame list shorter than the keys (two of them).
+  blob.keys.insert(blob.keys.end(), {0, 0, 0, 1, 1, 2, 3, 0});
+  const uint16_t frames[1] = {0};
+  clip = blob.Clip(0, 1, 1, 0, 0, 0);
+  clip.frames = frames;
+  clip.frame_count = 1;
+  error.clear();
+  CHECK(!DecodeRawTrajectory(clip, 60.0f, &t, &error));
+  CHECK(!error.empty());
+}
+
 TrajectoryKey Key(float frame, float yaw_degrees, float x, float y, float z) {
   TrajectoryKey key;
   key.frame = frame;
@@ -376,6 +495,9 @@ int main() {
   TermsAreReadBlockByBlock();
   DataThatDoesNotAddUpIsRefused();
   AClipWithNoFrameListHasAKeyOnEveryFrame();
+  ARawClipsTrajectoryIsReadKeyByKey();
+  ARawClipsMovingTurnAndItsFrameList();
+  RawDataThatDoesNotAddUpIsRefused();
   TravelIsCountedFromTheFirstKey();
   OnlyTravelAlongTheGroundIsCarried();
   TravelsFollowOneAnother();

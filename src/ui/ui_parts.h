@@ -11,10 +11,6 @@ namespace bf6d::ui {
 // printf into a string, for one number.
 std::string Format(const char* format, double value);
 
-// A cue as it is shown: without the long prefix the level's names share, its marks as spaces; an
-// animation clip by the last part of its path (director_panels.cpp).
-std::string CueTitle(const std::string& name);
-
 // A stock text input on a std::string of up to 255 bytes. True when the text changed.
 bool InputString(const char* id, std::string* text, ImGuiInputTextFlags flags = 0);
 

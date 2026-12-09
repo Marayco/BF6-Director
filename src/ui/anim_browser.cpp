@@ -64,6 +64,35 @@ void DirectorUi::RefreshClips() {
   }
 }
 
+std::string DirectorUi::TitleOf(const std::string& label) {
+  // Made again when the host gave a new whole list (while the browser is open); kept after it closes.
+  if (anims_all_ && clip_titles_for_ != anims_version_) {
+    clip_titles_for_ = anims_version_;
+    std::vector<std::string> names;
+    names.reserve(anims_.shown.size());
+    for (const AnimInfo& clip : anims_.shown) names.push_back(clip.name);
+    const std::vector<std::string> titles = ClipTitles(names);
+    clip_titles_.clear();
+    for (size_t i = 0; i < names.size(); ++i) clip_titles_.emplace(names[i], titles[i]);
+  }
+  const std::map<std::string, std::string>& known = IsClipPath(label) ? clip_titles_ : cue_titles_;
+  const auto found = known.find(label);
+  return found != known.end() ? found->second : ClipTitleAlone(label);
+}
+
+void DirectorUi::NameCues(const std::vector<StageCue>& cues) {
+  std::string key;
+  for (const StageCue& cue : cues) key += cue.name + '\n';
+  if (key == cue_titles_for_) return;
+  cue_titles_for_ = std::move(key);
+  std::vector<std::string> names;
+  names.reserve(cues.size());
+  for (const StageCue& cue : cues) names.push_back(cue.name);
+  const std::vector<std::string> titles = ClipTitles(names);
+  cue_titles_.clear();
+  for (size_t i = 0; i < names.size(); ++i) cue_titles_.emplace(names[i], titles[i]);
+}
+
 std::string DirectorUi::ClipStatus() const {
   if (anims_.reading) return "Finding the level's clips\xE2\x80\xA6 " + Format("%.0f%%", anims_.progress * 100.0);
   if (!anims_.read) return {};
@@ -211,7 +240,8 @@ void DirectorUi::PrepareBrowser() {
   const bool partial = browser_fit_ >= 1, every_rig = browser_fit_ >= 2;
   for (size_t i = 0; i < anims_.shown.size(); ++i) {
     const AnimInfo& clip = anims_.shown[i];
-    if (!ClipMatches(clip.name, filter) || !FitShown(FitFor(clip), partial, every_rig)) continue;
+    // Its words and its title's: "stumble" finds the explosion reactions.
+    if (!ClipMatches(clip.name + ' ' + TitleOf(clip.name), filter) || !FitShown(FitFor(clip), partial, every_rig)) continue;
     ++browser_matching_;
     const size_t section = static_cast<size_t>(SectionOf(clip.name));
     ++browser_section_matches_[section];
@@ -227,6 +257,13 @@ void DirectorUi::PrepareBrowser() {
       browser_rows_.push_back(i);
     }
   }
+  // By title, as a person reads them ("Death from front 1" before "Death from front 2"), then by path.
+  std::vector<std::string> titles(anims_.shown.size());
+  for (const size_t i : browser_rows_) titles[i] = TitleOf(anims_.shown[i].name);
+  std::stable_sort(browser_rows_.begin(), browser_rows_.end(), [&titles](size_t a, size_t b) {
+    if (titles[a] != titles[b]) return ClipNameLess(titles[a], titles[b]);
+    return false;
+  });
 }
 
 void DirectorUi::DrawAnimBrowser() {
@@ -499,7 +536,7 @@ void DirectorUi::DrawClipRows(float width) {
       // Dragged onto an actor's row of the timeline, it goes there (DrawTimeline).
       if (ImGui::BeginDragDropSource()) {
         ImGui::SetDragDropPayload(kClipPayload, &index, sizeof(index));
-        ImGui::TextUnformatted(ClipShortName(clip.name).c_str());
+        ImGui::TextUnformatted(TitleOf(clip.name).c_str());
         ImGui::EndDragDropSource();
       }
       ImGui::PopID();
@@ -509,7 +546,7 @@ void DirectorUi::DrawClipRows(float width) {
       if (length.empty()) length = ClipLength(clip.frames, clip.fps);
       const float length_width = length.empty() ? 0.0f : TextWidth(fonts_.caption, length) + px(10);
       DrawTextFit(list, fonts_.body, ImVec2(row.x + px(10), row.y + px(4)), width - px(20) - length_width,
-                  chosen ? color::Accent() : hovered ? color::kText : Hex(0xD0D0D0), ClipShortName(clip.name));
+                  chosen ? color::Accent() : hovered ? color::kText : Hex(0xD0D0D0), TitleOf(clip.name));
       if (!length.empty()) {
         list->AddText(fonts_.caption, fonts_.caption->FontSize,
                       ImVec2(row.x + width - px(10) - TextWidth(fonts_.caption, length), row.y + px(6)), color::kTextFaint,
@@ -565,12 +602,12 @@ void DirectorUi::DrawChosenClip(ImVec2 min, ImVec2 max) {
                  {}) &&
       playable) {
     host_->StagePlayClip(soldier, browser_chosen_.name);
-    Notify(who + " plays " + ClipShortName(browser_chosen_.name) + ".", 1);
+    Notify(who + " plays " + TitleOf(browser_chosen_.name) + ".", 1);
   }
   if (!playable) Fade(list, first, 0.45f);
 
   const float text_width = add_at.x - min.x - px(14);
-  DrawTextFit(list, fonts_.body, ImVec2(min.x + px(2), min.y + px(4)), text_width, color::kText, ClipShortName(browser_chosen_.name));
+  DrawTextFit(list, fonts_.body, ImVec2(min.x + px(2), min.y + px(4)), text_width, color::kText, TitleOf(browser_chosen_.name));
   std::string length = ClipLengthText(browser_chosen_.sixtieths);
   if (length.empty()) length = ClipLength(browser_chosen_.frames, browser_chosen_.fps);
   const int travels = TravelsOf(browser_chosen_.name, browser_chosen_.loaded);

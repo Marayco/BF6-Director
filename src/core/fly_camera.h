@@ -58,4 +58,26 @@ struct FlyRoute {
 };
 FlyRoute RouteFlyInput(bool in_front, bool right_held, bool editor);
 
+// What was asked of the camera since its last step: a move by command (a place, and the angles
+// too when it gave them) and a placement by the film (a whole pose and a field of view, 0 for
+// none). Each carries the order it was asked in.
+struct FlyAsked {
+  bool move = false;
+  bool move_angles = false;
+  FlyPose move_pose;
+  unsigned long long move_order = 0;
+  bool place = false;
+  FlyPose place_pose;
+  float place_fov = 0;
+  unsigned long long place_order = 0;
+};
+struct FlyTaken {
+  FlyPose pose;
+  bool placed = false;   // a placement was among them: the step is the film's
+  float fov = 0;         // the placement's field of view (0: none)
+};
+// The pose after a step takes what was asked, in the order it was asked: the later word wins
+// (2026-12-08: a scrub's placement, asked first, undid a `fly to` asked after it).
+FlyTaken TakeAsked(const FlyPose& pose, const FlyAsked& asked);
+
 }  // namespace bf6d

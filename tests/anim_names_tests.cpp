@@ -255,9 +255,79 @@ void TestACycleStartsOver() {
   CHECK(!ClipLoops("Cover_Stand_Reload_01"));  // C on its own only
 }
 
+// A clip's title says what the body does and how, in plain words, from the words of its name.
+void TestAClipsTitleSaysWhatTheBodyDoes() {
+  CHECK(ClipTitle("AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Front_01") == "Stumble from front");
+  CHECK(ClipTitle("Animations/Glacier/Assets/3P/Weapons/Shotguns/KSG/A_3P_KSG_Stand_ReloadEmpty_01") == "Reload empty");
+  CHECK(ClipTitle("A_3P_SVDM_Prone_Reload_Tactical_01") == "Prone reload tactical");
+  CHECK(ClipTitle("Adtv_3P_Rifle_Prone_HitReact_FullBody_Left_01") == "Prone damaged from left layer");
+  CHECK(ClipTitle("A_3P_Rifle_Stand_Run_Fwd_Death_Front_03") == "Running death from front");
+  CHECK(ClipTitle("A_3P_Crouch_Death_Front_08") == "Crouched death from front");
+  CHECK(ClipTitle("Animations/Glacier/Assets/3P/Common/LMG/Loco/C_3P_LMG_Stand_Walk_FwdLeft_01") == "Walk forward-left");
+  CHECK(ClipTitle("T_3P_LMG_Stand_Start_Walk_Bwd_01") == "Start walk back");
+  CHECK(ClipTitle("T_3P_Rifle_Stand_DrasticTurn_Bwd_To_Fwd_Run_RF_01") == "Sharp turn back to forward running right foot");
+  CHECK(ClipTitle("C_3P_Rifle_Crouch_Sneak_FwdLeft_01") == "Crouched sneak forward-left");
+  CHECK(ClipTitle("AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_R090_02") == "Stumble from 90\xC2\xB0 right");
+  CHECK(ClipTitle("A_3P_GrenadeSmoke_Stand_Throw_01") == "Throw");
+  CHECK(ClipTitle("A_OMa_Rifle_Prone_Emote_CoverMe_01") == "Prone gesture cover me");
+}
+
+// A name with none of those words keeps its own, cleaned: no prefixes, no model names, spaces.
+void TestAClipWithNoKnownWordKeepsItsOwnWords() {
+  CHECK(ClipTitle("AS_Stand_Patrol_CheckWatch_01") == "Patrol check watch");
+  const std::string cue = ClipTitle("MM.ActionStationIdleSitting.WarpClip");
+  CHECK(!cue.empty());
+  CHECK(cue.find('_') == std::string::npos && cue.find('.') == std::string::npos);
+  CHECK(ClipTitle("") == "Clip");
+}
+
+// In a list, a clip keeps the game's own number, so that it reads the same in the browser and on the
+// timeline. Where two clips of one folder would read the same, every clip of that title in the folder
+// is numbered 1, 2, 3 in the order of their names instead.
+void TestClipsOfOneTitleAreNumberedInTheirFolder() {
+  const std::vector<std::string> names = {
+      "A/Cues/AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Front_02",
+      "A/Cues/AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Back_01",
+      "A/Cues/AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Front_01",
+      "A/Other/AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Front_05",
+      "A/Loco/C_3P_LMG_Stand_Walk_Left2_01",
+      "A/Loco/C_3P_LMG_Stand_Walk_Left1_01",
+      "A/Loco/C_3P_LMG_Stand_Walk_Left1_03",
+      "A/Poses/HPoses_Rifle_AngledGrip",
+      "A/Poses/HPoses_Rifle",
+      "A/Poses/A_3P_Rifle_Stand_SingleShot_02",
+  };
+  const std::vector<std::string> titles = ClipTitles(names);
+  CHECK(titles.size() == names.size());
+  if (titles.size() != names.size()) return;
+  CHECK(titles[0] == "Stumble from front 2");
+  CHECK(titles[1] == "Stumble from back 1");
+  CHECK(titles[2] == "Stumble from front 1");
+  CHECK(titles[3] == "Stumble from front 5");
+  // Left1_01 and Left2_01 both read "Walk left 1": the three walks left are counted out.
+  CHECK(titles[5] == "Walk left 1");
+  CHECK(titles[6] == "Walk left 2");
+  CHECK(titles[4] == "Walk left 3");
+  CHECK(titles[8] == "Pose 1");
+  CHECK(titles[7] == "Pose 2");
+  CHECK(titles[9] == "Fire 2");
+}
+
+// A clip shown on its own, without the list (a cue of the level, before the clips are read): its
+// title and the game's own number.
+void TestAClipAloneHasTheGamesNumber() {
+  CHECK(ClipTitleAlone("AI_3P_SP_Rifle_Alert_Stand_React_Explosion_From_Front_02") == "Stumble from front 2");
+  CHECK(ClipTitleAlone("A_3P_KSG_Stand_ReloadEmpty_01") == "Reload empty 1");
+  CHECK(ClipTitleAlone("HPoses_Rifle") == "Pose");
+}
+
 }  // namespace
 
 int main() {
+  TestAClipsTitleSaysWhatTheBodyDoes();
+  TestAClipWithNoKnownWordKeepsItsOwnWords();
+  TestClipsOfOneTitleAreNumberedInTheirFolder();
+  TestAClipAloneHasTheGamesNumber();
   TestAPathOfPrintableTextIsAName();
   TestEmptyOrUnprintableTextIsNotAName();
   TestTheShortNameIsWhatFollowsTheLastSlash();

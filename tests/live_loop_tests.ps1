@@ -1312,7 +1312,9 @@ try {
     $p = (Tool cmd --pid $g.id film state).json
     Check 'video: the playhead and the camera are back where they were' ($p.playhead -eq 3 -and $before.x -gt 0.5 -and
       $before.x -lt 8.5 -and (Near $s.x $before.x))
-    if (-not ($p.playhead -eq 3 -and (Near $s.x $before.x))) { Write-Host "  playhead $($p.playhead), x $($s.x), before $($before.x)" }
+    if (-not ($p.playhead -eq 3 -and $before.x -gt 0.5 -and $before.x -lt 8.5 -and (Near $s.x $before.x))) {
+      Write-Host "  playhead $($p.playhead), x $($s.x), before $($before.x)"
+    }
     $r = Tool cmd --pid $g.id video info $video
     Check 'video: the file plays: every frame of the path, at the film''s rate and the picture''s size' ($r.code -eq 0 -and
       $r.json.frames -eq 10 -and $r.json.width -eq 1280 -and $r.json.height -eq 720 -and [math]::Abs($r.json.fps - 60) -lt 0.5)

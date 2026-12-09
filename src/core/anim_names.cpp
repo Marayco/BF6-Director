@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <set>
+#include <utility>
 #include <vector>
 
 namespace bf6d {
@@ -229,6 +231,417 @@ std::vector<ClipFolderNode> ClipFolders(const std::vector<std::string>& names) {
     tree.push_back(std::move(node));
   }
   return tree;
+}
+
+namespace {
+
+// --- titles -------------------------------------------------------------------------------------
+// The words of the game's names, as found in 2,921 clips of the Prologue (2026-12-08).
+
+// Words that tell a person nothing: the game's prefixes, the view, the holder (the folder says it).
+bool Noise(const std::string& w) {
+  static const std::set<std::string> words = {
+      "3p", "1p", "a", "t", "p", "c", "l", "b", "r", "adtv", "tadtv", "cadtv", "padtv", "ladtv", "ai", "sp", "aise",
+      "oma", "rtc", "an", "cin", "igc", "gra", "br", "as", "ui", "cq", "glacier", "kingston", "rifle", "lmg", "sniper",
+      "pistol", "unarmed", "shotgun", "smg", "dmr", "launcher", "2hgadget", "gadget1h", "1hgadget", "generic", "any",
+      "mm", "fb", "to", "from", "rf", "lf", "stand", "extstate", "fullbody", "upperbody", "lowerbody", "legs", "oneoff",
+      "inplace", "even", "mid", "weapon", "common"};
+  return words.count(w) != 0;
+}
+
+const char* Find(const std::map<std::string, const char*>& table, const std::string& w) {
+  const auto found = table.find(w);
+  return found == table.end() ? nullptr : found->second;
+}
+
+const std::map<std::string, const char*>& Directions() {
+  static const std::map<std::string, const char*> table = {
+      {"fwd", "forward"}, {"bwd", "back"}, {"left", "left"}, {"right", "right"}, {"fwdleft", "forward-left"},
+      {"fwdright", "forward-right"}, {"bwdleft", "back-left"}, {"bwdright", "back-right"}, {"left1", "left"},
+      {"left2", "left"}, {"right1", "right"}, {"right2", "right"}, {"front", "front"}, {"back", "back"},
+      {"backl", "back-left"}, {"backr", "back-right"}, {"frontl", "front-left"}, {"frontr", "front-right"},
+      {"backleft", "back-left"}, {"backright", "back-right"}, {"45left", "left"}, {"45right", "right"}};
+  return table;
+}
+
+const std::map<std::string, const char*>& TurnsTo() {
+  static const std::map<std::string, const char*> table = {
+      {"tofwd", "forward"}, {"tobwd", "back"}, {"toleft", "left"}, {"toright", "right"}, {"tofwdleft", "forward-left"},
+      {"tofwdright", "forward-right"}, {"tobwdleft", "back-left"}, {"tobwdright", "back-right"}};
+  return table;
+}
+
+const std::map<std::string, const char*>& Stances() {
+  static const std::map<std::string, const char*> table = {
+      {"crouch", "Crouched"}, {"prone", "Prone"}, {"proneonback", "On his back"}, {"proneleftside", "Prone"},
+      {"pronerightside", "Prone"}, {"sit", "Seated"}, {"sitting", "Seated"}};
+  return table;
+}
+
+const std::map<std::string, const char*>& StanceChanges() {
+  static const std::map<std::string, const char*> table = {
+      {"pronetocrouch", "Prone to crouch"}, {"pronetostand", "Prone to stand"}, {"crouchtostand", "Crouch to stand"},
+      {"standtocrouch", "Stand to crouch"}, {"crouchtoprone", "Crouch to prone"}, {"sprinttocrouch", "Sprint to crouch"}};
+  return table;
+}
+
+const std::map<std::string, const char*>& Gaits() {
+  static const std::map<std::string, const char*> table = {
+      {"walk", "walking"}, {"fastwalk", "walking"}, {"run", "running"}, {"sprint", "sprinting"},
+      {"crouchsprint", "sprinting"}, {"sneak", "sneaking"}, {"slowsneak", "sneaking"}, {"crawl", "crawling"}};
+  return table;
+}
+
+// What the body does, strongest first: the first of these in a name titles it.
+enum class Kind { Other, Hit, Turn, Door, Gait, Stance };
+struct Action {
+  const char* title;
+  Kind kind;
+  std::vector<const char*> words;
+};
+const std::vector<Action>& Actions() {
+  static const std::vector<Action> table = {
+      {"Death", Kind::Hit, {"death"}},
+      {"Takedown", Kind::Other, {"takedown"}},
+      {"Stumble", Kind::Hit, {"stagger", "wallimpact"}},
+      {"Damaged", Kind::Hit, {"hitreact", "hitreaction", "reaction", "react"}},
+      {"Reload", Kind::Other, {"reloadempty", "reloadtactical", "reload"}},
+      {"Throw", Kind::Other, {"throw"}},
+      {"Melee", Kind::Other, {"attack", "stab", "melee"}},
+      {"Fire", Kind::Other, {"fire", "livefire", "singleshot", "singlefire", "altfire", "shoot"}},
+      {"Put away", Kind::Other, {"undeploy"}},
+      {"Deploy", Kind::Other, {"deploy"}},
+      {"Inspect", Kind::Other, {"inspect"}},
+      {"Switch weapon", Kind::Other, {"switchto", "switchfrom"}},
+      {"Vault", Kind::Other, {"vault"}},
+      {"Step", Kind::Other, {"stepup", "stepback"}},
+      {"Ladder", Kind::Other, {"ladder"}},
+      {"Zip line", Kind::Other, {"zipline"}},
+      {"Land", Kind::Other, {"landing"}},
+      {"Jump", Kind::Other, {"jump"}},
+      {"Skydive", Kind::Other, {"skydive"}},
+      {"Dive", Kind::Other, {"dive"}},
+      {"Fall", Kind::Other, {"falling", "inair"}},
+      {"Parachute", Kind::Other, {"parachute"}},
+      {"Revive", Kind::Other, {"defib", "revive", "reviverequest"}},
+      {"Dragged", Kind::Other, {"beingdragged"}},
+      {"Drag", Kind::Other, {"dragging"}},
+      {"Down", Kind::Other, {"mandown", "entermandown", "bleedout"}},
+      {"Gesture", Kind::Other, {"emote", "callout", "entercallout", "givingorders", "gesture"}},
+      {"", Kind::Stance, {"pronetocrouch", "pronetostand", "crouchtostand", "standtocrouch", "crouchtoprone", "sprinttocrouch"}},
+      {"Sharp turn", Kind::Turn, {"drasticturn"}},
+      {"Turn", Kind::Turn, {"turn"}},
+      {"Enter", Kind::Door, {"enter"}},
+      {"Exit", Kind::Door, {"exit"}},
+      {"Lean", Kind::Other, {"leanout", "peekout", "lean", "leanover", "leanleft", "leanright"}},
+      {"Sprint", Kind::Gait, {"sprint", "crouchsprint", "dash"}},
+      {"Run", Kind::Gait, {"run"}},
+      {"Fast walk", Kind::Gait, {"fastwalk"}},
+      {"Walk", Kind::Gait, {"walk"}},
+      {"Sneak", Kind::Gait, {"slowsneak", "sneak"}},
+      {"Crawl", Kind::Gait, {"crawl"}},
+      {"Side step", Kind::Gait, {"strafe", "shuffle", "sidestep"}},
+      {"Swim", Kind::Gait, {"swim"}},
+      {"Idle", Kind::Other, {"idle", "idlebreak", "idlebreaker", "fidget", "idlepose", "loop"}},
+      {"Pose", Kind::Other, {"pose", "hposes", "standpose", "basepose", "pronepose", "attachpose"}},
+      {"In a vehicle", Kind::Other, {"driver", "gunner", "steering", "openseat", "externalseat", "anyseat"}},
+  };
+  return table;
+}
+
+// The rank (index in Actions) of a word that names what the body does; -1 for any other.
+int ActionRank(const std::string& w) {
+  static const std::map<std::string, int> ranks = [] {
+    std::map<std::string, int> out;
+    const std::vector<Action>& actions = Actions();
+    for (size_t i = 0; i < actions.size(); ++i) {
+      for (const char* word : actions[i].words) out.emplace(word, static_cast<int>(i));
+    }
+    return out;
+  }();
+  const auto found = ranks.find(w);
+  return found == ranks.end() ? -1 : found->second;
+}
+
+// "Reload empty", "Land heavy", and aiming anywhere.
+const char* Extra(const std::string& w) {
+  static const std::map<std::string, const char*> table = {
+      {"empty", "empty"}, {"reloadempty", "empty"}, {"tactical", "tactical"}, {"reloadtactical", "tactical"},
+      {"heavy", "heavy"}, {"medium", "medium"}, {"light", "light"}, {"ads", "aiming"}};
+  return Find(table, w);
+}
+
+bool IsDigit(char c) { return c >= '0' && c <= '9'; }
+bool IsUpper(char c) { return c >= 'A' && c <= 'Z'; }
+bool IsLower(char c) { return c >= 'a' && c <= 'z'; }
+
+// An angle such as L090 or R135: "90° left".
+std::string Angle(const std::string& w) {
+  if (w.size() != 4 || (w[0] != 'l' && w[0] != 'r') || !IsDigit(w[1]) || !IsDigit(w[2]) || !IsDigit(w[3])) return {};
+  return std::to_string(std::stoi(w.substr(1))) + "\xC2\xB0 " + (w[0] == 'l' ? "left" : "right");
+}
+
+// A model's name: a digit in it (M4A1, HK433), or capitals only (SCARL, MPX).
+bool ModelName(const std::string& token) {
+  if (std::any_of(token.begin(), token.end(), IsDigit)) return true;
+  return token.size() > 1 && std::all_of(token.begin(), token.end(), IsUpper);
+}
+
+// A token's own words, in lower case: "CheckWatch" -> check, watch; "HKSomething" -> hk, something.
+std::vector<std::string> WordsOf(const std::string& token) {
+  std::vector<std::string> out;
+  size_t i = 0;
+  while (i < token.size()) {
+    size_t j = i;
+    if (IsDigit(token[i])) {
+      while (j < token.size() && IsDigit(token[j])) ++j;
+    } else if (IsUpper(token[i])) {
+      while (j < token.size() && IsUpper(token[j])) ++j;
+      if (j < token.size() && IsLower(token[j])) {
+        if (j - i > 1) {
+          --j;   // the last capital begins the next word
+        } else {
+          while (j < token.size() && IsLower(token[j])) ++j;
+        }
+      }
+    } else if (IsLower(token[i])) {
+      while (j < token.size() && IsLower(token[j])) ++j;
+    } else {
+      ++i;
+      continue;
+    }
+    out.push_back(LowerCopy(token.substr(i, j - i)));
+    i = j;
+  }
+  return out;
+}
+
+std::string Capital(std::string text) {
+  if (!text.empty() && IsLower(text[0])) text[0] = static_cast<char>(text[0] - 'a' + 'A');
+  return text;
+}
+
+std::string Small(std::string text) {
+  if (!text.empty() && IsUpper(text[0])) text[0] = static_cast<char>(text[0] - 'A' + 'a');
+  return text;
+}
+
+bool Has(const std::vector<std::string>& words, const char* w) { return std::find(words.begin(), words.end(), w) != words.end(); }
+
+// The title, and the game's number (its name's last part, when all digits); -1 without one.
+std::string TitleAndNumber(const std::string& name, int* number) {
+  const std::string short_name = ClipShortName(name);
+  std::vector<std::string> tokens;
+  std::string token;
+  for (const char c : short_name) {
+    if (c == '_' || c == '.') {
+      if (!token.empty()) tokens.push_back(token);
+      token.clear();
+    } else {
+      token.push_back(c);
+    }
+  }
+  if (!token.empty()) tokens.push_back(token);
+  *number = -1;
+  if (tokens.size() > 1 && std::all_of(tokens.back().begin(), tokens.back().end(), IsDigit) && tokens.back().size() < 6) {
+    *number = std::stoi(tokens.back());
+    tokens.pop_back();
+  }
+  std::vector<std::string> low;
+  for (const std::string& t : tokens) low.push_back(LowerCopy(t));
+
+  int best = -1;
+  size_t at = 0;
+  for (size_t i = 0; i < low.size(); ++i) {
+    const int rank = ActionRank(low[i]);
+    if (rank >= 0 && (best < 0 || rank < best)) {
+      best = rank;
+      at = i;
+    }
+  }
+  const std::vector<Action>& actions = Actions();
+  const bool cover = Has(low, "cover");
+  const bool explosion = Has(low, "explosion");
+  // Into cover and out of it: the door, not the gait.
+  if (cover) {
+    for (size_t i = 0; i < low.size(); ++i) {
+      if (low[i] != "enter" && low[i] != "exit") continue;
+      const bool weaker = best < 0 || ((actions[best].kind == Kind::Gait || actions[best].kind == Kind::Other) &&
+                                       std::strcmp(actions[best].title, "Reload") != 0 && std::strcmp(actions[best].title, "Fire") != 0 &&
+                                       std::strcmp(actions[best].title, "Idle") != 0 && std::strcmp(actions[best].title, "Lean") != 0);
+      if (weaker) {
+        best = ActionRank(low[i]);
+        at = i;
+      }
+      break;
+    }
+  }
+  const char* stance = nullptr;
+  for (const std::string& w : low) {
+    if ((stance = Find(Stances(), w)) != nullptr) break;
+  }
+  if (best < 0) {
+    // None of its words is ours: what is left of its own.
+    std::string text;
+    for (const std::string& t : tokens) {
+      const std::string l = LowerCopy(t);
+      if (Noise(l) || ModelName(t) || Find(Stances(), l)) continue;
+      for (const std::string& w : WordsOf(t)) text += (text.empty() ? "" : " ") + w;
+    }
+    if (text.empty()) text = "clip";
+    return stance ? std::string(stance) + " " + text : Capital(text);
+  }
+  const Action& action = actions[best];
+  std::string title = action.title;
+  std::vector<std::string> details;
+  const auto add = [&details](const std::string& detail) {
+    if (!detail.empty() && std::find(details.begin(), details.end(), detail) == details.end()) details.push_back(detail);
+  };
+  if (action.kind == Kind::Stance) {
+    title = Find(StanceChanges(), low[at]);
+    stance = nullptr;
+  }
+  if (explosion && action.kind == Kind::Hit && title != "Death") title = "Stumble";
+  if (explosion && title == "Death") add("by explosion");
+  for (const std::string& w : low) {
+    const char* extra = Extra(w);
+    if (extra && (title == "Reload" || title == "Land" || std::strcmp(extra, "aiming") == 0)) add(extra);
+  }
+  const auto gait_in = [&](size_t from, size_t to) -> const char* {
+    const char* gait = nullptr;
+    for (size_t i = from; i < to && i < low.size(); ++i) {
+      if (const char* g = Find(Gaits(), low[i])) {
+        if (!gait) gait = g;
+      }
+    }
+    return gait;
+  };
+  if (action.kind == Kind::Hit) {
+    const char* before = nullptr;
+    for (size_t i = 0; i < at; ++i) {
+      if (const char* g = Find(Gaits(), low[i])) before = g;
+    }
+    const char* direction = nullptr;
+    std::string angle;
+    for (size_t i = at + 1; i < low.size(); ++i) {
+      if (!direction) direction = Find(Directions(), low[i]);
+      if (angle.empty()) angle = Angle(low[i]);
+    }
+    bool head = false;
+    for (size_t i = at + 1; i < low.size(); ++i) head = head || low[i] == "head";
+    if (head) add("in the head");
+    if (direction) {
+      add(std::string("from ") + direction);
+    } else if (!angle.empty()) {
+      add("from " + angle);
+    }
+    if (title == "Death" && Has(low, "fire")) add("by fire");
+    if (before) title = Capital(before) + " " + Small(title);
+  } else if (action.kind == Kind::Turn) {
+    std::string first, to;
+    for (size_t k = 0; k < low.size(); ++k) {
+      if (const char* t = Find(TurnsTo(), low[k])) {
+        to = t;
+      } else if (low[k] == "to" && k + 1 < low.size() && Find(Directions(), low[k + 1])) {
+        to = Find(Directions(), low[k + 1]);
+        ++k;
+      } else if (const char* d = Find(Directions(), low[k])) {
+        if (first.empty()) first = d;
+      } else if (first.empty()) {
+        first = Angle(low[k]);
+      }
+    }
+    if (!first.empty() && !to.empty()) {
+      add(first + " to " + to);
+    } else if (!to.empty()) {
+      add("to " + to);
+    } else {
+      add(first);
+    }
+    if (const char* gait = gait_in(0, low.size())) add(gait);
+  } else if (action.kind == Kind::Door) {
+    if (cover) title += " cover";
+    for (const std::string& w : low) {
+      const std::string angle = Angle(w);
+      if (!angle.empty()) {
+        add("from " + angle);
+        break;
+      }
+    }
+    if (const char* gait = gait_in(0, low.size())) add(gait);
+  } else {
+    if (action.kind == Kind::Gait) {
+      if (Has(low, "start")) {
+        title = "Start " + Small(title);
+      } else if (Has(low, "stop")) {
+        title = "Stop " + Small(title);
+      }
+    }
+    std::string direction;
+    for (size_t i = action.kind == Kind::Gait ? at + 1 : 0; i < low.size() && direction.empty(); ++i) {
+      const char* d = Find(Directions(), low[i]);
+      direction = d ? d : Angle(low[i]);
+    }
+    add(direction);
+    if (cover) add("in cover");
+  }
+  if (title == "Gesture") {
+    for (size_t i = at + 1; i < tokens.size(); ++i) {
+      if (Noise(low[i]) || ModelName(tokens[i])) continue;
+      for (const std::string& w : WordsOf(tokens[i])) details.push_back(w);
+    }
+  }
+  if (Has(low, "entercallout")) add("to calling out");
+  if (Has(low, "entermandown")) add("to down");
+  const bool feet = action.kind == Kind::Turn || action.kind == Kind::Gait || action.kind == Kind::Other;
+  if (feet && Has(low, "lf")) add("left foot");
+  if (feet && Has(low, "rf")) add("right foot");
+  std::string out = stance ? std::string(stance) + " " + Small(title) : title;
+  for (const std::string& detail : details) out += " " + detail;
+  if (!low.empty() && (low[0] == "adtv" || low[0] == "cadtv" || low[0] == "tadtv" || low[0] == "padtv" || low[0] == "ladtv")) {
+    out += " layer";   // added onto another clip, not a whole body's
+  }
+  return out;
+}
+
+}  // namespace
+
+std::string ClipTitle(const std::string& name) {
+  int number = -1;
+  return TitleAndNumber(name, &number);
+}
+
+std::string ClipTitleAlone(const std::string& name) {
+  int number = -1;
+  std::string title = TitleAndNumber(name, &number);
+  if (number >= 0) title += " " + std::to_string(number);
+  return title;
+}
+
+std::vector<std::string> ClipTitles(const std::vector<std::string>& names) {
+  std::vector<std::string> titles(names.size()), alone(names.size());
+  // By folder and title: the clips that share them.
+  std::map<std::pair<std::string, std::string>, std::vector<size_t>> groups;
+  for (size_t i = 0; i < names.size(); ++i) {
+    int number = -1;
+    titles[i] = TitleAndNumber(names[i], &number);
+    alone[i] = number >= 0 ? titles[i] + " " + std::to_string(number) : titles[i];
+    const size_t slash = names[i].rfind('/');
+    groups[{slash == std::string::npos ? std::string() : names[i].substr(0, slash), titles[i]}].push_back(i);
+  }
+  for (auto& group : groups) {
+    std::vector<size_t>& members = group.second;
+    std::set<std::string> seen;
+    bool clash = false;
+    for (const size_t i : members) clash = clash || !seen.insert(alone[i]).second;
+    if (!clash) {
+      for (const size_t i : members) titles[i] = alone[i];
+      continue;
+    }
+    std::stable_sort(members.begin(), members.end(), [&names](size_t a, size_t b) { return ClipNameLess(names[a], names[b]); });
+    for (size_t n = 0; n < members.size(); ++n) titles[members[n]] += " " + std::to_string(n + 1);
+  }
+  return titles;
 }
 
 bool ClipLoops(const std::string& name) {

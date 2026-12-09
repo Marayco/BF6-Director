@@ -56,6 +56,8 @@ FlyPose g_move;
 bool g_place_pending = false;    // a Place for the next step
 FlyPose g_place;
 float g_place_fov = 0;
+// The order the move and the place were asked in: a step takes them in that order.
+unsigned long long g_asked = 0, g_move_asked = 0, g_place_asked = 0;
 
 std::atomic<Tick> g_tick{nullptr};
 std::atomic<float> g_held_wheel{0.0f};
@@ -378,20 +380,24 @@ bool Step(Session* session, float seconds) {
   float path_fov = 0;
   {
     std::lock_guard<std::mutex> lock(g_path_mutex);
-    if (g_move_pending) {
-      for (int i = 0; i < 3; ++i) session->pose.position[i] = g_move.position[i];
-      if (g_move_angles) {
-        session->pose.yaw = g_move.yaw;
-        session->pose.pitch = g_move.pitch;
-        session->pose.roll = g_move.roll;
+    if (g_move_pending || g_place_pending) {
+      // In the order they were asked: a scrub's place used to undo a `fly to` asked after it.
+      FlyAsked asked;
+      asked.move = g_move_pending;
+      asked.move_angles = g_move_angles;
+      asked.move_pose = g_move;
+      asked.move_order = g_move_asked;
+      asked.place = g_place_pending;
+      asked.place_pose = g_place;
+      asked.place_fov = g_place_fov;
+      asked.place_order = g_place_asked;
+      const FlyTaken taken = TakeAsked(session->pose, asked);
+      session->pose = taken.pose;
+      if (taken.placed) {
+        path_fov = taken.fov;
+        on_path = true;
       }
       g_move_pending = false;
-      g_path_playing = false;
-    }
-    if (g_place_pending) {
-      session->pose = g_place;
-      path_fov = g_place_fov;
-      on_path = true;
       g_place_pending = false;
       g_path_playing = false;
     }
@@ -753,6 +759,7 @@ bool MoveTo(const float position[3], const float* angles, std::string* error) {
       g_move.roll = angles[2];
     }
     g_move_pending = true;
+    g_move_asked = ++g_asked;
     before = g_steps.load();
   }
   // A step that was under way when the move was asked for may publish without it; the one
@@ -781,6 +788,7 @@ void Place(const float position[3], const float angles[3], float fov) {
   g_place_fov = std::isfinite(fov) && fov > 0 ? fov : 0.0f;
   if (g_place_fov > 0) g_fov_request.store(kNoRequest);   // and a place's field of view over one asked before it
   g_place_pending = true;
+  g_place_asked = ++g_asked;
 }
 
 void SetTick(Tick tick) { g_tick.store(tick, std::memory_order_release); }

@@ -58,6 +58,32 @@ struct DctClip {
 // first vector channel at every key. False, with why, when the data does not read as one.
 bool DecodeDctTrajectory(const DctClip& clip, float rate, Trajectory* out, std::string* error);
 
+// A clip's data kept raw ("RAW ": RawAnimationAsset, the animation's table 0x148550888): every key
+// whole, as floats. Read from the engine's builder of the form (0x1408189E0) and checked against
+// walks, runs and sprints of the game. Its channels are counted rotations first, then vectors, then
+// floats; each is either moving (stored at every key) or still (stored once). `places` gives each
+// channel's place among the stored ones: the moving channels first (their rotations, vectors,
+// floats), then the still ones in the same order. A key holds the moving channels at their places,
+// four floats for a rotation (x y z w) or a vector, one for a float, padded to a whole four; the
+// still channels are stored likewise, once, unpadded.
+struct RawClip {
+  // As the animation counts them (at +0x64, in this order).
+  uint16_t moving_floats = 0, moving_vectors = 0, moving_rotations = 0;
+  uint16_t still_floats = 0, still_vectors = 0, still_rotations = 0;
+  const uint16_t* places = nullptr;   // each channel's place (the record's ChannelIndices)
+  size_t place_count = 0;
+  const float* keys = nullptr;        // every key, one after the other
+  size_t key_floats = 0;
+  const float* still = nullptr;       // the still channels
+  size_t still_floats_stored = 0;
+  // The clip's frame of each key; none (null) when the clip lists none: key i at frame i.
+  const uint16_t* frames = nullptr;
+  size_t frame_count = 0;
+};
+// The trajectory of such a clip at `rate` frames a second: channel 0 (a rotation) and the first
+// vector channel at every key. False, with why, when the data does not read as one.
+bool DecodeRawTrajectory(const RawClip& clip, float rate, Trajectory* out, std::string* error);
+
 // Whether a trajectory moves him along the ground only, turning about the up axis: one that climbs
 // or tilts by more than a little (a vignette's, which puts its root on a seat or a crate) is not
 // carried to the actor.

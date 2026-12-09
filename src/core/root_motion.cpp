@@ -206,6 +206,89 @@ bool DecodeDctTrajectory(const DctClip& clip, float rate, Trajectory* out, std::
   return true;
 }
 
+bool DecodeRawTrajectory(const RawClip& clip, float rate, Trajectory* out, std::string* error) {
+  const size_t moving_rotations = clip.moving_rotations, moving_vectors = clip.moving_vectors;
+  const size_t moving_floats = clip.moving_floats;
+  const size_t still_rotations = clip.still_rotations, still_vectors = clip.still_vectors;
+  const size_t still_floats = clip.still_floats;
+  const size_t rotations = moving_rotations + still_rotations;
+  const size_t vectors = moving_vectors + still_vectors;
+  const size_t channels = rotations + vectors + moving_floats + still_floats;
+  const size_t moving = moving_rotations + moving_vectors + moving_floats;
+  if (rotations == 0 || vectors == 0) {
+    *error = "the clip has no trajectory";
+    return false;
+  }
+  if (!clip.places || clip.place_count < channels || channels > kMostChannels) {
+    *error = "the clip's channels do not read as such";
+    return false;
+  }
+  if (!(rate > 0) || !std::isfinite(rate)) {
+    *error = "the clip's rate is not known";
+    return false;
+  }
+  // A key: the moving channels, four floats a rotation or vector, one a float, padded to four.
+  const size_t per_key = (4 * (moving_rotations + moving_vectors) + moving_floats + 3) & ~size_t{3};
+  if (per_key == 0 ? clip.key_floats != 0 : clip.key_floats % per_key != 0) {
+    *error = "the clip's keys are not whole";
+    return false;
+  }
+  const size_t keys = per_key ? clip.key_floats / per_key : 0;
+  if (keys == 0 || keys > kMostKeys || !clip.keys) {
+    *error = "the clip has no keys";
+    return false;
+  }
+  if (clip.frames && clip.frame_count < keys) {
+    *error = "the clip has fewer frames than keys";
+    return false;
+  }
+  const size_t still_size = 4 * (still_rotations + still_vectors) + still_floats;
+  if (still_size && (!clip.still || clip.still_floats_stored < still_size)) {
+    *error = "the clip's still channels are missing";
+    return false;
+  }
+  // Where a rotation or vector channel's four floats are: in key `k`'s, or in the still ones.
+  const auto at = [&](size_t channel, size_t k) -> const float* {
+    const size_t place = clip.places[channel];
+    if (place < moving) {
+      if (place >= moving_rotations + moving_vectors) return nullptr;   // a float, not four
+      return clip.keys + k * per_key + 4 * place;
+    }
+    const size_t still = place - moving;
+    if (still >= still_rotations + still_vectors) return nullptr;
+    return clip.still + 4 * still;
+  };
+  const size_t wanted[2] = {0, rotations};   // the first rotation channel and the first vector channel
+  // A rotation channel's place must be a rotation's, a vector's a vector's.
+  const size_t place_rotation = clip.places[wanted[0]], place_vector = clip.places[wanted[1]];
+  const bool rotation_fits = place_rotation < moving_rotations ||
+                             (place_rotation >= moving && place_rotation - moving < still_rotations);
+  const bool vector_fits = (place_vector >= moving_rotations && place_vector < moving_rotations + moving_vectors) ||
+                           (place_vector >= moving + still_rotations && place_vector - moving - still_rotations < still_vectors);
+  if (!rotation_fits || !vector_fits) {
+    *error = "the clip's trajectory is not where its channels say";
+    return false;
+  }
+  out->rate = rate;
+  out->keys.assign(keys, TrajectoryKey{});
+  for (size_t k = 0; k < keys; ++k) {
+    const float* rotation = at(wanted[0], k);
+    const float* position = at(wanted[1], k);
+    TrajectoryKey& key = out->keys[k];
+    key.frame = clip.frames ? clip.frames[k] : static_cast<float>(k);
+    double length = 0;
+    for (int i = 0; i < 4; ++i) length += static_cast<double>(rotation[i]) * rotation[i];
+    length = std::sqrt(length);
+    for (int i = 0; i < 4; ++i) key.rotation[i] = static_cast<float>(length > 0 ? rotation[i] / length : (i == 3 ? 1 : 0));
+    for (int i = 0; i < 3; ++i) key.position[i] = position[i];
+    if (k > 0 && key.frame < out->keys[k - 1].frame) {
+      *error = "the clip's frames are not in order";
+      return false;
+    }
+  }
+  return true;
+}
+
 bool Grounded(const Trajectory& t) {
   if (t.keys.empty()) return false;
   const float y0 = t.keys.front().position[1];

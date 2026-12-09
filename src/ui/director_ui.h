@@ -921,6 +921,12 @@ class DirectorUi {
   ClipFit FitFor(const AnimInfo& clip) const;
   int TravelsOf(const std::string& path, bool ask);   // Host::ClipTravels, kept; asked only with `ask`
   void PutClipOnTimeline(const AnimInfo& clip, int start = -1);   // on the browser's actor's row
+  // What a clip (by its path) or a cue of the level (by its name) is called wherever it is shown
+  // (core/anim_names ClipTitles): from the last whole list of the host's clips and of the level's
+  // cues, so that the browser, the Perform list and the timeline call it the same; ClipTitleAlone
+  // for one in neither.
+  std::string TitleOf(const std::string& label);
+  void NameCues(const std::vector<StageCue>& cues);   // the level's cues, as the Perform list shows them
 
   Document* doc_;
   Host* host_;
@@ -1085,6 +1091,10 @@ class DirectorUi {
   double browser_rig_at_ = -1;         // ImGui time it was asked
   unsigned browser_rig_version_ = 0;   // counts the times it changed
   std::map<std::string, int> browser_travels_;   // Host::ClipTravels, by path, asked once a clip
+  std::map<std::string, std::string> clip_titles_;   // TitleOf: clips by path
+  unsigned clip_titles_for_ = ~0u;                   // the anims_version_ they were made for
+  std::map<std::string, std::string> cue_titles_;    // TitleOf: the level's cues by name
+  std::string cue_titles_for_;                       // the cue names they were made for
   std::vector<size_t> browser_rows_;   // of anims_.shown: the clips the list shows
   std::string browser_rows_for_;       // the search and folder those rows were found for
   unsigned browser_rows_version_ = ~0u;

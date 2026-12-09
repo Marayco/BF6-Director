@@ -197,21 +197,6 @@ std::string Distance(float metres) {
 
 }  // namespace
 
-// A cue as it is shown: without the long prefix the level's names share, its marks as spaces.
-std::string CueTitle(const std::string& name) {
-  // A clip of the animation browser is named by its path: its own name is the last part.
-  std::string shown = IsClipPath(name) ? ClipShortName(name) : name;
-  for (const char* prefix : {"AI_3P_SP_Rifle_Alert_Stand_React_", "AS_Stand_Civilian_Vignette_M01_",
-                             "AS_Stand_Civilain_Vignette_M01_", "AISE_M01_0310_", "AS_Stand_Civilian_"}) {
-    const size_t length = std::strlen(prefix);
-    if (shown.compare(0, length, prefix) == 0) shown = shown.substr(length);
-  }
-  for (char& c : shown) {
-    if (c == '_') c = ' ';
-  }
-  return shown;
-}
-
 namespace {
 
 // How long a cue plays: "1.6 s", or "loops 3.2 s" for one that starts over; nothing when not known.
@@ -1619,8 +1604,9 @@ void DirectorUi::DrawStage(uint64_t soldier, const std::string& name) {
   ImGui::BeginChild("##cues", ImVec2(row_width_, height), false);
   ImDrawList* rows = ImGui::GetWindowDrawList();
   const float plus = px(24);
+  NameCues(cues);
   for (size_t i = 0; i < cues.size(); ++i) {
-    const std::string shown = CueTitle(cues[i].name);
+    const std::string shown = TitleOf(cues[i].name);
     const std::string length = CueLength(cues[i]);
     const ImVec2 p = ImGui::GetCursorScreenPos();
     const float right = p.x + row_width_ - px(4) - plus - px(4);
@@ -1673,7 +1659,7 @@ void DirectorUi::DrawAnimations() {
   ImGui::SetCursorScreenPos(ImVec2(at.x, button_y + px(38)));
   ImGui::Dummy(ImVec2(row_width_, 0));
   if (browser_chosen_.id != 0) {
-    InfoRow("Chosen clip", ClipShortName(browser_chosen_.name));
+    InfoRow("Chosen clip", TitleOf(browser_chosen_.name));
     std::string length = ClipLengthText(browser_chosen_.sixtieths);
     if (length.empty()) length = ClipLength(browser_chosen_.frames, browser_chosen_.fps);
     if (!length.empty()) InfoRow("Length", length);
@@ -2189,7 +2175,7 @@ void DirectorUi::DrawTimeline() {
     if (under >= 0 && lane_hovered && !dragging_clip) {
       const Clip& clip = item.clips[static_cast<size_t>(under)];
       const std::string timing = ClipTimingText(clip);
-      Tooltip(CueTitle(clip.label) + ", " + Format("%.1f s", static_cast<double>(clip.length) / fps) +
+      Tooltip(TitleOf(clip.label) + ", " + Format("%.1f s", static_cast<double>(clip.length) / fps) +
                   (timing.empty() ? std::string() : ", " + timing) +
                   ". Drag to move it, drag its end for how long it plays, Delete removes it. Its speed, direction and "
                   "freeze frame are on the Actor page.",
@@ -2241,7 +2227,7 @@ void DirectorUi::DrawTimeline() {
         rows->PushClipRect(ImVec2(min.x + px(2), min.y), ImVec2(max.x - px(7), max.y), true);
         // Its cue, and how it is performed when not as the game plays it ("0.5x, reversed").
         const std::string timing = ClipTimingText(clip);
-        const std::string shown_text = timing.empty() ? CueTitle(clip.label) : CueTitle(clip.label) + "  " + timing;
+        const std::string shown_text = timing.empty() ? TitleOf(clip.label) : TitleOf(clip.label) + "  " + timing;
         rows->AddText(fonts_.caption, fonts_.caption->FontSize,
                       ImVec2(min.x + px(7), std::round((min.y + max.y - fonts_.caption->FontSize) * 0.5f)),
                       lit ? color::kText : Hex(0xDADADA), shown_text.c_str());

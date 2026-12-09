@@ -286,6 +286,58 @@ void TestWithTheEditorDownTheWheelStillZooms() {
   CHECK(route.lens);
 }
 
+FlyPose PoseAt(float x, float yaw) {
+  FlyPose pose;
+  pose.position[0] = x;
+  pose.yaw = yaw;
+  return pose;
+}
+
+// Regression (2026-12-08, the loop test's video check): a scrub placed the camera on the path at
+// the old playhead, a `fly to` asked after it waited for the same step, and the step took the move
+// first and the placement after it, so the camera went back and the next key was set there.
+void TestAMoveAskedAfterAPlacementWins() {
+  FlyAsked asked;
+  asked.place = true;
+  asked.place_pose = PoseAt(0, 0.5f);
+  asked.place_fov = 40;
+  asked.place_order = 1;
+  asked.move = true;
+  asked.move_pose = PoseAt(9, 0);
+  asked.move_order = 2;
+  const FlyTaken taken = TakeAsked(PoseAt(4, 0.1f), asked);
+  CHECK(Near(taken.pose.position[0], 9));
+  CHECK(Near(taken.pose.yaw, 0.5f));   // a move without angles keeps the placement's
+  CHECK(taken.placed && Near(taken.fov, 40));
+}
+
+void TestAPlacementAskedAfterAMoveWins() {
+  FlyAsked asked;
+  asked.move = true;
+  asked.move_angles = true;
+  asked.move_pose = PoseAt(9, 1.0f);
+  asked.move_order = 1;
+  asked.place = true;
+  asked.place_pose = PoseAt(2, 0.5f);
+  asked.place_order = 2;
+  const FlyTaken taken = TakeAsked(PoseAt(4, 0.1f), asked);
+  CHECK(Near(taken.pose.position[0], 2) && Near(taken.pose.yaw, 0.5f));
+  CHECK(taken.placed && taken.fov == 0);
+}
+
+void TestAMoveAloneKeepsTheAnglesUnlessItGivesThem() {
+  FlyAsked asked;
+  asked.move = true;
+  asked.move_pose = PoseAt(9, 1.0f);
+  FlyTaken taken = TakeAsked(PoseAt(4, 0.1f), asked);
+  CHECK(Near(taken.pose.position[0], 9) && Near(taken.pose.yaw, 0.1f) && !taken.placed);
+  asked.move_angles = true;
+  taken = TakeAsked(PoseAt(4, 0.1f), asked);
+  CHECK(Near(taken.pose.yaw, 1.0f));
+  taken = TakeAsked(PoseAt(4, 0.1f), FlyAsked());
+  CHECK(Near(taken.pose.position[0], 4) && Near(taken.pose.yaw, 0.1f) && !taken.placed);
+}
+
 }  // namespace
 
 int main() {
@@ -311,5 +363,8 @@ int main() {
   TestTheRightMouseButtonFliesTheCamera();
   TestWithoutItTheEditorHasTheMouseAndTheWheel();
   TestWithTheEditorDownTheWheelStillZooms();
+  TestAMoveAskedAfterAPlacementWins();
+  TestAPlacementAskedAfterAMoveWins();
+  TestAMoveAloneKeepsTheAnglesUnlessItGivesThem();
   return test::Finish("fly_camera_tests");
 }

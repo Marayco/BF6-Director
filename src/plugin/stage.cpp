@@ -2331,6 +2331,7 @@ bool HeldByTheFilm(uintptr_t client_soldier) {
 namespace {
 
 constexpr uintptr_t kDctAnimation = 0x14854EBE0;     // DctAnimationAsset
+constexpr uintptr_t kRawAnimation = 0x148550888;     // RawAnimationAsset ("RAW ")
 constexpr uintptr_t kDctBasis = 0x1491E0480;         // the DCT decoder's terms: 8 x 8 x 4 floats
 constexpr uint32_t kLargestClip = 8u << 20;
 
@@ -2345,10 +2346,56 @@ struct ReadTravel {
 std::mutex g_travel_mutex;
 std::map<std::string, ReadTravel> g_travels;
 
+// A raw clip's trajectory (core/root_motion RawClip). The animation counts its channels at +0x64;
+// its record (as a DCT clip's, behind the holder at +0x58) is a row of {u32 count, pointer}: the frame
+// list at +0 (u16s), the places of the stored channels at +0xC (not needed), each channel's place at
+// +0x18 (u16s), the keys at +0x24 and the still channels at +0x30 (counts of 16 bytes).
+bool ReadRawTrajectory(uintptr_t animation, float rate, Trajectory* out, std::string* why) {
+  uint16_t counts[6] = {};
+  const uintptr_t holder = Word(animation + 0x58) & ~uintptr_t{3};
+  const uintptr_t record = holder ? Word(holder + 0x20) : 0;
+  uint32_t listed = 0, place_count = 0, key_blocks = 0, still_blocks = 0;
+  uintptr_t frames_at = 0, places_at = 0, keys_at = 0, still_at = 0;
+  if (!xhook::memory::ReadSafe(animation + 0x64, counts, sizeof(counts)) || !record || !Read(record, &listed) ||
+      !Read(record + 0x4, &frames_at) || !Read(record + 0x18, &place_count) || !Read(record + 0x1C, &places_at) ||
+      !Read(record + 0x24, &key_blocks) || !Read(record + 0x28, &keys_at) || !Read(record + 0x30, &still_blocks) ||
+      !Read(record + 0x34, &still_at) || !places_at || !keys_at || place_count == 0 || place_count > 4096 ||
+      listed > 65536 || uint64_t{key_blocks} * 16 > kLargestClip || uint64_t{still_blocks} * 16 > kLargestClip) {
+    *why = "the cue's clip data was not found";
+    return false;
+  }
+  std::vector<uint16_t> places(place_count), frames(listed);
+  std::vector<float> keys(size_t{key_blocks} * 4), still(size_t{still_blocks} * 4);
+  if (!xhook::memory::ReadSafe(places_at, places.data(), places.size() * sizeof(uint16_t)) ||
+      (key_blocks && !xhook::memory::ReadSafe(keys_at, keys.data(), keys.size() * sizeof(float))) ||
+      (still_blocks && (!still_at || !xhook::memory::ReadSafe(still_at, still.data(), still.size() * sizeof(float)))) ||
+      (listed && (!frames_at || !xhook::memory::ReadSafe(frames_at, frames.data(), frames.size() * sizeof(uint16_t))))) {
+    *why = "the cue's clip data could not be read";
+    return false;
+  }
+  RawClip raw;
+  raw.moving_floats = counts[0];
+  raw.moving_vectors = counts[1];
+  raw.moving_rotations = counts[2];
+  raw.still_floats = counts[3];
+  raw.still_vectors = counts[4];
+  raw.still_rotations = counts[5];
+  raw.places = places.data();
+  raw.place_count = places.size();
+  raw.keys = keys.data();
+  raw.key_floats = keys.size();
+  raw.still = still.data();
+  raw.still_floats_stored = still.size();
+  raw.frames = listed ? frames.data() : nullptr;
+  raw.frame_count = frames.size();
+  return DecodeRawTrajectory(raw, rate, out, why);
+}
+
 // The trajectory of a clip's root (its ClipControllerAsset), its length from its last key.
 bool ReadClipTravel(uintptr_t clip, CueTravel* out, std::string* why) {
   const uintptr_t animation = Word(clip + 0x40);
-  if (vtable_probe::TableOf(animation) != kDctAnimation) {
+  const uintptr_t table = vtable_probe::TableOf(animation);
+  if (table != kDctAnimation && table != kRawAnimation) {
     *why = "the cue's clip is kept in a form the director does not read";
     return false;
   }
@@ -2356,6 +2403,17 @@ bool ReadClipTravel(uintptr_t clip, CueTravel* out, std::string* why) {
   if (!Read(clip + 0x54, &rate) || !(rate > 1.0f && rate < 1000.0f)) {
     *why = "the cue's clip has no rate";
     return false;
+  }
+  if (table == kRawAnimation) {
+    CueTravel travel;
+    if (!ReadRawTrajectory(animation, rate, &travel.trajectory, why)) return false;
+    if (!Grounded(travel.trajectory)) {
+      *why = "the cue's root leaves the ground (a seat, a crate)";
+      return false;
+    }
+    travel.length = static_cast<int>(std::lround(travel.trajectory.keys.back().frame / rate * 60.0f));
+    *out = std::move(travel);
+    return true;
   }
   const uintptr_t holder = Word(animation + 0x58) & ~uintptr_t{3};
   const uintptr_t record = holder ? Word(holder + 0x20) : 0;

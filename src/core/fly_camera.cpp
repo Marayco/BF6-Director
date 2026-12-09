@@ -144,4 +144,26 @@ FlyRoute RouteFlyInput(bool in_front, bool right_held, bool editor) {
   return route;
 }
 
+FlyTaken TakeAsked(const FlyPose& pose, const FlyAsked& asked) {
+  FlyTaken out;
+  out.pose = pose;
+  const auto place = [&] {
+    out.pose = asked.place_pose;
+    out.placed = true;
+    out.fov = asked.place_fov;
+  };
+  const bool place_first = asked.place && asked.move && asked.place_order < asked.move_order;
+  if (place_first) place();
+  if (asked.move) {
+    for (int i = 0; i < 3; ++i) out.pose.position[i] = asked.move_pose.position[i];
+    if (asked.move_angles) {
+      out.pose.yaw = asked.move_pose.yaw;
+      out.pose.pitch = asked.move_pose.pitch;
+      out.pose.roll = asked.move_pose.roll;
+    }
+  }
+  if (asked.place && !place_first) place();
+  return out;
+}
+
 }  // namespace bf6d

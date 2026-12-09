@@ -109,7 +109,7 @@ void DirectorUi::DrawClipTiming(int item_id, const std::string& name) {
     plain.in = 0;
     plain.hold = false;
     StoreClip(item_id, index, plain, "Reset performance's timing", "");
-    Notify(CueTitle(clip.label) + " plays as the game plays it again.", 1);
+    Notify(TitleOf(clip.label) + " plays as the game plays it again.", 1);
     return;
   }
   const int cue = CueSixtiethsOf(clip.label);
@@ -117,12 +117,12 @@ void DirectorUi::DrawClipTiming(int item_id, const std::string& name) {
     // Which clip, how long it is on the timeline; Fit length makes it as long as its cue plays once.
     const ImVec2 at = ImGui::GetCursorScreenPos();
     ImDrawList* list = ImGui::GetWindowDrawList();
-    const std::string about = CueTitle(clip.label) + ", " + Format("%.1f s", static_cast<double>(clip.length) / fps);
+    const std::string about = TitleOf(clip.label) + ", " + Format("%.1f s", static_cast<double>(clip.length) / fps);
     const int fits = ClipFramesToPlay(clip, cue, fps);
     const bool can_fit = cue > 0 && !clip.hold && fits != clip.length;
     float right = at.x + row_width_;
     if (can_fit) {
-      const std::string tip = "Makes it as long as " + CueTitle(clip.label) + " takes once at this speed (" +
+      const std::string tip = "Makes it as long as " + TitleOf(clip.label) + " takes once at this speed (" +
                               Format("%.1f s", static_cast<double>(fits) / fps) + ")";
       if (CaptionButton("##fit-clip", "Fit length", ImVec2(right, at.y - px(2)), tip)) {
         std::vector<Clip> clips = actor->clips;

@@ -57,6 +57,19 @@ std::string FilterWithChips(const std::string& filter, const std::vector<std::st
 // (the game's own name for a cycle: a walk, a run, a crawl).
 bool ClipLoops(const std::string& name);
 
+// A clip's title, as a person would say it: what the body does and how ("Stumble from front",
+// "Prone reload tactical", "Sharp turn back to forward running right foot"), from the words of its
+// name. A name with none of the words it knows keeps its own, cleaned ("Patrol check watch"). No
+// number.
+std::string ClipTitle(const std::string& name);
+// A clip's title with the game's own number (its name's last part, when all digits): "Stumble from
+// front 2". What a clip is called wherever it is shown without its list.
+std::string ClipTitleAlone(const std::string& name);
+// The names of a list of clips, in its order: each as ClipTitleAlone calls it, except where two clips
+// of one folder would be called the same: then every clip of that title in the folder is numbered
+// 1, 2, 3 in the order of their names (ClipNameLess) instead.
+std::vector<std::string> ClipTitles(const std::vector<std::string>& names);
+
 // A folder of the animation browser's tree.
 struct ClipFolderNode {
   std::string path;     // as ClipFolder gives it: "3P/Weapons/Rifles"
