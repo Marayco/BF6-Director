@@ -123,7 +123,8 @@ bool Ahead(float metres, float ground[3], float* degrees, std::string* error) {
 std::string Vehicle(const Tokens& t) {
   const std::string usage =
       "usage: vehicle kinds [words] | vehicle state | vehicle followers | vehicle follower <address> "
-      "pause|resume|start|stop | vehicle quiet on|off|state";
+      "pause|resume|start|stop | vehicle event <item> destroy|selfdestruct|enable|disable|0x<hash> | "
+      "vehicle quiet on|off|state";
   if (t.size() < 2) return protocol::Error(usage);
   if (t[1] == "quiet" && t.size() == 3 && (t[2] == "on" || t[2] == "off" || t[2] == "state")) {
     if (t[2] != "state") vehicles::SetQuiet(t[2] == "on");
@@ -155,6 +156,15 @@ std::string Vehicle(const Tokens& t) {
     std::string error;
     if (!vehicles::TellFollower(static_cast<uintptr_t>(address), t[3], &error)) return protocol::Error(error);
     return Reply().Bool("ok", true).Done();
+  }
+  // vehicle event <item> destroy|selfdestruct|enable|disable|0x<hash>: research for the Explode cue.
+  if (t[1] == "event" && t.size() == 4) {
+    uint64_t item = 0;
+    if (!protocol::ParseU64(t[2], &item)) return protocol::Error(usage);
+    std::string error;
+    uint32_t sent = 0;
+    if (!vehicles::TellVehicle(static_cast<int>(item), t[3], &sent, &error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).U64("item", item).Addr("event", sent).Done();
   }
   if (t[1] == "kinds" && t.size() <= 3) {
     const std::vector<VehicleKind> kinds = vehicles::Kinds();

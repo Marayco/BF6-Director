@@ -10,6 +10,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -37,6 +38,7 @@ constexpr uintptr_t kServerSoldier = 0x148643910;    // ServerSPAICharacterEntit
 constexpr uintptr_t kSpawn = 0x14126EF80;            // (spawner)
 constexpr uintptr_t kUnspawn = 0x14126F610;          // (spawner)
 constexpr uintptr_t kFollowerOnEvent = 0x1411FDD10;  // the follower's table slot 5
+constexpr uintptr_t kVehicleOnEvent = 0x140E2BD10;   // the server vehicle's table slot 5 (read live 2026-12-09)
 constexpr uintptr_t kEntityEvent = 0x148588E40;      // a plain entity event: {table, u32 id, u32 0}
 constexpr uint32_t kPauseFollow = 0x8C15382B;        // djb2-xor of "PauseSplineFollow"
 constexpr uint32_t kResumeFollow = 0x26B4CEE0;       // and "ResumeSplineFollow"
@@ -254,6 +256,28 @@ uint64_t RunEvent(uint64_t order_address, uint64_t, uint64_t, uint64_t) {
   if (!stage::IsSplineFollower(order->entity)) return 0;
   using Handler = void (*)(uintptr_t, Event*, uint64_t, uint64_t);
   reinterpret_cast<Handler>(order->handler)(order->entity, &order->event, 0, 0);
+  return 1;
+}
+
+uintptr_t VehicleOf(uintptr_t handle);
+
+// An event for one of the film's vehicles: sent only while its handle still leads to it, and its table's
+// slot 5 is the server vehicle's own handler (both read again on the server's thread).
+#pragma warning(push)
+#pragma warning(disable : 4324)
+struct VehicleEventOrder {
+  uintptr_t vehicle;
+  uintptr_t handle;
+  alignas(16) Event event;
+};
+#pragma warning(pop)
+
+uint64_t RunVehicleEvent(uint64_t order_address, uint64_t, uint64_t, uint64_t) {
+  auto* order = reinterpret_cast<VehicleEventOrder*>(order_address);
+  if (VehicleOf(order->handle) != order->vehicle) return 0;
+  if (Word(Word(order->vehicle) + 5 * 8) != kVehicleOnEvent) return 0;
+  using Handler = void (*)(uintptr_t, Event*, uint64_t, uint64_t);
+  reinterpret_cast<Handler>(kVehicleOnEvent)(order->vehicle, &order->event, 0, 0);
   return 1;
 }
 
@@ -1115,6 +1139,38 @@ bool TellFollower(uintptr_t follower, const std::string& what, std::string* erro
     return false;
   }
   return Send(follower, event, error);
+}
+
+bool TellVehicle(int item, const std::string& what, uint32_t* sent, std::string* error) {
+  static const std::pair<const char*, uint32_t> kNamed[] = {
+      {"destroy", 0xEFA23F67}, {"selfdestruct", 0x2804E62F}, {"enable", 0x8BA423E4}, {"disable", 0xF90216B1}};
+  uint32_t event = 0;
+  for (const auto& [name, hash] : kNamed) {
+    if (what == name) event = hash;
+  }
+  if (!event && what.size() > 2 && what[0] == '0' && (what[1] == 'x' || what[1] == 'X')) {
+    event = static_cast<uint32_t>(std::strtoul(what.c_str() + 2, nullptr, 16));
+  }
+  if (!event) {
+    *error = "say destroy, selfdestruct, enable, disable or an event's hash (0x...)";
+    return false;
+  }
+  Held held;
+  if (!HeldOf(item, &held) || !held.vehicle || !held.handle) {
+    *error = "the keeper holds no vehicle of that item";
+    return false;
+  }
+  VehicleEventOrder order{held.vehicle, held.handle, Event{kEntityEvent, event, 0}};
+  const uint64_t args[4] = {reinterpret_cast<uint64_t>(&order), 0, 0, 0};
+  uint64_t ran = 0;
+  if (!stage::CallOnServer(reinterpret_cast<uintptr_t>(&RunVehicleEvent), args, &ran, error)) return false;
+  if (!ran) {
+    *error = "the vehicle is not the one its handle leads to any more";
+    return false;
+  }
+  *sent = event;
+  log::Line("vehicles: item %d sent event 0x%08X (vehicle %p)", item, event, reinterpret_cast<void*>(held.vehicle));
+  return true;
 }
 
 void SetQuiet(bool on) {

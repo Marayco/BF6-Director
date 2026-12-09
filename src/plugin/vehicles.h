@@ -111,6 +111,11 @@ std::vector<Follower> Followers();
 // Sends a follower one of its events: "pause", "resume", "stop" or "start" (StartSplineFollow /
 // StopSplineFollow). For testing by hand; the keeper does its own.
 bool TellFollower(uintptr_t follower, const std::string& what, std::string* error);
+// Sends the film's vehicle of `item` one of the server vehicle's events, on the server's thread: "destroy"
+// (a million points of damage: it blows up), "selfdestruct", "enable", "disable", or an event's hash
+// (0x...). For research by hand (the Explode cue); refused when the keeper holds no vehicle of it, or its
+// handle no longer leads to that vehicle. `sent` is the event's hash.
+bool TellVehicle(int item, const std::string& what, uint32_t* sent, std::string* error);
 
 // A quiet make (the default) cuts the spawner's links to the level for the call to Spawn: its list
 // of vehicles, the values it pushes, the AI activity it links to the vehicle (core/vehicle_spawner.h, QuietSpawner).

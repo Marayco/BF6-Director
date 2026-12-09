@@ -521,6 +521,13 @@ try {
 
   # guard state: the physics guard goes in only in the supported build (plugin/physics_guard.h), so in
   # the stand-in its fault guard's gate was never made and lets nothing through.
+  # vehicle event: research for the Explode cue. The stand-in has no vehicle, so it is refused; and a word
+  # it does not know is answered with the ones it does.
+  $r = Tool cmd --pid $b.id vehicle event 999 destroy
+  Check 'vehicle event: refused without a vehicle of the item' ($r.code -ne 0 -and "$($r.json.error)" -match 'no vehicle')
+  $r = Tool cmd --pid $b.id vehicle event 999 explode
+  Check 'vehicle event: an event it does not know is refused' ($r.code -ne 0 -and "$($r.json.error)" -match 'say destroy')
+
   $r = Tool cmd --pid $b.id guard state
   Check 'guard: the fault guard stays out of a build it does not know' ($r.code -eq 0 -and $r.json.on -eq $false -and
     $r.json.handler_gate_open -eq $false -and "$($r.json.handler_gate)" -eq '0x0' -and $r.json.handler_reached -eq 0)
