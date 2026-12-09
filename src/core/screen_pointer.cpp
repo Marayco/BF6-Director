@@ -10,6 +10,21 @@ bool ClientToPicture(int x, int y, int client_width, int client_height, uint32_t
   return true;
 }
 
+PointerGate::Heard PointerGate::Hear(const Moment& now) {
+  // A take's frame: what the person holds (firing in first person) is the game's. Its showing is
+  // left for the first frame after the take, which is Away too if the editor was shown meanwhile.
+  if (now.taking) {
+    Away(now.down);
+    return Heard();
+  }
+  Showing(now.showing, now.down);
+  if (now.steering || !now.cursor) {
+    Away(now.down);
+    return Heard();
+  }
+  return Frame(now.in_front, now.over_host, now.down);
+}
+
 PointerGate::Heard PointerGate::Frame(bool in_front, bool over_host, uint32_t down) {
   // A button let go is nobody's any more.
   ours_ &= down;

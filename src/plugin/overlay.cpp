@@ -904,19 +904,22 @@ bool OverGameWindow(HWND game, POINT screen) {
 // button flies the camera the cursor is held where it is and hidden; it is there again, in the
 // same place, when the button comes up. Behind another window the editor still hears the pointer
 // over the game's window (core/screen_pointer.h PointerGate): its title bar and sides take the
-// first click, as any window's do.
-PointerMode PointerAt(Renderer& r, bool flying, uint32_t buttons, ImVec2* at, PointerGate::Heard* heard) {
-  if (flying && fly::Steering()) {
-    r.gate.Away(buttons);
-    return PointerMode::Flying;
-  }
+// first click, as any window's do. Every frame drawn comes here, a take's too, and the gate hears it
+// in one call (PointerGate::Hear): what is held through a take or a flight, or while the editor was
+// hidden, is not the editor's after.
+PointerMode PointerAt(Renderer& r, bool taking, const fly::State& flight, uint32_t buttons, ImVec2* at,
+                      PointerGate::Heard* heard) {
+  PointerGate::Moment now;
+  now.showing = g_showings.load(std::memory_order_acquire);
+  now.taking = taking;
+  now.steering = !taking && flight.flying && fly::Steering();
   POINT screen{};
-  if (!r.window || !GetCursorPos(&screen)) {
-    r.gate.Away(buttons);
-    return PointerMode::Away;
-  }
-  const bool in_front = GameInFront();
-  *heard = r.gate.Frame(in_front, !in_front && OverGameWindow(r.window, screen), buttons);
+  now.cursor = !taking && !now.steering && r.window && GetCursorPos(&screen);
+  now.in_front = now.cursor && GameInFront();
+  now.over_host = now.cursor && !now.in_front && OverGameWindow(r.window, screen);
+  now.down = buttons;
+  *heard = r.gate.Hear(now);
+  if (now.steering) return PointerMode::Flying;
   if (!heard->pointer) return PointerMode::Away;
   POINT point = screen;
   RECT client{};
@@ -988,15 +991,19 @@ uint32_t ButtonsDown(const fly::State& flight) {
 }
 
 // The mouse and the keyboard, read where the frame is drawn: no window procedure of the
-// host is touched, and Dear ImGui hears about them on the one thread it lives on.
-void ReadInput(Renderer& r, ImGuiIO& io) {
+// host is touched, and Dear ImGui hears about them on the one thread it lives on. Every frame,
+// a take's included: the pointer gate is told what is held in each (PointerAt).
+void ReadInput(Renderer& r, ImGuiIO& io, bool taking) {
   const fly::State flight = fly::Get();
-  const uint32_t buttons = ButtonsDown(flight);
-  // The first frame since the editor was shown: what is held was pressed while it heard nothing.
-  r.gate.Showing(g_showings.load(std::memory_order_acquire), buttons);
   ImVec2 at;
   PointerGate::Heard heard;
-  const PointerMode mode = PointerAt(r, flight.flying, buttons, &at, &heard);
+  const PointerMode mode = PointerAt(r, taking, flight, ButtonsDown(flight), &at, &heard);
+  if (taking) {
+    // Only the take's timer is drawn. A button held meanwhile (firing in first person) is not the
+    // editor's when the take ends, until it is let go.
+    LetGo(r, io);
+    return;
+  }
   g_pointer_mode.store(static_cast<int>(mode));
   if (mode == PointerMode::Cursor) {
     g_pointer_x.store(at.x);
@@ -1545,14 +1552,7 @@ bool DrawFrame(IDXGISwapChain* swap) {
   // system cursor's size (1.5 was found too big, 2026-12-06).
   io.MouseDrawCursor = !taking && !native_cursor::Showing();
   ImGui::GetStyle().MouseCursorScale = 1.0f;
-  if (taking) {
-    // Only the take's timer is drawn. A button held meanwhile (firing in first person) is not the
-    // editor's when the take ends, until it is let go (core/screen_pointer.h PointerGate).
-    r.gate.Away(ButtonsDown(fly::Get()));
-    LetGo(r, io);
-  } else {
-    ReadInput(r, io);
-  }
+  ReadInput(r, io, taking);
   ImGui_ImplDX12_NewFrame();
   ImGui::NewFrame();
   director::FrameArgs args;

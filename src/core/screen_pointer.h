@@ -35,6 +35,20 @@ class PointerGate {
     bool keys = false;       // the keyboard types into it
     uint32_t buttons = 0;    // the buttons it sees down, a bit each (1 left, 2 right, 4 middle, ...)
   };
+  // What a frame of the editor knows of the pointer when it is drawn.
+  struct Moment {
+    uint64_t showing = 0;    // which showing of the editor it belongs to (Showing)
+    bool taking = false;     // a take records: only its timer is drawn, the pointer is the game's
+    bool steering = false;   // the right button flies the camera
+    bool cursor = true;      // where the cursor is, is known (a window to draw on, and the system said)
+    bool in_front = false;   // one of the host's windows is in front
+    bool over_host = false;  // the cursor is over the host's window where nothing covers it
+    uint32_t down = 0;       // the buttons the system has down
+  };
+  // Every frame drawn, a take's included, goes through here, and nothing else of the gate is called
+  // for it: a button held through a take or a flight, or while the editor was hidden, is then not the
+  // editor's after, until it is let go. A take's frame and a flight's hear nothing.
+  Heard Hear(const Moment& now);
   // One frame: whether the host is in front, whether the cursor is over its window, and the buttons
   // the system has down.
   Heard Frame(bool in_front, bool over_host, uint32_t down);
