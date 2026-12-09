@@ -572,6 +572,25 @@ void DrawIcon(ImDrawList* list, Icon icon, ImVec2 center, float size, ImU32 colo
       }
       break;
     }
+    case Icon::Star:
+    case Icon::StarOutline: {
+      // Five points round the middle, a little low so it sits on the line as a letter does.
+      ImVec2 points[10];
+      for (int i = 0; i < 10; ++i) {
+        const float angle = -1.5707963f + static_cast<float>(i) * 0.6283185f;
+        const float r = (i % 2 == 0 ? 6.2f : 2.6f) * u;
+        points[i] = ImVec2(center.x + std::cos(angle) * r, center.y + 0.6f * u + std::sin(angle) * r);
+      }
+      if (icon == Icon::Star) {
+        // Filled as a fan from the middle: the outline is not convex.
+        for (int i = 0; i < 10; ++i) {
+          list->AddTriangleFilled(ImVec2(center.x, center.y + 0.6f * u), points[i], points[(i + 1) % 10], colour);
+        }
+      } else {
+        list->AddPolyline(points, 10, colour, ImDrawFlags_Closed, std::max(1.0f, stroke * 0.8f));
+      }
+      break;
+    }
     case Icon::Light:
       // A bulb: the glass, its neck and the cap under it.
       list->AddCircleFilled(p(8, 6.4f), 4.3f * u, colour, 20);

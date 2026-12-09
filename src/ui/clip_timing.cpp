@@ -48,6 +48,7 @@ void DirectorUi::PickClip(int item_id, int index) {
   PickActor(item_id, false);
   clip_item_ = item_id;
   clip_index_ = index;
+  clip_last_ = -1;
   clip_focus_ = true;
   walk_focus_ = false;
   actor_focus_ = false;
@@ -177,12 +178,32 @@ void DirectorUi::DrawClipTiming(int item_id, const std::string& name) {
     clip_boxes_.in = field_box_;
   }
   {
+    const ImVec2 row = ImGui::GetCursorScreenPos();
     bool hold = clip.hold;
     if (ToggleField("Freeze frame", &hold)) {
       changed.hold = hold;
       label = hold ? "Freeze performance" : "Unfreeze performance";
     }
     clip_boxes_.hold = field_box_;
+    // At the row's end, a moment kept for good: the one the playhead is at, as a pose on the
+    // animation browser's shelf, for any actor to hold (actor_menu.cpp). Past the switch's On or
+    // Off when the row has room for it; otherwise on a line of its own under the row (on a narrow
+    // page it went over the Off: regression, 2026-12-09).
+    const ImVec2 after = ImGui::GetCursorScreenPos();
+    const char* keep_label = "Keep as a pose";
+    const float said_end = field_box_.x + field_box_.w + px(10) +
+                           std::max(TextWidth(fonts_.body, "Off"), TextWidth(fonts_.body, "On"));
+    const bool beside = row.x + row_width_ - (TextWidth(fonts_.caption, keep_label) + px(12)) >= said_end + px(12);
+    const ImVec2 right_top(row.x + row_width_, beside ? field_box_.y + px(1) : after.y - px(4));
+    if (CaptionButton("##keep-pose", keep_label, right_top,
+                      "Keeps the moment of " + TitleOf(clip.label) +
+                          " at the playhead as a pose, to put on any actor from the animation browser or his menu")) {
+      OpenKeepPose();
+    }
+    const ImVec2 button_min = ImGui::GetItemRectMin();
+    const ImVec2 button_max = ImGui::GetItemRectMax();
+    clip_boxes_.keep_pose = Rect{button_min.x, button_min.y, button_max.x - button_min.x, button_max.y - button_min.y};
+    ImGui::SetCursorScreenPos(beside ? after : ImVec2(after.x, button_max.y + px(6)));
   }
   {
     const ImVec2 at = ImGui::GetCursorScreenPos();

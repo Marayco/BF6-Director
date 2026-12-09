@@ -162,6 +162,12 @@ void DirectorUi::EndPopOut() {
   ImGui::End();
 }
 
+void DirectorUi::NoteBox(const std::string& name) {
+  const ImVec2 min = ImGui::GetItemRectMin();
+  const ImVec2 max = ImGui::GetItemRectMax();
+  boxes_[name] = Rect{min.x, min.y, max.x - min.x, max.y - min.y};
+}
+
 void DirectorUi::NotePopOut(Knob which, bool open) {
   const auto at = std::find(popouts_.begin(), popouts_.end(), which);
   if (at != popouts_.end()) popouts_.erase(at);

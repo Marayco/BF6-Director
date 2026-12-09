@@ -864,6 +864,17 @@ try {
   Check 'actor: there is no lead actor any more' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
   $r = Tool cmd --pid $b.id actor hide
   Check 'actor: hide without an actor is a usage error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
+  # His menu's duplicate, move in time and recast (2026-12-09): refused for an actor the film does not have.
+  $r = Tool cmd --pid $b.id actor duplicate 4660
+  Check 'actor duplicate: no copy of an actor the film does not have' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor 4660')
+  $r = Tool cmd --pid $b.id actor shift 4660 30
+  Check 'actor shift: no actor, nothing moved' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor 4660')
+  $r = Tool cmd --pid $b.id actor shift 4660 1.5
+  Check 'actor shift: frames are whole' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
+  $r = Tool cmd --pid $b.id actor shift 1 x
+  Check 'actor shift: frames are a number' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
+  $r = Tool cmd --pid $b.id actor recast 4660 0
+  Check 'actor recast: no actor, no new kind' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor 4660')
 
   # The system's cursor is taken over only in the game's own window (plugin/native_cursor.h).
   $r = Tool cmd --pid $b.id cursor state
@@ -883,6 +894,21 @@ try {
   Check 'keys: the animations are on or off, nothing else' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
   $r = Tool cmd --pid $b.id keys set sideways 1 P
   Check 'keys: an unknown binding is an error' ($r.code -ne 0 -and $r.json.ok -eq $false)
+
+  # The person's shelf (poses, starred and recent clips), kept with the settings: only read here, and
+  # refused where it would be written, so the person's own shelf is never changed by a test.
+  $r = Tool cmd --pid $b.id shelf list
+  Check 'shelf: lists its poses, starred and recent clips' ($r.code -eq 0 -and $r.json.ok -eq $true -and
+    $r.json.PSObject.Properties.Name -contains 'poses' -and $r.json.PSObject.Properties.Name -contains 'favourites' -and
+    $r.json.PSObject.Properties.Name -contains 'recent')
+  $r = Tool cmd --pid $b.id shelf put 4660 Kneel
+  Check 'shelf put: no pose on an actor the film does not have' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor 4660')
+  $r = Tool cmd --pid $b.id shelf keep 4660 0
+  Check 'shelf keep: no pose from a performance the film does not have' ($r.code -ne 0 -and "$($r.json.error)" -match 'no such performance')
+  $r = Tool cmd --pid $b.id shelf star NotAPath
+  Check 'shelf star: a clip is starred by its path' ($r.code -ne 0 -and "$($r.json.error)" -match 'by its path')
+  $r = Tool cmd --pid $b.id shelf polish
+  Check 'shelf: an unknown word is a usage error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
 
   # The level's animation clips: read only in the supported build; the list is empty here.
   $r = Tool cmd --pid $b.id anim state
@@ -1349,6 +1375,10 @@ try {
     Check 'film clip: no performances in a film without actors' ($r.code -eq 0 -and @($r.json.clips).Count -eq 0)
     $r = Tool cmd --pid $g.id film clip add 99 0 0 Some_Cue
     Check 'film clip: no performance for an actor the film does not have' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor')
+    $r = Tool cmd --pid $g.id film clip copy 99 0
+    Check 'film clip copy: nothing to copy from an actor the film does not have' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor')
+    $r = Tool cmd --pid $g.id film clip paste 99
+    Check 'film clip paste: nowhere to paste without the actor' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor')
     $r = Tool cmd --pid $g.id film walk list
     Check 'film walk: no walks in a film without actors' ($r.code -eq 0 -and @($r.json.walks).Count -eq 0)
     $r = Tool cmd --pid $g.id film walk add 99 0 walk 1 0 2

@@ -539,6 +539,27 @@ void TestTheRevisionMovesOnlyWhenSomethingChanges() {
   CHECK(keymap.revision() == at_start + 4);
 }
 
+// While a field takes text, the keys it edits with are its own (regression, 2026-12-09: Ctrl+C in the
+// browser's search would have copied the picked performances, and Ctrl+Z there undid the film's last
+// edit along with the field's). Saving, settings and the panels stay the editor's.
+void TestATextFieldKeepsTheKeysItEditsWith() {
+  CHECK(FieldKeepsChord(Key('D')));                      // letters are letters
+  CHECK(FieldKeepsChord(Key(kSpace)));
+  CHECK(FieldKeepsChord(Key('C', true)) && FieldKeepsChord(Key('V', true)) && FieldKeepsChord(Key('X', true)));
+  CHECK(FieldKeepsChord(Key('A', true)) && FieldKeepsChord(Key('Z', true)) && FieldKeepsChord(Key('Y', true)));
+  CHECK(FieldKeepsChord(Key(kLeft, true)) && FieldKeepsChord(Key(kRight, true)));
+  CHECK(!FieldKeepsChord(Key('S', true)));               // Ctrl+S saves the film even from a field
+  CHECK(!FieldKeepsChord(Key('D', true)));               // and Ctrl+D duplicates the actor
+  CHECK(!FieldKeepsChord(Key('K', true)));               // and Ctrl+K searches the actions
+  CHECK(!FieldKeepsChord(Key('S', true, true)));
+  CHECK(!FieldKeepsChord(Key('C', true, false, true)));  // Ctrl+Alt+C is no field's
+  CHECK(!FieldKeepsChord(Key(kF3, false, false, true)));  // nor Alt+F3
+  // Every default the editor's search or fields would leave alone is one a field does not keep.
+  const Keymap keymap;
+  CHECK(FieldKeepsChord(keymap.Get("copy-performances")) && FieldKeepsChord(keymap.Get("paste-performances")));
+  CHECK(FieldKeepsChord(keymap.Get("undo")) && !FieldKeepsChord(keymap.Get("save-film")));
+}
+
 void TestTheDefaultsAreMgsvDirectorsBinds() {
   const std::vector<KeyBinding>& defaults = DefaultBindings();
   CHECK(defaults.size() == 53);
@@ -679,6 +700,7 @@ int main() {
   TestAKeyIsPolledOnceAndNotForTheEditor();
   TestTheRevisionMovesOnlyWhenSomethingChanges();
   TestTheDefaultsAreMgsvDirectorsBinds();
+  TestATextFieldKeepsTheKeysItEditsWith();
   TestEveryDefaultCanBeShownAndBound();
   TestTheDefaultsHaveNoClashWhereScopesMeet();
   return test::Finish("keymap_tests");

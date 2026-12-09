@@ -43,6 +43,9 @@ void TestPosesAreKeptUnderTheirNames() {
   CHECK(RemovePose(&shelf, "Pose 1") && !RemovePose(&shelf, "Pose 1"));
   CHECK(FindPose(shelf, "Pose 1") == nullptr && shelf.poses.size() == 3);
   CHECK(NextPoseName(shelf) == "Pose 1");   // a number freed is used again
+  // A name typed with a space at either end is the name kept: Keep a pose says it replaces the one
+  // on the shelf exactly when keeping it does (found while building the window, 2026-12-09).
+  CHECK(FindPose(shelf, " Kneel and aim  ") != nullptr && FindPose(shelf, "  ") == nullptr);
 }
 
 void TestTheShelfHasRoomForSoMany() {

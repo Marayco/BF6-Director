@@ -52,8 +52,11 @@ bool RemovePose(Shelf* shelf, std::string_view name) {
 }
 
 const Pose* FindPose(const Shelf& shelf, std::string_view name) {
+  // As KeepPose keeps it: a space typed at either end is not part of the name.
+  const std::string wanted = Trimmed(name);
+  if (wanted.empty()) return nullptr;
   for (const Pose& pose : shelf.poses) {
-    if (pose.name == name) return &pose;
+    if (pose.name == wanted) return &pose;
   }
   return nullptr;
 }

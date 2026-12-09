@@ -53,7 +53,7 @@ std::string NextPoseName(const Shelf& shelf);
 bool KeepPose(Shelf* shelf, Pose pose, int* index = nullptr);
 // Takes a pose off the shelf by its name; false when there is none.
 bool RemovePose(Shelf* shelf, std::string_view name);
-// The pose of that name, null when none.
+// The pose of that name, null when none. Blanks at its ends are not part of it, as KeepPose keeps it.
 const Pose* FindPose(const Shelf& shelf, std::string_view name);
 
 bool IsFavourite(const Shelf& shelf, std::string_view clip);

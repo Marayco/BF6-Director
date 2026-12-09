@@ -474,6 +474,28 @@ bool ParseChord(std::string_view text, Chord* out) {
 
 bool ScopesMeet(KeyScope a, KeyScope b) { return a == b || a == KeyScope::Director || b == KeyScope::Director; }
 
+bool FieldKeepsChord(const Chord& chord) {
+  if (!chord.ctrl && !chord.alt) return true;
+  if (!chord.ctrl || chord.alt) return false;
+  switch (chord.key) {
+    case 'A':
+    case 'C':
+    case 'V':
+    case 'X':
+    case 'Z':
+    case 'Y':
+    case kVkLeft:
+    case kVkRight:
+    case kVkHome:
+    case kVkEnd:
+    case kVkBackspace:
+    case kVkDelete:
+      return true;
+    default:
+      return false;
+  }
+}
+
 bool CanBind(const KeyBinding& binding, const Chord& chord) {
   const Chord wanted = Normalized(chord);
   const int key = wanted.key;

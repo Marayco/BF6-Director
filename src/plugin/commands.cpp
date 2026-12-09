@@ -15,6 +15,7 @@
 #include "core/still_settings.h"
 #include "core/performance.h"
 #include "core/png_writer.h"
+#include "core/pose_shelf.h"
 #include "core/pointer_census.h"
 #include "core/portrait.h"
 #include "core/video_writer.h"
@@ -1316,16 +1317,31 @@ std::string FilmReply() {
 // film clip remove <actor item> <index> | film clip set <actor item> <index> [speed <x>] [reverse on|off]
 // [in <60ths>] [hold on|off]: the actors' performances on the timeline (core/performance.h), as the +
 // beside a cue and Delete make and remove them, and the Actor page's Timing times them.
+// film clip copy <actor item> <first> [last] | film clip paste <actor item> [frame]: a run of his
+// performances copied and put on an actor from a frame (the playhead), as Ctrl+C and Ctrl+V do.
 std::string FilmClips(const Tokens& t) {
   const std::string usage =
       "usage: film clip list | film clip add <actor item> <start frame> <frames, 0: the cue's own> <cue> | "
       "film clip remove <actor item> <index> | "
-      "film clip set <actor item> <index> [speed <0.1 to 4>] [reverse on|off] [in <60ths>] [hold on|off]";
+      "film clip set <actor item> <index> [speed <0.1 to 4>] [reverse on|off] [in <60ths>] [hold on|off] | "
+      "film clip copy <actor item> <first index> [last index] | film clip paste <actor item> [frame, else the playhead]";
   std::string error;
   uint64_t item = 0;
   int a = 0;
   int b = 0;
-  if (t.size() >= 7 && t.size() % 2 == 1 && t[2] == "set") {
+  int copied = -1, pasted = -1;
+  if ((t.size() == 5 || t.size() == 6) && t[2] == "copy") {
+    // As Ctrl+C on a run of his performances: the commands' own copy, for film clip paste.
+    if (!protocol::ParseU64(t[3], &item) || !ParseFrame(t[4], &a) || (t.size() == 6 && !ParseFrame(t[5], &b))) {
+      return protocol::Error(usage);
+    }
+    copied = director::CopyActorClips(static_cast<int>(item), a, t.size() == 6 ? b : a, &error);
+    if (copied < 0) return protocol::Error(error);
+  } else if ((t.size() == 4 || t.size() == 5) && t[2] == "paste") {
+    if (!protocol::ParseU64(t[3], &item) || (t.size() == 5 && !ParseFrame(t[4], &a))) return protocol::Error(usage);
+    pasted = director::PasteActorClips(static_cast<int>(item), t.size() == 5 ? a : -1, &error);
+    if (pasted < 0) return protocol::Error(error);
+  } else if (t.size() >= 7 && t.size() % 2 == 1 && t[2] == "set") {
     if (!protocol::ParseU64(t[3], &item) || !ParseFrame(t[4], &a)) return protocol::Error(usage);
     const auto change = [&t, &usage](Clip* clip, std::string* why) {
       for (size_t i = 5; i + 1 < t.size(); i += 2) {
@@ -1380,7 +1396,11 @@ std::string FilmClips(const Tokens& t) {
                 .Done();
   }
   list.push_back(']');
-  return Reply().Bool("ok", true).Raw("clips", list).Done();
+  Reply reply;
+  reply.Bool("ok", true);
+  if (copied >= 0) reply.U64("copied", static_cast<uint64_t>(copied));
+  if (pasted >= 0) reply.U64("pasted", static_cast<uint64_t>(pasted));
+  return reply.Raw("clips", list).Done();
 }
 
 bool WritePng(const std::wstring& path, uint32_t width, uint32_t height, const std::vector<uint8_t>& pixels,
@@ -1763,6 +1783,58 @@ std::string KeysCommand(const Tokens& t) {
   if (const char* name = AccentName(settings.accent)) reply.Str("accent_name", name);
   if (!written) reply.Str("not_written", written_error);
   return reply.Raw("bindings", list).Done();
+}
+
+// shelf list | shelf keep <actor> <performance index> [name] | shelf put <actor> <pose name> |
+// shelf remove <pose name> | shelf star <clip path>: the person's shelf (core/pose_shelf.h), kept with
+// the settings, as the animation browser shows it at the top of its folders: poses (a clip and a moment
+// of it, put on any actor held), starred clips and the ones used last. keep takes the moment at the
+// playhead, as Keep a pose does; star stars a clip or takes its star away.
+std::string ShelfCommand(const Tokens& t) {
+  const std::string usage =
+      "usage: shelf list | shelf keep <actor> <performance index> [name] | shelf put <actor> <pose name> | "
+      "shelf remove <pose name> | shelf star <clip path>";
+  std::string error;
+  std::string kept;
+  int starred = -1;
+  if (t.size() >= 4 && t[1] == "keep") {
+    uint64_t item = 0;
+    int index = 0;
+    if (!protocol::ParseU64(t[2], &item) || item > 0x7FFFFFFF || !ParseFrame(t[3], &index)) return protocol::Error(usage);
+    if (!director::KeepActorPose(static_cast<int>(item), index, Rest(t, 4), &kept, &error)) return protocol::Error(error);
+  } else if (t.size() >= 4 && t[1] == "put") {
+    uint64_t item = 0;
+    if (!protocol::ParseU64(t[2], &item) || item > 0x7FFFFFFF) return protocol::Error(usage);
+    if (!director::PutActorPose(static_cast<int>(item), Rest(t, 3), &error)) return protocol::Error(error);
+  } else if (t.size() >= 3 && t[1] == "remove") {
+    Settings settings = keys::Get();
+    if (!RemovePose(&settings.shelf, Rest(t, 2))) return protocol::Error("no pose " + Rest(t, 2) + " on the shelf");
+    if (!keys::Set(settings, &error)) return protocol::Error(error);
+  } else if (t.size() == 3 && t[1] == "star") {
+    if (!IsClipPath(t[2])) return protocol::Error("a clip is starred by its path (anim list)");
+    Settings settings = keys::Get();
+    starred = ToggleFavourite(&settings.shelf, t[2]) ? 1 : 0;
+    if (!keys::Set(settings, &error)) return protocol::Error(error);
+  } else if (t.size() != 2 || t[1] != "list") {
+    return protocol::Error(usage);
+  }
+  const Settings settings = keys::Get();
+  std::string poses = "[";
+  for (const Pose& pose : settings.shelf.poses) {
+    if (poses.size() > 1) poses.push_back(',');
+    poses += Reply().Str("name", pose.name).Str("clip", pose.clip).U64("moment", static_cast<uint64_t>(pose.moment)).Done();
+  }
+  poses.push_back(']');
+  const auto strings = [](const std::vector<std::string>& list) {
+    std::string out = "[";
+    for (const std::string& one : list) out += (out.size() > 1 ? ",\"" : "\"") + protocol::Escape(one) + "\"";
+    return out + "]";
+  };
+  Reply reply;
+  reply.Bool("ok", true);
+  if (!kept.empty()) reply.Str("kept", kept);
+  if (starred >= 0) reply.Bool("starred", starred == 1);
+  return reply.Raw("poses", poses).Raw("favourites", strings(settings.shelf.favourites)).Raw("recent", strings(settings.shelf.recent)).Done();
 }
 
 // actor list: the film's actors whose soldiers are in the level, as the editor's outliner shows
@@ -2213,8 +2285,34 @@ std::string Actor(const Tokens& t) {
   const std::string usage =
       "usage: actor list | actor soldiers | actor frame <soldier id> | actor show <actor> | actor hide <actor> | "
       "actor mark <actor> <x> <y> <z> | actor face <actor> <degrees> | actor free <actor> | "
-      "actor perform <actor> <cue number | clip path> | actor where <actor>";
+      "actor perform <actor> <cue number | clip path> | actor where <actor> | actor duplicate <actor> | "
+      "actor shift <actor> <frames, below 0 for earlier> | actor recast <actor> <kind number, stage kinds>";
   std::string error;
+  // His menu's Duplicate, Move in time and Recast as (core/actor_copy.h).
+  if (t.size() == 3 && t[1] == "duplicate") {
+    uint64_t item = 0;
+    if (!protocol::ParseU64(t[2], &item) || item > 0x7FFFFFFF) return protocol::Error(usage);
+    const int copy = director::DuplicateActor(static_cast<int>(item), &error);
+    if (copy == 0) return protocol::Error(error);
+    return Reply().Bool("ok", true).U64("item", static_cast<uint64_t>(copy)).Done();
+  }
+  if (t.size() == 4 && t[1] == "shift") {
+    uint64_t item = 0;
+    float frames = 0;
+    if (!protocol::ParseU64(t[2], &item) || item > 0x7FFFFFFF || !ParseNumber(t[3], &frames) ||
+        std::fabs(frames) > 1e6f || frames != std::floor(frames)) {
+      return protocol::Error(usage);
+    }
+    int moved = 0;
+    if (!director::ShiftActor(static_cast<int>(item), static_cast<int>(frames), &moved, &error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Raw("moved", std::to_string(moved)).Done();
+  }
+  if (t.size() == 4 && t[1] == "recast") {
+    uint64_t item = 0, kind = 0;
+    if (!protocol::ParseU64(t[2], &item) || item > 0x7FFFFFFF || !protocol::ParseU64(t[3], &kind)) return protocol::Error(usage);
+    if (!director::RecastActor(static_cast<int>(item), static_cast<size_t>(kind), &error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Done();
+  }
   if (t.size() == 3 && t[1] == "frame") {
     uint64_t id = 0;
     if (!protocol::ParseU64(t[2], &id)) return protocol::Error(usage);
@@ -3207,6 +3305,7 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "cast") return CastCommand(t);
   if (name == "look") return Look(t);
   if (name == "keys") return KeysCommand(t);
+  if (name == "shelf") return ShelfCommand(t);
   if (name == "actor") return Actor(t);
   if (name == "stage") return StageCommand(t);
   if (name == "ground") return GroundCommand(t);

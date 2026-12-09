@@ -31,6 +31,15 @@ Item CopyOfActor(const Item& actor, const WalkPoint& offset) {
   return copy;
 }
 
+std::string FreeActorName(const Shot& shot) {
+  for (int n = 1;; ++n) {
+    const std::string name = "Actor " + std::to_string(n);
+    const bool used = std::any_of(shot.items.begin(), shot.items.end(),
+                                  [&](const Item& item) { return item.kind == ItemKind::Actor && item.name == name; });
+    if (!used) return name;
+  }
+}
+
 int ClipsEnd(const std::vector<Clip>& clips) {
   int end = 0;
   for (const Clip& clip : clips) end = std::max(end, clip.start + clip.length);

@@ -253,6 +253,31 @@ struct ClipState {
 };
 std::vector<ClipState> Clips();
 
+// An actor copied, his performances copied and moved, his kind changed, poses (core/actor_copy.h,
+// core/pose_shelf.h), as his menu in the editor does them. DuplicateActor: a copy of him a metre to
+// his right, of his kind, on a mark, with his performances and walks, one undo step; the cast
+// keeper makes his soldier. Returns its item, 0 with the reason (one of the level's own soldiers
+// has no kind to make again, and one with no mark stands nowhere).
+int DuplicateActor(int item, std::string* error);
+// All his performances and walks `frames` later (earlier below 0; never before the film's start), the
+// film made long enough for them: one undo step. The frames they moved by go to *moved.
+bool ShiftActor(int item, int frames, int* moved, std::string* error);
+// Played by a soldier of the `kind`th kind of the level (stage kinds): his mark, performances and walks
+// stay his; he lets go of the soldier he had, and the cast keeper gives him one of the kind. One undo step.
+bool RecastActor(int item, size_t kind, std::string* error);
+// His performances `first` to `last` copied (the commands' own copy, apart from the editor's Ctrl+C),
+// and the copy put on an actor from frame `at` (-1: the playhead), each where it was from the first, as
+// Ctrl+V does: one undo step. CopyActorClips returns how many were copied, PasteActorClips how many
+// found room; -1 with the reason.
+int CopyActorClips(int item, int first, int last, std::string* error);
+int PasteActorClips(int item, int at, std::string* error);
+// The moment at the playhead of the actor's performance `index`, kept on the shelf as a pose of that
+// name (blank: the next "Pose N"); the name kept goes to *kept.
+bool KeepActorPose(int item, int index, const std::string& name, std::string* kept, std::string* error);
+// The shelf's pose of that name put on the actor at the playhead, held for two seconds (cut short at
+// his next performance): one undo step. Refused, with why, when its clip is not in the level's memory.
+bool PutActorPose(int item, const std::string& name, std::string* error);
+
 // The actors' walks (core/walk.h): a path from where the last left him (his mark for the first),
 // walked or run, from a frame on, as long as the path and the gait make it (core/walk_plan.h). For
 // commands; the editor edits them in the film itself. Each settles the actor's walks (SettleWalks)

@@ -247,10 +247,29 @@ void TestACopiedRunIsPutOnAnother() {
   CHECK(PasteClips(&track, {}, 0, 600) == 0 && track.empty());
 }
 
+void TestACopyIsNamedAsANewActorIs() {
+  Shot shot;
+  CHECK(FreeActorName(shot) == "Actor 1");
+  Item one;
+  one.kind = ItemKind::Actor;
+  one.name = "Actor 1";
+  Item three = one;
+  three.name = "Actor 3";
+  Item camera;
+  camera.kind = ItemKind::Camera;
+  camera.name = "Actor 2";   // a camera of that name is no actor's
+  shot.items = {one, three, camera};
+  CHECK(FreeActorName(shot) == "Actor 2");
+  one.name = "Actor 2";
+  shot.items.push_back(one);
+  CHECK(FreeActorName(shot) == "Actor 4");
+}
+
 }  // namespace
 
 int main() {
   TestTheCopyStandsAtHisRight();
+  TestACopyIsNamedAsANewActorIs();
   TestACopyDoesWhatHeDoes();
   TestACopyIsAddedInOneStep();
   TestTheEndOfHisPerformances();

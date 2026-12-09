@@ -27,6 +27,8 @@ WalkPoint BesideOffset(const Item& actor);
 // copy is seen where it is put. The id, the name and the tape colour are the caller's to give
 // (Document::AddCopy).
 Item CopyOfActor(const Item& actor, const WalkPoint& offset);
+// "Actor N": the first such name no actor of the shot has, as + names a new one and a copy is named.
+std::string FreeActorName(const Shot& shot);
 
 // The frame after an actor's last performance ends; 0 when he has none.
 int ClipsEnd(const std::vector<Clip>& clips);

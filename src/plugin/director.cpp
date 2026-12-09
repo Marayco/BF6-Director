@@ -21,6 +21,8 @@
 #include <utility>
 #include <vector>
 
+#include "core/actor_copy.h"
+#include "core/anim_names.h"
 #include "core/calm.h"
 #include "core/camera_track.h"
 #include "core/cast.h"
@@ -37,6 +39,7 @@
 #include "core/night.h"
 #include "core/performance.h"
 #include "core/png_writer.h"
+#include "core/pose_shelf.h"
 #include "core/portrait.h"
 #include "core/portrait_pack.h"
 #include "core/root_motion.h"
@@ -1336,6 +1339,22 @@ void EnsureCast(const std::vector<actors::Actor>& all) {
   bool again = false;
   told.stands = LevelStands(&k.level, own, now, &again);
 
+  // An actor recast as another kind (Item::kit; actor_menu.cpp RecastActor), or brought back to his
+  // kind by an undo, whose soldier was made of the kind he was: he lets go of him, and is given one of
+  // his kind below (core/cast.h LetGoOfSoldier). The one let go is a spare from now on.
+  const std::vector<stage::Made> made = stage::MadeSoldiers();
+  for (const Item& item : g_doc->shot().items) {
+    const auto lease = g_leases.find(item.id);
+    if (item.kind != ItemKind::Actor || lease == g_leases.end()) continue;
+    for (const stage::Made& one : made) {
+      if (one.client_soldier != lease->second.soldier || !one.right) continue;
+      if (!bf6d::LetGoOfSoldier(item.kit, true, one.kit)) continue;
+      log::Line("cast: actor %d is of another kind now: he lets go of soldier %d", item.id, lease->second.number);
+      g_leases.erase(lease);
+      break;
+    }
+  }
+
   // The film's actors and the soldiers they have. One is made only where he can be: of a kind, on
   // a mark, and not asked for too often; and only when two looks running did not find his soldier
   // (core/cast.h GoneWatch: a look can be cut short, the game changing its list under it).
@@ -1363,7 +1382,6 @@ void EnsureCast(const std::vector<actors::Actor>& all) {
     may_make = may_make || !one.kit.empty();
     cast.push_back(std::move(one));
   }
-  const std::vector<stage::Made> made = stage::MadeSoldiers();
   if (!may_make && made.empty()) {   // nobody to make and nobody to take away
     k.spares = SpareWatch();
     told.spare = told.fresh = 0;
@@ -3364,6 +3382,14 @@ class GameHost : public ui::Host {
     Recast();
   }
 
+  // Recast as another kind (actor_menu.cpp RecastActor): he lets go of the soldier he has, who goes as
+  // a spare does (one of the level's own is the level's again), and the cast keeper (EnsureCast) gives
+  // him a spare of his kind or has one made on his mark.
+  void LetGoOfSoldier(int item) override {
+    if (g_leases.erase(item) > 0) log::Line("cast: actor %d is recast: he lets go of his soldier", item);
+    Recast();
+  }
+
   void Recast() override {
     ApplyCast(actors::List());
     listed_once_ = false;
@@ -4848,6 +4874,193 @@ std::vector<ClipState> Clips() {
     }
   }
   return out;
+}
+
+namespace {
+
+std::vector<Clip> g_copied_clips;   // film clip copy's run, for film clip paste
+
+}  // namespace
+
+int DuplicateActor(int item, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* actor = ActorItem(item);
+  if (!actor) {
+    *error = "no actor " + std::to_string(item) + " in the film";
+    return 0;
+  }
+  if (actor->kit.empty()) {
+    *error = actor->name + " is one of the level's own soldiers: a copy needs a kind (actor recast first)";
+    return 0;
+  }
+  if (!actor->marked) {
+    *error = actor->name + " has no mark: a copy is set down beside his mark (actor mark first)";
+    return 0;
+  }
+  Item copy = CopyOfActor(*actor, BesideOffset(*actor));
+  // On the floor there, as the editor sets it down.
+  const float from[3] = {copy.position[0], copy.position[1] + 1.0f, copy.position[2]};
+  const float to[3] = {copy.position[0], copy.position[1] - 2.0f, copy.position[2]};
+  float hit[3];
+  if (g_host.Ground(from, to, hit)) copy.position[1] = hit[1];
+  copy.name = FreeActorName(g_doc->shot());
+  const int made = g_doc->AddCopy(copy, "Duplicate actor", "duplicate-actors");
+  g_doc->EndGesture();
+  KeepMarks();
+  g_host.Recast();
+  return made;
+}
+
+bool ShiftActor(int item, int frames, int* moved, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* actor = ActorItem(item);
+  if (!actor) {
+    *error = "no actor " + std::to_string(item) + " in the film";
+    return false;
+  }
+  Item shifted = *actor;
+  *moved = ShiftPerformances(&shifted, frames);
+  if (*moved == 0) return true;   // nothing to move, or at the film's start already
+  const int fps = std::max(1, g_doc->film().fps);
+  const int end = std::max(ClipsEnd(shifted.clips), WalksEnd(WalkBlocksOf(shifted, fps, MeasuredGaits())));
+  const char* label = "Move performances in time";
+  Item* edit = g_doc->EditItem(item, label, "shift-actor");
+  edit->clips = std::move(shifted.clips);
+  edit->walks = std::move(shifted.walks);
+  if (end > g_doc->shot().length) g_doc->EditShot(label, "shift-actor")->length = end;
+  g_doc->EndGesture();
+  KeepMarks();
+  return true;
+}
+
+bool RecastActor(int item, size_t kind, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* actor = ActorItem(item);
+  if (!actor) {
+    *error = "no actor " + std::to_string(item) + " in the film";
+    return false;
+  }
+  const std::vector<stage::Kind> kinds = stage::Kinds();
+  if (kind >= kinds.size() || kinds[kind].kit.empty()) {
+    *error = "no such kind (stage kinds)";
+    return false;
+  }
+  if (actor->kit == kinds[kind].kit) {
+    *error = actor->name + " is of that kind already";
+    return false;
+  }
+  if (!actor->marked) {
+    *error = actor->name + " has no mark: his new soldier is made on it (actor mark first)";
+    return false;
+  }
+  g_doc->EditItem(item, "Recast actor")->kit = kinds[kind].kit;
+  g_host.LetGoOfSoldier(item);
+  KeepMarks();
+  return true;
+}
+
+int CopyActorClips(int item, int first, int last, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* actor = ActorItem(item);
+  if (!actor) {
+    *error = "no actor " + std::to_string(item) + " in the film";
+    return -1;
+  }
+  std::vector<Clip> copied = CopyClips(actor->clips, first, last);
+  if (copied.empty()) {
+    *error = "no such performances (film clip list)";
+    return -1;
+  }
+  g_copied_clips = std::move(copied);
+  return static_cast<int>(g_copied_clips.size());
+}
+
+int PasteActorClips(int item, int at, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* actor = ActorItem(item);
+  if (!actor) {
+    *error = "no actor " + std::to_string(item) + " in the film";
+    return -1;
+  }
+  if (g_copied_clips.empty()) {
+    *error = "nothing copied (film clip copy first)";
+    return -1;
+  }
+  const int from = at >= 0 ? at : g_doc->playhead();
+  const int length = std::max(g_doc->shot().length, from + CopiedSpan(g_copied_clips));
+  std::vector<Clip> clips = actor->clips;
+  const int count = PasteClips(&clips, g_copied_clips, from, length);
+  if (count == 0) {
+    *error = "no room on his track there";
+    return -1;
+  }
+  const bool grows = length > g_doc->shot().length;
+  g_doc->EditItem(item, "Paste performances", "paste-performances")->clips = std::move(clips);
+  if (grows) g_doc->EditShot("Paste performances", "paste-performances")->length = length;
+  g_doc->EndGesture();
+  return count;
+}
+
+bool KeepActorPose(int item, int index, const std::string& name, std::string* kept, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* actor = ActorItem(item);
+  if (!actor || index < 0 || index >= static_cast<int>(actor->clips.size())) {
+    *error = "no such performance (film clip list)";
+    return false;
+  }
+  const Clip& clip = actor->clips[static_cast<size_t>(index)];
+  Pose pose;
+  pose.name = name;
+  pose.clip = clip.label;
+  // The moment of it the playhead shows, as Keep a pose takes it (actor_menu.cpp PoseAtPlayhead).
+  pose.moment = clip.hold ? clip.in : SixtiethsInto(clip, static_cast<double>(g_doc->playhead()), std::max(1, g_doc->film().fps));
+  Settings settings = keys::Get();
+  int at = -1;
+  if (!KeepPose(&settings.shelf, pose, &at)) {
+    *error = "the shelf is full: take a pose off it first (shelf remove)";
+    return false;
+  }
+  *kept = settings.shelf.poses[static_cast<size_t>(at)].name;
+  return keys::Set(settings, error);
+}
+
+bool PutActorPose(int item, const std::string& name, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* actor = ActorItem(item);
+  if (!actor) {
+    *error = "no actor " + std::to_string(item) + " in the film";
+    return false;
+  }
+  const Settings settings = keys::Get();
+  const Pose* pose = FindPose(settings.shelf, name);
+  if (!pose) {
+    *error = "no pose " + name + " on the shelf (shelf list)";
+    return false;
+  }
+  // Only a clip the level has in its memory can be posed (the browser greys the others).
+  if (IsClipPath(pose->clip)) {
+    anim_library::Clip found;
+    if (!anim_library::Lookup(pose->clip, &found) || found.sixtieths <= 0) {
+      *error = "its clip is not in the level's memory now (anim list)";
+      return false;
+    }
+  }
+  const int fps = std::max(1, g_doc->film().fps);
+  std::vector<Clip> clips = actor->clips;
+  const Clip held = HeldClip(*pose, g_doc->playhead(), static_cast<int>(std::lround(kPoseSeconds * static_cast<float>(fps))));
+  if (PlaceClip(&clips, held, g_doc->shot().length) < 0) {
+    *error = "no room on his track at the playhead";
+    return false;
+  }
+  g_doc->EditItem(item, "Put pose")->clips = std::move(clips);
+  return true;
 }
 
 namespace {
