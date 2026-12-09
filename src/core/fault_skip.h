@@ -49,6 +49,8 @@ struct Trip {
 struct State {
   bool on = false;
   uintptr_t gate = 0;               // the code Windows calls; kept for good once made
+  bool gate_open = false;           // a call coming into the gate now would reach the handler
+  uint64_t reached = 0;             // calls the gate let through to the handler since Install
   uint64_t stepped = 0;             // faults stepped over
   uint64_t refused = 0;             // faults at a rule's instruction that did not land right
   std::vector<Trip> trips;          // distinct (rule, rbx), first ones kept

@@ -24,6 +24,7 @@ PVOID g_handler = nullptr;          // the gate's place in the chain of vectored
 // thread Windows sent to it as the handler came out finds code there after the plugin is gone.
 uint8_t* g_gate = nullptr;
 HandlerGateWords* g_gate_words = nullptr;
+std::atomic<uint64_t> g_reached{0};
 std::atomic<uint64_t> g_stepped{0};
 std::atomic<uint64_t> g_refused{0};
 
@@ -71,8 +72,10 @@ bool Lands(const Rule& rule, uintptr_t rip) {
   return false;
 }
 
-// Called only through the gate while it is open; the gate counts each call in and out.
+// Called only through the gate while it is open; the gate counts each call in and out. Every call is
+// counted here too, so a test can see that a call into a closed gate never got this far.
 LONG CALLBACK Handler(EXCEPTION_POINTERS* info) {
+  g_reached.fetch_add(1, std::memory_order_relaxed);
   if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
   LONG answer = EXCEPTION_CONTINUE_SEARCH;
   CONTEXT* context = info->ContextRecord;
@@ -183,6 +186,7 @@ bool Install(const std::vector<Rule>& rules) {
     slot.key_rbx.store(0);
     slot.key_rule.store(0);
   }
+  g_reached.store(0);
   g_stepped.store(0);
   g_refused.store(0);
   g_rule_count.store(rules.size(), std::memory_order_release);
@@ -207,6 +211,8 @@ State Get() {
   State state;
   state.on = g_handler != nullptr;
   state.gate = reinterpret_cast<uintptr_t>(g_gate);
+  state.gate_open = g_gate_words && g_gate_words->handler != 0;
+  state.reached = g_reached.load();
   state.stepped = g_stepped.load();
   state.refused = g_refused.load();
   for (const Slot& slot : g_slots) {

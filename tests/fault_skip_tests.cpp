@@ -200,19 +200,24 @@ void BadRulesAreRefused() {
 // executable, after Uninstall. Windows may send a thread to the handler just as it comes out, and
 // that thread may run its first instruction only after the plugin is unmapped: it finds code there,
 // which answers "not mine" without reaching the plugin, even for a fault at a rule's instruction.
+// Uninstall empties the rules too, so the handler itself would answer "not mine" as well: only the
+// gate's own state and its count of calls let through show that the gate was closed.
 void TheCodeWindowsCallsOutlivesThePlugin() {
   CHECK(fault_skip::Install({InnerRule()}));
   const uintptr_t gate = fault_skip::Get().gate;
   CHECK(gate != 0);
+  CHECK(fault_skip::Get().gate_open);
   HMODULE module = nullptr;
   CHECK(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                             reinterpret_cast<LPCWSTR>(gate), &module));
   fault_skip::Uninstall();
+  CHECK(!fault_skip::Get().gate_open);
   MEMORY_BASIC_INFORMATION memory{};
   CHECK(VirtualQuery(reinterpret_cast<const void*>(gate), &memory, sizeof(memory)) == sizeof(memory));
   CHECK(memory.State == MEM_COMMIT && memory.Protect == PAGE_EXECUTE_READ);
   CHECK(fault_skip::Get().gate == gate);
   // A thread late into it: an access violation at the rule's instruction.
+  const uint64_t reached = fault_skip::Get().reached;
   EXCEPTION_RECORD record{};
   record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
   CONTEXT context{};
@@ -221,12 +226,15 @@ void TheCodeWindowsCallsOutlivesThePlugin() {
   CHECK(reinterpret_cast<PVECTORED_EXCEPTION_HANDLER>(gate)(&info) == EXCEPTION_CONTINUE_SEARCH);
   CHECK(context.Rip == InnerRule().rip_begin);
   CHECK(fault_skip::Get().stepped == 0 && fault_skip::Get().refused == 0);
-  // In again: the same code, open again.
+  CHECK(fault_skip::Get().reached == reached);   // closed: the call never reached the handler
+  // In again: the same code, open again, and a fault is let through to the handler (and counted).
   CHECK(fault_skip::Install({InnerRule()}));
   CHECK(fault_skip::Get().gate == gate);
+  CHECK(fault_skip::Get().gate_open);
   int result = -1;
   CHECK(Survives(&Outer, nullptr, 9, &result));
   CHECK(result == OuterWithoutMiddle(9));
+  CHECK(fault_skip::Get().reached == 1);
   fault_skip::Uninstall();
 }
 
@@ -258,13 +266,15 @@ DWORD WINAPI UninstallOnAThreadOfItsOwn(void*) {
 
 // Uninstall waits for a call in the handler however long it lasts: the plugin's code (the handler
 // and a rule's test) must not be unmapped under a thread still in it. 4 s is longer than the wait
-// that gave up after 200 sleeps of 1 ms (a 15.6 ms tick each: 3.1 s) could last.
+// that gave up after 200 sleeps of 1 ms (a 15.6 ms tick each: 3.1 s) could last. And it closes the
+// gate before it waits, not after: a thread Windows sends to the gate meanwhile does not get in.
 void UninstallWaitsForACallInFlightHoweverLongItLasts() {
   g_entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   g_release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   fault_skip::Rule rule = InnerRule();
   rule.accept = &HoldThenAccept;
   CHECK(fault_skip::Install({rule}));
+  const uintptr_t gate = fault_skip::Get().gate;   // Get waits for Uninstall's lock: read it now
   Faulted faulted;
   const HANDLE faulting = CreateThread(nullptr, 0, FaultOnAThreadOfItsOwn, &faulted, 0, nullptr);
   CHECK(faulting != nullptr);
@@ -272,12 +282,21 @@ void UninstallWaitsForACallInFlightHoweverLongItLasts() {
   const HANDLE uninstalling = CreateThread(nullptr, 0, UninstallOnAThreadOfItsOwn, nullptr, 0, nullptr);
   CHECK(uninstalling != nullptr);
   CHECK(WaitForSingleObject(uninstalling, 4000) == WAIT_TIMEOUT);
+  // Uninstall is waiting now. A thread late into the gate: an access violation at the rule's instruction.
+  EXCEPTION_RECORD record{};
+  record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+  CONTEXT context{};
+  context.Rip = rule.rip_begin;
+  EXCEPTION_POINTERS info{&record, &context};
+  CHECK(reinterpret_cast<PVECTORED_EXCEPTION_HANDLER>(gate)(&info) == EXCEPTION_CONTINUE_SEARCH);
   SetEvent(g_release);
   CHECK(WaitForSingleObject(uninstalling, 10000) == WAIT_OBJECT_0);
   CHECK(WaitForSingleObject(faulting, 10000) == WAIT_OBJECT_0);
   CHECK(faulted.survived);
   CHECK(faulted.result == OuterWithoutMiddle(9));
   CHECK(!fault_skip::Get().on);
+  CHECK(!fault_skip::Get().gate_open);
+  CHECK(fault_skip::Get().reached == 1);   // the held call only: the late one found the gate closed
   CloseHandle(uninstalling);
   CloseHandle(faulting);
   CloseHandle(g_release);
