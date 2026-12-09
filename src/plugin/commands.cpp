@@ -2434,10 +2434,7 @@ std::string Anim(const Tokens& t) {
   return Reply().Bool("ok", true).U64("matching", matching).Raw("clips", list).Done();
 }
 
-// seek <value>... | seek state | seek hits <value> [max] | seek stop : where 8-byte values sit
-// in the game's memory (plugin/seek.h). Given a class's function table, its live objects.
-// watch <address>... [size <1|2|4|8>] | watch state | watch stop: which code writes an address
-// (plugin/data_watch.h). Each hit is the instruction after the write, with the registers then.
+// guard state: the physics guard's fault skips and update gate (plugin/physics_guard.h).
 std::string Guard(const Tokens& t) {
   if (t.size() != 2 || t[1] != "state") return protocol::Error("usage: guard state");
   const physics_guard::State s = physics_guard::Get();
@@ -2475,6 +2472,10 @@ std::string Guard(const Tokens& t) {
       .Done();
 }
 
+// seek <value>... | seek state | seek hits <value> [max] | seek stop : where 8-byte values sit
+// in the game's memory (plugin/seek.h). Given a class's function table, its live objects.
+// watch <address>... [size <1|2|4|8>] | watch state | watch stop: which code writes an address
+// (plugin/data_watch.h). Each hit is the instruction after the write, with the registers then.
 std::string Watch(const Tokens& t) {
   const std::string usage = "usage: watch <address>... [size <1|2|4|8>] | watch state | watch stop";
   if (t.size() == 2 && t[1] == "stop") {
