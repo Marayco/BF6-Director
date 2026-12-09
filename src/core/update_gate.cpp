@@ -12,7 +12,7 @@ namespace {
 //   12  83 B8 <index_at> FF           cmp dword [rax + index_at], -1  out of its world
 //   19  74 0C                         je skip
 //   21  48 B8 <original>              mov rax, original
-//   31  FF E0                         jmp rax                        every register and the stack as they came
+//   31  FF E0                         jmp rax                        the stack and all but rax and the flags as they came
 //   33  0F 31                  skip:  rdtsc
 //   35  48 C1 E2 20                   shl rdx, 32
 //   39  48 09 C2                      or rdx, rax
