@@ -83,15 +83,18 @@ constexpr unsigned kBaseDpi = 96;
 // on the screen whatever the size of the game's window. A DPI that cannot be read (0) counts as 96.
 float DpiScale(unsigned dpi);
 
-// The room the editor needs, in units: a window this large or larger holds it at its least
-// widths with more than half the width for the picture (the side panels' least is 540 units).
-constexpr float kRoomWidth = 1200.0f;
+// The room the editor needs, in units. As wide as the top bar's controls need in the game's
+// window, beside its window buttons and undo and redo, with the search field at its narrowest
+// (DirectorUi::DrawTopBar; ui lab, state "window"): narrower, they met. That leaves the side panels
+// at their least (540 units) less than half the width. As high as leaves the picture 247 units
+// under the top bar with the timeline at its largest share.
+constexpr float kRoomWidth = 1280.0f;
 constexpr float kRoomHeight = 675.0f;
 
 // The largest scale at which a window holds the editor's room: the tighter of width and height
 // against kRoomWidth x kRoomHeight, in steps of 0.05 rounded down (a drag of the window's side
-// does not make the fonts again at every pixel), between kMinScale and kMaxScale. 1.05 at
-// 1280x720, 0.8 at 960x540, 1.5 at 1920x1030.
+// does not make the fonts again at every pixel), between kMinScale and kMaxScale. 1 at 1280x720,
+// 0.75 at 960x540, 1.5 at 1920x1030.
 float RoomScale(float width, float height);
 
 // Regions in whole pixels that tile the window exactly.
@@ -130,6 +133,49 @@ Rect SplitterBand(const Layout& layout, const PanelState& panels, Splitter which
 // timeline) in a `width` x `height` window laid out as `now`: held at the panel's least and where
 // the picture keeps its share, with the other panels as they are in `now`. 0 for Splitter::None.
 float SplitterSize(Splitter which, float edge, const Layout& now, float width, float height);
+
+// The top bar's middle, in pixels: Record, the search field, Play Cine and Camera, between the
+// menus at the left and, at the right end, undo and redo (and the window's buttons in the game)
+// with the panels' buttons before them when there is room.
+struct TopBarParts {
+  float width = 0;           // the bar's
+  float start = 0;           // the first x the middle may take: past the menus
+  float record = 0;          // the pills' widths
+  float cine = 0;
+  float camera = 0;
+  float gap = 0;             // between two of them
+  float search_most = 0;     // the search field's width in a wide bar
+  float search_least = 0;    // its words and its key
+  float history_left = 0;    // where undo and redo begin
+  float views_left = 0;      // where the panels' buttons would begin
+  float margin = 0;          // kept between the middle and what is at its right
+};
+struct TopBarPlaces {
+  float search_x = 0;
+  float search_w = 0;
+  bool views = false;        // the panels' buttons are drawn
+};
+
+// The search field centred in the bar at its most, Record before it and Play Cine and Camera
+// after it; moved right past the menus, and left from the right end, as each needs. A narrow bar
+// narrows the search field first, down to its least, so that nothing meets; the panels' buttons
+// stay while it keeps that much beside them. Only a bar too narrow even then lets the middle run
+// under the right end.
+TopBarPlaces PlaceTopBar(const TopBarParts& parts);
+
+// Where a window of its own (Settings, an effect's window) first opens in a `width` x `height`
+// window laid out as `layout`: `w` x `h` (no larger than the window), over the middle of the
+// picture, moved as little as keeps it wholly on the screen and under the top bar where it fits
+// there. In whole pixels.
+Rect FirstPlace(const Layout& layout, float width, float height, float w, float h);
+
+// The keyboard shortcuts sheet (F1): its groups, `heights` each in their order, go into columns,
+// the same number of groups to each but the last. SheetHeight is the tallest column and `chrome`
+// (its title and margins). SheetColumns is how many: two where `most` (as many as the window is
+// wide enough for, 1 to 3) allows, three only where two would leave the sheet taller than `room`,
+// so a wide window keeps the sheet it had and a short one keeps the whole sheet on the screen.
+float SheetHeight(const std::vector<float>& heights, int columns, float chrome);
+int SheetColumns(const std::vector<float>& heights, int most, float chrome, float room);
 
 // The largest rectangle of the given aspect ratio centred in `area`, in whole pixels.
 Rect FitAspect(const Rect& area, float aspect);

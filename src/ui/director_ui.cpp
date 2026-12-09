@@ -1753,6 +1753,9 @@ void DirectorUi::Frame(const FrameInput& input) {
   // The picture's region is cut to the shape of the game's frame, so the monitor shows all of it
   // with no bars. The aspect gate is drawn over the frame and moves nothing.
   const float frame_aspect = input.picture_aspect > 0 ? input.picture_aspect : 16.0f / 9.0f;
+  // The sizes the person dragged the panels' edges to, or the one being dragged.
+  FollowSplitter();
+  panels_.sized = split_held_ != Splitter::None ? split_live_ : settings_.panels;
   layout_ = ComputeLayout(input.width, input.height, input.scale, panels_, frame_aspect, kWellPad);
 
   ImGui::SetNextWindowPos(ImVec2(0, 0));
@@ -1761,11 +1764,13 @@ void DirectorUi::Frame(const FrameInput& input) {
                                  ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                                  ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollWithMouse;
   ImGui::Begin("##director", nullptr, flags);
+  if (!panels_.clean) HandleSplitters();
   DrawPicture();
   if (!panels_.clean) {
     DrawOutliner();
     DrawProperties();
     DrawTimeline();
+    DrawSplitters();   // over the seams the panels drew
     DrawStatus();
     DrawTopBar();   // last: it is the highest surface and shades what lies under its edge
   }
@@ -1791,6 +1796,11 @@ void DirectorUi::Frame(const FrameInput& input) {
   DrawUnsavedQuestion();
   DrawCloseQuestion();
   DrawWindowEdges();   // last: the sides are in front of everything else
+  // A panel's edge held keeps its pointer wherever the drag takes it, over whatever lies there.
+  const Splitter shaped = split_held_ != Splitter::None ? split_held_ : split_hovered_;
+  if (shaped != Splitter::None && edge_held_ == 0) {
+    ImGui::SetMouseCursor(shaped == Splitter::Timeline ? ImGuiMouseCursor_ResizeNS : ImGuiMouseCursor_ResizeEW);
+  }
 }
 
 // --- picture ---------------------------------------------------------------------------------
@@ -1975,8 +1985,7 @@ void DirectorUi::DrawTopBar() {
   // Centred in the row of controls, as the menus' names and the search field's text are, so the
   // three share one line at every size.
   const float text_y = y + std::round((button - fonts_.body->FontSize) * 0.5f);
-  const float search_width = std::min(px(340), bar.w * 0.28f);
-  float search_x = std::round(bar.x + (bar.w - search_width) * 0.5f);
+  const float search_most = std::min(px(340), bar.w * 0.28f);
 
   // Record at the left of the search field and Play Cine at its right. Both are always there, so
   // the bar keeps its shape; each is dimmed while it cannot be used. The three stay centred unless
@@ -1995,7 +2004,35 @@ void DirectorUi::DrawTopBar() {
   const float cine_width =
       pill_width(std::max(TextWidth(fonts_.body, "Play Cine"), TextWidth(fonts_.body, "Stop Cine")), cine_key);
   const float view_width = pill_width(TextWidth(fonts_.body, "Camera"), view_key);
-  if (search_x - gap - record_width < x + px(4)) search_x = x + px(4) + record_width + gap;
+
+  // What the right end holds, from the window's edge in: the window's buttons in the game, undo
+  // and redo, and the panels' buttons when there is room for them. Drawn further down.
+  const float group_cell = px(26);
+  const float history_width = group_cell * 2 - Pixel();
+  const float views_width = group_cell * 3 - Pixel() * 2;
+  const float caption_cell = px(46);
+  const float right_end = bar.right() - (host_->HasWindow() ? caption_cell * 3 + px(4) : px(8)) - px(1);
+  const float history_left = right_end - px(10) - history_width;
+  const float views_left = history_left - px(10) - views_width;
+  // A narrow bar (a small window, or a large editor size) narrows the search field before anything
+  // meets: down to its words and its key (core/ui_layout.h PlaceTopBar).
+  TopBarParts parts;
+  parts.width = bar.w;
+  parts.start = x + px(4);
+  parts.record = record_width;
+  parts.cine = cine_width;
+  parts.camera = view_width;
+  parts.gap = gap;
+  parts.search_most = search_most;
+  parts.search_least = px(32) + TextWidth(fonts_.body, "Search actions") + px(10) +
+                       KeyCap(list, ImVec2(0, 0), "Ctrl+K", false, true) + px(6);
+  parts.history_left = history_left;
+  parts.views_left = views_left;
+  parts.margin = px(10);
+  const TopBarPlaces places = PlaceTopBar(parts);
+  const float search_x = places.search_x;   // the bar starts at the window's left edge
+  const float search_width = places.search_w;
+  const bool show_views = places.views;
   const float record_x = search_x - gap - record_width;
   const float cine_x = search_x + search_width + gap;
   const float view_x = cine_x + cine_width + gap;
@@ -2113,10 +2150,9 @@ void DirectorUi::DrawTopBar() {
   // wide, flush with its top and right edges. Full screen takes the place of maximise, and does
   // what it does: the picture is as large as the window, which fills the screen up to the
   // taskbar.
-  const float group_cell = px(26);
   float right = bar.right() - px(8);
   if (host_->HasWindow()) {
-    const ImVec2 cell(px(46), bar.h);
+    const ImVec2 cell(caption_cell, bar.h);
     right = bar.right() - cell.x;
     WindowButton("close-game", Icon::Close, ImVec2(right, bar.y), cell, true);
     right -= cell.x;
@@ -2134,7 +2170,6 @@ void DirectorUi::DrawTopBar() {
   const float group_y = bar.y + std::round((bar.h - group_height) * 0.5f);
   const GroupButton history[] = {{"undo", Icon::Undo, false, doc_->CanUndo()},
                                  {"redo", Icon::Redo, false, doc_->CanRedo()}};
-  const float history_width = group_cell * 2 - Pixel();
   right -= px(10) + history_width;
   ButtonGroup(ImVec2(right, group_y), group_cell, group_height, history, 2, true);
   // The panels, shown or hidden, beside them: the room the bar has left over is at the right.
@@ -2143,8 +2178,7 @@ void DirectorUi::DrawTopBar() {
       {"toggle-left", panels_.left ? Icon::PanelLeft : Icon::PanelNone, panels_.left, true, true},
       {"toggle-timeline", panels_.timeline ? Icon::PanelBottom : Icon::PanelNone, panels_.timeline, true, true},
       {"toggle-right", panels_.right ? Icon::PanelRight : Icon::PanelNone, panels_.right, true, true}};
-  const float views_width = group_cell * 3 - Pixel() * 2;
-  if (right - px(10) - views_width > cluster_right + px(10)) {
+  if (show_views && right - px(10) - views_width >= cluster_right + px(10)) {
     right -= px(10) + views_width;
     ButtonGroup(ImVec2(right, group_y), group_cell, group_height, views, 3, true);
   }
@@ -2235,6 +2269,131 @@ void DirectorUi::DrawWindowEdges() {
     ImGui::SetMouseCursor(across && along ? (falling ? ImGuiMouseCursor_ResizeNWSE : ImGuiMouseCursor_ResizeNESW)
                           : across        ? ImGuiMouseCursor_ResizeEW
                                           : ImGuiMouseCursor_ResizeNS);
+  }
+}
+
+// --- the panels' edges -----------------------------------------------------------------------
+
+namespace {
+
+// Where a panel's edge is now: an x for the sides, a y for the timeline.
+float EdgeOf(const Layout& layout, Splitter which) {
+  switch (which) {
+    case Splitter::Left: return layout.left.right();
+    case Splitter::Right: return layout.right.x;
+    case Splitter::Timeline: return layout.timeline.y;
+    case Splitter::None: break;
+  }
+  return 0;
+}
+
+float& SizeOf(PanelSizes& sizes, Splitter which) {
+  static float none = 0;
+  switch (which) {
+    case Splitter::Left: return sizes.left;
+    case Splitter::Right: return sizes.right;
+    case Splitter::Timeline: return sizes.timeline;
+    case Splitter::None: break;
+  }
+  none = 0;
+  return none;
+}
+
+const char* PanelWord(Splitter which) {
+  return which == Splitter::Left ? "outliner" : which == Splitter::Right ? "properties panel" : "timeline";
+}
+
+constexpr Splitter kSplitters[] = {Splitter::Left, Splitter::Right, Splitter::Timeline};
+
+}  // namespace
+
+void DirectorUi::FollowSplitter() {
+  split_hovered_ = Splitter::None;   // HandleSplitters finds it again
+  if (split_held_ == Splitter::None) return;
+  if (panels_.clean) {
+    split_held_ = Splitter::None;   // clean view took the panels away: nothing is kept
+    return;
+  }
+  const ImGuiIO& io = ImGui::GetIO();
+  const bool across = split_held_ != Splitter::Timeline;
+  if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+    if (!ImGui::IsMousePosValid(&io.MousePos)) return;
+    const float at = across ? io.MousePos.x : io.MousePos.y;
+    // A press that does not move is no drag: the panel keeps the size it had.
+    if (std::fabs(at - split_press_) >= std::max(2.0f, px(3))) split_moved_ = true;
+    if (split_moved_) {
+      SizeOf(split_live_, split_held_) = SplitterSize(split_held_, at - split_grab_, layout_, in_->width, in_->height);
+    }
+    return;
+  }
+  // Let go: the size is kept, in settings.json with the rest, once, where the drag ended.
+  split_held_ = Splitter::None;
+  if (!split_moved_) return;
+  const PanelSizes& was = settings_.panels;
+  if (split_live_.left == was.left && split_live_.right == was.right && split_live_.timeline == was.timeline) return;
+  Settings changed = settings_;
+  changed.panels = split_live_;
+  ChangeSettings(changed);
+}
+
+void DirectorUi::HandleSplitters() {
+  const ImVec2 mouse = ImGui::GetIO().MousePos;
+  for (const Splitter which : kSplitters) {
+    const Rect band = SplitterBand(layout_, panels_, which);
+    if (band.w <= 0 || band.h <= 0) continue;
+    ImGui::SetCursorScreenPos(Min(band));
+    ImGui::PushID(static_cast<int>(which));
+    ImGui::InvisibleButton("##splitter", ImVec2(band.w, band.h));
+    const bool hovered = ImGui::IsItemHovered();
+    if (ImGui::IsItemActivated()) {
+      if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+        // The panel's size goes back to the layout's, as it was before it was ever dragged.
+        split_held_ = Splitter::None;
+        if (SizeOf(settings_.panels, which) != 0) {
+          Settings changed = settings_;
+          SizeOf(changed.panels, which) = 0;
+          ChangeSettings(changed);
+        }
+      } else {
+        const float at = which == Splitter::Timeline ? mouse.y : mouse.x;
+        split_held_ = which;
+        split_press_ = at;
+        split_grab_ = at - EdgeOf(layout_, which);
+        split_moved_ = false;
+        split_live_ = panels_.sized;
+      }
+    }
+    if (hovered) {
+      split_hovered_ = which;
+      if (split_held_ == Splitter::None) {
+        Tooltip(std::string("Drag to size the ") + PanelWord(which) + "\nDouble-click for the size it takes by itself", {});
+      }
+    }
+    ImGui::PopID();
+  }
+}
+
+// Quiet until the pointer comes: a faint light along the seam under it, the accent while held.
+void DirectorUi::DrawSplitters() {
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  const float line = Pixel() * 2;
+  for (const Splitter which : kSplitters) {
+    const Rect band = SplitterBand(layout_, panels_, which);
+    if (band.w <= 0 || band.h <= 0) continue;
+    const bool held = split_held_ == which;
+    ImGui::PushID(static_cast<int>(which));
+    const float lit = Eased(ImGui::GetID("##splitter-lit"), held || split_hovered_ == which ? 1.0f : 0.0f);
+    ImGui::PopID();
+    if (lit <= 0.004f) continue;
+    const ImU32 colour = held ? color::Accent() : Hex(0xFFFFFF, static_cast<uint32_t>(std::lround(64.0f * lit)));
+    // Over the seam and a pixel beside it, on the panel's side of the band.
+    if (which == Splitter::Timeline) {
+      const float y = EdgeOf(layout_, which);
+      list->AddRectFilled(ImVec2(band.x, y), ImVec2(band.right(), y + line), colour);
+    } else {
+      const float x = EdgeOf(layout_, which) - Pixel();
+      list->AddRectFilled(ImVec2(x, band.y), ImVec2(x + line, band.bottom()), colour);
+    }
   }
 }
 
@@ -2491,19 +2650,19 @@ void DirectorUi::DrawShortcutSheet() {
   }
   const float column = px(330);
   const float row = px(29);
-  // Two columns of groups when the window is wide enough for them.
-  const size_t columns = in_->width >= column * 2 + px(120) ? 2 : 1;
-  const size_t per_column = (groups.size() + columns - 1) / columns;
-  float height = px(64);
-  {
-    float column_heights[2] = {0, 0};
-    for (size_t g = 0; g < groups.size(); ++g) {
-      size_t count = 0;
-      for (const Action& action : actions_) count += keyed(action) && action.group == groups[g] ? 1 : 0;
-      column_heights[g / per_column] += px(36) + row * static_cast<float>(count) + px(10);
-    }
-    height += std::max(column_heights[0], column_heights[1]) + px(12);
+  // Two columns of groups when the window is wide enough for them; three when two would run past
+  // the window's foot (2026-12-09: at the editor's own size a 1280x720 window cut the sheet off).
+  std::vector<float> group_heights;
+  for (const std::string& group : groups) {
+    size_t count = 0;
+    for (const Action& action : actions_) count += keyed(action) && action.group == group ? 1 : 0;
+    group_heights.push_back(px(36) + row * static_cast<float>(count) + px(10));
   }
+  const int most = in_->width >= column * 3 + px(120) ? 3 : in_->width >= column * 2 + px(120) ? 2 : 1;
+  const float chrome = px(64) + px(12);
+  const size_t columns = static_cast<size_t>(SheetColumns(group_heights, most, chrome, in_->height - px(40)));
+  const size_t per_column = std::max<size_t>(1, (groups.size() + columns - 1) / columns);
+  const float height = SheetHeight(group_heights, static_cast<int>(columns), chrome);
   const float width = column * static_cast<float>(columns) + px(40);
   const ImVec2 panel_min(std::round((in_->width - width) * 0.5f), std::round(std::max(px(20), (in_->height - height) * 0.5f)));
   const ImVec2 panel_max(panel_min.x + width, panel_min.y + height);
@@ -2525,7 +2684,7 @@ void DirectorUi::DrawShortcutSheet() {
                 ImVec2(panel_max.x - px(20) - TextWidth(fonts_.caption, close), panel_min.y + px(22)), color::kTextFaint,
                 close.c_str());
 
-  float column_y[2] = {panel_min.y + px(58), panel_min.y + px(58)};
+  float column_y[3] = {panel_min.y + px(58), panel_min.y + px(58), panel_min.y + px(58)};
   for (size_t g = 0; g < groups.size(); ++g) {
     const size_t c = g / per_column;
     const float x = panel_min.x + px(20) + column * static_cast<float>(c);

@@ -51,11 +51,11 @@ bool DirectorUi::BeginPopOut(const char* id, const char* title, ImVec2 first_siz
     const float y = std::max(0.0f, std::min(anchor->y, in_->height - first.y));
     ImGui::SetNextWindowPos(ImVec2(x, y), moved ? ImGuiCond_Always : ImGuiCond_Appearing);
   } else {
-    // The first time it opens it stands over the middle of the picture; after that, where the
-    // person left it, at the size they gave it.
-    const Rect& picture = layout_.picture;
-    ImGui::SetNextWindowPos(ImVec2(picture.x + picture.w * 0.5f, picture.y + picture.h * 0.5f), ImGuiCond_FirstUseEver,
-                            ImVec2(0.5f, 0.5f));
+    // The first time it opens it stands over the middle of the picture, wholly on the screen
+    // (2026-12-09: in a short window Settings opened with its title above the screen's top); after
+    // that, where the person left it, at the size they gave it.
+    const Rect place = FirstPlace(layout_, in_->width, in_->height, first.x, first.y);
+    ImGui::SetNextWindowPos(ImVec2(place.x, place.y), ImGuiCond_FirstUseEver);
   }
   if (!fixed) {
     ImGui::SetNextWindowSizeConstraints(smallest, ImVec2(std::max(smallest.x, in_->width), std::max(smallest.y, in_->height)));

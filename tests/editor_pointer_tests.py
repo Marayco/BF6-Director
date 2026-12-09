@@ -805,6 +805,67 @@ def test_folding_perform() -> None:
     check("another click brings it back", unfolded.get("perform_open") is True and box(unfolded, "cues_at")[3] > 0)
 
 
+def test_the_panels_edges() -> None:
+    # The outliner's right edge, the properties panel's left edge and the timeline's top drag their
+    # panel's size; a double click gives it back to the layout. The top bar is the window's title
+    # bar and keeps its height.
+    start = lab("wait")
+    outliner, properties, timeline = box(start, "outliner_at"), box(start, "properties_at"), box(start, "timeline_at")
+    check("the panels are where the layout puts them, with no size of their own",
+          outliner[2] > 0 and properties[0] > outliner[2] and timeline[1] > 0 and start.get("panel_sizes") == [0, 0, 0])
+    scale = float(SCALE)
+    middle_y = (outliner[1] + outliner[3]) / 2
+    left_edge, right_edge, top_edge = outliner[2], properties[0], timeline[1]
+    picture_x = (outliner[2] + properties[0]) / 2
+    left_at = f"{left_edge + 1:.0f},{middle_y:.0f}"
+    right_at = f"{right_edge - 2:.0f},{middle_y:.0f}"
+    top_at = f"{picture_x:.0f},{top_edge + 2:.0f}"
+
+    # Under the pointer the edge says it can be dragged; elsewhere nothing changes.
+    check("over the outliner's edge the pointer is a sideways resize", lab(f"move {left_at}; wait").get("cursor") == "resize-ew")
+    check("over the properties' edge too", lab(f"move {right_at}; wait").get("cursor") == "resize-ew")
+    check("over the timeline's top the pointer resizes up and down", lab(f"move {top_at}; wait").get("cursor") == "resize-ns")
+    check("over the picture it is the arrow", lab(f"move {picture_x:.0f},{middle_y:.0f}; wait").get("cursor") == "arrow")
+
+    # A drag puts the edge where the pointer goes, live, and keeps the size in units when let go.
+    held = lab(f"move {left_at}; down; move {left_edge + 21:.0f},{middle_y:.0f}; move {left_edge + 41:.0f},{middle_y:.0f}")
+    check("the outliner follows the drag before it is let go", near(int(box(held, "outliner_at")[2]), int(left_edge + 40)))
+    check("and the pointer stays a resize while held", held.get("cursor") == "resize-ew")
+    left = lab(f"move {left_at}; down; move {left_edge + 21:.0f},{middle_y:.0f}; move {left_edge + 41:.0f},{middle_y:.0f}; up")
+    check("a dragged outliner keeps its width", near(int(box(left, "outliner_at")[2]), int(left_edge + 40)))
+    check("kept in units, at the editor's scale", near(left.get("panel_sizes", [0])[0], round((left_edge + 40) / scale)))
+    right = lab(f"move {right_at}; down; move {right_edge - 32:.0f},{middle_y:.0f}; move {right_edge - 62:.0f},{middle_y:.0f}; up")
+    wide = box(right, "properties_at")
+    check("a dragged properties panel keeps its width", near(int(wide[2] - wide[0]), int(properties[2] - properties[0] + 60)))
+    check("its size kept", near(right.get("panel_sizes", [0, 0])[1], round((properties[2] - properties[0] + 60) / scale)))
+    taller = lab(f"move {top_at}; down; move {picture_x:.0f},{top_edge - 28:.0f}; move {picture_x:.0f},{top_edge - 48:.0f}; up")
+    tall = box(taller, "timeline_at")
+    check("a dragged timeline keeps its height", near(int(tall[3] - tall[1]), int(timeline[3] - timeline[1] + 50)))
+    check("its size kept", near(taller.get("panel_sizes", [0, 0, 0])[2], round((timeline[3] - timeline[1] + 50) / scale)))
+    check("the timeline's edge is above its buttons: the playhead stays", taller.get("playhead") == start.get("playhead"))
+    check("the top bar keeps its height", box(taller, "top_at")[3] == box(start, "top_at")[3])
+
+    # A press that does not move is no drag; a drag stops where the panel's content needs it to.
+    still = lab(f"move {left_at}; down; up; wait")
+    check("a click on an edge leaves the size to the layout", still.get("panel_sizes") == [0, 0, 0])
+    least = lab(f"move {left_at}; down; move {left_edge - 40:.0f},{middle_y:.0f}; move 5,{middle_y:.0f}; up")
+    check("the outliner is no narrower than its rows need (200 units)",
+          least.get("panel_sizes", [0])[0] == 200 and near(int(box(least, "outliner_at")[2]), round(200 * scale)))
+    # The sides together take at most 55 percent of the width before the frame is fitted; the
+    # properties panel's drag stops there, the outliner as it was.
+    most = lab(f"move {right_at}; down; move {right_edge - 100:.0f},{middle_y:.0f}; move 5,{middle_y:.0f}; up")
+    room = math.floor(start.get("width", 0) * 0.55) - (outliner[2] - outliner[0])
+    check("a drag stops where the picture keeps its share of the width",
+          near(most.get("panel_sizes", [0, 0])[1], round(room / scale)))
+
+    # A double click on the edge gives the panel back the size it takes by itself.
+    moved = f"{left_edge + 41:.0f},{middle_y:.0f}"
+    reset = lab(f"move {left_at}; down; move {left_edge + 21:.0f},{middle_y:.0f}; move {moved}; up; wait; wait; wait; wait; "
+                f"wait; wait; wait; down; up; down; up; wait")
+    check("a double click on a sized edge gives its size back",
+          reset.get("panel_sizes") == [0, 0, 0] and near(int(box(reset, "outliner_at")[2]), int(left_edge)))
+
+
 def main() -> int:
     if not os.path.exists(LAB):
         print("SKIP editor_pointer_tests: the UI lab is not built (bf6 build, or scripts/build.ps1 -Target ui)")
@@ -829,6 +890,7 @@ def main() -> int:
     test_the_walk_tool()
     test_recording_an_actors_take()
     test_folding_perform()
+    test_the_panels_edges()
     print(f"{'PASS' if failures == 0 else 'FAIL'} editor_pointer_tests ({checks} checks, {failures} failed)")
     return 1 if failures else 0
 

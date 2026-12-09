@@ -220,6 +220,49 @@ float SplitterSize(Splitter which, float edge, const Layout& now, float width, f
   return std::round(Clamp(std::round(wanted), least, most) / scale);
 }
 
+TopBarPlaces PlaceTopBar(const TopBarParts& p) {
+  TopBarPlaces out;
+  const float pills = p.record + p.cine + p.camera + p.gap * 3;
+  out.views = p.views_left - p.margin - p.start - pills >= p.search_least;
+  const float limit = (out.views ? p.views_left : p.history_left) - p.margin;
+  out.search_w = std::max(p.search_least, std::min(p.search_most, std::floor(limit - p.start - pills)));
+  const float leftmost = p.start + p.record + p.gap;   // the search field's, with Record before it
+  out.search_x = std::round((p.width - out.search_w) * 0.5f);
+  if (out.search_x < leftmost) out.search_x = leftmost;
+  const float overrun = out.search_x + out.search_w + p.gap + p.cine + p.gap + p.camera - limit;
+  if (overrun > 0) out.search_x = std::max(leftmost, out.search_x - overrun);
+  return out;
+}
+
+Rect FirstPlace(const Layout& layout, float width, float height, float w, float h) {
+  w = std::max(0.0f, std::min(w, width));
+  h = std::max(0.0f, std::min(h, height));
+  const Rect& picture = layout.picture;
+  const float top = h <= height - layout.top.bottom() ? layout.top.bottom() : 0.0f;
+  const float x = Clamp(std::round(picture.x + (picture.w - w) * 0.5f), 0.0f, width - w);
+  const float y = Clamp(std::round(picture.y + (picture.h - h) * 0.5f), top, height - h);
+  return {x, y, w, h};
+}
+
+float SheetHeight(const std::vector<float>& heights, int columns, float chrome) {
+  const size_t count = heights.size();
+  const size_t across = static_cast<size_t>(std::max(1, columns));
+  const size_t per_column = std::max<size_t>(1, (count + across - 1) / across);
+  float tallest = 0;
+  for (size_t first = 0; first < count; first += per_column) {
+    float column = 0;
+    for (size_t g = first; g < std::min(count, first + per_column); ++g) column += heights[g];
+    tallest = std::max(tallest, column);
+  }
+  return chrome + tallest;
+}
+
+int SheetColumns(const std::vector<float>& heights, int most, float chrome, float room) {
+  if (most <= 1) return 1;
+  if (most >= 3 && SheetHeight(heights, 2, chrome) > room) return 3;
+  return 2;
+}
+
 Rect FitAspect(const Rect& area, float aspect) {
   if (area.w <= 0 || area.h <= 0 || aspect <= 0) return {area.x, area.y, 0, 0};
   float w = area.w;

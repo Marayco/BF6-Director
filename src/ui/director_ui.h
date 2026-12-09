@@ -877,6 +877,13 @@ class DirectorUi {
   bool WindowButton(const char* action_id, Icon icon, ImVec2 pos, ImVec2 size, bool danger);
   // In the game the editor is the whole window: its sides and corners resize it.
   void DrawWindowEdges();
+  // The panels' inner edges (core/ui_layout.h SplitterBand): a drag sizes the panel, a double
+  // click gives its size back to the layout. FollowSplitter runs before the layout, so a drag's
+  // size is in the frame it is made in; HandleSplitters takes the presses, inside ##director and
+  // before the picture, whose items would take them first; DrawSplitters lights the edge.
+  void FollowSplitter();
+  void HandleSplitters();
+  void DrawSplitters();
 
   // director_panels.cpp
   void DrawOutliner();
@@ -1052,6 +1059,12 @@ class DirectorUi {
   int keys_note_level_ = 0;            // 0 note, 1 done, 2 problem
   bool reset_keys_armed_ = false;      // "Reset every key" was pressed once; the next press does it
   int edge_held_ = 0;                  // the window's sides being dragged (window_edge bits)
+  Splitter split_held_ = Splitter::None;   // the panel's edge being dragged
+  Splitter split_hovered_ = Splitter::None;   // the one under the pointer this frame
+  float split_grab_ = 0;               // from the edge to the pointer where it was taken hold of
+  float split_press_ = 0;              // the pointer where it was taken hold of, across the edge
+  bool split_moved_ = false;           // the drag has moved: its size is kept when it ends
+  PanelSizes split_live_;              // the sizes while the edge is dragged; kept when it ends
   WindowNow window_;                   // as the host gave it for this frame
 
   char length_text_[32] = {};

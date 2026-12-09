@@ -83,20 +83,22 @@ void TestDpiScale() {
   CHECK(DpiScale(0) == 1.0f);
 }
 
-// How large the editor may be in a window: as large as leaves it 1200 x 675 of the editor's units,
+// How large the editor may be in a window: as large as leaves it 1280 x 675 of the editor's units,
 // in steps of 0.05 rounded down, never below the scale its smallest words need nor above the
 // largest its fonts are made at.
 void TestRoomScale() {
-  CHECK(Near(RoomScale(1280, 720), 1.05f, 1e-4f));
-  CHECK(Near(RoomScale(960, 540), 0.8f, 1e-4f));
-  CHECK(Near(RoomScale(1600, 900), 1.3f, 1e-4f));
+  CHECK(Near(RoomScale(1280, 720), 1.0f, 1e-4f));
+  CHECK(Near(RoomScale(960, 540), 0.75f, 1e-4f));
+  CHECK(Near(RoomScale(1600, 900), 1.25f, 1e-4f));
   CHECK(Near(RoomScale(1920, 1030), 1.5f, 1e-4f));     // full screen beside the taskbar
-  CHECK(Near(RoomScale(1920, 1080), 1.6f, 1e-4f));
-  CHECK(Near(RoomScale(1200, 675), 1.0f, 1e-4f));      // exactly the room: no step lost to rounding
+  CHECK(Near(RoomScale(1920, 1080), 1.5f, 1e-4f));
+  CHECK(Near(RoomScale(2560, 1440), 2.0f, 1e-4f));
+  CHECK(Near(RoomScale(1280, 675), 1.0f, 1e-4f));      // exactly the room: no step lost to rounding
   CHECK(RoomScale(3840, 2160) == kMaxScale);
   // The tighter side decides.
-  CHECK(Near(RoomScale(2560, 720), RoomScale(1280, 720), 1e-4f));
+  CHECK(Near(RoomScale(2560, 675), RoomScale(1280, 675), 1e-4f));
   CHECK(Near(RoomScale(1280, 1440), RoomScale(1280, 720), 1e-4f));
+  CHECK(Near(RoomScale(1920, 800), 1.15f, 1e-4f));     // a wide, short window: its height
   // A window too small even for that keeps the smallest words readable: the 13-unit caption face
   // (ui_style.cpp) at 9 pixels or more, and the floor no higher than that needs.
   CHECK(RoomScale(640, 480) == kMinScale);
@@ -145,15 +147,18 @@ void TestTheEditorKeepsItsSizeInAWindow() {
   CHECK(Near(EditorScaleFor(kDpi100, kInterfaceSizeLeast, 1920, 1080), 0.6f, 1e-4f));   // its words still read
 }
 
-// A window too small for the editor at its size makes it smaller, so that the picture keeps
-// more than half of the window's width, but never so small that its words cannot be read.
+// A window too small for the editor at its size makes it smaller, so that the top bar's controls
+// keep apart and the picture keeps more than half of the window's width, but never so small that
+// its words cannot be read.
 void TestASmallWindowGetsASmallerEditor() {
-  CHECK(Near(EditorScaleFor(kDpi100, 1.0f, 960, 540), 0.8f, 1e-4f));
-  CHECK(Near(EditorScaleFor(kDpi150, 1.0f, 1280, 720), 1.05f, 1e-4f));
-  CHECK(Near(EditorScaleFor(kDpi150, 1.5f, 960, 540), 0.8f, 1e-4f));
-  CHECK(Near(EditorScaleFor(kDpi100, 0.9f, 960, 540), 0.8f, 1e-4f));
+  CHECK(Near(EditorScaleFor(kDpi100, 1.0f, 960, 540), 0.75f, 1e-4f));
+  CHECK(Near(EditorScaleFor(kDpi150, 1.0f, 1280, 720), 1.0f, 1e-4f));
+  CHECK(Near(EditorScaleFor(kDpi150, 1.0f, 1920, 1030), 1.5f, 1e-4f));   // full screen at 150 percent keeps it
+  CHECK(Near(EditorScaleFor(kDpi150, 1.5f, 960, 540), 0.75f, 1e-4f));
+  CHECK(Near(EditorScaleFor(kDpi100, 0.9f, 960, 540), 0.75f, 1e-4f));
+  CHECK(Near(EditorScaleFor(kDpi100, 0.9f, 1152, 648), 0.9f, 1e-4f));    // the person's 90 percent from 1152 wide
   // A size the person made smaller than the room is theirs.
-  CHECK(Near(EditorScaleFor(kDpi100, 0.75f, 960, 540), 0.75f, 1e-4f));
+  CHECK(Near(EditorScaleFor(kDpi100, 0.7f, 960, 540), 0.7f, 1e-4f));
   CHECK(Near(EditorScaleFor(kDpi100, 1.0f, 640, 480), kMinScale, 1e-4f));
   // At the smallest window the panels keep their least widths and the picture more than half.
   for (const unsigned dpi : {kDpi100, kDpi125, kDpi150, kDpi200}) {
@@ -843,6 +848,115 @@ void TestAnEdgeDraggedGivesItsPanelASize() {
   }
 }
 
+// The top bar as the lab measured it, in units (scale 1, the game's window): the menus end at 420,
+// Record is 114 wide, Play Cine 127, Camera 104; the search field's words and key take 190; at the
+// right end the window's three 46-unit buttons, undo and redo, the panels' buttons.
+TopBarParts BarOfWidth(float width, bool in_game) {
+  TopBarParts p;
+  p.width = width;
+  p.start = 424;
+  p.record = 114;
+  p.cine = 127;
+  p.camera = 104;
+  p.gap = 8;
+  p.search_most = std::min(340.0f, width * 0.28f);
+  p.search_least = 190;
+  const float right_end = width - (in_game ? 46.0f * 3 + 4 : 8.0f) - 1;
+  p.history_left = right_end - 10 - (26 * 2 - 1);
+  p.views_left = p.history_left - 10 - (26 * 3 - 2);
+  p.margin = 10;
+  return p;
+}
+
+float MiddleEnd(const TopBarParts& p, const TopBarPlaces& at) {
+  return at.search_x + at.search_w + p.gap + p.cine + p.gap + p.camera;
+}
+
+// Found in the lab on 2026-12-09, with the editor at its own size in a window: in the game's 1280x720
+// window at 100 percent the top bar's undo and redo and its minimise button lay over Camera. The bar
+// was laid out for at least 1920 units, which the old scale always gave a 16:9 window.
+void TestTheTopBarsControlsNeverMeet() {
+  // The user's case and the room's: the middle ends before the right end, the search field keeps
+  // its words, and Record stays past the menus.
+  for (const bool in_game : {true, false}) {
+    for (float width = kRoomWidth; width <= 4000; width += 1) {
+      const TopBarParts p = BarOfWidth(width, in_game);
+      const TopBarPlaces at = PlaceTopBar(p);
+      const float right = (at.views ? p.views_left : p.history_left) - p.margin;
+      if (MiddleEnd(p, at) > right + 0.5f || at.search_w < p.search_least || at.search_x - p.gap - p.record < p.start - 0.5f) {
+        std::printf("  the top bar's controls meet at %.0f units%s\n", width, in_game ? " in the game" : "");
+        CHECK(false);
+        break;
+      }
+    }
+  }
+  // At 1280 in the game the search field gave way: narrower than its most, and the panels' buttons
+  // went before anything met.
+  const TopBarParts tight = BarOfWidth(1280, true);
+  const TopBarPlaces at = PlaceTopBar(tight);
+  CHECK(at.search_w < tight.search_most && at.search_w >= tight.search_least && !at.views);
+  // Wide, the bar is as it was: the search field at its most, centred, every button there.
+  const TopBarParts wide = BarOfWidth(1920, true);
+  const TopBarPlaces full = PlaceTopBar(wide);
+  CHECK(full.search_w == 340 && full.views && full.search_x == std::round((1920 - 340) / 2.0f));
+}
+
+// Found in the lab on 2026-12-09, with the editor at its own size in a window: in a 1280x720 window
+// Settings (820 x 620 units) opened centred on the picture, which lies high in a short window, with
+// its title strip above the screen's top and out of reach.
+void TestAWindowOfItsOwnOpensOnTheScreen() {
+  const Layout l = ComputeLayout(1280, 720, 1.0f, PanelState{}, 1280.0f / 720.0f, kWellPad);
+  const Rect settings = FirstPlace(l, 1280, 720, 820, 620);
+  CHECK(settings.y >= l.top.bottom() && settings.bottom() <= 720 && settings.x >= 0 && settings.right() <= 1280);
+  CHECK(settings.w == 820 && settings.h == 620);
+  // Where it fits, it stands over the middle of the picture, as before.
+  const Layout big = ComputeLayout(1920, 1080, 1.0f, PanelState{}, 1920.0f / 1080.0f, kWellPad);
+  const Rect small = FirstPlace(big, 1920, 1080, 400, 300);
+  CHECK(Near(small.x + 200, big.picture.x + big.picture.w * 0.5f, 0.5f) &&
+        Near(small.y + 150, big.picture.y + big.picture.h * 0.5f, 0.5f));
+  // Too tall to go under the top bar: from the screen's top. Larger than the window: the window.
+  const Rect tall = FirstPlace(l, 1280, 720, 600, 700);
+  CHECK(tall.y == 0 && tall.bottom() <= 720);
+  const Rect huge = FirstPlace(l, 1280, 720, 2000, 2000);
+  CHECK(huge.x == 0 && huge.y == 0 && huge.w == 1280 && huge.h == 720);
+  // At any window and DPI, any first size: wholly on the screen, in whole pixels.
+  int off = 0;
+  for (int wide = 960; wide <= 3840; wide += 80) {
+    const float w = static_cast<float>(wide);
+    const float h = std::round(w * 9.0f / 16.0f);
+    for (const unsigned dpi : {kDpi100, kDpi150}) {
+      const float s = EditorScaleFor(dpi, 1.0f, w, h);
+      const Layout at = ComputeLayout(w, h, s, PanelState{}, w / h, kWellPad);
+      for (const float units : {300.0f, 560.0f, 820.0f}) {
+        const Rect r = FirstPlace(at, w, h, std::min(std::round(units * s), w), std::min(std::round(units * 0.75f * s), h));
+        if (r.x < 0 || r.y < 0 || r.right() > w || r.bottom() > h || !Whole(r)) ++off;
+      }
+    }
+  }
+  CHECK(off == 0);
+}
+
+// Found in the lab on 2026-12-09, with the editor at its own size in a window: in a 1280x720 window
+// the keyboard shortcuts sheet (F1) ran past the window's foot, its last rows and its edge cut off.
+// Two columns made it 753 units high.
+void TestTheShortcutSheetFitsAShortWindow() {
+  // Its groups as the editor has them: Playback, Camera, Actor, Edit, View, File, Settings, Window,
+  // each a title and its rows (DirectorUi::DrawShortcutSheet, at scale 1).
+  std::vector<float> groups;
+  for (const int rows : {9, 4, 1, 3, 7, 4, 1, 1}) groups.push_back(36.0f + 29.0f * static_cast<float>(rows) + 10.0f);
+  const float chrome = 76;
+  CHECK(SheetHeight(groups, 2, chrome) > 720 - 40);   // what was drawn
+  CHECK(SheetColumns(groups, 3, chrome, 720 - 40) == 3);
+  CHECK(SheetHeight(groups, 3, chrome) <= 720 - 40);
+  // A window tall enough keeps the two columns it had; one too narrow for three keeps two.
+  CHECK(SheetColumns(groups, 3, chrome, 1080 - 40) == 2);
+  CHECK(SheetColumns(groups, 2, chrome, 720 - 40) == 2);
+  CHECK(SheetColumns(groups, 1, chrome, 720 - 40) == 1);
+  float all = chrome;
+  for (const float g : groups) all += g;
+  CHECK(SheetHeight(groups, 1, chrome) == all);
+}
+
 }  // namespace
 
 int main() {
@@ -877,5 +991,8 @@ int main() {
   TestSizedPanelsTileAnyWindow();
   TestEachInnerEdgeHasABand();
   TestAnEdgeDraggedGivesItsPanelASize();
+  TestTheTopBarsControlsNeverMeet();
+  TestAWindowOfItsOwnOpensOnTheScreen();
+  TestTheShortcutSheetFitsAShortWindow();
   return test::Finish("ui_layout_tests");
 }
