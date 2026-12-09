@@ -1,8 +1,9 @@
 #pragma once
 
 // A gate in front of a component's update: x64 machine code that skips the update while the
-// component has no part to update, and otherwise continues in the update with every register
-// and the stack exactly as they arrived (a jump, not a call).
+// component has no part to update, and otherwise continues in the update (a jump, not a call)
+// with the argument registers (rcx, rdx, r8, r9, xmm0-3), every non-volatile register and the
+// stack as they arrived; only rax and the flags change on the way.
 //
 // It is for a component the game keeps updating after its entity was taken away: the vehicle's
 // skeleton (ServerDiceSkeletonPhysicsComponent) is updated for seconds after its body was let go

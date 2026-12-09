@@ -232,6 +232,46 @@ void FloatsPassThrough() {
   CHECK(result == Address(&component) + 40);
 }
 
+// The gate changes only rax and the flags on its way to the update, and only volatile registers on
+// the skip: values its caller keeps across the call (in non-volatile registers or on its stack) are
+// there after it, on both paths.
+volatile int g_salt = 3;
+
+uint64_t Mixed(uint64_t r, int k) {
+  const uint64_t salt = static_cast<uint64_t>(g_salt);
+  const uint64_t n = static_cast<uint64_t>(k);
+  const uint64_t a = n * 3 + salt, b = (n * 5) ^ salt, c = n * 9 - salt, d = n * 21 + (salt << 1),
+                 e = n * 33 - (salt << 2), f = (n * 7) ^ (salt << 3);
+  return (r ^ a) * 3 + (r + b) * c - (r ^ d) + (r & e) + (r | f);
+}
+
+__declspec(noinline) uint64_t KeepAcrossGate(const uint8_t* gate, uint64_t component, int k) {
+  const uint64_t salt = static_cast<uint64_t>(g_salt);
+  const uint64_t n = static_cast<uint64_t>(k);
+  const uint64_t a = n * 3 + salt, b = (n * 5) ^ salt, c = n * 9 - salt, d = n * 21 + (salt << 1),
+                 e = n * 33 - (salt << 2), f = (n * 7) ^ (salt << 3);
+  const uint64_t r = reinterpret_cast<Update6>(gate)(component, 0, 0, 0, 0, 0);
+  return (r ^ a) * 3 + (r + b) * c - (r ^ d) + (r & e) + (r | f);
+}
+
+void TheCallersValuesSurviveBothPaths() {
+  Gate gate(Address(reinterpret_cast<const void*>(&Update)));
+  CHECK(gate.Usable());
+  if (!gate.Usable()) return;
+  Part part{};
+  part.index = 5;
+  Component live{};
+  live.part = &part;
+  g_calls = 0;
+  CHECK(KeepAcrossGate(gate.code, Address(&live), 11) == Mixed(Address(&live) ^ 0x5151, 11));
+  CHECK(g_calls == 1);
+  Component gone{};
+  gone.part = nullptr;
+  CHECK(KeepAcrossGate(gate.code, Address(&gone), 13) == Mixed(0, 13));
+  CHECK(g_calls == 1);
+  CHECK(gate.counters.skipped == 1);
+}
+
 void AGateReadsBack() {
   Gate gate(Address(reinterpret_cast<const void*>(&Update)));
   if (!gate.Usable()) return;
@@ -284,6 +324,7 @@ int main() {
   AnOlderGateReadsBackAsVersion1();
   APartOutOfItsWorldIsSkipped();
   FloatsPassThrough();
+  TheCallersValuesSurviveBothPaths();
   AGateReadsBack();
   AFarOriginalIsReached();
   return test::Finish("update_gate_tests");
