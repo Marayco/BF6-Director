@@ -258,9 +258,48 @@ void TheOneDraggedIntoAnotherWaits() {
   }
   // 1 dragged onto 2 instead (2 listed second): still the one that moved waits.
   now = ClearVehicleSpots({spot(1, 9, 0), spot(2, 10, 0)}, given, &waiting);
-  CHECK(waiting.size() == 1 && waiting[0].item == 1 && waiting[0].inside == 2);
+  CHECK(waiting.size() == 1 && waiting[0].item == 1 && waiting[0].inside == 2 && waiting[0].held);
   for (const VehicleSpot& s : now) {
     if (s.item == 1) CHECK(Near(s.position[0], 0));
+  }
+  // Then 2 is dragged a little while 1 waits (review 2026-12-09): 1's place is still inside 2, so 1
+  // goes on waiting at its last place and 2 goes where it was dragged. Before, 1 (listed first) took
+  // its film place beside 2's old one, and 2, the one actually dragged, was not made at all. In either
+  // order of the film.
+  for (int order = 0; order < 2; ++order) {
+    const std::vector<VehicleSpot> wanted = order == 0 ? std::vector<VehicleSpot>{spot(1, 9, 0), spot(2, 10.5f, 0)}
+                                                       : std::vector<VehicleSpot>{spot(2, 10.5f, 0), spot(1, 9, 0)};
+    const std::vector<VehicleSpot> later = ClearVehicleSpots(wanted, now, &waiting);
+    CHECK(later.size() == 2);
+    CHECK(waiting.size() == 1 && waiting[0].item == 1 && waiting[0].inside == 2 && waiting[0].held);
+    for (const VehicleSpot& s : later) {
+      if (s.item == 1) CHECK(Near(s.position[0], 0));
+      if (s.item == 2) CHECK(Near(s.position[0], 10.5f));
+    }
+  }
+  // 2 dragged away from the waiting 1: 1 gets its place a pass later, once 2 no longer stands where it
+  // was (the keeper moves 2 in the pass that gives it its new place). In either order of the film.
+  for (int order = 0; order < 2; ++order) {
+    const std::vector<VehicleSpot> wanted = order == 0 ? std::vector<VehicleSpot>{spot(1, 9, 0), spot(2, 30, 0)}
+                                                       : std::vector<VehicleSpot>{spot(2, 30, 0), spot(1, 9, 0)};
+    std::vector<VehicleSpot> later = ClearVehicleSpots(wanted, now, &waiting);
+    CHECK(later.size() == 2 && waiting.size() == 1 && waiting[0].item == 1 && waiting[0].held);
+    for (const VehicleSpot& s : later) {
+      if (s.item == 1) CHECK(Near(s.position[0], 0));
+      if (s.item == 2) CHECK(Near(s.position[0], 30));
+    }
+    later = ClearVehicleSpots(wanted, later, &waiting);
+    CHECK(later.size() == 2 && waiting.empty());
+    for (const VehicleSpot& s : later) {
+      if (s.item == 1) CHECK(Near(s.position[0], 9));
+    }
+  }
+  // Two that swap places both wait where they were: neither is put where the other still stands.
+  now = ClearVehicleSpots({spot(1, 10, 0), spot(2, 0, 0)}, given, &waiting);
+  CHECK(now.size() == 2 && waiting.size() == 2 && waiting[0].held && waiting[1].held);
+  for (const VehicleSpot& s : now) {
+    if (s.item == 1) CHECK(Near(s.position[0], 0));
+    if (s.item == 2) CHECK(Near(s.position[0], 10));
   }
   // A new one made inside 1: not made at all.
   now = ClearVehicleSpots({spot(1, 0, 0), spot(2, 10, 0), spot(3, 0.5f, 0)}, given, &waiting);

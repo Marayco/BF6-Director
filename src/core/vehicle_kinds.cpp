@@ -412,8 +412,23 @@ std::vector<VehicleSpot> ClearVehicleSpots(const std::vector<VehicleSpot>& wante
       moved.push_back(&spot);
     }
   }
-  for (const VehicleSpot* spot : moved) {
-    const int inside = meets(*spot);
+  // Then the rest in the film's order. The places the others among them were given last count as taken,
+  // as their vehicles stand there until the keeper moves them. So one that waits (its place inside
+  // another's, it counts as moved at every pass) never takes the place of one that was dragged: that
+  // one, met where it stood, would have had neither its new place nor its old one (review 2026-12-09).
+  // One that waits for a vehicle dragged away gets its place a pass later, and two that swap places
+  // both wait.
+  for (size_t i = 0; i < moved.size(); ++i) {
+    const VehicleSpot* spot = moved[i];
+    int inside = meets(*spot);
+    for (size_t j = 0; j < moved.size() && inside == 0; ++j) {
+      if (j == i) continue;
+      const VehicleSpot* stands = given_of(moved[j]->item);
+      if (stands && VehiclesOverlap(spot->position, spot->heading, spot->size, stands->position, stands->heading,
+                                    stands->size)) {
+        inside = stands->item;
+      }
+    }
     if (inside == 0) {
       out.push_back(*spot);
       continue;

@@ -77,7 +77,10 @@ bool OnVehicleFootprint(const float point[3], const float position[3], float hea
 // The places the keeper is given for the film's vehicles. Each where the film has it, unless that is
 // inside another's: then where it was given last (`given`; that place was clear), else nowhere yet.
 // The vehicles that did not move keep their places first, so the one dragged into another is the one
-// that waits. `waiting` gets each that is not where the film has it, with the item it would meet.
+// that waits; and where each of the others that moved was given last counts as taken until the next
+// pass (it stands there until the keeper moves it), so one that already waits never takes the place
+// of one that was dragged. `waiting` gets each that is not where the film has it, with the item it
+// would meet.
 struct VehicleSpot {
   int item = 0;
   float position[3] = {0, 0, 0};
