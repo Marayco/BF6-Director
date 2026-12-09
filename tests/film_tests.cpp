@@ -799,6 +799,31 @@ void TestAGestureCutByAnUndoGivesNoneOfItBack() {
   CHECK(doc.CanRedo() && doc.RedoLabel() == "Turn vehicle");
 }
 
+// The UI giving a cut gesture up ends the cut, even when there was nothing left of it to give up
+// (2026-12-09 review: an R turn cut by Ctrl+Z and given up with Esc while flying, or a vehicle being
+// placed that an undo took away; a later turn or placing given up then lost the redo).
+void TestAGestureGivenUpAfterItsCutStartsAfresh() {
+  Document doc(TwoShots());
+  doc.Select(3);
+  doc.EditSelected("Change focal length")->focal_mm = 50.0f;
+  doc.EditItem(2, "Turn vehicle", "turn-vehicle")->heading = 10.0f;
+  CHECK(doc.Undo() && doc.RedoLabel() == "Turn vehicle");             // Ctrl+Z while it turns
+  CHECK(!doc.AbandonGesture("turn-vehicle"));                       // Esc: nothing of it left to give up
+  CHECK(doc.Undo() && doc.RedoLabel() == "Change focal length");
+  // A new turn, later, given up: what there was to redo when it began comes back.
+  doc.EditItem(2, "Turn vehicle", "turn-vehicle")->heading = 40.0f;
+  CHECK(!doc.CanRedo());
+  CHECK(doc.AbandonGesture("turn-vehicle"));
+  CHECK(doc.CanRedo() && doc.RedoLabel() == "Change focal length");
+  // Giving up another gesture than the one cut leaves the cut as it was.
+  doc.EditItem(2, "Move vehicle", "drag-vehicle")->position[0] = 3.0f;
+  CHECK(doc.Undo() && doc.RedoLabel() == "Move vehicle");
+  CHECK(!doc.AbandonGesture("turn-vehicle"));
+  doc.EditItem(2, "Move vehicle", "drag-vehicle")->position[0] = 4.0f;
+  CHECK(doc.AbandonGesture("drag-vehicle"));
+  CHECK(doc.RedoLabel() != "Move vehicle");
+}
+
 // An item added beside the selection (a new actor carried by the pointer: the camera in use stays
 // the one selected) leaves its gesture under way, so the steps that place it are one with the add.
 void TestAnItemAddedBesideTheSelection() {
@@ -854,5 +879,6 @@ int main() {
   TestAStepGivenUpLeavesNoTrace();
   TestAStepGivenUpKeepsTheRedo();
   TestAGestureCutByAnUndoGivesNoneOfItBack();
+  TestAGestureGivenUpAfterItsCutStartsAfresh();
   return test::Finish("film_tests");
 }

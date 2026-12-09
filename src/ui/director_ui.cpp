@@ -1334,9 +1334,11 @@ void DirectorUi::DrawActorsInPicture() {
   if (placing_ && carrying_ != 0 &&
       std::none_of(doc_->shot().items.begin(), doc_->shot().items.end(),
                    [&](const Item& item) { return item.id == carrying_ && item.kind == ItemKind::Actor; })) {
-    // An undo took him out of the film: the placing is over, and his soldier leaves the picture.
+    // An undo took him out of the film: the placing is over, and his soldier leaves the picture. Given
+    // up as such, so the undo's cut of the gesture ends (core/film.h AbandonGesture).
     placing_ = false;
     carrying_ = 0;
+    doc_->AbandonGesture(kPlaceGesture);
     host_->Recast();
   }
   if (placing_) {

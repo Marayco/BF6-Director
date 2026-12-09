@@ -197,7 +197,8 @@ class Document {
   // gesture another edit split, only the step made since that edit is given up, and what that edit
   // ended stays ended. Of one an undo or a redo cut short and the UI went on writing, the step made
   // since is given up and nothing comes back to redo (it would be the gesture's own step). False, and
-  // nothing changes, when that gesture is not under way.
+  // nothing else changes, when that gesture is not under way; either way a cut of that gesture ends,
+  // so the UI calls this whenever it gives a gesture up, even one an undo took away.
   bool AbandonGesture(std::string_view gesture);
 
   int AddShot(std::string name);                   // returns its index and goes there
@@ -326,7 +327,8 @@ class Document {
   // The gesture an undo or a redo cut short. The UI goes on writing it (a vehicle turned with R is turned
   // every frame, one dragged is moved every frame), and the step it opens then finds that gesture's own
   // step to redo: that step keeps nothing for AbandonGesture to give back. Cleared by the next step of any
-  // other gesture or of none, and by EndGesture (Select too); kept through more undos and redos.
+  // other gesture or of none, by EndGesture (Select too) and by AbandonGesture of that gesture, refused or
+  // not; kept through more undos and redos.
   std::string cut_gesture_;
   uint64_t serial_ = 0;
 };

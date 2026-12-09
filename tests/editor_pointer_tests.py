@@ -381,6 +381,17 @@ def test_giving_a_new_actor_up() -> None:
     taken = lab(f"{SELECT}; {ARRIVE}; move {GROUND_A}; wait; run undo; wait", state="catalog")
     check("an undo while he is carried ends the placing", actors(taken) == [] and taken.get("placing") is False)
 
+    # An actor carried that Ctrl+Z took away, then more undone, and the next actor carried given up with Esc:
+    # what there was to redo when he was picked comes back (2026-12-09 review: the undo's cut of the placing
+    # outlived it, and the next actor given up lost the redo).
+    redo_camera = lab("run add-camera; wait; run undo; wait", state="catalog")
+    cut = lab(f"run add-camera; wait; {SELECT}; {ARRIVE}; move {GROUND_A}; wait; run undo; wait; run undo; wait; "
+              f"run add-actor; wait; {SELECT}; {ARRIVE}; move {GROUND_B}; wait; esc; esc up; wait", state="catalog")
+    check("the lab has a camera to redo", redo_camera.get("can_redo") is True and redo_camera.get("redo") not in (None, ""))
+    check("an actor given up after an undo took the one before away leaves the redo as it was",
+          actors(cut) == [] and cut.get("placing") is False and cut.get("can_redo") is True
+          and cut.get("redo") == redo_camera.get("redo"))
+
 
 def test_the_catalogs_eye() -> None:
     start = lab("wait", state="catalog")
@@ -958,6 +969,16 @@ def test_turning_a_vehicle() -> None:
           len(new_one) == 1 and shown.get("shown_vehicle") == heli.get("id") and shown.get("vehicle_following") is False)
     check("and R says to put that one down", len(new_one) == 1 and
           f"Click to put {new_one[0].get('name')} down first" in shown.get("said", "") and "UH-60" not in shown.get("said", ""))
+
+    # A vehicle carried that Ctrl+Z took away, then more undone, and the next vehicle carried given up with Esc:
+    # what there was to redo when it was picked comes back (2026-12-09 review: the undo's cut of the placing
+    # outlived it, and the next one given up lost the redo).
+    redo_camera = lab("run add-camera; wait; run undo; wait", state="vehicles-apart")
+    again = lab(f"run add-camera; wait; run place-vehicle; wait; move {clear}; wait; run undo; wait; run undo; wait; "
+                f"run place-vehicle; wait; move {clear}; wait; esc; esc up; wait", state="vehicles-apart")
+    check("a vehicle given up after an undo took the one before away leaves the redo as it was",
+          len(vehicles(again)) == 2 and again.get("placing_vehicle") == 0 and again.get("can_redo") is True
+          and again.get("redo") == redo_camera.get("redo"))
 
 
 def test_dragging_a_vehicle() -> None:

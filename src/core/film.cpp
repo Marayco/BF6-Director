@@ -434,6 +434,9 @@ void Document::CutGesture() {
 // step was opened (another edit, an undo, a redo or a new selection changes it), so gesture_redo_
 // is what that step found.
 bool Document::AbandonGesture(std::string_view gesture) {
+  // The UI gives this gesture up: a cut of it ends here, whether or not anything of it is left to
+  // give up, so a later gesture of the same name starts afresh.
+  if (!gesture.empty() && gesture == cut_gesture_) cut_gesture_.clear();
   if (gesture.empty() || gesture != gesture_ || undo_.empty()) return false;
   state_ = std::move(undo_.back().state);
   undo_.pop_back();

@@ -939,8 +939,16 @@ bool DirectorUi::VehiclesInPicture(ImDrawList* list, const CameraView& view, flo
   };
   // One carried or dragged that an undo took out of the film: that is over. So is a turn with the mouse
   // whose vehicle is gone, or is no longer the one shown (another was clicked): the turn is kept.
-  if (placing_vehicle_ && !find(placing_vehicle_)) placing_vehicle_ = 0;
-  if (vehicle_dragged_ && !find(vehicle_dragged_)) vehicle_dragged_ = 0;
+  // Given up as such, so the undo's cut of the gesture ends (core/film.h AbandonGesture): nothing of it
+  // is left to give up.
+  if (placing_vehicle_ && !find(placing_vehicle_)) {
+    placing_vehicle_ = 0;
+    doc_->AbandonGesture(kPlaceVehicleGesture);
+  }
+  if (vehicle_dragged_ && !find(vehicle_dragged_)) {
+    vehicle_dragged_ = 0;
+    doc_->AbandonGesture(kDragVehicleGesture);
+  }
   if (vehicle_following_ && (!find(vehicle_follow_id_) || ShownVehicle() != vehicle_follow_id_)) EndVehicleFollowing(true);
 
   const ImGuiIO& io = ImGui::GetIO();
