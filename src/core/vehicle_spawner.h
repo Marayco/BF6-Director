@@ -124,25 +124,63 @@ uint32_t ReturnSpawner(uintptr_t spawner, SpawnerLoan* loan, const SpawnerReleas
 // handle read after the fault. 0 for none.
 uintptr_t MadeBeforeFault(const SpawnerLoan& loan, uintptr_t taken, uintptr_t handle_now);
 
-// What is read of an object where a scan found a level entity's table (plugin/stage.cpp). A hit is
-// any word that holds the table's address, so the words that follow it must read as the entity's own.
+// How an object a scan found is told to be one of these (plugin/stage.cpp IsVehicleSpawner,
+// IsSplineFollower). A hit is any word that holds the table's address (a copy on a thread's stack, an
+// entity's memory left behind with its sub-level), and almost any stack frame has readable pointers after
+// it, so the words that follow must be the entity's own: its bus, an object of the game's (its table in
+// the image), and its data, a reflected data object (its table in the image, with the reflected-data class
+// getter `mov rax,[rcx+8]; ret` in slot 0, and its ClassInfo at +8 in the image). Measured live 2026-12-09
+// (pid 24152, the barracks, read only): a vehicle spawner keeps its bus at +0x38 and its data at +0x40; a
+// spline follower its bus at +0x30, its data at +0x38, and at +0x40 the table of a part embedded in it.
+// Both buses had the table 0x148831740; the spawner's data class 0x1492F9C80, the follower's 0x1492C7600.
+// Those exact values are not asked: another mission may use other ones.
+inline constexpr uint64_t kImageBegin = 0x140000000;            // the executable (no ASLR) ...
+inline constexpr uint64_t kImageEnd = 0x14B277000;              // ... SizeOfImage 0xB277000
+inline constexpr uint64_t kReflectedDataGetter = 0x140506DE0;   // slot 0 of a reflected data object's table
+inline constexpr uintptr_t kSpawnerBus = 0x38;
+inline constexpr uintptr_t kSpawnerData = 0x40;
+inline constexpr uintptr_t kFollowerBus = 0x30;
+inline constexpr uintptr_t kFollowerData = 0x38;
+inline constexpr uintptr_t kFollowerPart = 0x40;
+inline constexpr uint64_t kFollowerPartTable = 0x1486237B0;
+
+// What is read of such an object. A word read through a pointer is 0 when it does not read.
 struct LevelEntityWords {
-  uint64_t table = 0;        // +0x00
-  uint64_t bus = 0;          // +0x38 and +0x40: pointers (section 5, check 1)
+  uint64_t table = 0;         // +0x00
+  uint64_t bus = 0;
+  uint64_t bus_table = 0;     // [bus]
   uint64_t data = 0;
-  bool bus_reads = false;    // the memory each points at reads
-  bool data_reads = false;
+  uint64_t data_table = 0;    // [data]
+  uint64_t data_getter = 0;   // [[data]]: slot 0 of the data's table
+  uint64_t data_class = 0;    // [data+8]: its ClassInfo
 };
 struct VehicleSpawnerWords {
   LevelEntityWords entity;
   uint64_t handle = 0;               // +0x130: 0, or a pointer
   uint64_t list[3] = {0, 0, 0};      // +0x190: begin, end, capacity
+  bool own_read = false;             // the handle and the list read (else both are 0)
 };
 struct SplineFollowerWords {
   LevelEntityWords entity;
+  uint64_t part_table = 0;           // +0x40
   uint32_t state = 0;                // +0x130: 0 idle .. 4 stopped (core/vehicle_kinds.h kFollower*)
+  bool own_read = false;             // the state read
 };
+
+// Reads `size` bytes at `address`: false when they do not read (the plugin's xhook::memory::ReadSafe; a
+// test's own).
+using ReadMemory = bool (*)(uintptr_t address, void* out, size_t size);
+// The words of the object at `object` as a spawner's (a follower's): false when its first 0x48 bytes do not
+// read, or it does not hold that table.
+bool ReadVehicleSpawnerWords(uintptr_t object, ReadMemory read, VehicleSpawnerWords* out);
+bool ReadSplineFollowerWords(uintptr_t object, ReadMemory read, SplineFollowerWords* out);
+// A vehicle spawner by its identity alone (table, bus, data), whatever its handle and list read: enough to
+// put the level's own back after a call that faulted, which may have torn those very words (the list is
+// UnquietSpawner's to check). A new make or removal wants the whole spawner (LooksLikeVehicleSpawner).
+bool LooksLikeVehicleSpawnerEntity(const VehicleSpawnerWords& words);
+// Its identity, and a handle (0 or a pointer) and a list (a vector) as a spawner keeps them.
 bool LooksLikeVehicleSpawner(const VehicleSpawnerWords& words);
+// Its identity, the table of its part at +0x40, and a state the follower has.
 bool LooksLikeSplineFollower(const SplineFollowerWords& words);
 
 // The level's vehicle spawners (or spline followers) after a scan: those it `found`, then those known

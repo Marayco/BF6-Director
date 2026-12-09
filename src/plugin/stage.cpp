@@ -1322,37 +1322,26 @@ uintptr_t MachineSlot(uintptr_t server_entity, bool writing, std::string* error)
 
 namespace {
 
-// What follows a level entity's table: its bus and data at +0x38 and +0x40, and whether the memory each
-// points at reads. False when the object itself does not read.
-bool ReadEntityWords(uintptr_t object, LevelEntityWords* out) {
-  uint64_t head[9];   // +0x00 to +0x40
-  if (object < 0x10000 || (object & 7) != 0 || !xhook::memory::ReadSafe(object, head, sizeof(head))) return false;
-  out->table = head[0];
-  out->bus = head[7];
-  out->data = head[8];
-  uint64_t first = 0;
-  out->bus_reads = out->bus >= 0x10000 && xhook::memory::ReadSafe(out->bus, &first, sizeof(first));
-  out->data_reads = out->data >= 0x10000 && xhook::memory::ReadSafe(out->data, &first, sizeof(first));
-  return true;
+// The game's memory as core/vehicle_spawner.h reads it (ReadVehicleSpawnerWords, ReadSplineFollowerWords).
+bool ReadGame(uintptr_t address, void* out, size_t size) {
+  return address >= 0x10000 && xhook::memory::ReadSafe(address, out, size);
 }
 
 }  // namespace
 
 bool IsVehicleSpawner(uintptr_t object) {
   VehicleSpawnerWords words;
-  if (!ReadEntityWords(object, &words.entity) || words.entity.table != kVehicleSpawnerTable) return false;
-  if (!xhook::memory::ReadSafe(object + kSpawnerHandle, &words.handle, sizeof(words.handle)) ||
-      !xhook::memory::ReadSafe(object + kSpawnerList, words.list, sizeof(words.list))) {
-    return false;
-  }
-  return LooksLikeVehicleSpawner(words);
+  return ReadVehicleSpawnerWords(object, &ReadGame, &words) && LooksLikeVehicleSpawner(words);
+}
+
+bool IsVehicleSpawnerEntity(uintptr_t object) {
+  VehicleSpawnerWords words;
+  return ReadVehicleSpawnerWords(object, &ReadGame, &words) && LooksLikeVehicleSpawnerEntity(words);
 }
 
 bool IsSplineFollower(uintptr_t object) {
   SplineFollowerWords words;
-  if (!ReadEntityWords(object, &words.entity) || words.entity.table != kSplineFollowerTable) return false;
-  if (!xhook::memory::ReadSafe(object + kSplineFollowerState, &words.state, sizeof(words.state))) return false;
-  return LooksLikeSplineFollower(words);
+  return ReadSplineFollowerWords(object, &ReadGame, &words) && LooksLikeSplineFollower(words);
 }
 
 std::vector<uintptr_t> VehicleSpawners() {

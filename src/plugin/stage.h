@@ -115,12 +115,18 @@ bool CallOnBrain(uintptr_t client_soldier, uintptr_t function, const uint64_t ar
 std::vector<uintptr_t> VehicleSpawners();
 std::vector<uintptr_t> SplineFollowers();
 // Whether the object reads as one of those (core/vehicle_spawner.h LooksLikeVehicleSpawner,
-// LooksLikeSplineFollower): its table, and after it its bus and data pointers to memory that reads, and
-// the spawner's handle and list, or the follower's state, as such an entity keeps them. Its table alone
-// says nothing: a scan's hit is any word that holds the table's address. Safe on any thread, the
-// server's inside a call included.
+// LooksLikeSplineFollower): its table, its bus (an object of the game's: a spawner's at +0x38, a
+// follower's at +0x30) and its data (a reflected data object: a spawner's at +0x40, a follower's at
+// +0x38), the follower's part table at +0x40, and the spawner's handle and list, or the follower's state,
+// as such an entity keeps them. Its table alone says nothing: a scan's hit is any word that holds the
+// table's address, a copy on a thread's stack among them. Safe on any thread, the server's inside a call
+// included.
 bool IsVehicleSpawner(uintptr_t object);
 bool IsSplineFollower(uintptr_t object);
+// A vehicle spawner by its identity alone (LooksLikeVehicleSpawnerEntity: table, bus, data), whatever its
+// handle and list read: for putting the level's own back after a call that faulted, which may have torn
+// those very words. A new make or removal asks IsVehicleSpawner.
+bool IsVehicleSpawnerEntity(uintptr_t object);
 // Runs function(args) on the server's thread (a spawner's update, as the stage's own spawns are), one
 // call into the game at a time with the stage's own, and gives what it returned. Needs a scan.
 bool CallOnServer(uintptr_t function, const uint64_t args[4], uint64_t* result, std::string* error);

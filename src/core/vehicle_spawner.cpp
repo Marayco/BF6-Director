@@ -121,14 +121,15 @@ uint32_t UnquietSpawner(uintptr_t spawner, const QuietFields& level, const Spawn
   }
   // The list: the new vehicle's refs let go as the game lets go of them (0x142564870), the level's put
   // back in the same buffer. The follow-up only grows it when it was empty, so the level's always fit;
-  // one it made for a list never made stays, empty.
+  // one it made for a list never made stays, empty. A list a call that faulted left torn (its room ending
+  // before its end, so that how much it holds cannot be told) is left to the game, the refs held let go.
   if (level.list_kept) {
     auto* begin = At<uintptr_t*>(spawner, kSpawnerList);
     auto* end = At<uintptr_t*>(spawner, kSpawnerList + 8);
     auto* capacity = At<uintptr_t*>(spawner, kSpawnerList + 16);
     if (!begin && !end && level.list_count == 0) {
       // Still never made: nothing went in, nothing to let go of.
-    } else if (begin && end >= begin && static_cast<size_t>(end - begin) <= kSpawnerListMost &&
+    } else if (begin && end >= begin && capacity >= end && static_cast<size_t>(end - begin) <= kSpawnerListMost &&
                static_cast<size_t>(capacity - begin) >= level.list_count) {
       for (uintptr_t* at = begin; at < end; ++at) {
         if (*at) cut |= kCutList;
@@ -186,9 +187,13 @@ namespace {
 
 bool PlausiblePointer(uint64_t pointer) { return pointer >= 0x10000 && pointer < 0x7FFFFFFF0000ull && (pointer & 7) == 0; }
 
+// In the executable and 8-byte aligned: a table or a ClassInfo of the game's.
+bool InImage(uint64_t address) { return address >= kImageBegin && address < kImageEnd && (address & 7) == 0; }
+
+// The table, then a bus that is an object of the game's and data that is a reflected data object of it.
 bool LooksLikeLevelEntity(const LevelEntityWords& words, uint64_t table) {
-  return words.table == table && PlausiblePointer(words.bus) && words.bus_reads && PlausiblePointer(words.data) &&
-         words.data_reads;
+  return words.table == table && PlausiblePointer(words.bus) && InImage(words.bus_table) && PlausiblePointer(words.data) &&
+         InImage(words.data_table) && words.data_getter == kReflectedDataGetter && InImage(words.data_class);
 }
 
 // A vector of 8-byte refs: never made (all null), or begin <= end <= capacity, whole refs apart.
@@ -200,15 +205,66 @@ bool LooksLikeList(const uint64_t list[3]) {
          (capacity - begin) % 8 == 0 && (capacity - begin) / 8 <= kListSane;
 }
 
+// The word at `address`; 0 when it does not read.
+uint64_t WordAt(uint64_t address, ReadMemory read) {
+  uint64_t value = 0;
+  return address >= 0x10000 && read(address, &value, sizeof(value)) ? value : 0;
+}
+
+// The object's first nine words into `head` (its table to +0x40), and its bus and data, at the offsets
+// given, followed. False when the head does not read or holds another table.
+bool ReadEntity(uintptr_t object, uint64_t table, uintptr_t bus_at, uintptr_t data_at, ReadMemory read,
+                uint64_t (&head)[9], LevelEntityWords* out) {
+  if (object < 0x10000 || (object & 7) != 0 || !read(object, head, sizeof(head)) || head[0] != table) return false;
+  out->table = head[0];
+  out->bus = head[bus_at / 8];
+  out->data = head[data_at / 8];
+  out->bus_table = WordAt(out->bus, read);
+  out->data_table = WordAt(out->data, read);
+  out->data_getter = InImage(out->data_table) ? WordAt(out->data_table, read) : 0;
+  out->data_class = PlausiblePointer(out->data) ? WordAt(out->data + 8, read) : 0;
+  return true;
+}
+
 }  // namespace
 
+bool ReadVehicleSpawnerWords(uintptr_t object, ReadMemory read, VehicleSpawnerWords* out) {
+  *out = VehicleSpawnerWords{};
+  uint64_t head[9];
+  if (!ReadEntity(object, kVehicleSpawnerTable, kSpawnerBus, kSpawnerData, read, head, &out->entity)) return false;
+  uint64_t handle = 0;
+  uint64_t list[3] = {0, 0, 0};
+  out->own_read = read(object + kSpawnerHandle, &handle, sizeof(handle)) && read(object + kSpawnerList, list, sizeof(list));
+  if (out->own_read) {
+    out->handle = handle;
+    std::memcpy(out->list, list, sizeof(list));
+  }
+  return true;
+}
+
+bool ReadSplineFollowerWords(uintptr_t object, ReadMemory read, SplineFollowerWords* out) {
+  *out = SplineFollowerWords{};
+  uint64_t head[9];
+  if (!ReadEntity(object, kSplineFollowerTable, kFollowerBus, kFollowerData, read, head, &out->entity)) return false;
+  out->part_table = head[kFollowerPart / 8];
+  uint32_t state = 0;
+  out->own_read = read(object + kSplineFollowerState, &state, sizeof(state));
+  if (out->own_read) out->state = state;
+  return true;
+}
+
+bool LooksLikeVehicleSpawnerEntity(const VehicleSpawnerWords& words) {
+  return LooksLikeLevelEntity(words.entity, kVehicleSpawnerTable);
+}
+
 bool LooksLikeVehicleSpawner(const VehicleSpawnerWords& words) {
-  return LooksLikeLevelEntity(words.entity, kVehicleSpawnerTable) && (words.handle == 0 || PlausiblePointer(words.handle)) &&
+  return LooksLikeVehicleSpawnerEntity(words) && words.own_read && (words.handle == 0 || PlausiblePointer(words.handle)) &&
          LooksLikeList(words.list);
 }
 
 bool LooksLikeSplineFollower(const SplineFollowerWords& words) {
-  return LooksLikeLevelEntity(words.entity, kSplineFollowerTable) && words.state <= kFollowerStopped;
+  return LooksLikeLevelEntity(words.entity, kSplineFollowerTable) && words.part_table == kFollowerPartTable &&
+         words.own_read && words.state <= kFollowerStopped;
 }
 
 std::vector<uintptr_t> MergeScanned(std::vector<uintptr_t> found, const std::vector<uintptr_t>& kept) {

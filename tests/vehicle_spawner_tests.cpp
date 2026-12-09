@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstring>
+#include <map>
 #include <vector>
 
 #include "check.h"
@@ -376,15 +377,18 @@ void AFaultAtAListRefLetsGoOfThoseTaken() {
   CHECK(g_freed.empty() && g_released.empty());
 }
 
-// What a live vehicle spawner reads as: its table, its bus and data pointers to memory that reads, no
-// handle or a pointer, and a list that is a vector.
+// What a live vehicle spawner reads as: its table, its bus (an object of the game's) and data (a reflected
+// data object), no handle or a pointer, and a list that is a vector.
 VehicleSpawnerWords ASpawnersWords() {
   VehicleSpawnerWords words;
   words.entity.table = kVehicleSpawnerTable;
   words.entity.bus = 0xD8C23C000;
+  words.entity.bus_table = 0x148831740;
   words.entity.data = 0x4A1B2C3D0;
-  words.entity.bus_reads = true;
-  words.entity.data_reads = true;
+  words.entity.data_table = 0x148670D38;
+  words.entity.data_getter = kReflectedDataGetter;
+  words.entity.data_class = 0x1492F9C80;
+  words.own_read = true;
   words.handle = 0;
   words.list[0] = 0xD8C240000;
   words.list[1] = 0xD8C240008;
@@ -416,10 +420,10 @@ void AScanHitIsASpawnerOnlyWhenWhatFollowsReadsAsOne() {
   words.entity.data = 0x3F800000F;   // not aligned
   CHECK(!LooksLikeVehicleSpawner(words));
   words = ASpawnersWords();
-  words.entity.data_reads = false;   // its data gone with its sub-level
+  words.entity.data_table = words.entity.data_getter = words.entity.data_class = 0;   // its data gone with its sub-level
   CHECK(!LooksLikeVehicleSpawner(words));
   words = ASpawnersWords();
-  words.entity.bus_reads = false;
+  words.entity.bus_table = 0;   // its bus does not read
   CHECK(!LooksLikeVehicleSpawner(words));
   words = ASpawnersWords();
   words.handle = 0xFFFFF80000001000ull;   // not a user-mode address
@@ -447,8 +451,13 @@ void AScanHitIsAFollowerOnlyWhenWhatFollowsReadsAsOne() {
   SplineFollowerWords words;
   words.entity.table = kSplineFollowerTable;
   words.entity.bus = 0xD8C23C000;
+  words.entity.bus_table = 0x148831740;
   words.entity.data = 0x4A1B2C3D0;
-  words.entity.bus_reads = words.entity.data_reads = true;
+  words.entity.data_table = 0x14863D6B8;
+  words.entity.data_getter = kReflectedDataGetter;
+  words.entity.data_class = 0x1492C7600;
+  words.part_table = kFollowerPartTable;
+  words.own_read = true;
   for (uint32_t state = 0; state <= 4; ++state) {
     words.state = state;
     CHECK(LooksLikeSplineFollower(words));
@@ -464,7 +473,7 @@ void AScanHitIsAFollowerOnlyWhenWhatFollowsReadsAsOne() {
   words.entity.data = 0;
   CHECK(!LooksLikeSplineFollower(words));
   words.entity.data = 0x4A1B2C3D0;
-  words.entity.bus_reads = false;
+  words.entity.bus_table = 0;
   CHECK(!LooksLikeSplineFollower(words));
 }
 
@@ -479,6 +488,233 @@ void ASpawnerTheScanMissedStaysKnown() {
   CHECK((MergeScanned({}, {0x20, 0x20}) == std::vector<uintptr_t>{0x20}));
   CHECK((MergeScanned({0x40}, {}) == std::vector<uintptr_t>{0x40}));
   CHECK(MergeScanned({0, 0x40}, {0}).size() == 1);   // never a null
+}
+
+// The game's memory as a test has it: 8-byte words at 8-aligned addresses. Anything else does not read.
+std::map<uintptr_t, uint64_t> g_memory;
+bool ReadFake(uintptr_t address, void* out, size_t size) {
+  auto* bytes = static_cast<uint8_t*>(out);
+  for (size_t i = 0; i < size; ++i) {
+    const auto word = g_memory.find((address + i) & ~uintptr_t{7});
+    if (word == g_memory.end()) return false;
+    bytes[i] = static_cast<uint8_t>(word->second >> (8 * ((address + i) & 7)));
+  }
+  return true;
+}
+
+// A vehicle spawner and a spline follower as read live on 2026-12-09 (pid 24152, the barracks; read-only):
+// the objects' addresses, their tables and the words after them, the buses' table, the data objects' tables
+// and ClassInfos are the game's. Where the bus and data objects stood was not written down: those four
+// addresses are stand-ins.
+constexpr uintptr_t kLiveSpawner = 0xDB0D9CA30;
+constexpr uintptr_t kLiveFollower = 0xDB0D72510;
+constexpr uintptr_t kSpawnersBus = 0xDB0D9B240, kSpawnersData = 0xDA7F21C80;     // stand-ins
+constexpr uintptr_t kFollowersBus = 0xDB0D71E10, kFollowersData = 0xDA7F20A40;   // stand-ins
+constexpr uint64_t kBusTable = 0x148831740;   // both buses' (slot 0 0x1434333C0)
+constexpr uint64_t kSpawnersDataTable = 0x148670D38, kSpawnersDataClass = 0x1492F9C80;
+constexpr uint64_t kFollowersDataTable = 0x14863D6B8, kFollowersDataClass = 0x1492C7600;
+
+// A reflected data object: its table (slot 0 the reflected-data class getter), its ClassInfo at +8 (whose
+// first word points into the image's typeinfo).
+void PutData(uintptr_t data, uint64_t table, uint64_t class_info, uint64_t type_record) {
+  g_memory[data] = table;
+  g_memory[data + 8] = class_info;
+  g_memory[table] = kReflectedDataGetter;
+  g_memory[class_info] = type_record;
+}
+
+void PutLiveSpawner() {
+  const uintptr_t at = kLiveSpawner;
+  g_memory[at] = kVehicleSpawnerTable;
+  g_memory[at + 0x08] = 0;
+  g_memory[at + 0x10] = 0xDB0D9C100;
+  g_memory[at + 0x18] = 0xDB0D9C180;
+  g_memory[at + 0x20] = 0x37649510;
+  g_memory[at + 0x28] = 0x120F;
+  g_memory[at + 0x30] = 0;
+  g_memory[at + 0x38] = kSpawnersBus;
+  g_memory[at + 0x40] = kSpawnersData;
+  g_memory[at + kSpawnerHandle] = 0;
+  g_memory[at + kSpawnerList] = 0xDB0E10000;
+  g_memory[at + kSpawnerList + 8] = 0xDB0E10008;
+  g_memory[at + kSpawnerList + 16] = 0xDB0E10040;
+  g_memory[kSpawnersBus] = kBusTable;
+  g_memory[kBusTable] = 0x1434333C0;
+  PutData(kSpawnersData, kSpawnersDataTable, kSpawnersDataClass, 0x14ACDAF40);
+}
+
+void PutLiveFollower() {
+  const uintptr_t at = kLiveFollower;
+  g_memory[at] = kSplineFollowerTable;
+  g_memory[at + 0x08] = 0;
+  g_memory[at + 0x10] = 0xDB0D72600;
+  g_memory[at + 0x18] = 0xDB0D72680;
+  g_memory[at + 0x20] = 0x37649510;
+  g_memory[at + 0x28] = 0x920F;
+  g_memory[at + 0x30] = kFollowersBus;
+  g_memory[at + 0x38] = kFollowersData;
+  g_memory[at + 0x40] = kFollowerPartTable;   // the table of a part embedded in it: a word of the image
+  g_memory[at + kSplineFollowerState] = 2;    // running
+  g_memory[kFollowerPartTable] = 0x1411FD000;
+  g_memory[kFollowersBus] = kBusTable;
+  g_memory[kBusTable] = 0x1434333C0;
+  PutData(kFollowersData, kFollowersDataTable, kFollowersDataClass, 0x14ACFE9E0);
+}
+
+// Found in review (2026-12-09): a scan hit counted as a vehicle spawner or a spline follower when the two
+// words after it at +0x38 and +0x40 were readable pointers, which almost any stack frame has: a copy of the
+// table on a thread's stack could have been handed to Spawn or sent an event. And the follower's words were
+// named wrong (bus +0x38, data +0x40). Measured live: a spawner's bus is at +0x38 and its data at +0x40; a
+// follower's bus at +0x30, its data at +0x38, and +0x40 is the table of a part of its own (0x1486237B0).
+// Each bus is an object of the game's (its table in the image); each data a reflected data object (its
+// table in the image, slot 0 the reflected-data class getter 0x140506DE0, its ClassInfo at +8 in the image).
+void ALiveSpawnerAndFollowerReadAsSuch() {
+  g_memory.clear();
+  PutLiveSpawner();
+  PutLiveFollower();
+  VehicleSpawnerWords spawner;
+  CHECK(ReadVehicleSpawnerWords(kLiveSpawner, &ReadFake, &spawner));
+  CHECK(spawner.entity.bus == kSpawnersBus && spawner.entity.data == kSpawnersData);
+  CHECK(spawner.entity.bus_table == kBusTable);
+  CHECK(spawner.entity.data_table == kSpawnersDataTable && spawner.entity.data_class == kSpawnersDataClass);
+  CHECK(spawner.entity.data_getter == kReflectedDataGetter);
+  CHECK(LooksLikeVehicleSpawner(spawner));
+  CHECK(LooksLikeVehicleSpawnerEntity(spawner));
+  SplineFollowerWords follower;
+  CHECK(ReadSplineFollowerWords(kLiveFollower, &ReadFake, &follower));
+  CHECK(follower.entity.bus == kFollowersBus && follower.entity.data == kFollowersData);
+  CHECK(follower.part_table == kFollowerPartTable);
+  CHECK(follower.entity.data_table == kFollowersDataTable && follower.entity.data_class == kFollowersDataClass);
+  CHECK(follower.state == 2);
+  CHECK(LooksLikeSplineFollower(follower));
+  // Each table only where it is: the one read as the other is refused at once.
+  VehicleSpawnerWords crossed;
+  CHECK(!ReadVehicleSpawnerWords(kLiveFollower, &ReadFake, &crossed));
+  SplineFollowerWords crossed_too;
+  CHECK(!ReadSplineFollowerWords(kLiveSpawner, &ReadFake, &crossed_too));
+}
+
+// A copy of the table on a thread's stack: the table's word, then words that point at readable heap memory
+// holding more of the same.
+void ACopyOfATableOnAStackIsNeither() {
+  g_memory.clear();
+  constexpr uintptr_t kStack = 0x5F2E8FF6A0;
+  const uint64_t heap[] = {0x23A9C4E1F30, 0x23A9C4E2000, 0x23A9C4E2D48, 0x23A9C4E3A10, 0x23A9C4E4100,
+                           0x23A9C4E4F88, 0x23A9C4E5230, 0x23A9C4E6008};
+  for (uint64_t one : heap) {
+    for (uintptr_t k = 0; k < 0x20; k += 8) g_memory[one + k] = heap[(one / 8 + k) % 8];   // pointers to more of the same
+  }
+  for (const uint64_t table : {kVehicleSpawnerTable, kSplineFollowerTable}) {
+    g_memory[kStack] = table;
+    for (uintptr_t k = 8; k <= 0x40; k += 8) g_memory[kStack + k] = heap[k / 8 - 1];
+    g_memory[kStack + kSpawnerHandle] = 0;   // the spawner's own words as a spawner's
+    g_memory[kStack + kSpawnerList] = g_memory[kStack + kSpawnerList + 8] = g_memory[kStack + kSpawnerList + 16] = 0;
+    VehicleSpawnerWords spawner;
+    if (ReadVehicleSpawnerWords(kStack, &ReadFake, &spawner)) {
+      CHECK(spawner.entity.table == kVehicleSpawnerTable);
+      CHECK(!LooksLikeVehicleSpawner(spawner));
+      CHECK(!LooksLikeVehicleSpawnerEntity(spawner));
+    }
+    SplineFollowerWords follower;
+    if (ReadSplineFollowerWords(kStack, &ReadFake, &follower)) {
+      CHECK(follower.entity.table == kSplineFollowerTable);
+      CHECK(!LooksLikeSplineFollower(follower));
+    }
+  }
+}
+
+// What each part of the identity rules out, on the live words.
+void EachPartOfTheIdentityCounts() {
+  g_memory.clear();
+  PutLiveSpawner();
+  PutLiveFollower();
+  VehicleSpawnerWords live;
+  ReadVehicleSpawnerWords(kLiveSpawner, &ReadFake, &live);
+  VehicleSpawnerWords words = live;
+  words.entity.bus_table = 0;   // its bus does not read
+  CHECK(!LooksLikeVehicleSpawnerEntity(words));
+  words = live;
+  words.entity.bus_table = 0x23A9C4E2000;   // a bus whose table is not the game's
+  CHECK(!LooksLikeVehicleSpawnerEntity(words));
+  words = live;
+  words.entity.data_table = 0x23A9C4E2000;   // data whose table is not the game's
+  CHECK(!LooksLikeVehicleSpawnerEntity(words));
+  words = live;
+  words.entity.data_getter = 0x1434333C0;   // an entity there, not reflected data
+  CHECK(!LooksLikeVehicleSpawnerEntity(words));
+  words = live;
+  words.entity.data_class = 0x23A9C4E2000;   // a ClassInfo outside the image
+  CHECK(!LooksLikeVehicleSpawnerEntity(words));
+  words = live;
+  words.entity.data_class = 0x14B277000;   // just past the image's end
+  CHECK(!LooksLikeVehicleSpawnerEntity(words));
+  words = live;
+  words.entity.data = 0;
+  CHECK(!LooksLikeVehicleSpawnerEntity(words));
+  // Another mission's data class and bus table do: only where they lie is asked.
+  words = live;
+  words.entity.data_class = 0x1492C7600;
+  words.entity.bus_table = 0x148831800;
+  CHECK(LooksLikeVehicleSpawnerEntity(words));
+  CHECK(LooksLikeVehicleSpawner(words));
+
+  SplineFollowerWords follower;
+  ReadSplineFollowerWords(kLiveFollower, &ReadFake, &follower);
+  SplineFollowerWords other = follower;
+  other.part_table = 0x23A9C4E2000;
+  CHECK(!LooksLikeSplineFollower(other));
+  other = follower;
+  other.entity.data_getter = 0;
+  CHECK(!LooksLikeSplineFollower(other));
+  other = follower;
+  other.own_read = false;   // its state does not read
+  CHECK(!LooksLikeSplineFollower(other));
+}
+
+// Found in review (2026-12-09), not seen live: the put-back after a faulted call was gated on the whole
+// spawner check, which wants a sane list at +0x190 and a 0 or plausible handle at +0x130: the very words a
+// faulted follow-up was changing. Torn there, nothing of the level's would have been put back (handle, key,
+// living id, place, links). The put-back asks only the entity's identity, and leaves the list to
+// UnquietSpawner, which checks its shape itself; a new make or removal still wants the whole spawner.
+void ATornSpawnerIsStillGivenBack() {
+  g_memory.clear();
+  PutLiveSpawner();
+  g_memory[kLiveSpawner + kSpawnerList + 16] = 0xDB0E10000 - 8;   // capacity before its end
+  VehicleSpawnerWords words;
+  CHECK(ReadVehicleSpawnerWords(kLiveSpawner, &ReadFake, &words));
+  CHECK(!LooksLikeVehicleSpawner(words));
+  CHECK(LooksLikeVehicleSpawnerEntity(words));
+  PutLiveSpawner();
+  g_memory[kLiveSpawner + kSpawnerHandle] = 0xD8C250004;   // half a handle
+  CHECK(ReadVehicleSpawnerWords(kLiveSpawner, &ReadFake, &words));
+  CHECK(!LooksLikeVehicleSpawner(words));
+  CHECK(LooksLikeVehicleSpawnerEntity(words));
+  PutLiveSpawner();
+  g_memory.erase(kLiveSpawner + kSpawnerList + 8);   // its list does not read
+  CHECK(ReadVehicleSpawnerWords(kLiveSpawner, &ReadFake, &words));
+  CHECK(!words.own_read);
+  CHECK(!LooksLikeVehicleSpawner(words));
+  CHECK(LooksLikeVehicleSpawnerEntity(words));
+}
+
+// And what the put-back then does with a torn list: the level's handle, fields and links go back, its list
+// is left as it is (it cannot be told how much room it has) and the refs held for it are let go.
+void ATornListIsLeftToTheGameAndTheRestGivenBack() {
+  Level level;
+  Spawner& s = level.spawner;
+  SpawnerLoan loan{};
+  LendSpawner(s.address(), true, &loan);
+  s.at<uintptr_t>(kSpawnerHandle) = kFilmsHandle;
+  EmptyTheList(s);   // the follow-up began, then the call faulted with its capacity torn
+  uintptr_t* const begin = s.at<uintptr_t*>(kSpawnerList);
+  s.at<uintptr_t*>(kSpawnerList + 16) = begin - 1;
+  const uint32_t cut = ReturnSpawner(s.address(), &loan, kReleases);
+  CHECK((cut & kListUntouched) != 0);
+  CHECK(s.at<uintptr_t>(kSpawnerHandle) == kLevelsHandle);
+  CHECK(s.at<uintptr_t>(kSpawnerPushIds) == 0x1110 && s.at<uintptr_t>(kSpawnerActivityTaker) == 0x4440);
+  CHECK(s.at<uintptr_t*>(kSpawnerList + 8) == begin);   // still empty: the level's refs not written in
+  CHECK(level.refs[0].count == 0 && level.refs[1].count == 0);   // the list let go of them, and so did we
+  CHECK(Freed(&level.refs[0]) && Freed(&level.refs[1]));
 }
 
 }  // namespace
@@ -497,5 +733,10 @@ int main() {
   AScanHitIsASpawnerOnlyWhenWhatFollowsReadsAsOne();
   AScanHitIsAFollowerOnlyWhenWhatFollowsReadsAsOne();
   ASpawnerTheScanMissedStaysKnown();
+  ALiveSpawnerAndFollowerReadAsSuch();
+  ACopyOfATableOnAStackIsNeither();
+  EachPartOfTheIdentityCounts();
+  ATornSpawnerIsStillGivenBack();
+  ATornListIsLeftToTheGameAndTheRestGivenBack();
   return test::Finish("vehicle_spawner_tests");
 }

@@ -219,9 +219,12 @@ struct ReturnOrder {
   uint32_t cut;   // out
 };
 
+// The spawner's identity alone is asked (stage::IsVehicleSpawnerEntity): the call that faulted may have
+// torn its list or handle, the very words given back here (found in review, 2026-12-09: the whole check
+// would have left everything of the level's out). UnquietSpawner checks the list's shape itself.
 uint64_t RunReturn(uint64_t order_address, uint64_t, uint64_t, uint64_t) {
   auto* order = reinterpret_cast<ReturnOrder*>(order_address);
-  if (!stage::IsVehicleSpawner(order->spawner)) return 0;
+  if (!stage::IsVehicleSpawnerEntity(order->spawner)) return 0;
   order->cut = ReturnSpawner(order->spawner, order->loan, GameReleases());
   return 1;
 }
@@ -444,8 +447,9 @@ bool GroundUnder(Record* record) {
 // After a call that faulted while the spawner was still lent (SpawnerLoan::lent): everything the call
 // kept of the level's goes back, in a call of its own on the server's thread, since putting the links
 // back lets go of refs through the game's code. When that call cannot run, the plain fields and links
-// at least are written from here, while the spawner still reads as one; the refs held for the call then
-// stay held.
+// at least are written from here, while the object is still the spawner by its identity
+// (stage::IsVehicleSpawnerEntity: its list and handle may be torn); the refs held for the call then stay
+// held.
 void PutBackAfterFault(uintptr_t spawner, SpawnerLoan* loan, int item) {
   if (!loan->lent) return;
   ReturnOrder order{spawner, loan, 0};
@@ -466,8 +470,8 @@ void PutBackAfterFault(uintptr_t spawner, SpawnerLoan* loan, int item) {
     return;
   }
   loan->lent = false;
-  if (!stage::IsVehicleSpawner(spawner)) {
-    log::Line("vehicles: item %d: the spawner %p no longer reads as one; nothing of the level's was put back", item,
+  if (!stage::IsVehicleSpawnerEntity(spawner)) {
+    log::Line("vehicles: item %d: the spawner %p is no longer one; nothing of the level's was put back", item,
               reinterpret_cast<void*>(spawner));
     return;
   }
