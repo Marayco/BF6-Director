@@ -837,6 +837,7 @@ void Scan() {
   // asked, the Stage page's Refresh among them). After this the thread takes the lock no more.
   std::lock_guard<std::mutex> lock(g_mutex);
   g_status.scanning = false;
+  ++g_status.readings;
 }
 
 // One call into the game at a time: the editor's requests, the keeper of the marks and the making

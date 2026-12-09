@@ -350,6 +350,8 @@ std::atomic<bool> g_exporting{false};
 
 // The actors' clips (core/performance.h): what each actor's soldier was last asked for, tick by tick.
 ClipFollower g_follower;
+// Orders the stage refused before it had read the level, asked again once it has (core AskAgain).
+AskAgain g_ask_again;
 // The actors' walks (core/walk_plan.h): whom the game walks now (plugin/walker.h).
 WalkFollower g_walk_follower;
 
@@ -2061,6 +2063,18 @@ void FollowClips(double time, FilmPace pace) {
     strided = WithStrides(
         doc.shot(), fps, MeasuredGaits(), StridesNow(doc.shot()),
         [game_walks](int item, int walk) { return !game_walks || g_walk_follower.GaveUp(item) == walk; }, time);
+  }
+  // An order the stage refused before it had read the level (right after a swap: about 9 s) is asked
+  // again once it has, from where the playhead is (regression, 2026-12-09). Not one under a cue by hand.
+  std::vector<int> actors;
+  for (const Item& item : doc.shot().items) {
+    if (item.kind == ItemKind::Actor) actors.push_back(item.id);
+  }
+  for (const int item : g_ask_again.Due(stage::Get().readings, actors, [](int item) {
+         const uintptr_t soldier = SoldierOf(item);
+         return soldier != 0 && !g_hand_cues.count(item) && !stage::FilmNote(soldier).empty();
+       })) {
+    g_follower.Forget(item);
   }
   const std::vector<ClipOrder> orders = g_follower.Tick(
       walks ? strided : doc.shot(), time, fps, pace, [](int item) { return static_cast<uint64_t>(SoldierOf(item)); },

@@ -382,4 +382,14 @@ bool ClipFollower::Asked(int item, ClipOrder* out) const {
   return true;
 }
 
+std::vector<int> AskAgain::Due(uint64_t readings, const std::vector<int>& actors, const std::function<bool(int)>& refused) {
+  std::vector<int> due;
+  if (readings == seen_) return due;
+  seen_ = readings;
+  for (const int item : actors) {
+    if (refused && refused(item)) due.push_back(item);
+  }
+  return due;
+}
+
 }  // namespace bf6d

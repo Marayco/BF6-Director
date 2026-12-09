@@ -600,6 +600,34 @@ void AnActorTheFilmForgetsIsAskedAgain() {
   CHECK(follower.Leave().empty());
 }
 
+// Regression (2026-12-09, found in the actor stability audit): the follower asks each thing once, and
+// an order the stage refused was never asked again. Right after a swap (or a level change) the stage
+// refuses every one until it has read the level, about 9 s: the actors stood out of their poses until
+// the playhead moved, and a film played from inside a clip never had him play it at all. Once a reading
+// is done, each actor whose last order was refused is asked again, from where the playhead is.
+void AnOrderRefusedBeforeTheLevelWasReadIsAskedAgainAfter() {
+  AskAgain again;
+  const std::vector<int> actors = {2, 3};
+  const auto refused_two = [](int item) { return item == 2; };
+  CHECK(again.Due(0, actors, refused_two).empty());   // no reading done yet: no answer to give
+  const std::vector<int> due = again.Due(1, actors, refused_two);
+  CHECK(due.size() == 1 && due[0] == 2);              // one refused, one that took
+  CHECK(again.Due(1, actors, refused_two).empty());   // once a reading
+  CHECK(again.Due(2, actors, [](int) { return false; }).empty());
+  CHECK(again.Due(3, actors, refused_two).size() == 1);
+
+  // A film playing from inside his clip: the Play is refused, the film goes on in step, and the follower
+  // would never ask it again. Forgotten, he plays it from where the playhead is.
+  const Shot shot = ShotWith({Make(10, 48, "Kneel")});
+  ClipFollower follower;
+  std::vector<ClipOrder> orders = follower.Tick(shot, 22, 24, FilmPace::Running, OneEach);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::Play, "Kneel", 30));
+  CHECK(follower.Tick(shot, 22.5, 24, FilmPace::Running, OneEach).empty());   // in step: asked once
+  for (const int item : again.Due(4, actors, refused_two)) follower.Forget(item);
+  orders = follower.Tick(shot, 23, 24, FilmPace::Running, OneEach);
+  CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::Play, "Kneel", 32));
+}
+
 void AHandCueInASlowWorldIsPosedBetweenSixtieths() {
   HandCueDriver driver(false);
   HandStep step = driver.Tick(0.0, false, 4);
@@ -901,5 +929,6 @@ int main() {
   AHandCueInASlowWorldIsPosedBetweenSixtieths();
   AFrozenWorldIsPosedAsFinelyAsTheGamePlays();
   AnActorTheFilmForgetsIsAskedAgain();
+  AnOrderRefusedBeforeTheLevelWasReadIsAskedAgainAfter();
   return test::Finish("performance_tests");
 }
