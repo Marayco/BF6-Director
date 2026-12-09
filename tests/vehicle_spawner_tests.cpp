@@ -106,12 +106,21 @@ struct Level {
   bool RefsAsBefore() const { return refs[0].count == 1 && refs[1].count == 1 && entry.count == 1 && !Freed(&refs[0]) && !Freed(&refs[1]); }
 };
 
-// The film's: written over the level's for the call, as RunMake does.
-void WriteOurs(Spawner& s) {
-  s.at<uintptr_t>(kSpawnerHandle) = 0;
-  s.at<uint32_t>(kSpawnerKey) = 0x339363EC;   // an Abrams
-  s.at<uint8_t>(kSpawnerOwnPlace) = 1;
-  for (int i = 0; i < 16; ++i) s.at<float>(kSpawnerPlace + 4 * i) = -1.0f;
+// The film's: written over the level's for the call, as RunMake does (LendFields).
+void WriteOurs(Spawner& s, SpawnerLoan* loan) {
+  SpawnerFields ours = loan->level;
+  ours.handle = 0;
+  ours.key = 0x339363EC;   // an Abrams
+  ours.own = 1;
+  for (float& one : ours.place) one = -1.0f;
+  LendFields(s.address(), ours, loan);
+}
+
+// Ours in for the Unspawn, as RunRemove does (LendFields).
+void PutOursIn(Spawner& s, SpawnerLoan* loan) {
+  SpawnerFields ours = loan->level;
+  ours.handle = kFilmsHandle;
+  LendFields(s.address(), ours, loan);
 }
 
 // What the game's follow-up does to the list as it starts (section 8): every ref let go, so the list
@@ -153,7 +162,7 @@ void AQuietMakeGivesTheLevelEverythingBack() {
   SpawnerLoan loan{};
   LendSpawner(s.address(), true, &loan);
   CHECK(loan.lent);
-  WriteOurs(s);
+  WriteOurs(s, &loan);
   s.at<uintptr_t>(kSpawnerHandle) = kFilmsHandle;   // Spawn made it
   Block made;
   Entry made_entry;
@@ -182,7 +191,7 @@ void AFaultedRemovalGivesTheSpawnerBack() {
   Spawner& s = level.spawner;
   SpawnerLoan loan{};
   LendSpawner(s.address(), true, &loan);
-  s.at<uintptr_t>(kSpawnerHandle) = kFilmsHandle;   // ours in for the Unspawn
+  PutOursIn(s, &loan);   // ours in for the Unspawn
   // Unspawn's follow-up starts: the list emptied, the handle let go, the client's id cleared... and the
   // game's code faults there.
   EmptyTheList(s);
@@ -204,8 +213,8 @@ void AFaultedLoudRemovalGivesTheHandleBack() {
   Spawner& s = level.spawner;
   SpawnerLoan loan{};
   LendSpawner(s.address(), false, &loan);
-  s.at<uintptr_t>(kSpawnerHandle) = kFilmsHandle;
-  CHECK(loan.lent && !loan.quieted);
+  PutOursIn(s, &loan);
+  CHECK(loan.lent && !loan.quieted && loan.fields_lent);
   ReturnSpawner(s.address(), &loan, kReleases);
   CHECK(level.AsBefore());
   CHECK(level.RefsAsBefore());
@@ -218,7 +227,7 @@ void ALoanIsGivenBackOnce() {
   Spawner& s = level.spawner;
   SpawnerLoan loan{};
   LendSpawner(s.address(), true, &loan);
-  WriteOurs(s);
+  WriteOurs(s, &loan);
   ReturnSpawner(s.address(), &loan, kReleases);
   CHECK(!loan.lent);
   const size_t released = g_released.size();
@@ -239,7 +248,7 @@ void AFaultedMakeKeepsTheVehicleItMade() {
   Spawner& s = level.spawner;
   SpawnerLoan loan{};
   LendSpawner(s.address(), true, &loan);
-  WriteOurs(s);
+  WriteOurs(s, &loan);
   // Spawn makes it and its follow-up runs part-way, then faults.
   s.at<uintptr_t>(kSpawnerHandle) = kFilmsHandle;
   Block made;
@@ -264,6 +273,10 @@ void WhatAFaultedMakeMade() {
   // The call took the handle after Spawn returned: that is it, whatever the spawner holds now.
   CHECK(MadeBeforeFault(loan, kFilmsHandle, kLevelsHandle) == kFilmsHandle);
   loan.lent = true;
+  // Lent, but the call faulted before the film's fields went in (in the quiet): Spawn never ran, and a new
+  // handle there is the game's own (its vehicle made again), never the film's.
+  CHECK(MadeBeforeFault(loan, 0, kFilmsHandle) == 0);
+  loan.fields_lent = true;
   CHECK(MadeBeforeFault(loan, 0, kFilmsHandle) == kFilmsHandle);
   CHECK(MadeBeforeFault(loan, 0, 0) == 0);                // Spawn had not made it: ours (0) still there
   CHECK(MadeBeforeFault(loan, 0, kLevelsHandle) == 0);    // the level's own
@@ -283,7 +296,7 @@ void AListNeverMadeIsEmptyAgainAfterAQuietMake() {
   LendSpawner(s.address(), true, &loan);
   CHECK(loan.quiet.list_kept);
   CHECK(loan.quiet.list_count == 0);
-  WriteOurs(s);
+  WriteOurs(s, &loan);
   s.at<uintptr_t>(kSpawnerHandle) = kFilmsHandle;
   Block made;
   Entry made_entry;
@@ -300,7 +313,7 @@ void AListNeverMadeIsEmptyAgainAfterAQuietMake() {
   Spawner& t = other.spawner;
   SpawnerLoan second{};
   LendSpawner(t.address(), true, &second);
-  WriteOurs(t);
+  WriteOurs(t, &second);
   const uint32_t untouched = ReturnSpawner(t.address(), &second, kReleases);
   CHECK(other.AsBefore());
   CHECK(g_freed.empty());
@@ -377,6 +390,54 @@ void AFaultAtAListRefLetsGoOfThoseTaken() {
   CHECK(level.refs[0].count == 1);
   CHECK(level.entry.count == 1);
   CHECK(g_freed.empty() && g_released.empty());
+}
+
+// The level's own vehicle made again by the game: a new handle, key, living id, own-place flag and place.
+constexpr uintptr_t kRespawnedHandle = 0xB000;
+void TheGameMakesItsOwnAgain(Spawner& s) {
+  s.at<uintptr_t>(kSpawnerHandle) = kRespawnedHandle;
+  s.at<uint32_t>(kSpawnerKey) = 0x1234ABCD;
+  s.at<uint32_t>(kSpawnerLiving) = 0x1234ABCD;
+  s.at<uint8_t>(kSpawnerOwnPlace) = 0;
+  for (int i = 0; i < 16; ++i) s.at<float>(kSpawnerPlace + 4 * i) = 100.0f + static_cast<float>(i);
+}
+
+// Found in review (2026-12-09), not seen live: the loan is lent before the quiet (so that a fault in it is
+// given back), but nothing told whether the film's fields had gone in yet. The level's vehicle destroyed and
+// its entry object at +0x1F0 gone, a quiet make faults inside the quiet, Spawn never having run, and is tried
+// again every minute until the game makes its own vehicle again. Had that landed between the call and the
+// keeper's read, the keeper would have taken the level's new vehicle for the one Spawn made (dragged it to the
+// film's place, later taken it away); had it landed before the give-back, the reading kept of the level's
+// handle, key, living id, own-place flag and place would have been written over it, and the level would have
+// lost it. Only fields the film's went over go back, and only a handle there while they were in is the film's.
+void AFaultInTheQuietLeavesTheGamesNewVehicleAlone() {
+  Level level;
+  Spawner& s = level.spawner;
+  s.at<uintptr_t>(kSpawnerActivityRef) = Unreadable();
+  SpawnerLoan loan{};
+  CHECK(!LendUnderGuard(s.address(), true, &loan));
+  CHECK(loan.lent && !loan.fields_lent);
+  TheGameMakesItsOwnAgain(s);
+  level.KeepAsBefore();
+  CHECK(MadeBeforeFault(loan, 0, s.at<uintptr_t>(kSpawnerHandle)) == 0);
+  CHECK(ReturnSpawner(s.address(), &loan, kReleases) == 0);
+  CHECK(level.AsBefore());   // the game's new vehicle and its fields as the game wrote them
+  CHECK(s.at<uintptr_t>(kSpawnerHandle) == kRespawnedHandle);
+  CHECK(s.at<uint32_t>(kSpawnerLiving) == 0x1234ABCD);
+  CHECK(g_freed.empty() && g_released.empty());
+  CHECK(!loan.lent && !loan.fields_lent);
+  // The same at a list ref's block: the refs taken before it let go, the game's fields left alone.
+  Level other;
+  Spawner& t = other.spawner;
+  other.list[1] = Unreadable();
+  SpawnerLoan second{};
+  CHECK(!LendUnderGuard(t.address(), true, &second));
+  TheGameMakesItsOwnAgain(t);
+  other.KeepAsBefore();
+  CHECK(MadeBeforeFault(second, 0, kRespawnedHandle) == 0);
+  ReturnSpawner(t.address(), &second, kReleases);
+  CHECK(other.AsBefore());
+  CHECK(other.refs[0].count == 1);
 }
 
 // What a live vehicle spawner reads as: its table, its bus (an object of the game's) and data (a reflected
@@ -706,7 +767,7 @@ void ATornListIsLeftToTheGameAndTheRestGivenBack() {
   Spawner& s = level.spawner;
   SpawnerLoan loan{};
   LendSpawner(s.address(), true, &loan);
-  s.at<uintptr_t>(kSpawnerHandle) = kFilmsHandle;
+  PutOursIn(s, &loan);
   EmptyTheList(s);   // the follow-up began, then the call faulted with its capacity torn
   uintptr_t* const begin = s.at<uintptr_t*>(kSpawnerList);
   s.at<uintptr_t*>(kSpawnerList + 16) = begin - 1;
@@ -763,7 +824,7 @@ void AFaultedRemovalIsGivenBackWhole() {
   Port game([](Port& p, std::string* error) {
     Spawner& s = p.level.spawner;
     LendSpawner(s.address(), true, &p.loan);
-    s.at<uintptr_t>(kSpawnerHandle) = kFilmsHandle;   // ours in for the Unspawn
+    PutOursIn(s, &p.loan);                            // ours in for the Unspawn
     EmptyTheList(s);                                  // its follow-up begins...
     s.at<uintptr_t>(kSpawnerHandle) = 0;
     s.at<uint64_t>(kSpawnerClientId) = 0;
@@ -793,7 +854,7 @@ void AFaultedMakeKeepsWhatItMadeThroughThePort() {
   Port game([](Port& p, std::string* error) {
     Spawner& s = p.level.spawner;
     LendSpawner(s.address(), true, &p.loan);
-    WriteOurs(s);
+    WriteOurs(s, &p.loan);
     s.at<uintptr_t>(kSpawnerHandle) = kFilmsHandle;   // Spawn made it, then its follow-up faulted
     EmptyTheList(s);
     *error = kFaultText;
@@ -824,13 +885,106 @@ void AFaultedMakeKeepsWhatItMadeThroughThePort() {
   // One that faulted before Spawn made anything keeps nothing, and still gives the level's back.
   Port early([](Port& p, std::string* error) {
     LendSpawner(p.level.spawner.address(), true, &p.loan);
-    WriteOurs(p.level.spawner);
+    WriteOurs(p.level.spawner, &p.loan);
     *error = kFaultText;
     return SpawnerCallEnd::kFaulted;
   });
   CHECK(MakeOnLentSpawner(early.port, &early.loan, &early.taken, &made, &error) == SpawnerCallEnd::kFaulted);
   CHECK(made == 0);
   CHECK(early.level.AsBefore());
+}
+
+// The keeper's make as the review found it could go wrong (AFaultInTheQuietLeavesTheGamesNewVehicleAlone): it
+// faults in the quiet at the entry object of a vehicle the level lost, and the game makes its own again before
+// the keeper reads the spawner. Nothing is the film's, and the game's new vehicle stays the level's.
+void AMakeThatFaultedInTheQuietAdoptsNothing() {
+  Port game([](Port& p, std::string* error) {
+    Spawner& s = p.level.spawner;
+    s.at<uintptr_t>(kSpawnerActivityRef) = Unreadable();
+    if (LendUnderGuard(s.address(), true, &p.loan)) return SpawnerCallEnd::kRan;   // never: it faults
+    *error = kFaultText;
+    TheGameMakesItsOwnAgain(s);
+    p.level.KeepAsBefore();
+    return SpawnerCallEnd::kFaulted;
+  });
+  uintptr_t made = 0;
+  std::string error;
+  CHECK(MakeOnLentSpawner(game.port, &game.loan, &game.taken, &made, &error) == SpawnerCallEnd::kFaulted);
+  CHECK(made == 0);
+  CHECK((game.steps == std::vector<std::string>{"call", "handle", "give back"}));
+  CHECK(game.level.AsBefore());
+  CHECK(game.level.spawner.at<uintptr_t>(kSpawnerHandle) == kRespawnedHandle);
+  CHECK(!game.loan.lent);
+}
+
+// What the keeper writes from its own thread when the give-back could not run on the server's
+// (PutBackAfterFault): a test's memory, every write told.
+std::vector<std::pair<uintptr_t, size_t>> g_writes;
+bool g_writes_fail = false;
+bool WriteFake(uintptr_t address, const void* in, size_t size) {
+  g_writes.push_back({address, size});
+  if (g_writes_fail) return false;
+  std::memcpy(reinterpret_cast<void*>(address), in, size);
+  return true;
+}
+
+// Found in review (2026-12-09), not seen live, the keeper's own put-back: as ReturnSpawner, it wrote the reading
+// kept of the level's fields whether or not the film's had gone in, over a vehicle the game had made again
+// since. Only fields the film's went over are written back, and the links only when the quiet cut them.
+void APlainGiveBackWritesOnlyWhatTheFilmChanged() {
+  // A fault in the quiet: nothing of the film's went in, the game made its own again. Nothing is written.
+  Level level;
+  Spawner& s = level.spawner;
+  s.at<uintptr_t>(kSpawnerActivityRef) = Unreadable();
+  SpawnerLoan loan{};
+  CHECK(!LendUnderGuard(s.address(), true, &loan));
+  TheGameMakesItsOwnAgain(s);
+  level.KeepAsBefore();
+  g_writes.clear();
+  PlainGiveBack back = GiveBackPlainly(s.address(), &loan, &WriteFake);
+  CHECK(!back.fields && !back.links && back.written);
+  CHECK(g_writes.empty());
+  CHECK(level.AsBefore());
+  CHECK(!loan.lent && !loan.fields_lent);
+
+  // A make that faulted with the film's in and the links cut: the level's fields and links back, nothing else
+  // (the list and the entry object are the game's code to put right).
+  Level made;
+  Spawner& m = made.spawner;
+  SpawnerLoan second{};
+  LendSpawner(m.address(), true, &second);
+  WriteOurs(m, &second);
+  m.at<uintptr_t>(kSpawnerHandle) = kFilmsHandle;
+  g_writes.clear();
+  back = GiveBackPlainly(m.address(), &second, &WriteFake);
+  CHECK(back.fields && back.links && back.written);
+  CHECK(m.at<uintptr_t>(kSpawnerHandle) == kLevelsHandle && m.at<uint32_t>(kSpawnerKey) == 0xC309770C);
+  CHECK(m.at<float>(kSpawnerPlace) == 1.0f && m.at<float>(kSpawnerPlace + 60) == 16.0f);
+  CHECK(m.at<uintptr_t>(kSpawnerPushIds) == 0x1110 && m.at<uintptr_t>(kSpawnerActivityTaker) == 0x4440);
+  CHECK(g_writes.size() == 6);
+  CHECK(!second.lent && !second.fields_lent);
+
+  // A loud removal that faulted: its fields back, no links (none were cut).
+  Level loud;
+  Spawner& l = loud.spawner;
+  SpawnerLoan third{};
+  LendSpawner(l.address(), false, &third);
+  PutOursIn(l, &third);
+  g_writes.clear();
+  back = GiveBackPlainly(l.address(), &third, &WriteFake);
+  CHECK(back.fields && !back.links && back.written);
+  CHECK(g_writes.size() == 5);
+  CHECK(loud.AsBefore());
+
+  // A write that does not go through is told.
+  Level torn;
+  SpawnerLoan fourth{};
+  LendSpawner(torn.spawner.address(), false, &fourth);
+  PutOursIn(torn.spawner, &fourth);
+  g_writes_fail = true;
+  back = GiveBackPlainly(torn.spawner.address(), &fourth, &WriteFake);
+  g_writes_fail = false;
+  CHECK(back.fields && !back.written);
 }
 
 }  // namespace
@@ -846,6 +1000,7 @@ int main() {
   AListTooLongIsLeftToTheGame();
   AFaultAtTheEntryObjectLeavesTheLevelsLinks();
   AFaultAtAListRefLetsGoOfThoseTaken();
+  AFaultInTheQuietLeavesTheGamesNewVehicleAlone();
   AScanHitIsASpawnerOnlyWhenWhatFollowsReadsAsOne();
   AScanHitIsAFollowerOnlyWhenWhatFollowsReadsAsOne();
   ASpawnerTheScanMissedStaysKnown();
@@ -857,5 +1012,7 @@ int main() {
   HowACallOnASpawnerEnded();
   AFaultedRemovalIsGivenBackWhole();
   AFaultedMakeKeepsWhatItMadeThroughThePort();
+  AMakeThatFaultedInTheQuietAdoptsNothing();
+  APlainGiveBackWritesOnlyWhatTheFilmChanged();
   return test::Finish("vehicle_spawner_tests");
 }

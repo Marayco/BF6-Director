@@ -174,7 +174,9 @@ uint64_t RunMake(uint64_t order_address, uint64_t, uint64_t, uint64_t) {
   ours.key = order->key;
   ours.own = 1;
   std::memcpy(ours.place, order->place, sizeof(ours.place));
-  WriteSpawnerFields(spawner, ours);
+  // The loan marked before the first of the film's fields goes in: a fault before it (in the quiet) leaves
+  // the spawner's fields to the game, never taken for the film's or written over (core LendFields).
+  LendFields(spawner, ours, &order->loan);
   order->spawned = reinterpret_cast<GameCall>(kSpawn)(spawner, 0, 0, 0);
   order->handle = *reinterpret_cast<uintptr_t*>(spawner + kSpawnerHandle);
   order->cut = ReturnSpawner(spawner, &order->loan, GameReleases());
@@ -203,7 +205,9 @@ uint64_t RunRemove(uint64_t order_address, uint64_t, uint64_t, uint64_t) {
   const uintptr_t spawner = order->spawner;
   if (!stage::IsVehicleSpawner(spawner)) return 0;
   LendSpawner(spawner, order->quiet, &order->loan);
-  *reinterpret_cast<uintptr_t*>(spawner + kSpawnerHandle) = order->handle;
+  SpawnerFields ours = order->loan.level;   // the level's, but for the handle
+  ours.handle = order->handle;
+  LendFields(spawner, ours, &order->loan);
   order->thread = GetCurrentThreadId();
   order->from = __rdtsc();
   order->result = reinterpret_cast<GameCall>(kUnspawn)(spawner, 0, 0, 0);
@@ -453,12 +457,17 @@ SpawnerCallEnd CallSpawner(uint64_t (*function)(uint64_t, uint64_t, uint64_t, ui
   return SpawnerCallEndOf(called, ran, *error);
 }
 
+// The game's memory as core GiveBackPlainly writes it.
+bool WriteGame(uintptr_t address, const void* in, size_t size) {
+  return address >= 0x10000 && xhook::memory::WriteSafe(address, in, size);
+}
+
 // After a call that faulted while the spawner was still lent (SpawnerLoan::lent): everything the call
 // kept of the level's goes back, in a call of its own on the server's thread, since putting the links
-// back lets go of refs through the game's code. When that call cannot run, the plain fields and links
-// at least are written from here, while the object is still the spawner by its identity
-// (stage::IsVehicleSpawnerEntity: its list and handle may be torn); the refs held for the call then stay
-// held.
+// back lets go of refs through the game's code. When that call cannot run, the plain fields (if the
+// film's went in) and links (if the quiet cut them) at least are written from here, while the object is
+// still the spawner by its identity (stage::IsVehicleSpawnerEntity: its list and handle may be torn);
+// the refs held for the call then stay held.
 void PutBackAfterFault(uintptr_t spawner, SpawnerLoan* loan, int item) {
   if (!loan->lent) return;
   ReturnOrder order{spawner, loan, 0};
@@ -478,29 +487,30 @@ void PutBackAfterFault(uintptr_t spawner, SpawnerLoan* loan, int item) {
               reinterpret_cast<void*>(spawner), error.c_str());
     return;
   }
-  loan->lent = false;
   if (!stage::IsVehicleSpawnerEntity(spawner)) {
+    loan->lent = false;
+    loan->fields_lent = false;
     log::Line("vehicles: item %d: the spawner %p is no longer one; nothing of the level's was put back", item,
               reinterpret_cast<void*>(spawner));
     return;
   }
-  const SpawnerFields& level = loan->level;
-  bool written = xhook::memory::WriteSafe(spawner + kSpawnerHandle, &level.handle, sizeof(level.handle)) &&
-                 xhook::memory::WriteSafe(spawner + kSpawnerKey, &level.key, sizeof(level.key)) &&
-                 xhook::memory::WriteSafe(spawner + kSpawnerLiving, &level.living, sizeof(level.living)) &&
-                 xhook::memory::WriteSafe(spawner + kSpawnerOwnPlace, &level.own, sizeof(level.own)) &&
-                 xhook::memory::WriteSafe(spawner + kSpawnerPlace, level.place, sizeof(level.place));
-  if (loan->quieted && loan->quiet.links_cut) {
-    // The four plain links side by side (+0x1D0 to +0x1E8); a quiet that stopped before it cut them left
-    // them as they were.
-    const uintptr_t links[4] = {loan->quiet.push_ids, loan->quiet.push_value, loan->quiet.activity,
-                                loan->quiet.activity_taker};
-    written = xhook::memory::WriteSafe(spawner + kSpawnerPushIds, links, sizeof(links)) && written;
+  // Only what the call changed (found in review, 2026-12-09: the fields were written whatever the call
+  // came to, and after a fault in the quiet that was a stale reading over a vehicle the game made since).
+  const PlainGiveBack back = GiveBackPlainly(spawner, loan, &WriteGame);
+  const char* what = back.fields && back.links ? "its fields and links"
+                     : back.fields              ? "its fields"
+                     : back.links               ? "its links"
+                                                : nullptr;
+  if (!what) {
+    log::Line("vehicles: item %d: the spawner %p could not be given back on the server's thread (%s); nothing of the "
+              "film's had gone in, so nothing is written from here, its list and entry object left as they are",
+              item, reinterpret_cast<void*>(spawner), error.empty() ? "it refused" : error.c_str());
+    return;
   }
-  log::Line("vehicles: item %d: the spawner %p could not be given back on the server's thread (%s); its fields and "
-            "links %s from here, its list and entry object left as they are",
-            item, reinterpret_cast<void*>(spawner), error.empty() ? "it refused" : error.c_str(),
-            written ? "written back" : "could not be written back");
+  log::Line("vehicles: item %d: the spawner %p could not be given back on the server's thread (%s); %s %s from "
+            "here, its list and entry object left as they are",
+            item, reinterpret_cast<void*>(spawner), error.empty() ? "it refused" : error.c_str(), what,
+            back.written ? "written back" : "could not be written back");
 }
 
 // Makes the record's vehicle. Returns after one try, whatever came of it.

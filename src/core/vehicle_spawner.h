@@ -109,21 +109,40 @@ uint32_t UnquietSpawner(uintptr_t spawner, const QuietFields& level, const Spawn
 struct SpawnerLoan {
   SpawnerFields level;
   QuietFields quiet;
-  bool quieted;   // a quiet call: QuietSpawner began, and the links go back as far as it came
-  bool lent;      // the level's are kept and the spawner may hold the film's: a call that faults now
-                  // leaves it so, and the level's must be put back (ReturnSpawner)
+  bool quieted;       // a quiet call: QuietSpawner began, and the links go back as far as it came
+  bool lent;          // the level's are kept and the spawner may hold the film's: a call that faults now
+                      // leaves it so, and the level's must be put back (ReturnSpawner)
+  bool fields_lent;   // the film's fields went in (LendFields): the level's go back over them. Until then
+                      // the spawner's fields are the level's, or what the game wrote since (its own vehicle
+                      // made again): never written over with the reading kept, nor taken for the film's
 };
 // Keeps the level's fields (and, quiet, its links) in `loan`, marked lent before the first write to the
-// spawner, so that a fault anywhere after (in the quiet too) leaves a loan ReturnSpawner gives back. Before
-// the film's are written.
+// spawner, so that a fault anywhere after (in the quiet too) leaves a loan ReturnSpawner gives back. Then
+// the film's go in (LendFields).
 void LendSpawner(uintptr_t spawner, bool quiet, SpawnerLoan* loan);
-// Puts back what LendSpawner kept: the fields, then the links. Nothing when not lent. The kCut* bits
-// (0 when not quiet).
+// Writes the film's fields over the level's, the loan marked `fields_lent` before the first of them.
+void LendFields(uintptr_t spawner, const SpawnerFields& ours, SpawnerLoan* loan);
+// Puts back what LendSpawner kept: the fields (only when the film's went in), then the links. Nothing when
+// not lent. The kCut* bits (0 when not quiet).
 uint32_t ReturnSpawner(uintptr_t spawner, SpawnerLoan* loan, const SpawnerReleases& releases);
+
+// Writes `size` bytes at `address`: false when they do not write (the plugin's xhook::memory::WriteSafe; a
+// test's own).
+using WriteMemory = bool (*)(uintptr_t address, const void* in, size_t size);
+// What the keeper writes back from its own thread when the level's could not be given back on the server's
+// (plugin/vehicles.cpp PutBackAfterFault): the level's fields when the film's went in, the four plain links
+// when the quiet cut them; never the list or the entry object (letting go of their refs is the game's code).
+// The loan is given back (no longer lent) first.
+struct PlainGiveBack {
+  bool fields;    // the level's fields were to be written back
+  bool links;     // and the four plain links
+  bool written;   // every write asked went through
+};
+PlainGiveBack GiveBackPlainly(uintptr_t spawner, SpawnerLoan* loan, WriteMemory write);
 
 // The vehicle a make that faulted had made, read off the spawner before it is put back: `taken`, the
 // handle the call took after Spawn returned (0 when it did not get so far); `handle_now`, the spawner's
-// handle read after the fault. 0 for none.
+// handle read after the fault, which is the film's only while the film's fields are in. 0 for none.
 uintptr_t MadeBeforeFault(const SpawnerLoan& loan, uintptr_t taken, uintptr_t handle_now);
 
 // How a call into the game on a lent spawner ended.

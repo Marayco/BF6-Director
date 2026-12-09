@@ -159,6 +159,7 @@ void LendSpawner(uintptr_t spawner, bool quiet, SpawnerLoan* loan) {
   loan->quiet.entry_held = false;
   loan->quiet.links_cut = false;
   loan->quieted = quiet;
+  loan->fields_lent = false;
   // Lent before the first write (found in review, 2026-12-09: only once the quiet was over, so a fault in it
   // left the links cut and a loan nobody gave back).
   loan->lent = true;
@@ -166,20 +167,59 @@ void LendSpawner(uintptr_t spawner, bool quiet, SpawnerLoan* loan) {
   if (quiet) QuietSpawner(spawner, &loan->quiet);
 }
 
+void LendFields(uintptr_t spawner, const SpawnerFields& ours, SpawnerLoan* loan) {
+  // Marked before the first write, as `lent` is: a call stopped after it gives the level's back over the
+  // film's, one stopped before it (in the quiet) leaves the fields to the game.
+  loan->fields_lent = true;
+  Recorded();
+  WriteSpawnerFields(spawner, ours);
+}
+
+PlainGiveBack GiveBackPlainly(uintptr_t spawner, SpawnerLoan* loan, WriteMemory write) {
+  PlainGiveBack back{loan->fields_lent, loan->quieted && loan->quiet.links_cut, true};
+  loan->lent = false;
+  loan->fields_lent = false;
+  // The fields only if the film's went over them: else they are the level's, or what the game wrote since,
+  // and the reading kept would go over the game's own (found in review, 2026-12-09).
+  if (back.fields) {
+    const SpawnerFields& level = loan->level;
+    back.written = write(spawner + kSpawnerHandle, &level.handle, sizeof(level.handle)) &&
+                   write(spawner + kSpawnerKey, &level.key, sizeof(level.key)) &&
+                   write(spawner + kSpawnerLiving, &level.living, sizeof(level.living)) &&
+                   write(spawner + kSpawnerOwnPlace, &level.own, sizeof(level.own)) &&
+                   write(spawner + kSpawnerPlace, level.place, sizeof(level.place));
+  }
+  // The four plain links side by side (+0x1D0 to +0x1E8); a quiet that stopped before it cut them left
+  // them as they were.
+  if (back.links) {
+    const uintptr_t links[4] = {loan->quiet.push_ids, loan->quiet.push_value, loan->quiet.activity,
+                                loan->quiet.activity_taker};
+    back.written = write(spawner + kSpawnerPushIds, links, sizeof(links)) && back.written;
+  }
+  return back;
+}
+
 uint32_t ReturnSpawner(uintptr_t spawner, SpawnerLoan* loan, const SpawnerReleases& releases) {
   if (!loan->lent) return 0;
   // No longer lent from the first step: if the game's release code faults part-way, the links are not
   // put back a second time (their refs would be let go twice).
   loan->lent = false;
-  WriteSpawnerFields(spawner, loan->level);
+  const bool fields = loan->fields_lent;
+  loan->fields_lent = false;
+  // The level's fields go back only over the film's (found in review, 2026-12-09: written whenever lent, so
+  // after a fault in the quiet, before the film's went in, the reading kept went over a vehicle the game had
+  // made again since, and the level lost it).
+  if (fields) WriteSpawnerFields(spawner, loan->level);
   return loan->quieted ? UnquietSpawner(spawner, loan->quiet, releases) : 0;
 }
 
 uintptr_t MadeBeforeFault(const SpawnerLoan& loan, uintptr_t taken, uintptr_t handle_now) {
   if (taken) return taken;
-  // A make writes 0 for the film's handle: while lent, anything else there but the level's own is the
-  // vehicle Spawn made.
-  if (!loan.lent || handle_now == 0 || handle_now == loan.level.handle) return 0;
+  // A make writes 0 for the film's handle: while the film's fields are in, anything else there but the
+  // level's own is the vehicle Spawn made. Before they went in (a fault in the quiet) Spawn never ran, and a
+  // new handle there is the game's own vehicle made again (found in review, 2026-12-09: it was taken for the
+  // film's).
+  if (!loan.lent || !loan.fields_lent || handle_now == 0 || handle_now == loan.level.handle) return 0;
   return handle_now;
 }
 
