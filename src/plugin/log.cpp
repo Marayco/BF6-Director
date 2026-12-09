@@ -22,6 +22,35 @@ void Open(const std::wstring& path) {
                        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 }
 
+namespace {
+
+// The log line of `message`, with its time and the process; its length, or 0.
+int Format(const char* message, char (&line)[1200]) {
+  SYSTEMTIME t;
+  GetLocalTime(&t);
+  const int n = std::snprintf(line, sizeof(line), "%04u-%02u-%02uT%02u:%02u:%02u.%03u [pid %lu] %s\r\n", t.wYear,
+                              t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
+                              GetCurrentProcessId(), message);
+  if (n <= 0) return 0;
+  return n < static_cast<int>(sizeof(line)) ? n : static_cast<int>(sizeof(line)) - 1;
+}
+
+}  // namespace
+
+void Fatal(const char* text) {
+  char line[1200];
+  const int n = Format(text, line);
+  if (n <= 0) return;
+  // Taken when it is free, so lines do not mix; written anyway when it is not (this thread may hold
+  // it). The file handle is only ever closed at unload, by the thread that serves the pipe.
+  std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
+  const HANDLE file = g_file;
+  if (file == INVALID_HANDLE_VALUE) return;
+  DWORD written = 0;
+  WriteFile(file, line, static_cast<DWORD>(n), &written, nullptr);
+  FlushFileBuffers(file);
+}
+
 void Line(const char* format, ...) {
   char message[1024];
   va_list args;

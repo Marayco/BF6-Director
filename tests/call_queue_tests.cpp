@@ -69,19 +69,24 @@ void TestACallNobodyPickedUpIsWithdrawn() {
 void TestACallThatHasStartedIsWaitedFor() {
   // Once the engine thread is inside the call, the caller cannot walk away from it: the
   // answer is the call's own, even if it takes longer than the caller meant to wait.
+  // The engine has the caller's whole wait to pick the call up (a busy machine kept it from
+  // doing so within 40 ms: the gate of 2026-12-09 failed here), and the call lasts until well
+  // after that wait is over, wherever in it the call began.
+  constexpr uint32_t kWait = 1000;
   CallQueue queue;
   std::atomic<bool> stop{false};
+  const auto asked = std::chrono::steady_clock::now();
   std::thread engine([&] {
     while (!stop) {
       queue.Drain([&](const CallQueue::Call&, uint64_t* value, uint32_t*) {
-        Pause(150);
+        std::this_thread::sleep_until(asked + std::chrono::milliseconds(kWait + 200));
         *value = 5;
         return true;
       });
       Pause(1);
     }
   });
-  const CallQueue::Result result = queue.Submit({0x1, {}}, 40);
+  const CallQueue::Result result = queue.Submit({0x1, {}}, kWait);
   stop = true;
   engine.join();
   CHECK(result.outcome == CallQueue::Outcome::Done);

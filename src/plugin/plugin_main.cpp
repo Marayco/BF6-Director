@@ -23,6 +23,7 @@
 #include "plugin/game_input.h"
 #include "plugin/game_window.h"
 #include "plugin/keys.h"
+#include "plugin/last_words.h"
 #include "plugin/lights.h"
 #include "plugin/vehicles.h"
 #include "plugin/log.h"
@@ -60,6 +61,8 @@ bool ForeignHostAllowed() {
 DWORD WINAPI Worker(LPVOID) {
   using namespace bf6d;
   log::Open(ModuleDirectory(g_self) + L"\\bf6director.log");
+  // From here an abort in the plugin's code leaves its stack in the log.
+  last_words::Install();
 
   Context context;
   context.self = g_self;
@@ -73,6 +76,7 @@ DWORD WINAPI Worker(LPVOID) {
     if (!ForeignHostAllowed()) {
       log::Line("refusing: unsupported executable %s (timestamp %u, image size 0x%X)",
                 context.exe.name.c_str(), context.exe.timestamp, context.exe.size_of_image);
+      last_words::Uninstall();
       log::Close();
       FreeLibraryAndExitThread(g_self, 0);
     }
@@ -133,11 +137,13 @@ DWORD WINAPI Worker(LPVOID) {
   world_time::Shutdown();
   const bool tables_clean = vtable_probe::RemoveAll();
   if (!safe_point::RemoveAll() || !tables_clean || !picture_clean || !tap_clean || !window_clean || !input_clean) {
+    // Mapped for good, with threads of ours perhaps still in it: its last words stay in.
     log::Line("a probe could not be removed: staying mapped, no longer serving");
     log::Close();
     ExitThread(0);
   }
   log::Line(served ? "unloading on request" : "unloading: command pipe unavailable");
+  last_words::Uninstall();
   log::Close();
   FreeLibraryAndExitThread(g_self, 0);
 }

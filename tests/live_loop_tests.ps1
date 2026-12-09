@@ -21,6 +21,9 @@ function Check([string]$name, $condition) {
   if (-not $condition) {
     $script:failures++
     Write-Host "FAIL $name"
+    # What the last call of bf6d said, so a run that fails from some point on shows why (the gate of
+    # 2026-12-09 failed 96 checks in a row and said nothing more).
+    if ($script:lastTool) { Write-Host "  last bf6d: $script:lastTool" }
   }
 }
 
@@ -64,7 +67,10 @@ function Tool {
   $json = $null
   $last = ($out | Select-Object -Last 1)
   if ($last) { try { $json = "$last" | ConvertFrom-Json } catch { $json = $null } }
-  [pscustomobject]@{ code = $code; json = $json; raw = ($out -join "`n") }
+  $raw = ($out -join "`n")
+  $said = if ($raw.Length -gt 300) { $raw.Substring(0, 300) + '...' } else { $raw }
+  $script:lastTool = "$($args -join ' ') -> $code`: $said"
+  [pscustomobject]@{ code = $code; json = $json; raw = $raw }
 }
 
 function Start-Stub([bool]$allowForeign, [string]$mode = '') {
@@ -234,6 +240,23 @@ try {
     (Test-Path $liveSource) -and "$($r.json.error)" -match 'unsupported')
   Stop-Stub $a
   Remove-Item $liveSource -ErrorAction SilentlyContinue
+
+  # The plugin's last words (plugin/last_words.h): an abort in its code, std::terminate's default,
+  # leaves the stack in the log before the process goes (regression, 2026-12-09: the gate's stand-in
+  # died twice at abort, 0xC0000409, and nothing said where from).
+  $dying = Start-Stub $true
+  $null = Tool inject --pid $dying.id --dll $dll
+  $r = Tool cmd --pid $dying.id crash
+  Check 'crash: has to be told how' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
+  $null = Tool cmd --pid $dying.id crash terminate --timeout 3000
+  $gone = $dying.proc.WaitForExit(10000)
+  $words = @(Get-Content $log -Tail 120 | Where-Object { $_ -match "\[pid $($dying.id)\] (fatal: |  #)" })
+  if (-not ($words | Where-Object { $_ -match 'fatal: abort' })) { Write-Host "  last words: $($words -join ' / ')" }
+  Check 'crash: the stand-in ends, without a report to Windows' ($gone -and $dying.proc.ExitCode -eq 3)
+  Check 'crash: the log says it was an abort' (@($words | Where-Object { $_ -match 'fatal: abort on thread \d+' }).Count -eq 1)
+  Check 'crash: and gives the plugin''s frames as offsets the map names' (
+    @($words | Where-Object { $_ -match '  #\d+ bf6director-[^ ]+\.dll\+0x[0-9A-F]+$' }).Count -ge 3)
+  Stop-Stub $dying
 
   # 2. With the explicit opt-in the probe layer runs in a foreign process.
   $b = Start-Stub $true
@@ -735,12 +758,18 @@ try {
   $r = Tool cmd --pid $b.id film key
   Check 'film: on a frame without a key, the key goes there' ($r.code -eq 0 -and "$($r.json.keys)" -eq '0 15 30' -and
     $r.json.playhead -eq 15)
+  # At a quarter of the speed, so the cinematic (half a second at 60 frames a second) is still under
+  # way after the three calls of bf6d below: on a busy machine each takes a few hundred ms, and the
+  # gate of 2026-12-09 read the camera after the film had ended. Back to full speed for its end.
+  $null = Tool cmd --pid $b.id film speed 0.25
   $r = Tool cmd --pid $b.id film play cinematic
   Check 'film: the cinematic plays from the first key' ($r.code -eq 0 -and $r.json.playing -eq $true -and $r.json.playhead -eq 0)
   $null = ReadWhen { (Tool cmd --pid $b.id film state).json } { param($p) $p.time -gt 3 }
   $s = (Tool cmd --pid $b.id fly state).json
   $p = (Tool cmd --pid $b.id film state).json
+  if (-not ($p.playing -eq $true -and $s.x -gt 0.1 -and $s.x -lt 9.9)) { Write-Host "  playing: playing $($p.playing), time $($p.time), x $($s.x)" }
   Check 'film: playing, the camera moves along on its own' ($p.playing -eq $true -and $s.x -gt 0.1 -and $s.x -lt 9.9)
+  $null = Tool cmd --pid $b.id film speed 1
   $deadline = (Get-Date).AddSeconds(5)
   do {
     Start-Sleep -Milliseconds 50
@@ -775,7 +804,10 @@ try {
   $r = Tool cmd --pid $b.id film speed 1
   Check 'film: the key dropped while playing is taken away again' ("$($r.json.keys)" -eq '0 15 30')
   # N in the director's own view: the film plays and the camera stays where the director put it;
-  # only Play cinematic flies it.
+  # only Play cinematic flies it. At a quarter of the speed, so the film (two thirds of a second) is
+  # still playing when it is paused and the cinematic below is still under way when the camera is
+  # read (as above).
+  $null = Tool cmd --pid $b.id film speed 0.25
   $null = Tool cmd --pid $b.id film playhead 0
   $r = Tool cmd --pid $b.id film pause
   Start-Sleep -Milliseconds 300
@@ -792,6 +824,7 @@ try {
   $null = ReadWhen { (Tool cmd --pid $b.id film state).json } { param($p) $p.time -gt 3 }
   $s = (Tool cmd --pid $b.id fly state).json
   Check 'film view free: a playing film carries the camera along' ($s.x -gt 0.05 -and $s.x -lt 9.95 -and -not (Near $s.y 2))
+  $null = Tool cmd --pid $b.id film speed 1
   $deadline = (Get-Date).AddSeconds(5)
   do {
     Start-Sleep -Milliseconds 50
@@ -1549,11 +1582,13 @@ try {
     Start-Sleep -Milliseconds 700
     $r = Tool cmd --pid $g.id film state --timeout 3000
     Check 'ui fault: the director''s lock is let go (film state answers)' ($r.code -eq 0 -and $null -ne $r.json)
-    $after = (Tool cmd --pid $g.id ui state).json
+    # Waited for, not slept on: the new editor's first frames come later on a busy machine, or with a
+    # debugger on the stand-in (the fault goes to it first).
+    $after = ReadWhen { (Tool cmd --pid $g.id ui state).json } { param($u) $u.frames -gt ($before.frames + 3) }
     Check 'ui fault: counted once, and the drawing is not switched off' ($after.editor_faults -eq ($before.editor_faults + 1) -and
       $after.editor_fault -eq '0xC0000005' -and "$($after.problem)" -eq '')
-    Check 'ui fault: a new editor is drawn after it' ($after.frames -gt ($before.frames + 3) -and
-      (U64Of (Tool cmd --pid $g.id r $g.drawnPixels 8)) -gt 500)
+    $drawn = ReadWhen { U64Of (Tool cmd --pid $g.id r $g.drawnPixels 8) } { param($d) $d -gt 500 }
+    Check 'ui fault: a new editor is drawn after it' ($after.frames -gt ($before.frames + 3) -and $drawn -gt 500)
 
     # Leaving with the interface up: the present call is the host's own again, and the host
     # goes on presenting.

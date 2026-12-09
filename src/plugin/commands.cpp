@@ -36,6 +36,7 @@
 #include "plugin/free_camera.h"
 #include "plugin/game_window.h"
 #include "plugin/keys.h"
+#include "plugin/last_words.h"
 #include "plugin/native_cursor.h"
 #include "plugin/overlay.h"
 #include "plugin/record.h"
@@ -3450,6 +3451,13 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
     if (t.size() != 2) return protocol::Error("usage: log <text>");
     log::Line("note: %s", t[1].c_str());
     return Reply().Bool("ok", true).Done();
+  }
+  // crash terminate|abort: ends the process the way the gate's stand-ins died, so the loop test can
+  // see the plugin's last words (plugin/last_words.h). Never in the game.
+  if (name == "crash") {
+    if (context.build) return protocol::Error("refused: crash is for the stand-in the tests run, never the game");
+    if (t.size() != 2 || (t[1] != "terminate" && t[1] != "abort")) return protocol::Error("usage: crash terminate|abort");
+    last_words::DieForTest(t[1] == "terminate");
   }
   if (name == "unload") {
     *unload = true;
