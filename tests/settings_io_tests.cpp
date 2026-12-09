@@ -253,6 +253,30 @@ void TestTheStillsChoicesComeBack() {
   CHECK(back.still == chosen.still);
 }
 
+// The shelf of the animation browser (core/pose_shelf.h): poses, starred clips and the clips used
+// last are the person's, kept with the settings ("shelf" in the file) and read back as they were. A
+// file without one (every file before) gives an empty shelf.
+void TestTheShelfComesBack() {
+  bool ok = false;
+  const Settings old = Read(R"({"format": "bf6-director-settings", "version": 2})", &ok);
+  CHECK(ok && old.shelf.poses.empty() && old.shelf.favourites.empty() && old.shelf.recent.empty());
+  Settings kept;
+  Pose kneel;
+  kneel.name = "Kneel and aim";
+  kneel.clip = "Game/Anim/Soldier/Kneel_Aim_01";
+  kneel.moment = 45;
+  KeepPose(&kept.shelf, kneel);
+  ToggleFavourite(&kept.shelf, "Game/Anim/Soldier/Wave_01");
+  NoteRecent(&kept.shelf, "Game/Anim/Soldier/Wave_01");
+  NoteRecent(&kept.shelf, "Halt, raise fist");
+  const std::string text = SettingsToText(kept);
+  CHECK(text.find("\"shelf\"") != std::string::npos && text.find("Kneel and aim") != std::string::npos);
+  const Settings back = Read(text, &ok);
+  CHECK(ok);
+  CHECK(back.shelf == kept.shelf);
+  CHECK(back.shelf.recent.size() == 2 && back.shelf.recent[0] == "Halt, raise fist");
+}
+
 // The accent (Settings > Editor) is amber until another is chosen, is kept as #RRGGBB, and comes
 // back as it was left. A file that names a colour some other way, or not at all, leaves it be.
 void TestTheAccentComesBack() {
@@ -372,5 +396,6 @@ int main() {
   TestPerformStaysFolded();
   TestTheExportsChoicesComeBack();
   TestTheStillsChoicesComeBack();
+  TestTheShelfComesBack();
   return test::Finish("settings_io_tests");
 }

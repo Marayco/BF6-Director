@@ -386,6 +386,14 @@ bool Fresh(const SpareWatch& watch, uint64_t soldier, double now);
 // (regression, 2026-12-08: let go in a take, the level's Player state took them to the person).
 bool KeepsActors(bool flying, bool recording);
 
+// Whether an actor lets go of his soldier because he is to be of another kind now: `actor_kit` is
+// his kind (Item::kit), `made` whether the director made his soldier, `made_kit` the kind it was
+// made as (empty when not known). Only a soldier known to be of another kind is let go: the keeper
+// then gives him a spare of his kind or makes one (PlanCast), and an undo of the recast does the
+// same the other way. An actor of no kind, or one played by a soldier of the level's, keeps whoever
+// he has.
+bool LetGoOfSoldier(std::string_view actor_kit, bool made, std::string_view made_kit);
+
 // Who is drawn in a take, where the person plays in first person: their own soldier, the level's,
 // and the film's actors unless their row hides them (`actor_hidden`). A soldier the director made
 // that no actor has (`spare`) is not: he is no part of the level nor of the film.

@@ -541,7 +541,7 @@ void TestTheRevisionMovesOnlyWhenSomethingChanges() {
 
 void TestTheDefaultsAreMgsvDirectorsBinds() {
   const std::vector<KeyBinding>& defaults = DefaultBindings();
-  CHECK(defaults.size() == 50);
+  CHECK(defaults.size() == 53);
   if (defaults.empty()) return;
   CHECK(defaults.front().id == "free-camera" && defaults.back().id == "full-screen");
   const Keymap keymap;
@@ -561,6 +561,13 @@ void TestTheDefaultsAreMgsvDirectorsBinds() {
   CHECK(keymap.Get("toggle-timeline") == Key('2', true));
   CHECK(keymap.Get("aspect") == Key('G', false, true));
   CHECK(keymap.Get("full-screen") == Key(kF11));
+  // An actor copied, and performances copied and put on another: the keys every editor has for
+  // them.
+  CHECK(keymap.Get("duplicate-actor") == Key('D', true));
+  CHECK(keymap.Get("copy-performances") == Key('C', true));
+  CHECK(keymap.Get("paste-performances") == Key('V', true));
+  const KeyBinding* duplicate = keymap.Find("duplicate-actor");
+  CHECK(duplicate != nullptr && duplicate->scope == KeyScope::Editor);
   const KeyBinding* level = keymap.Find("level");
   CHECK(level != nullptr && level->scope == KeyScope::Flight && !level->held);   // pressed, not held
   const KeyBinding* fast = keymap.Find("fly-fast");

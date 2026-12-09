@@ -410,6 +410,12 @@ std::vector<KeyBinding> MakeDefaults() {
       EditorKey("rotate-actors", "Move or turn the picked actors in the picture", KeyOnly('R')),
       EditorKey("undo", "Undo", WithCtrl('Z')),
       EditorKey("redo", "Redo", WithCtrl('Y')),
+      // An actor copied beside himself, and the picked performances copied and put on an actor at
+      // the playhead: the keys every editor has for them. While a field takes text, Ctrl+C and
+      // Ctrl+V are the field's (ui/director_ui.cpp HandleShortcuts).
+      EditorKey("duplicate-actor", "Duplicate the picked actor beside him", WithCtrl('D')),
+      EditorKey("copy-performances", "Copy the picked performances", WithCtrl('C')),
+      EditorKey("paste-performances", "Paste performances on the actor at the playhead", WithCtrl('V')),
       EditorKey("new-film", "New film", WithCtrl('N')),
       EditorKey("open-film", "Open a film", WithCtrl('O')),
       EditorKey("save-film", "Save the film", WithCtrl('S')),

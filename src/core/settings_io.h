@@ -11,6 +11,7 @@
 #include "core/accent.h"
 #include "core/export_settings.h"
 #include "core/keymap.h"
+#include "core/pose_shelf.h"
 #include "core/still_settings.h"
 
 namespace bf6d {
@@ -39,6 +40,9 @@ struct Settings {
   ExportSettings video;
   // And of File > Export still (core/still_settings.h), "still" in the file.
   StillSettings still;
+  // The animation browser's shelf: poses kept under a name, starred clips, the clips used last
+  // (core/pose_shelf.h), "shelf" in the file. The person's, whatever film is open.
+  Shelf shelf;
 };
 
 // The editor's scale: the one it takes by itself at the window's size (core/ui_layout.h
