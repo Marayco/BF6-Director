@@ -722,7 +722,178 @@ void ACycleIsKeptWhileItIsInMemory() {
 
 }  // namespace
 
+// --- takes: the way the person went, played by an actor ---
+
+BodySample Body(double seconds, float x, float y, float z, float heading) {
+  BodySample s;
+  s.seconds = seconds;
+  s.place = {x, y, z};
+  s.heading = heading;
+  return s;
+}
+
+BodyKey Key(float seconds, float x, float y, float z, float heading) {
+  BodyKey k;
+  k.seconds = seconds;
+  k.place = {x, y, z};
+  k.heading = heading;
+  return k;
+}
+
+Walk MakeTake(int start, std::vector<BodyKey> keys) {
+  Walk walk;
+  walk.start = start;
+  walk.name = "Take 1";
+  walk.take = std::move(keys);
+  return walk;
+}
+
+// A recording comes at the game's pace, a hundred or more samples a second: it keeps the keys a
+// straight line between them would miss by a centimetre or half a degree, and one at least every half
+// second. Seconds count from its first sample, whatever clock it came on.
+void ATakeIsThinnedToTheKeysItNeeds() {
+  std::vector<BodySample> samples;
+  for (int i = 0; i <= 400; ++i) samples.push_back(Body(1000.0 + i * 0.01, 0, 0, -1.5f * i * 0.01f, 0));
+  const std::vector<BodyKey> straight = KeysOfBody(samples);
+  CHECK_EQ(straight.size(), size_t{9});   // 0, 0.5 ... 4.0
+  CHECK_NEAR(straight.front().seconds, 0.0, 1e-6);
+  CHECK_NEAR(straight.back().seconds, 4.0, 1e-4);
+  CHECK_NEAR(straight.back().place[2], -6.0, 1e-4);
+  for (size_t i = 1; i < straight.size(); ++i) CHECK(straight[i].seconds - straight[i - 1].seconds <= 0.5f + 1e-4f);
+
+  // Standing a second, then off to the side: the corner is kept where he set off.
+  std::vector<BodySample> corner;
+  for (int i = 0; i <= 100; ++i) corner.push_back(Body(i * 0.01, 2, 0, 0, 0));
+  for (int i = 1; i <= 100; ++i) corner.push_back(Body(1.0 + i * 0.01, 2 + 1.5f * i * 0.01f, 0, 0, 0));
+  const std::vector<BodyKey> kept = KeysOfBody(corner);
+  const bool at_corner = std::any_of(kept.begin(), kept.end(), [](const BodyKey& k) {
+    return std::fabs(k.seconds - 1.0f) < 0.011f && std::fabs(k.place[0] - 2.0f) < 0.02f;
+  });
+  CHECK(at_corner);
+  // Between any two keys, the samples lie within a centimetre and half a degree of the line.
+  std::vector<BodySample> turning;
+  for (int i = 0; i <= 200; ++i) turning.push_back(Body(i * 0.01, std::sin(i * 0.02f), 0, std::cos(i * 0.02f), i * 0.02f));
+  const std::vector<BodyKey> round = KeysOfBody(turning);
+  CHECK(round.size() > 4 && round.size() < 120);
+  for (const BodySample& s : turning) {
+    size_t k = 0;
+    while (k + 2 < round.size() && round[k + 1].seconds < s.seconds) ++k;
+    const BodyKey& a = round[k];
+    const BodyKey& b = round[k + 1];
+    const double f = std::clamp((s.seconds - a.seconds) / std::max(1e-6, static_cast<double>(b.seconds - a.seconds)), 0.0, 1.0);
+    CHECK_NEAR(a.place[0] + (b.place[0] - a.place[0]) * f, s.place[0], 0.0101);
+    CHECK_NEAR(a.heading + (b.heading - a.heading) * f, s.heading, 0.0088);
+  }
+  // A sample that does not come after the one before is left out; one sample or none is no take.
+  std::vector<BodySample> stuck = {Body(5, 0, 0, 0, 0), Body(5, 1, 0, 0, 0), Body(6, 0, 0, -1, 0)};
+  CHECK_EQ(KeysOfBody(stuck).size(), size_t{2});
+  CHECK(KeysOfBody({Body(1, 0, 0, 0, 0)}).empty());
+  CHECK(KeysOfBody({}).empty());
+}
+
+// A take on his track is as long as it was recorded; the walk after it sets off where it left him.
+void ATakeIsABlockAsLongAsItWasRecorded() {
+  const GaitTable table = Table();
+  Walk take = MakeTake(30, {Key(0, 0, 0, 0, 0), Key(1.0f, 0, 0, -1.5f, 0), Key(2.5f, 0, 0, -1.5f, kPi / 2)});
+  CHECK(IsTake(take));
+  CHECK(!IsTake(MakeWalk(0, Gait::Walk, {{1, 0, 0}})));
+  std::vector<Walk> walks = {take, MakeWalk(400, Gait::Walk, {{-3, 0, -1.5f}})};
+  const std::vector<WalkBlock> blocks = WalkBlocks(walks, {0, 0, 0}, 0.0f, 60, table);
+  CHECK_EQ(blocks[0].start, 30);
+  CHECK_EQ(blocks[0].frames, 150);
+  CHECK_NEAR(blocks[0].seconds, 2.5, 1e-6);
+  CHECK_NEAR(blocks[0].metres, 1.5, 1e-5);
+  CHECK_NEAR(blocks[1].from[2], -1.5, 1e-5);
+  CHECK_NEAR(Wrap(blocks[1].from_heading - kPi / 2), 0.0, 1e-5);
+  // Settled like walks: one that would begin inside the take begins where it ends.
+  std::vector<Walk> crowded = {take, MakeWalk(60, Gait::Walk, {{-3, 0, -1.5f}})};
+  SettleWalks(&crowded, {0, 0, 0}, 0.0f, 60, table);
+  CHECK_EQ(crowded[1].start, 180);
+}
+
+// He plays it from where he stands when it begins, turned as he faces then: on his mark, the take
+// is where it was recorded only when the mark is the take's first place. Heights follow it too.
+void ATakeIsPlayedWhereHeStandsWhenItBegins() {
+  const GaitTable table = Table();
+  // Recorded from the origin facing heading 0 (along -z), 3 m ahead in 2 s, climbing a metre.
+  const std::vector<Walk> walks = {MakeTake(0, {Key(0, 0, 0, 0, 0), Key(2.0f, 0, 1, -3, 0)})};
+  const WalkPoint mark = {10, 2, 5};
+  const float facing = kPi / 2;   // along -x
+  const Stand mid = StandAt(walks, mark, facing, 60, 60, table);
+  CHECK_EQ(mid.walk, 0);
+  CHECK_NEAR(mid.seconds, 1.0, 1e-9);
+  CHECK_NEAR(mid.position[0], 8.5, 1e-4);
+  CHECK_NEAR(mid.position[1], 2.5, 1e-4);
+  CHECK_NEAR(mid.position[2], 5.0, 1e-4);
+  CHECK_NEAR(Wrap(mid.heading - facing), 0.0, 1e-5);
+  CHECK_NEAR(mid.metres, 1.5, 1e-4);
+  const Stand after = StandAt(walks, mark, facing, 500, 60, table);
+  CHECK_EQ(after.walk, -1);
+  CHECK_NEAR(after.position[0], 7.0, 1e-4);
+  CHECK_NEAR(after.position[1], 3.0, 1e-4);
+  CHECK_NEAR(after.position[2], 5.0, 1e-4);
+  CHECK_NEAR(Wrap(after.heading - facing), 0.0, 1e-5);
+  // A turn of his in the take turns him the same from the way he faces; heading wraps the short way.
+  const std::vector<Walk> turn = {MakeTake(0, {Key(0, 0, 0, 0, 3.0f), Key(1.0f, 0, 0, 0, -3.0f)})};
+  const Stand half = StandAt(turn, {0, 0, 0}, 1.0f, 30, 60, table);
+  CHECK_NEAR(Wrap(half.heading - (1.0f + 0.1416f)), 0.0, 1e-3);
+  // Its path, for the picture: the places after where he sets off, turned the same.
+  const std::vector<WalkBlock> blocks = WalkBlocks(walks, mark, facing, 60, table);
+  const std::vector<WalkPoint> path = PathOfWalk(walks[0], blocks[0]);
+  CHECK_EQ(path.size(), size_t{1});
+  if (!path.empty()) {
+    CHECK_NEAR(path[0][0], 7.0, 1e-4);
+    CHECK_NEAR(path[0][1], 3.0, 1e-4);
+    CHECK_NEAR(path[0][2], 5.0, 1e-4);
+  }
+  // A walk's path is its rounded points, from where it sets off.
+  const Walk plain = MakeWalk(0, Gait::Walk, {{4, 0, 0}});
+  const std::vector<WalkPoint> plain_path = PathOfWalk(plain, WalkBlocks({plain}, {0, 0, 0}, 0.0f, 60, table)[0]);
+  CHECK_EQ(plain_path.size(), size_t{1});
+  CHECK_NEAR(plain_path[0][0], 4.0, 1e-6);
+}
+
+// His legs walk where he walked and run where he ran, locked to the ground he covers; where he stood
+// they stand.
+void ATakesLegsWalkAndRunAsHeDid() {
+  const GaitTable table = Table();   // walk 1.5 m/s, run 4.5
+  // Still a second, walking 1.5 m/s for two, running 4 m/s for one, still a second.
+  std::vector<BodyKey> keys = {Key(0, 0, 0, 0, 0), Key(1, 0, 0, 0, 0)};
+  for (int i = 1; i <= 4; ++i) keys.push_back(Key(1 + i * 0.5f, 0, 0, -0.75f * i, 0));
+  for (int i = 1; i <= 2; ++i) keys.push_back(Key(3 + i * 0.5f, 0, 0, -3 - 2.0f * i, 0));
+  keys.push_back(Key(5, 0, 0, -7, 0));
+  Shot shot = ShotWith({MakeTake(60, keys)});
+  Strides strides;
+  strides.walk = "C_Walk";
+  strides.run = "C_Run";
+  const Shot seen = WithStrides(shot, 60, table, strides, [](int, int) { return true; }, 60 + 120);
+  const std::vector<Clip>& clips = seen.items[0].clips;
+  CHECK_EQ(clips.size(), size_t{2});
+  if (clips.size() == 2) {
+    CHECK_EQ(clips[0].label, std::string("C_Walk"));
+    CHECK_EQ(clips[0].start, 120);
+    CHECK_EQ(clips[0].length, 120);
+    CHECK_NEAR(clips[0].moment, 60.0, 1e-3);   // 1.5 m walked, at the walk's own 1.5 m/s: a second
+    CHECK_EQ(clips[1].label, std::string("C_Run"));
+    CHECK_EQ(clips[1].start, 240);
+    CHECK_EQ(clips[1].length, 60);
+    CHECK_NEAR(clips[1].moment, 0.0, 1e-6);    // not yet reached: its first moment
+  }
+  const Shot later = WithStrides(shot, 60, table, strides, [](int, int) { return true; }, 60 + 210);
+  if (later.items[0].clips.size() == 2) {
+    CHECK_NEAR(later.items[0].clips[0].moment, 120.0, 1e-3);   // all of the walk: 3 m
+    CHECK_NEAR(later.items[0].clips[1].moment, 2.0 / 4.5 * 60.0, 1e-3);
+  }
+  // A take he only stood in has no stride.
+  Shot still = ShotWith({MakeTake(0, {Key(0, 0, 0, 0, 0), Key(2, 0.05f, 0, 0, 1.0f)})});
+  CHECK(WithStrides(still, 60, table, strides, [](int, int) { return true; }, 30).items[0].clips.empty());
+}
+
 int main() {
+  ATakeIsThinnedToTheKeysItNeeds();
+  ATakeIsABlockAsLongAsItWasRecorded();
+  ATakeIsPlayedWhereHeStandsWhenItBegins();
+  ATakesLegsWalkAndRunAsHeDid();
   AStraightWalkKeepsItsCorners();
   ACurvedWalkRoundsItsCorners();
   AWalkAtAGentlerPaceTakesLonger();

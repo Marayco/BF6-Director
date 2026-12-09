@@ -734,6 +734,36 @@ def test_the_walk_tool() -> None:
           late.get("length", 0) > start.get("length", 0))
 
 
+def test_recording_an_actors_take() -> None:
+    # "Record a take" beside "Draw a walk": the person walks in first person and their moves become the actor's,
+    # from the playhead. The lab's host ends every take as a 3 m walk straight on, two seconds long.
+    start = lab("wait", state="actor-mark")
+    button = box(start, "record_take_at")
+    check("the Actor page has Record a take", button[2] > button[0] and button[3] > button[1])
+    check("nothing is recorded to begin with", start.get("took_for") == 0 and walks(start) == [])
+    him = actors(start)[0] if actors(start) else {}
+
+    clicked = lab(f"move {middle_of(button)}; down; up; wait", state="actor-mark")
+    check("a click records a take for the actor the page shows", clicked.get("took_for") == him.get("id")
+          and clicked.get("recorded") is False)
+    took = walks(clicked)
+    check("his take lands on his track as one walk named Take 1",
+          len(took) == 1 and took[0].get("take") == "Take 1" and took[0].get("points") == 0)
+    check("from the playhead", bool(took) and took[0].get("start") == start.get("playhead"))
+    check("as long as it was recorded (two seconds of the lab's 60 fps film)", bool(took) and took[0].get("frames") == 120)
+    check("he keeps his mark", feet(actors(clicked)[0]) == feet(him) if actors(clicked) else False)
+    check("in one undo step", clicked.get("undo") == "Record a take")
+
+    by_name = lab("run record-take; wait", state="actor-mark")
+    check("search actions records one too", len(walks(by_name)) == 1 and walks(by_name)[0].get("take") == "Take 1")
+    second = lab("run record-take; wait; run record-take; wait", state="actor-mark")
+    check("a second take follows the first and is named Take 2",
+          [w.get("take") for w in walks(second)] == ["Take 1", "Take 2"] and
+          walks(second)[1].get("start", 0) >= walks(second)[0].get("start", 0) + walks(second)[0].get("frames", 0))
+    undone = lab("run record-take; wait; run undo; wait", state="actor-mark")
+    check("one undo takes the take away", walks(undone) == [])
+
+
 def main() -> int:
     if not os.path.exists(LAB):
         print("SKIP editor_pointer_tests: the UI lab is not built (bf6 build, or scripts/build.ps1 -Target ui)")
@@ -756,6 +786,7 @@ def main() -> int:
     test_a_performances_timing()
     test_removing_an_actor_by_its_action()
     test_the_walk_tool()
+    test_recording_an_actors_take()
     print(f"{'PASS' if failures == 0 else 'FAIL'} editor_pointer_tests ({checks} checks, {failures} failed)")
     return 1 if failures else 0
 

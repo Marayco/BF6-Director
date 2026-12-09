@@ -269,6 +269,10 @@ class Host {
   // comes back as a camera of the film. Only a request: the host does it away from the drawing.
   virtual bool CanRecord() const { return false; }
   virtual void Record() {}
+  // Record mode for an actor (an item of the film): the person plays in first person and the way
+  // their soldier goes becomes a take on that actor's track, from the playhead (core/walk.h
+  // Walk::take).
+  virtual void RecordTake(int item) { (void)item; }
   // The editor fills a window the host can move, minimise and close: the top bar is then
   // that window's title bar, with its buttons at the far right. A host without one has no
   // such buttons. Only requests: the host must not wait on the window from here.
@@ -499,6 +503,8 @@ class DirectorUi {
   const ClipTimingBoxes& clip_timing() const { return clip_boxes_; }
   // Picks clip `index` of the actor `item_id`, as a click on it on the timeline does.
   void PickClip(int item_id, int index);
+  // The Actor page's Record a take button, where it was drawn in the last frame; empty when it was not.
+  const Rect& record_take_button() const { return record_take_at_; }
   // What the editor said last in its notices; empty when it has said nothing that still shows.
   std::string last_notice() const { return toasts_.empty() ? std::string() : toasts_.back().text; }
   // The editor's regions as they were last laid out.
@@ -679,6 +685,12 @@ class DirectorUi {
   bool clip_shaping_ = false;          // a slider of the picked clip is held: one undo step for the drag
   ClipTimingBoxes clip_boxes_;
   Rect field_box_;                     // the control of the last SliderField or ToggleField drawn
+  Rect record_take_at_;                // the Actor page's Record a take button, last frame
+  // Record mode for the actor `item_id`: the take is his (Host::RecordTake). Says why not when the
+  // host cannot record.
+  void StartActorTake(int item_id);
+  // The actor the Actor page shows: the one chosen, else the film's first; 0 for none.
+  int ShownActor() const;
 
   // walk_tool.cpp: an actor's walks (core/walk.h). As in a strategy game: with the tool on, each
   // click on the ground adds a point to his walk, drawn on the floor as a line with dots; Esc,

@@ -40,6 +40,10 @@ std::vector<Actor> List();
 bool Find(uintptr_t entity, Actor* out);
 // The person's own soldier, or 0.
 uintptr_t Mine();
+// Where a soldier stands and the way he faces (Actor::position, heading), read at once without
+// looking him up in the lists: for a soldier known to be one, many times a second. False when the
+// numbers read are not those of a place in a level.
+bool Place(uintptr_t entity, float position[3], float* heading);
 
 // Draws a soldier or stops drawing it. Only a soldier that is in the lists now is written;
 // false for any other address. The plugin remembers whom it hid.

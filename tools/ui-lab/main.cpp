@@ -54,6 +54,7 @@
 #include "core/portrait_pack.h"
 #include "core/protocol.h"
 #include "core/settings_io.h"
+#include "core/take.h"
 #include "core/ui_layout.h"
 #include "core/walk_plan.h"
 #include "imgui.h"
@@ -569,7 +570,7 @@ class LabHost : public ui::Host {
     }
     return false;
   }
-  const Document* film_ = nullptr;
+  Document* film_ = nullptr;
   ui::StageNow StageState() const override {
     ui::StageNow out;
     out.can = true;
@@ -744,9 +745,9 @@ class LabHost : public ui::Host {
       }
       char row[512];
       std::snprintf(row, sizeof(row),
-                    "%s{\"name\":\"%s\",\"kit\":\"%s\",\"soldier\":\"%s\",\"marked\":%s,\"x\":%.3f,\"y\":%.3f,\"z\":%.3f,"
+                    "%s{\"id\":%d,\"name\":\"%s\",\"kit\":\"%s\",\"soldier\":\"%s\",\"marked\":%s,\"x\":%.3f,\"y\":%.3f,\"z\":%.3f,"
                     "\"faced\":%s,\"heading\":%.1f,\"clips\":[",
-                    out.empty() ? "" : ",", item.name.c_str(), item.kit.c_str(), soldier.c_str(), item.marked ? "true" : "false",
+                    out.empty() ? "" : ",", item.id, item.name.c_str(), item.kit.c_str(), soldier.c_str(), item.marked ? "true" : "false",
                     static_cast<double>(item.position[0]), static_cast<double>(item.position[1]),
                     static_cast<double>(item.position[2]), item.faced ? "true" : "false", static_cast<double>(item.heading));
       out += row;
@@ -764,9 +765,10 @@ class LabHost : public ui::Host {
       const std::vector<WalkBlock> blocks = WalkBlocksOf(item, std::max(1, film_->film().fps), MeasuredGaits());
       for (size_t w = 0; w < item.walks.size() && w < blocks.size(); ++w) {
         char walk[160];
-        std::snprintf(walk, sizeof(walk), "%s{\"start\":%d,\"gait\":\"%s\",\"points\":%d,\"frames\":%d}", w ? "," : "",
-                      item.walks[w].start, GaitName(item.walks[w].gait), static_cast<int>(item.walks[w].points.size()),
-                      blocks[w].frames);
+        std::snprintf(walk, sizeof(walk), "%s{\"start\":%d,\"gait\":\"%s\",\"points\":%d,\"frames\":%d,\"take\":\"%s\"}",
+                      w ? "," : "", item.walks[w].start, GaitName(item.walks[w].gait),
+                      static_cast<int>(item.walks[w].points.size()), blocks[w].frames,
+                      protocol::Escape(item.walks[w].name).c_str());
         out += walk;
       }
       out += "]}";
@@ -852,6 +854,32 @@ class LabHost : public ui::Host {
   bool CanFly() const override { return true; }
   bool CanRecord() const override { return true; }
   void Record() override { recorded_ = true; }
+  // A take for an actor, as the game's would end: the person walked 3 m straight on from where he
+  // stands, in two seconds, and it is his from the playhead (the plugin's director::AddActorTake).
+  void RecordTake(int item) override {
+    took_for_ = item;
+    if (!film_) return;
+    const Item* actor = nullptr;
+    for (const Item& one : film_->shot().items) {
+      if (one.id == item && one.kind == ItemKind::Actor) actor = &one;
+    }
+    if (!actor || !actor->marked) return;
+    Walk take;
+    take.start = film_->playhead();
+    take.name = NextTakeName(film_->shot());
+    for (int i = 0; i <= 4; ++i) {
+      BodyKey key;
+      key.seconds = 0.5f * static_cast<float>(i);
+      key.place = {actor->position[0], actor->position[1], actor->position[2] - 0.75f * static_cast<float>(i)};
+      take.take.push_back(key);
+    }
+    std::vector<Walk> walks = actor->walks;
+    const int fps = std::max(1, film_->film().fps);
+    PlaceWalk(&walks, take, MarkOf(*actor), MarkHeading(*actor), fps, MeasuredGaits());
+    film_->EditItem(item, "Record a take")->walks = walks;
+  }
+  int took_for_ = 0;
+  bool Recorded() const { return recorded_; }
   void Fly() override { fly_ = true; }
   // The game's window, as the "window" state pretends: the title bar's buttons are there, and
   // a corner is being dragged.
@@ -1504,7 +1532,8 @@ int wmain(int argc, wchar_t** argv) {
                       "\"catalog_at\":%s,\"cards_at\":%s,\"chosen_at\":%s,\"status_at\":%s,"
                       "\"booth\":%s,\"made\":%d,\"catalog_preview\":%s,"
                       "\"clear_at\":%s,\"clears\":%d,\"level_soldiers\":%d,\"calm\":%s,\"monitor_at\":%s,\"said\":\"%s\",\"played\":\"%s\","
-                      "\"clip_speed_at\":%s,\"clip_reverse_at\":%s,\"clip_in_at\":%s,\"clip_hold_at\":%s,\"clip_fit_at\":%s}\n",
+                      "\"clip_speed_at\":%s,\"clip_reverse_at\":%s,\"clip_in_at\":%s,\"clip_hold_at\":%s,\"clip_fit_at\":%s,"
+                      "\"record_take_at\":%s,\"took_for\":%d,\"recorded\":%s}\n",
                       options.width, options.height, static_cast<double>(scale), options.state.c_str(),
                       AccentText(kept.accent).c_str(), kept.camera_label ? "true" : "false",
                       static_cast<double>(kept.interface_size), document.playhead(), document.shot().length,
@@ -1519,7 +1548,8 @@ int wmain(int argc, wchar_t** argv) {
                       place(editor.monitor()).c_str(), protocol::Escape(editor.last_notice()).c_str(),
                       protocol::Escape(host.played_clip_).c_str(), place(editor.clip_timing().speed).c_str(),
                       place(editor.clip_timing().reverse).c_str(), place(editor.clip_timing().in).c_str(),
-                      place(editor.clip_timing().hold).c_str(), place(editor.clip_timing().fit).c_str());
+                      place(editor.clip_timing().hold).c_str(), place(editor.clip_timing().fit).c_str(),
+                      place(editor.record_take_button()).c_str(), host.took_for_, flag(host.Recorded()));
           result = 0;
         } else {
           std::printf("{\"ok\":false,\"error\":\"cannot write the PNG\"}\n");

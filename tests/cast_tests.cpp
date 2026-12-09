@@ -1307,6 +1307,15 @@ void TestAPlaceLeftBehindIsWrittenBack() {
 
 }  // namespace
 
+// Regression (2026-12-08, seen in the log): while a take was recorded the keeper let the actors go, and
+// the level's Player state took them about 136 m to the person; a take beside an actor had nobody beside
+// it. The director keeps them on their marks while the free camera flies and while a take is recorded.
+void TestActorsAreKeptWhileATakeIsRecorded() {
+  CHECK(KeepsActors(true, false));
+  CHECK(KeepsActors(false, true));
+  CHECK(!KeepsActors(false, false));
+}
+
 int main() {
   TestAPlaceLeftBehindIsWrittenBack();
   TestASoldierTheStageMadeIsHisOwnServersWhateverIsNearer();
@@ -1374,5 +1383,6 @@ int main() {
   TestATravellingMarkIsFollowedSmoothlyStepByStep();
   TestAMarkThatJumpsIsATeleport();
   TestOneLeftShortOfAStillMarkIsCarriedAgain();
+  TestActorsAreKeptWhileATakeIsRecorded();
   return test::Finish("cast_tests");
 }

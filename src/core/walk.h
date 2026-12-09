@@ -4,6 +4,7 @@
 // core/walk_plan.h.
 
 #include <array>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -18,6 +19,14 @@ bool GaitFromName(std::string_view name, Gait* out);
 // A place on the floor (x, y, z: y up), as a mark is.
 using WalkPoint = std::array<float, 3>;
 
+// A place he passed and the way he faced there in a take, `seconds` after it began (heading in
+// radians, as a mark's facing: he looks along (-sin h, 0, -cos h)).
+struct BodyKey {
+  float seconds = 0;
+  WalkPoint place{};
+  float heading = 0;
+};
+
 // A path he walks from the frame `start`: he sets off from where he stands then (his mark, or where
 // the walk before left him), so the first point of the path is never stored, and goes through
 // `points` in order. Its length on the timeline follows from the path and the gait.
@@ -30,6 +39,11 @@ struct Walk {
   float curve = 0.0f;
   // How fast he goes, as a share of the gait's own speed. core/walk_plan.h PacedTiming.
   float pace = 1.0f;
+  // A take: the way the person went in record mode, at the pace they went it, played from where he
+  // stands when it begins. When it has keys, the walk is the take: gait, points, curve and pace are
+  // not used.
+  std::string name;
+  std::vector<BodyKey> take;
 };
 
 }  // namespace bf6d

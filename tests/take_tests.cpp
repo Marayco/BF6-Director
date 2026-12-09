@@ -170,6 +170,13 @@ void TestTakesAreNamedInTurn() {
   doc.AddItem(ItemKind::Camera, "Take 4");
   doc.AddItem(ItemKind::Camera, "Taken");
   CHECK(NextTakeName(doc.shot()) == "Take 5");
+  // An actor's takes (his walks that are takes) count with the cameras'.
+  const int actor = doc.AddItem(ItemKind::Actor, "Actor 1");
+  Walk take;
+  take.name = "Take 7";
+  take.take = {BodyKey{}, BodyKey{1.0f, {}, 0}};
+  doc.EditItem(actor, "test")->walks = {take};
+  CHECK(NextTakeName(doc.shot()) == "Take 8");
 }
 
 void TestATakeBecomesACameraInOneUndoStep() {

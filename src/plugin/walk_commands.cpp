@@ -4,7 +4,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <string>
 
+#include "core/json.h"
 #include "core/protocol.h"
 #include "core/walk_plan.h"
 #include "plugin/director.h"
@@ -138,6 +142,8 @@ std::string WalkList() {
                 .Raw("seconds", Number(walk.seconds))
                 .Bool("walking", walk.walking)
                 .Raw("points", Points(walk.walk.points))
+                .Str("take", walk.walk.name)   // "" for a drawn walk
+                .U64("take_keys", walk.walk.take.size())
                 .Done();
   }
   list.push_back(']');
@@ -189,7 +195,8 @@ std::string Film(const Tokens& t) {
       "usage: film walk list | film walk add <actor> <frame> walk|run <x> <y> <z> [...] | "
       "film walk points <actor> <index> <x> <y> <z> [...] | film walk gait <actor> <index> walk|run | "
       "film walk start <actor> <index> <frame> | film walk curve <actor> <index> <0 to 1> | "
-      "film walk pace <actor> <index> <0.4 to 1> | film walk remove <actor> <index> | film walk at <actor> <frame>";
+      "film walk pace <actor> <index> <0.4 to 1> | film walk remove <actor> <index> | film walk at <actor> <frame> | "
+      "film walk take <actor> <frame> <file of [[seconds, x, y, z, heading], ...]>";
   std::string error;
   if (t.size() == 3 && t[2] == "list") return WalkList();
   int item = 0;
@@ -209,6 +216,28 @@ std::string Film(const Tokens& t) {
         .Raw("seconds", Number(stand.seconds))
         .Raw("metres", Number(stand.metres))
         .Done();
+  }
+  // A take from a file of samples, [[seconds, x, y, z, heading], ...] (as `record` would take them
+  // of the person's soldier), thinned to its keys and put on the actor's track at the frame.
+  if (t[2] == "take" && t.size() == 6) {
+    int start = 0;
+    if (!ParseInt(t[4], &start)) return protocol::Error(usage);
+    std::ifstream file(t[5], std::ios::binary);
+    if (!file) return protocol::Error("cannot read " + t[5]);
+    const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    json::Value samples;
+    if (!json::Parse(text, &samples, &error) || !samples.is_array()) return protocol::Error("not a list of samples: " + error);
+    std::vector<BodySample> body;
+    for (const json::Value& one : samples.items()) {
+      if (!one.is_array() || one.items().size() != 5) continue;
+      BodySample s;
+      s.seconds = one.items()[0].as_number();
+      for (int i = 0; i < 3; ++i) s.place[static_cast<size_t>(i)] = static_cast<float>(one.items()[1 + i].as_number());
+      s.heading = static_cast<float>(one.items()[4].as_number());
+      body.push_back(s);
+    }
+    if (director::AddActorTake(item, start, KeysOfBody(body), &error) < 0) return protocol::Error(error);
+    return WalkList();
   }
   if (t[2] == "add" && t.size() >= 9) {
     int start = 0;

@@ -163,6 +163,15 @@ uintptr_t Mine() {
   return g_supported ? LocalSoldier() : 0;
 }
 
+bool Place(uintptr_t entity, float position[3], float* heading) {
+  if (!g_supported || !entity) return false;
+  Actor actor;
+  if (!ReadPlace(entity, &actor)) return false;
+  for (int i = 0; i < 3; ++i) position[i] = actor.position[i];
+  *heading = actor.heading;
+  return true;
+}
+
 bool SetVisible(uintptr_t entity, bool visible) {
   std::lock_guard<std::mutex> lock(g_mutex);
   // A soldier that left the level may have left its memory to something else: only one in

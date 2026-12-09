@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "core/take.h"
+#include "core/walk_plan.h"
 
 namespace bf6d::record {
 
@@ -19,6 +20,9 @@ void Begin();
 void Frame();
 // Ends the take and gives its samples; nothing more is sampled.
 std::vector<TakeSample> End();
+// The person's soldier as he went in the take last ended (End): where he stood and the way he faced,
+// sampled with each frame. Given once: a second call is empty.
+std::vector<BodySample> TakeBody();
 
 struct State {
   bool on = false;
@@ -27,6 +31,7 @@ struct State {
   size_t samples = 0;      // kept so far (a repeat of the view before is not kept)
   uint64_t frames = 0;     // frames presented during the take
   uint64_t missed = 0;     // of those, frames whose view could not be read
+  size_t body = 0;         // samples of the person's soldier so far
 };
 State Get();
 

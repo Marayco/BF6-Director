@@ -381,6 +381,11 @@ void LookAtSpares(SpareWatch* watch, const std::vector<uint64_t>& spare, double 
 // Whether he has been spare for less than kSpareGrace. One never looked at is fresh.
 bool Fresh(const SpareWatch& watch, uint64_t soldier, double now);
 
+// Whether the director keeps its actors on their marks (and where the film has them): while the free
+// camera flies, and while a take is recorded, so that a take beside an actor has him beside it
+// (regression, 2026-12-08: let go in a take, the level's Player state took them to the person).
+bool KeepsActors(bool flying, bool recording);
+
 // Who is drawn in a take, where the person plays in first person: their own soldier, the level's,
 // and the film's actors unless their row hides them (`actor_hidden`). A soldier the director made
 // that no actor has (`spare`) is not: he is no part of the level nor of the film.

@@ -277,6 +277,16 @@ bool g_in_frame = false;          // the editor's frame is being drawn: the host
 std::atomic<bool> g_typing{false};
 std::atomic<bool> g_fly_request{false};
 std::atomic<bool> g_record_request{false};   // the editor's Record button, for the free camera's watcher
+// An actor's take (core/walk.h Walk::take), under g_mutex: the actor asked for (by the Actor page or
+// `record start for`), taken by the take that starts within kTakeAskedFor of the asking (so that one
+// asked for in vain does not make a later camera take an actor's); then the actor of the take under
+// way, the frame it began at, and whether one is being recorded at all.
+int g_take_asked = 0;
+std::chrono::steady_clock::time_point g_take_asked_at{};
+constexpr std::chrono::seconds kTakeAskedFor{3};
+int g_take_actor = 0;
+int g_take_frame = 0;
+bool g_taking = false;
 float g_monitor[4] = {};
 // Who is drawn (core/cast.h): the person's own soldier is hidden from the start, as a director
 // wants it, and stays hidden from one free camera to the next until the World page says
@@ -969,7 +979,7 @@ bool PlacementOf(const Item& item, uintptr_t soldier, Placement* out) {
 // camera flies; outside it the level is the person's, and every soldier is let go.
 void KeepMarks() {
   std::vector<stage::Keep> marks;
-  if (g_supported && fly::Get().flying) {
+  if (g_supported && KeepsActors(fly::Get().flying, g_taking)) {
     CheckLeases();
     const bool frozen = world_time::Get().frozen;
     const auto now = std::chrono::steady_clock::now();
@@ -3161,7 +3171,15 @@ class GameHost : public ui::Host {
   void Fly() override { g_fly_request.store(true); }
   // Record mode starts from the flight; the free camera's watcher carries it out.
   bool CanRecord() const override { return g_supported && Flight().flying; }
-  void Record() override { g_record_request.store(true); }
+  void Record() override {
+    g_take_asked = 0;   // a camera take
+    g_record_request.store(true);
+  }
+  void RecordTake(int item) override {
+    g_take_asked = item;
+    g_take_asked_at = std::chrono::steady_clock::now();
+    g_record_request.store(true);
+  }
 
   // The film's actors whose soldiers are in the level. Read a few times a second, not on every
   // frame the game presents; each reading draws the soldiers as the film says, the ones new to
@@ -3876,6 +3894,13 @@ bool TakeRecordRequest() { return g_record_request.exchange(false); }
 void RecordingStarted() {
   std::lock_guard<std::mutex> lock(g_mutex);
   if (g_doc) g_doc->Stop();
+  // Whose take it is, and where on the timeline it begins.
+  const bool asked = g_take_asked != 0 && std::chrono::steady_clock::now() - g_take_asked_at < kTakeAskedFor;
+  g_take_actor = asked && ActorItem(g_take_asked) ? g_take_asked : 0;
+  g_take_asked = 0;
+  g_take_frame = g_doc ? g_doc->playhead() : 0;
+  g_taking = true;
+  if (g_take_actor) log::Line("take: for actor %d, from frame %d", g_take_actor, g_take_frame);
   CloseBoothLocked(false);
   // In first person the person plays, and the level is theirs: everyone the plugin hid is drawn,
   // the person's own soldier too. The World page's switches keep their settings, and the next
@@ -3898,6 +3923,18 @@ void RecordingStarted() {
     if (soldier.visible || soldier.hid) stay.push_back(soldier.entity);
   }
   actors::ShowAllBut(stay);
+  KeepMarks();   // the actors stay where the film has them while the person plays among them
+}
+
+void RecordTakeFor(int item) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_take_asked = item;
+  g_take_asked_at = std::chrono::steady_clock::now();
+}
+
+int TakeActor() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  return g_taking ? g_take_actor : 0;
 }
 
 CastKept CastKeeping() {
@@ -3917,9 +3954,22 @@ void KeepCast(bool on) {
   }
 }
 
-int AddTake(const std::vector<TakeSample>& samples, std::string* error) {
+namespace {
+int AddActorTakeLocked(int item, int start, const std::vector<BodyKey>& keys, std::string* error);
+}  // namespace
+
+int AddTake(const std::vector<TakeSample>& samples, const std::vector<BodySample>& body, std::string* error) {
   std::lock_guard<std::mutex> lock(g_mutex);
   Ensure();
+  g_taking = false;
+  // An actor's take: on his track from where the take began, the actor picked, the playhead there.
+  if (const int actor = std::exchange(g_take_actor, 0); actor != 0) {
+    if (AddActorTakeLocked(actor, g_take_frame, KeysOfBody(body), error) < 0) return 0;
+    g_doc->Select(actor);
+    g_doc->SetPlayhead(g_take_frame);
+    Apply();
+    return actor;
+  }
   Document& doc = *g_doc;
   const int fps = std::max(1, doc.film().fps);
   const std::vector<TakeKey> keys = KeysOfTake(samples, fps);
@@ -4525,7 +4575,47 @@ bool StoreWalks(int item, std::vector<Walk> walks, const char* label, std::strin
   return true;
 }
 
+int AddActorTakeLocked(int item, int start, const std::vector<BodyKey>& keys, std::string* error) {
+  const Item* actor = ActorItem(item);
+  if (!actor) {
+    *error = "no actor " + std::to_string(item) + " in the film";
+    return -1;
+  }
+  if (keys.size() < 2) {
+    *error = "the take has nothing of the person's soldier: the game showed none the recorder could read";
+    return -1;
+  }
+  Walk take;
+  take.start = std::max(0, start);
+  take.name = NextTakeName(g_doc->shot());
+  take.take = keys;
+  // Nothing of his moves him before it: he plays it where the person went. One undo step with the walk.
+  const bool first = std::none_of(actor->walks.begin(), actor->walks.end(),
+                                  [&](const Walk& walk) { return walk.start < take.start; });
+  if (first || !actor->marked) {
+    Item* marked = g_doc->EditItem(item, "Record a take", "director-walk");
+    for (int i = 0; i < 3; ++i) marked->position[i] = keys.front().place[static_cast<size_t>(i)];
+    marked->marked = true;
+    marked->faced = true;
+    marked->heading = keys.front().heading / kRadians;
+    actor = ActorItem(item);
+  }
+  std::vector<Walk> walks = actor->walks;
+  const int fps = std::max(1, g_doc->film().fps);
+  const int index = PlaceWalk(&walks, std::move(take), MarkOf(*actor), MarkHeading(*actor), fps, MeasuredGaits());
+  if (!StoreWalks(item, std::move(walks), "Record a take", error)) return -1;
+  log::Line("take: actor %d has it from frame %d, %zu keys, %.1f s", item, std::max(0, start), keys.size(),
+            static_cast<double>(keys.back().seconds));
+  return index;
+}
+
 }  // namespace
+
+int AddActorTake(int item, int start, const std::vector<BodyKey>& keys, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  return AddActorTakeLocked(item, start, keys, error);
+}
 
 int AddWalk(int item, int start, Gait gait, const std::vector<WalkPoint>& points, std::string* error) {
   std::lock_guard<std::mutex> lock(g_mutex);
@@ -4558,7 +4648,7 @@ bool EditWalk(int item, int index, const Walk& walk, std::string* error) {
     *error = "no such walk";
     return false;
   }
-  if (walk.points.empty() || walk.points.size() > kMostMovePoints) {
+  if (!IsTake(walk) && (walk.points.empty() || walk.points.size() > kMostMovePoints)) {
     *error = "a walk has 1 to " + std::to_string(kMostMovePoints) + " points";
     return false;
   }

@@ -196,8 +196,16 @@ std::string NextTakeName(const Shot& shot) {
   constexpr char kPrefix[] = "Take ";
   constexpr size_t kPrefixLength = sizeof(kPrefix) - 1;
   long highest = 0;
+  // The cameras' names, and the names of the actors' takes (core/walk.h Walk::take).
+  std::vector<const std::string*> names;
   for (const Item& item : shot.items) {
-    const std::string& name = item.name;
+    names.push_back(&item.name);
+    for (const Walk& walk : item.walks) {
+      if (!walk.take.empty()) names.push_back(&walk.name);
+    }
+  }
+  for (const std::string* named : names) {
+    const std::string& name = *named;
     if (name.size() <= kPrefixLength || name.size() > kPrefixLength + 6 || name.compare(0, kPrefixLength, kPrefix) != 0) continue;
     long n = 0;
     bool digits = true;

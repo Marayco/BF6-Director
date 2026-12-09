@@ -84,7 +84,166 @@ WalkPoint EndOf(const WalkPoint& from, const std::vector<WalkPoint>& points) {
   return points.empty() ? from : points.back();
 }
 
+// --- takes ---
+
+// Where a place of a take comes out when it is played from `from`, facing `facing`: moved so that its
+// first place is `from` and turned about it by the turn from its first heading to `facing` (a turn of
+// d takes a soldier's forward (-sin h, -cos h) to that of h + d).
+WalkPoint TakePlace(const std::vector<BodyKey>& take, const WalkPoint& from, float facing, const WalkPoint& place) {
+  const BodyKey& first = take.front();
+  const double d = static_cast<double>(facing) - first.heading;
+  const double x = static_cast<double>(place[0]) - first.place[0];
+  const double z = static_cast<double>(place[2]) - first.place[2];
+  return {static_cast<float>(from[0] + x * std::cos(d) + z * std::sin(d)),
+          static_cast<float>(from[1] + (static_cast<double>(place[1]) - first.place[1])),
+          static_cast<float>(from[2] - x * std::sin(d) + z * std::cos(d))};
+}
+
+double TakeSeconds(const std::vector<BodyKey>& take) {
+  return take.empty() ? 0.0 : std::max(0.0, static_cast<double>(take.back().seconds));
+}
+
+// The key a moment of the take lies after (the last before it), and how far on to the next.
+size_t KeyBefore(const std::vector<BodyKey>& take, double seconds, double* f) {
+  size_t k = 0;
+  while (k + 2 < take.size() && take[k + 1].seconds <= seconds) ++k;
+  *f = 0;
+  if (k + 1 < take.size()) {
+    const double span = static_cast<double>(take[k + 1].seconds) - take[k].seconds;
+    *f = span > 0 ? std::clamp((seconds - take[k].seconds) / span, 0.0, 1.0) : 1.0;
+  }
+  return k;
+}
+
+// Metres along the ground he has gone `seconds` into the take.
+double TakeMetres(const std::vector<BodyKey>& take, double seconds) {
+  if (take.size() < 2) return 0;
+  double f = 0;
+  const size_t k = KeyBefore(take, seconds, &f);
+  double metres = 0;
+  for (size_t i = 0; i < k; ++i) metres += Ground(take[i].place, take[i + 1].place);
+  if (k + 1 < take.size()) metres += Ground(take[k].place, take[k + 1].place) * f;
+  return metres;
+}
+
+// Where he is and the way he faces `seconds` into the take, played from `from` facing `facing`.
+OnPath TakeAt(const std::vector<BodyKey>& take, const WalkPoint& from, float facing, double seconds) {
+  OnPath on;
+  on.position = from;
+  on.heading = facing;
+  if (take.empty()) return on;
+  double f = 0;
+  const size_t k = KeyBefore(take, seconds, &f);
+  const BodyKey& a = take[k];
+  const BodyKey& b = k + 1 < take.size() ? take[k + 1] : take[k];
+  WalkPoint place{};
+  for (int i = 0; i < 3; ++i) place[i] = static_cast<float>(a.place[i] + (static_cast<double>(b.place[i]) - a.place[i]) * f);
+  const double heading = a.heading + Wrapped(static_cast<double>(b.heading) - a.heading) * f;
+  on.position = TakePlace(take, from, facing, place);
+  on.heading = static_cast<float>(Wrapped(heading + (static_cast<double>(facing) - take.front().heading)));
+  return on;
+}
+
+// A take's stretches that his legs go through (walking or running), by how fast he went between its
+// keys: still under kStillSpeed, a run from halfway between the gaits' speeds. One shorter than
+// kShortestStretch joins the one before it (or the one after, at the start).
+struct Stretch {
+  double from = 0;
+  double to = 0;
+  int kind = 0;   // 0 still, 1 walk, 2 run
+};
+constexpr double kStillSpeed = 0.4;
+constexpr double kShortestStretch = 0.3;
+std::vector<Stretch> StretchesOf(const std::vector<BodyKey>& take, const GaitTable& gaits) {
+  const double run = (static_cast<double>(gaits.walk.speed) + gaits.run.speed) / 2.0;
+  std::vector<Stretch> all;
+  for (size_t i = 0; i + 1 < take.size(); ++i) {
+    const double dt = static_cast<double>(take[i + 1].seconds) - take[i].seconds;
+    if (!(dt > 0)) continue;
+    const double speed = Ground(take[i].place, take[i + 1].place) / dt;
+    const int kind = speed < kStillSpeed ? 0 : speed < run ? 1 : 2;
+    if (!all.empty() && all.back().kind == kind) {
+      all.back().to = take[i + 1].seconds;
+    } else {
+      all.push_back(Stretch{take[i].seconds, take[i + 1].seconds, kind});
+    }
+  }
+  std::vector<Stretch> merged;
+  for (size_t i = 0; i < all.size(); ++i) {
+    Stretch s = all[i];
+    if (s.to - s.from < kShortestStretch) {
+      if (!merged.empty()) {
+        merged.back().to = s.to;
+        continue;
+      }
+      if (i + 1 < all.size()) {
+        all[i + 1].from = s.from;
+        continue;
+      }
+    }
+    if (!merged.empty() && merged.back().kind == s.kind) {
+      merged.back().to = s.to;
+    } else {
+      merged.push_back(s);
+    }
+  }
+  return merged;
+}
+
 }  // namespace
+
+std::vector<BodyKey> KeysOfBody(const std::vector<BodySample>& samples) {
+  std::vector<BodySample> clean;
+  clean.reserve(samples.size());
+  for (const BodySample& s : samples) {
+    if (clean.empty() || s.seconds > clean.back().seconds) clean.push_back(s);
+  }
+  if (clean.size() < 2) return {};
+  const double t0 = clean.front().seconds;
+  const auto key = [t0](const BodySample& s) {
+    BodyKey k;
+    k.seconds = static_cast<float>(s.seconds - t0);
+    k.place = s.place;
+    k.heading = s.heading;
+    return k;
+  };
+  // Whether a line from sample a to sample b passes every sample between them closely enough.
+  const auto fits = [&clean](size_t a, size_t b) {
+    if (clean[b].seconds - clean[a].seconds > kTakeMostSeconds + 1e-6) return false;
+    const double span = clean[b].seconds - clean[a].seconds;
+    const double turn = Wrapped(static_cast<double>(clean[b].heading) - clean[a].heading);
+    for (size_t k = a + 1; k < b; ++k) {
+      const double f = (clean[k].seconds - clean[a].seconds) / span;
+      double apart = 0;
+      for (int i = 0; i < 3; ++i) {
+        const double on = clean[a].place[i] + (static_cast<double>(clean[b].place[i]) - clean[a].place[i]) * f;
+        apart += (on - clean[k].place[i]) * (on - clean[k].place[i]);
+      }
+      if (std::sqrt(apart) > kTakeMetres) return false;
+      if (std::fabs(Wrapped(clean[a].heading + turn * f - clean[k].heading)) > kTakeRadians) return false;
+    }
+    return true;
+  };
+  std::vector<BodyKey> keys = {key(clean.front())};
+  size_t anchor = 0;
+  for (size_t j = 2; j < clean.size(); ++j) {
+    if (!fits(anchor, j)) {
+      anchor = j - 1;
+      keys.push_back(key(clean[anchor]));
+    }
+  }
+  keys.push_back(key(clean.back()));
+  return keys;
+}
+
+bool IsTake(const Walk& walk) { return !walk.take.empty(); }
+
+std::vector<WalkPoint> PathOfWalk(const Walk& walk, const WalkBlock& block) {
+  if (!IsTake(walk)) return RoundedPath(block.from, walk.points, walk.curve);
+  std::vector<WalkPoint> path;
+  for (size_t i = 1; i < walk.take.size(); ++i) path.push_back(TakePlace(walk.take, block.from, block.from_heading, walk.take[i].place));
+  return path;
+}
 
 const char* GaitName(Gait gait) { return gait == Gait::Run ? "run" : "walk"; }
 
@@ -264,6 +423,16 @@ std::vector<WalkBlock> WalkBlocks(const std::vector<Walk>& walks, const WalkPoin
     block.start = walk.start;
     block.from = at;
     block.from_heading = facing;
+    if (IsTake(walk)) {
+      block.seconds = TakeSeconds(walk.take);
+      block.metres = TakeMetres(walk.take, block.seconds);
+      block.frames = std::max(1, static_cast<int>(std::ceil(block.seconds * rate - 1e-9)));
+      blocks.push_back(block);
+      const OnPath end = TakeAt(walk.take, at, facing, block.seconds);
+      at = end.position;
+      facing = end.heading;
+      continue;
+    }
     const std::vector<WalkPoint> path = RoundedPath(at, walk.points, walk.curve);
     block.metres = PathLength(at, path);
     block.seconds = WalkSeconds(block.metres, PacedTiming(gaits[walk.gait], walk.pace));
@@ -295,6 +464,15 @@ Stand StandAt(const std::vector<Walk>& walks, const WalkPoint& mark, float headi
     const WalkBlock& block = blocks[i];
     if (time < block.start) break;
     const Walk& walk = walks[i];
+    if (time < static_cast<double>(block.start) + block.frames && IsTake(walk)) {
+      stand.walk = static_cast<int>(i);
+      stand.seconds = (time - block.start) / rate;
+      stand.metres = TakeMetres(walk.take, stand.seconds);
+      const OnPath on = TakeAt(walk.take, block.from, block.from_heading, stand.seconds);
+      stand.position = on.position;
+      stand.heading = on.heading;
+      return stand;
+    }
     if (time < static_cast<double>(block.start) + block.frames) {
       stand.walk = static_cast<int>(i);
       stand.seconds = (time - block.start) / rate;
@@ -316,6 +494,10 @@ Stand StandAt(const std::vector<Walk>& walks, const WalkPoint& mark, float headi
     if (i + 1 < blocks.size()) {
       stand.position = blocks[i + 1].from;
       stand.heading = blocks[i + 1].from_heading;
+    } else if (IsTake(walk)) {
+      const OnPath end = TakeAt(walk.take, block.from, block.from_heading, block.seconds);
+      stand.position = end.position;
+      stand.heading = end.heading;
     } else {
       stand.position = EndOf(block.from, walk.points);
       stand.heading = block.metres > kSamePlace
@@ -535,6 +717,32 @@ Shot WithStrides(const Shot& shot, int fps, const GaitTable& gaits, const Stride
     const std::vector<WalkBlock> blocks = WalkBlocksOf(item, fps, gaits);
     for (size_t w = 0; w < blocks.size() && w < item.walks.size(); ++w) {
       const Walk& walk = item.walks[w];
+      if (IsTake(walk)) {
+        // A take's legs: a stride for each stretch he walked or ran, locked to the ground covered in it.
+        if (glided && !glided(item.id, static_cast<int>(w))) continue;
+        const WalkBlock& block = blocks[w];
+        const double now = (time - static_cast<double>(block.start)) / rate;
+        for (const Stretch& stretch : StretchesOf(walk.take, gaits)) {
+          if (stretch.kind == 0) continue;
+          const Gait gait = stretch.kind == 2 ? Gait::Run : Gait::Walk;
+          const std::string& cycle = strides[gait];
+          const double speed = static_cast<double>(gaits[gait].speed);
+          if (cycle.empty() || !(speed > 0)) continue;
+          const int first = block.start + static_cast<int>(std::floor(stretch.from * rate + 1e-9));
+          const int last = block.start + static_cast<int>(std::ceil(stretch.to * rate - 1e-9));
+          const double before = TakeMetres(walk.take, stretch.from);
+          const double metres = TakeMetres(walk.take, stretch.to) - before;
+          Clip stride;
+          stride.start = first;
+          stride.length = std::max(1, last - first);
+          stride.label = cycle;
+          stride.rate = ClampedPace(static_cast<float>(metres / std::max(1e-6, stretch.to - stretch.from) / speed));
+          const double covered = TakeMetres(walk.take, std::clamp(now, stretch.from, stretch.to)) - before;
+          stride.moment = std::max(0.0, covered) / speed * 60.0;
+          item.clips.push_back(std::move(stride));
+        }
+        continue;
+      }
       const std::string& cycle = strides[walk.gait];
       if (cycle.empty() || (glided && !glided(item.id, static_cast<int>(w)))) continue;
       const WalkBlock& block = blocks[w];

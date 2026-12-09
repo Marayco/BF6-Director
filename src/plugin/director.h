@@ -81,9 +81,21 @@ struct CastKept {
 CastKept CastKeeping();
 void KeepCast(bool on);
 // A take ended: its samples become the film's newest camera (core/take.h), selected, the playhead
-// at its start, where the flown camera is put. Returns the camera's id; 0 with the reason when
-// there was nothing to make one from.
-int AddTake(const std::vector<TakeSample>& samples, std::string* error);
+// at its start, where the flown camera is put. A take recorded for an actor (RecordTakeFor) becomes
+// his instead, from `body` (the person's soldier as he went), on his track from the frame the take
+// began at (AddActorTake). Returns the camera's or the actor's id; 0 with the reason when there was
+// nothing to make one from.
+int AddTake(const std::vector<TakeSample>& samples, const std::vector<BodySample>& body, std::string* error);
+// The next take is an actor's (an item of the film), recorded on his track; 0: a camera take. Said
+// before the take starts; a take that ends forgets it.
+void RecordTakeFor(int item);
+// The actor a take being recorded is for, 0 for none (a camera take, or no take).
+int TakeActor();
+// A take (core/walk.h Walk::take, keys from core/walk_plan.h KeysOfBody) on an actor's track from the
+// frame `start`. When nothing of his moves him before it, his mark becomes the take's first place and
+// his facing its first heading: he plays it where the person went. One undo step; the film grows to
+// hold it. Returns the take's index among his walks, -1 with the reason.
+int AddActorTake(int item, int start, const std::vector<BodyKey>& keys, std::string* error);
 // Where the editor showed the game's picture last, in the picture's pixels.
 void Monitor(float* x, float* y, float* w, float* h);
 // The page of the editor's Properties panel: "camera", "look", "world" or "actor". A new one

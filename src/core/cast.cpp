@@ -578,6 +578,8 @@ bool Fresh(const SpareWatch& watch, uint64_t soldier, double now) {
   return true;
 }
 
+bool KeepsActors(bool flying, bool recording) { return flying || recording; }
+
 bool DrawnInTake(Role role, bool actor_hidden, bool spare) {
   switch (role) {
     case Role::Own:

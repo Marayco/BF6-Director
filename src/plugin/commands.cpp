@@ -3066,8 +3066,15 @@ std::string FreeCam(const Context& context, const Tokens& t) {
 // record start | stop | state | view: record mode (plugin/free_camera.h). start and stop are the
 // record key's; state is the take's so far; view reads what the player sees through now.
 std::string RecordCommand(const Tokens& t) {
-  const std::string usage = "usage: record start | record stop | record state | record view";
-  if (t.size() != 2) return protocol::Error(usage);
+  const std::string usage = "usage: record start [for <actor>] | record stop | record state | record view";
+  // An actor's take: the way the person's soldier goes becomes his (director::RecordTakeFor).
+  int actor = 0;
+  if (t.size() == 4 && t[1] == "start" && t[2] == "for") {
+    if (!ParseFrame(t[3], &actor) || actor <= 0) return protocol::Error(usage);
+    director::RecordTakeFor(actor);
+  } else if (t.size() != 2) {
+    return protocol::Error(usage);
+  }
   std::string error;
   if (t[1] == "view") {
     FlyPose pose;
@@ -3097,6 +3104,8 @@ std::string RecordCommand(const Tokens& t) {
       .U64("samples", state.samples)
       .U64("frames", state.frames)
       .U64("missed", state.missed)
+      .U64("body", state.body)
+      .U64("for", static_cast<uint64_t>(std::max(0, director::TakeActor())))
       .Str("camera", film.camera_name)
       .U64("keys", film.keys.size())
       .U64("length", static_cast<uint64_t>(film.length))

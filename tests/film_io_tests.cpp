@@ -36,6 +36,13 @@ bool Same(const Clip& a, const Clip& b) {
 bool Same(const Walk& a, const Walk& b) {
   if (a.start != b.start || a.gait != b.gait || a.points.size() != b.points.size()) return false;
   if (!Exact(a.curve, b.curve) || !Exact(a.pace, b.pace)) return false;
+  if (a.name != b.name || a.take.size() != b.take.size()) return false;
+  for (size_t i = 0; i < a.take.size(); ++i) {
+    if (!Exact(a.take[i].seconds, b.take[i].seconds) || !Exact(a.take[i].heading, b.take[i].heading)) return false;
+    for (size_t k = 0; k < 3; ++k) {
+      if (!Exact(a.take[i].place[k], b.take[i].place[k])) return false;
+    }
+  }
   for (size_t i = 0; i < a.points.size(); ++i) {
     for (size_t k = 0; k < 3; ++k) {
       if (!Exact(a.points[i][k], b.points[i][k])) return false;
@@ -598,6 +605,48 @@ void TestAnActorsWalksAreWrittenAndRead() {
   CHECK(!Has(FilmToText(GameFilm()), "walks"));
 }
 
+// A take (a walk the person recorded) is written as its keys, [seconds, x, y, z, heading] each, with its
+// name; nothing of a drawn walk's.
+void TestAnActorsTakeIsWrittenAndRead() {
+  Film film = GameFilm();
+  Item actor = NewItem(3, ItemKind::Actor, "Lead");
+  Walk take;
+  take.start = 40;
+  take.name = "Take 2";
+  BodyKey a;
+  a.seconds = 0;
+  a.place = {1.25f, 2.0f, -3.0f};
+  a.heading = 0.5f;
+  BodyKey b;
+  b.seconds = 0.375f;
+  b.place = {1.5f, 2.0625f, -3.5f};
+  b.heading = -2.75f;
+  take.take = {a, b};
+  actor.walks = {take};
+  film.shots[0].items.push_back(actor);
+  const std::string text = FilmToText(film);
+  CHECK(Has(text, "\"take\": [") && Has(text, "\"name\": \"Take 2\"") && Has(text, "\"start\": 40"));
+  CHECK(!Has(text, "\"points\"") && !Has(text, "\"gait\""));
+  const Film back = Opened(text);
+  const Item& read = ItemOf(back, 0, 1);
+  CHECK(read.walks.size() == 1 && Same(read.walks[0], take));
+
+  // Keys that are not five numbers, or do not come after the one before, are left out; a take left
+  // with fewer than two keys is no walk at all.
+  const Film odd = Opened(OneShot(
+      "{\"id\": 2, \"kind\": \"actor\", \"walks\": ["
+      "{\"start\": 10, \"name\": \"Take 1\", \"take\": [[0, 0, 0, 0, 0], [0.5, 1, 0, 0], \"x\", [0.25, 1, 0, 0, 0],"
+      " [1, 2, 0, 0, 1]]},"
+      "{\"start\": 50, \"take\": [[0, 0, 0, 0, 0]]}]}"));
+  const Item& actor_read = ItemOf(odd, 0, 0);
+  CHECK(actor_read.walks.size() == 1);
+  if (actor_read.walks.size() == 1) {
+    const Walk& w = actor_read.walks[0];
+    CHECK(w.take.size() == 3 && w.name == "Take 1");
+    if (w.take.size() == 3) CHECK(Exact(w.take[1].seconds, 0.25f) && Exact(w.take[2].heading, 1.0f));
+  }
+}
+
 void TestWalksAreReadInOrderAndWhatIsNotAWalkIsLeftOut() {
   const Film film = Opened(OneShot(
       "{\"id\": 2, \"kind\": \"actor\", \"walks\": ["
@@ -669,6 +718,7 @@ int main() {
   TestAnAnimationClipIsKeptByItsPath();
   TestAClipsSettingsAreWrittenAndRead();
   TestAnActorsWalksAreWrittenAndRead();
+  TestAnActorsTakeIsWrittenAndRead();
   TestWalksAreReadInOrderAndWhatIsNotAWalkIsLeftOut();
   TestAKeysEaseIsWrittenByName();
   TestAnEaseThatIsNoneIsSmooth();

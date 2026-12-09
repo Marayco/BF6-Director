@@ -582,6 +582,7 @@ bool StopRecording(std::string* error) {
   }
   const record::State taken = record::Get();
   std::vector<TakeSample> samples = record::End();
+  const std::vector<BodySample> body = record::TakeBody();
   g_recording.store(false);
   overlay::SetRecording(false);
   // Back into the free camera, from where the player is; then the take goes on the timeline,
@@ -592,10 +593,10 @@ bool StopRecording(std::string* error) {
     overlay::Show(false, &ignored);
   }
   std::string take_error;
-  const int take = director::AddTake(samples, &take_error);
-  log::Line("take ended: %.1f s, %zu views of %llu frames (%llu unread); %s", taken.seconds, samples.size(),
-            static_cast<unsigned long long>(taken.frames), static_cast<unsigned long long>(taken.missed),
-            take ? "on the timeline" : take_error.c_str());
+  const int take = director::AddTake(samples, body, &take_error);
+  log::Line("take ended: %.1f s, %zu views of %llu frames (%llu unread), %zu of his soldier; %s", taken.seconds,
+            samples.size(), static_cast<unsigned long long>(taken.frames), static_cast<unsigned long long>(taken.missed),
+            body.size(), take ? "on the timeline" : take_error.c_str());
   return entered;
 }
 

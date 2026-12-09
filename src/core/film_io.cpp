@@ -67,6 +67,18 @@ Value WalksValue(const std::vector<Walk>& walks) {
   for (const Walk& walk : walks) {
     Value entry = Value::Object();
     entry.Set("start", Value::Number(walk.start));
+    // A take: its name and its keys, [seconds, x, y, z, heading] each.
+    if (!walk.take.empty()) {
+      entry.Set("name", Value::String(walk.name));
+      Value keys = Value::Array();
+      for (const BodyKey& key : walk.take) {
+        const float numbers[5] = {key.seconds, key.place[0], key.place[1], key.place[2], key.heading};
+        keys.Push(Numbers(numbers, 5));
+      }
+      entry.Set("take", std::move(keys));
+      list.Push(std::move(entry));
+      continue;
+    }
     entry.Set("gait", Value::String(GaitName(walk.gait)));
     if (walk.curve != 0.0f) entry.Set("curve", Value::Number(walk.curve));
     if (walk.pace != 1.0f) entry.Set("pace", Value::Number(walk.pace));
@@ -232,6 +244,22 @@ void ReadWalks(const Value& object, Item* item) {
       WalkPoint xyz{};
       for (size_t i = 0; i < xyz.size(); ++i) xyz[i] = i < parts.size() ? ToFloat(&parts[i], 0.0f) : 0.0f;
       walk.points.push_back(xyz);
+    }
+    // A take: keys of five numbers, each after the one before; with fewer than two it is no walk.
+    if (entry.Find("take")) {
+      for (const Value& key : ListField(entry, "take")) {
+        if (!key.is_array() || key.items().size() != 5) continue;
+        const std::vector<Value>& parts = key.items();
+        if (!std::all_of(parts.begin(), parts.end(), [](const Value& v) { return v.is_number(); })) continue;
+        BodyKey body;
+        body.seconds = ToFloat(&parts[0], 0.0f);
+        for (int i = 0; i < 3; ++i) body.place[i] = ToFloat(&parts[1 + i], 0.0f);
+        body.heading = ToFloat(&parts[4], 0.0f);
+        if (!walk.take.empty() && !(body.seconds > walk.take.back().seconds)) continue;
+        walk.take.push_back(body);
+      }
+      if (walk.take.size() < 2) continue;
+      if (const Value* name = entry.Find("name"); name && name->is_string()) walk.name = name->as_string();
     }
     item->walks.push_back(std::move(walk));
   }

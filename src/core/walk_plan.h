@@ -111,6 +111,30 @@ struct Stand {
 Stand StandAt(const std::vector<Walk>& walks, const WalkPoint& mark, float heading, double time, int fps,
               const GaitTable& gaits);
 
+// --- takes (core/walk.h Walk::take) ---
+
+// What a take is recorded from: where the person's soldier was and the way he faced, at a moment on any
+// clock that goes forward.
+struct BodySample {
+  double seconds = 0;
+  WalkPoint place{};
+  float heading = 0;
+};
+// A take keeps the keys a straight line between them (the heading turning the short way) would miss by
+// more than these, and one at least every kTakeMostSeconds.
+inline constexpr float kTakeMetres = 0.01f;
+inline constexpr float kTakeRadians = 0.0087f;   // half a degree
+inline constexpr float kTakeMostSeconds = 0.5f;
+// The keys of a recording, their seconds from its first sample. A sample that does not come after the
+// one before is left out; fewer than two samples are no take (empty).
+std::vector<BodyKey> KeysOfBody(const std::vector<BodySample>& samples);
+// Whether a walk is a take.
+bool IsTake(const Walk& walk);
+// The places a walk takes him through after where it sets off (`block`, WalkBlocks): a walk's rounded
+// points; a take's places, moved and turned as he plays it (from where he stands when it begins, turned
+// as he faces then).
+std::vector<WalkPoint> PathOfWalk(const Walk& walk, const WalkBlock& block);
+
 // Keeps an actor's walks in the order of their starts and apart: one that would set off before the
 // one before it has ended sets off where that ends. A walk that grows pushes those after it along;
 // one that shrinks leaves them where they are.

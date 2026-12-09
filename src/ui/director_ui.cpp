@@ -187,12 +187,7 @@ void DirectorUi::BuildActions() {
       false, [this] { TakeActorFromLevel(); });
   // The actor the Actor page shows (the chosen one, else the first), as Remove this camera.
   add("remove-actor", "Remove this actor", "Actor", ImGuiKey_None, 0, false, [this] {
-    int shown = 0;
-    for (const Item& item : doc_->shot().items) {
-      if (item.kind != ItemKind::Actor) continue;
-      if (shown == 0 || item.id == actor_) shown = item.id;
-      if (item.id == actor_) break;
-    }
+    const int shown = ShownActor();
     if (shown == 0) {
       Notify("There is no actor to remove.");
       return;
@@ -200,6 +195,15 @@ void DirectorUi::BuildActions() {
     if (following_) EndFollowing(true);
     RemoveActor(shown);
   });
+  add("record-take", "Record a take for this actor: play it yourself in first person", "Actor", ImGuiKey_None, 0, false,
+      [this] {
+        const int shown = ShownActor();
+        if (shown == 0) {
+          Notify("Add an actor first: a take is an actor's.");
+          return;
+        }
+        StartActorTake(shown);
+      });
   add("rotate-actors", "Move or turn the picked actors in the picture", "Actor", ImGuiKey_R, 0, false,
       [this] { ToggleTurning(); });
   // walk_tool.cpp: the actor the Actor page shows walks where the ground is clicked.
@@ -902,6 +906,25 @@ void DirectorUi::TakeSoldier(int item_id) {
   host_->MarksChanged();   // the new soldier goes to the actor's mark
   actors_ = host_->Actors();
   Notify(item->name + " is " + soldier_name + " now.");
+}
+
+int DirectorUi::ShownActor() const {
+  int shown = 0;
+  for (const Item& item : doc_->shot().items) {
+    if (item.kind != ItemKind::Actor) continue;
+    if (shown == 0 || item.id == actor_) shown = item.id;
+    if (item.id == actor_) break;
+  }
+  return shown;
+}
+
+void DirectorUi::StartActorTake(int item_id) {
+  if (!host_->CanRecord()) {
+    Notify("Recording needs the game, with the free camera on.", 2);
+    return;
+  }
+  StopPlayback();
+  host_->RecordTake(item_id);
 }
 
 void DirectorUi::RemoveActor(int item_id) {

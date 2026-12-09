@@ -22,10 +22,11 @@ constexpr float kPointReach = 0.014f;   // of the picture's height, around a poi
 
 const char* GaitTitle(Gait gait) { return gait == Gait::Run ? "Run" : "Walk"; }
 
-// "Walk 12.0 m, 7.1 s"
-std::string WalkText(Gait gait, const WalkBlock& block) {
-  char text[64];
-  std::snprintf(text, sizeof(text), "%s %.1f m, %.1f s", GaitTitle(gait), block.metres, block.seconds);
+// "Walk 12.0 m, 7.1 s"; a take by its name: "Take 3 12.0 m, 7.1 s".
+std::string WalkText(const Walk& walk, const WalkBlock& block) {
+  char text[96];
+  std::snprintf(text, sizeof(text), "%s %.1f m, %.1f s", IsTake(walk) ? walk.name.c_str() : GaitTitle(walk.gait),
+                block.metres, block.seconds);
   return text;
 }
 
@@ -33,7 +34,10 @@ std::string WalkText(Gait gait, const WalkBlock& block) {
 // not found.
 int IndexOfWalk(const std::vector<Walk>& walks, const Walk& walk, int was) {
   for (size_t i = 0; i < walks.size(); ++i) {
-    if (walks[i].gait == walk.gait && walks[i].points == walk.points) return static_cast<int>(i);
+    if (walks[i].gait == walk.gait && walks[i].points == walk.points && walks[i].name == walk.name &&
+        walks[i].take.size() == walk.take.size()) {
+      return static_cast<int>(i);
+    }
   }
   return was;
 }
@@ -148,7 +152,7 @@ void DirectorUi::DrawWalksInPicture(ImDrawList* list, const CameraView& view, fl
         }
       };
       add(blocks[w].from);
-      for (const WalkPoint& point : RoundedPath(blocks[w].from, walk.points, walk.curve)) add(point);
+      for (const WalkPoint& point : PathOfWalk(walk, blocks[w])) add(point);
       // Under it a soft glow, widest and faintest first, brighter on an actor who is picked.
       const ImU32 wash = lit ? color::Accent() : IM_COL32(255, 255, 255, 255);
       constexpr float kGlow[][2] = {{24.0f, 9.0f}, {16.0f, 14.0f}, {10.0f, 22.0f}, {6.0f, 32.0f}};
@@ -282,7 +286,10 @@ bool DirectorUi::WalkInput(ImDrawList* list, const CameraView& view, float aspec
         } else {
           const std::vector<WalkBlock> blocks = WalkBlocksOf(*drawing, fps, MeasuredGaits());
           for (size_t i = 0; i < blocks.size(); ++i) {
-            if (drawing->walks[i].start <= doc_->playhead() && !drawing->walks[i].points.empty()) from = drawing->walks[i].points.back();
+            // Where that walk (or take) leaves him.
+            if (drawing->walks[i].start <= doc_->playhead()) {
+              from = StandOf(*drawing, static_cast<double>(blocks[i].start) + blocks[i].frames, fps, MeasuredGaits()).position;
+            }
           }
         }
         float fu = 0, fv = 0, tu = 0, tv = 0;
@@ -348,6 +355,7 @@ void DirectorUi::DrawWalkTool(ImDrawList* list) {
 }
 
 void DirectorUi::DrawWalkSection(int item_id, const std::string& name) {
+  record_take_at_ = Rect{};
   const Item* actor = nullptr;
   for (const Item& item : doc_->shot().items) {
     if (item.id == item_id && item.kind == ItemKind::Actor) actor = &item;
@@ -358,8 +366,9 @@ void DirectorUi::DrawWalkSection(int item_id, const std::string& name) {
   const int fps = std::max(1, doc_->film().fps);
   ImVec2 at = ImGui::GetCursorScreenPos();
   const bool drawing = walk_actor_ == item_id;
+  const float half = std::floor((row_width_ - px(6)) * 0.5f);
   if (TextButton("##walk-tool", drawing ? "Done drawing" : "Draw a walk", ImVec2(at.x, at.y + px(4)),
-                 ImVec2(at.x + row_width_, at.y + px(34)),
+                 ImVec2(at.x + half, at.y + px(34)),
                  drawing ? std::string("Ends the walk being drawn")
                          : "Click the ground for each point of " + name + "'s walk, from the playhead")) {
     if (drawing) {
@@ -367,6 +376,13 @@ void DirectorUi::DrawWalkSection(int item_id, const std::string& name) {
     } else {
       StartWalkTool(item_id);
     }
+  }
+  // A take: the person plays in first person, and the way they go is his from the playhead.
+  record_take_at_ = Rect{at.x + row_width_ - half, at.y + px(4), half, px(30)};
+  if (TextButton("##record-take", "Record a take", ImVec2(at.x + row_width_ - half, at.y + px(4)),
+                 ImVec2(at.x + row_width_, at.y + px(34)),
+                 "Play it yourself in first person: the way you go becomes " + name + "'s, from the playhead. F6 ends it")) {
+    StartActorTake(item_id);
   }
   at.y += px(42);
   const std::vector<WalkBlock> blocks = WalkBlocksOf(*actor, fps, MeasuredGaits());
@@ -380,8 +396,12 @@ void DirectorUi::DrawWalkSection(int item_id, const std::string& name) {
     const bool picked = walk_item_ == item_id && walk_index_ == static_cast<int>(i);
     const float button = px(24);
     const float right = at.x + row_width_;
-    // Walk or run: one button that says which, the other on a click.
-    if (TextButton("##gait", GaitTitle(walk.gait), ImVec2(at.x, at.y), ImVec2(at.x + px(52), at.y + row - px(2)),
+    // A take: its name where a walk says walk or run; it goes as the person went, so no gait, curve or
+    // pace of its own.
+    if (IsTake(walk)) {
+      DrawTextFit(list, fonts_.caption, ImVec2(at.x + px(4), at.y + std::round((row - px(2) - fonts_.caption->FontSize) * 0.5f)),
+                  px(52), picked ? color::Accent() : color::kText, walk.name);
+    } else if (TextButton("##gait", GaitTitle(walk.gait), ImVec2(at.x, at.y), ImVec2(at.x + px(52), at.y + row - px(2)),
                    walk.gait == Gait::Run ? "Runs: click to walk it" : "Walks: click to run it")) {
       std::vector<Walk> walks = actor->walks;
       walks[i].gait = walk.gait == Gait::Run ? Gait::Walk : Gait::Run;
@@ -394,7 +414,7 @@ void DirectorUi::DrawWalkSection(int item_id, const std::string& name) {
     DrawTextFit(list, fonts_.caption, ImVec2(at.x + px(60), at.y + std::round((row - px(2) - fonts_.caption->FontSize) * 0.5f)),
                 right - button - at.x - px(66), picked ? color::kText : color::kTextFaint, text);
     if (IconButton("##remove-walk", Icon::Close, ImVec2(right - button, at.y + std::round((row - px(2) - button) * 0.5f)), button,
-                   "Remove this walk", {})) {
+                   IsTake(walk) ? "Remove this take" : "Remove this walk", {})) {
       walk_item_ = item_id;
       walk_index_ = static_cast<int>(i);
       walk_point_ = -1;
@@ -404,7 +424,7 @@ void DirectorUi::DrawWalkSection(int item_id, const std::string& name) {
     }
     at.y += row;
     // How round its corners are and how fast he goes: for the walk picked, or the only one.
-    if (picked || actor->walks.size() == 1) {
+    if ((picked || actor->walks.size() == 1) && !IsTake(walk)) {
       ImGui::SetCursorScreenPos(at);
       float curve = walk.curve;
       char shown[48];
@@ -511,7 +531,7 @@ bool DirectorUi::WalkBarInput(const Item& item, bool clip_under, float lane_x, f
       const float x0 = x_of(blocks[i].start), x1 = x_of(blocks[i].start + blocks[i].frames);
       if (mouse.x < x0 - Pixel() || mouse.x > x1) continue;
       ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-      Tooltip(WalkText(item.walks[i].gait, blocks[i]) + ". Drag to move it, Delete removes it.", {});
+      Tooltip(WalkText(item.walks[i], blocks[i]) + ". Drag to move it, Delete removes it.", {});
     }
   }
   return walk_bar_item_ == item.id;
@@ -543,7 +563,7 @@ void DirectorUi::DrawWalkBars(ImDrawList* rows, const Item& item, float top, flo
     if (max.x - min.x > px(30)) {
       rows->PushClipRect(ImVec2(min.x + px(2), min.y), ImVec2(max.x - px(3), max.y), true);
       rows->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(min.x + px(7), std::round(mid - fonts_.caption->FontSize * 0.5f - px(2))),
-                    lit ? color::kText : Hex(0xDADADA), WalkText(item.walks[i].gait, blocks[i]).c_str());
+                    lit ? color::kText : Hex(0xDADADA), WalkText(item.walks[i], blocks[i]).c_str());
       rows->PopClipRect();
     }
   }
