@@ -96,7 +96,7 @@ struct SpawnerReleases {
 // Plain data only, and every one of these runs on the game's server thread inside a guarded call: a
 // fault in the game's code stops the call there, and no destructor runs.
 void ReadSpawnerFields(uintptr_t spawner, SpawnerFields* out);
-void WriteSpawnerFields(uintptr_t spawner, const SpawnerFields& fields);
+// The fields are written only through the loan (LendFields, ReturnSpawner, GiveBackPlainly, below).
 // Keeps the level's links in `level`, holds a ref on each of its list's refs and then on its entry object
 // (the follow-up lets go of each as it takes the new vehicle's), and last cuts the four plain links.
 void QuietSpawner(uintptr_t spawner, QuietFields* level);

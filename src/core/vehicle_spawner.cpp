@@ -36,6 +36,11 @@ void ReadSpawnerFields(uintptr_t spawner, SpawnerFields* out) {
   std::memcpy(out->place, reinterpret_cast<void*>(spawner + kSpawnerPlace), sizeof(out->place));
 }
 
+namespace {
+
+// Only through the loan (LendFields, ReturnSpawner, GiveBackPlainly): the fields given back are the
+// level's only once the film's went in, so a write of the film's anywhere else would stay on the
+// level's spawner (2026-12-09 review of fields_lent).
 void WriteSpawnerFields(uintptr_t spawner, const SpawnerFields& fields) {
   At<uintptr_t>(spawner, kSpawnerHandle) = fields.handle;
   At<uint32_t>(spawner, kSpawnerKey) = fields.key;
@@ -43,6 +48,8 @@ void WriteSpawnerFields(uintptr_t spawner, const SpawnerFields& fields) {
   At<uint8_t>(spawner, kSpawnerOwnPlace) = fields.own;
   std::memcpy(reinterpret_cast<void*>(spawner + kSpawnerPlace), fields.place, sizeof(fields.place));
 }
+
+}  // namespace
 
 void QuietSpawner(uintptr_t spawner, QuietFields* level) {
   level->list_held = 0;
