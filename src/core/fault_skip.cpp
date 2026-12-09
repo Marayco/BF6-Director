@@ -1,7 +1,6 @@
 #include "core/fault_skip.h"
 
 #include <atomic>
-#include <cstring>
 #include <mutex>
 
 #include "core/handler_gate.h"
@@ -19,11 +18,9 @@ Rule g_rules[kMostRules];
 std::atomic<size_t> g_rule_count{0};
 
 std::mutex g_mutex;                 // Install, Uninstall, Get
-PVOID g_handler = nullptr;          // the gate's place in the chain of vectored handlers
 // The gate Windows calls (core/handler_gate), in front of Handler: made once, never freed, so a
 // thread Windows sent to it as the handler came out finds code there after the plugin is gone.
-uint8_t* g_gate = nullptr;
-HandlerGateWords* g_gate_words = nullptr;
+VectoredGate g_gate;
 std::atomic<uint64_t> g_reached{0};
 std::atomic<uint64_t> g_stepped{0};
 std::atomic<uint64_t> g_refused{0};
@@ -111,42 +108,12 @@ bool Sound(const Rule& rule) {
   return false;
 }
 
-// One page of code and one of words, both kept for good. The gate's unwind data is registered for
-// good too, so a stack walk through it (a fault in a rule's test, a crash dump) finds its caller.
-bool MakeGateLocked() {
-  if (g_gate) return true;
-  auto* block = static_cast<uint8_t*>(VirtualAlloc(nullptr, 2 * 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-  if (!block) return false;
-  std::memset(block, 0xCC, 4096);
-  auto* words = reinterpret_cast<HandlerGateWords*>(block + 4096);
-  WriteHandlerGate(block, words);
-  DWORD old = 0;
-  if (!VirtualProtect(block, 4096, PAGE_EXECUTE_READ, &old)) {
-    VirtualFree(block, 0, MEM_RELEASE);   // never called: nothing can be in it
-    return false;
-  }
-  FlushInstructionCache(GetCurrentProcess(), block, 4096);
-  RtlAddFunctionTable(reinterpret_cast<PRUNTIME_FUNCTION>(block + kHandlerGateFunctionAt), 1,
-                      reinterpret_cast<DWORD64>(block));
-  g_gate = block;
-  g_gate_words = words;
-  return true;
-}
-
+// The gate closed and out of the chain, and no call left in Handler or a rule's test: a call counted
+// in before the close is waited for, however long it takes, and one still on its way into the gate
+// finds it closed.
 void TakeOutLocked() {
   g_rule_count.store(0, std::memory_order_release);
-  if (!g_gate_words) return;
-  // Closed (a full barrier): a call that comes into the gate from now on reads it closed and leaves
-  // without reaching Handler.
-  InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&g_gate_words->handler), 0);
-  if (g_handler) {
-    RemoveVectoredExceptionHandler(g_handler);
-    g_handler = nullptr;
-  }
-  // A call counted in before the close may be in Handler or a rule's test: wait for it, however long
-  // it takes. Once the count reads 0 no thread is in the plugin's code by this way, and one still on
-  // its way into the gate finds it closed.
-  while (g_gate_words->in_flight != 0) Sleep(1);
+  g_gate.Uninstall();
 }
 
 }  // namespace
@@ -177,7 +144,6 @@ bool Install(const std::vector<Rule>& rules) {
   }
   std::lock_guard<std::mutex> lock(g_mutex);
   TakeOutLocked();
-  if (!MakeGateLocked()) return false;
   for (size_t i = 0; i < rules.size(); ++i) g_rules[i] = rules[i];
   for (Slot& slot : g_slots) {
     slot.ready.store(false);
@@ -190,11 +156,8 @@ bool Install(const std::vector<Rule>& rules) {
   g_stepped.store(0);
   g_refused.store(0);
   g_rule_count.store(rules.size(), std::memory_order_release);
-  InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&g_gate_words->handler),
-                        static_cast<LONG64>(reinterpret_cast<uintptr_t>(&Handler)));
   // First in the chain: before any handler of the host's that might end the process.
-  g_handler = AddVectoredExceptionHandler(1, reinterpret_cast<PVECTORED_EXCEPTION_HANDLER>(g_gate));
-  if (!g_handler) {
+  if (!g_gate.Install(&Handler, true)) {
     TakeOutLocked();
     return false;
   }
@@ -209,9 +172,9 @@ void Uninstall() {
 State Get() {
   std::lock_guard<std::mutex> lock(g_mutex);
   State state;
-  state.on = g_handler != nullptr;
-  state.gate = reinterpret_cast<uintptr_t>(g_gate);
-  state.gate_open = g_gate_words && g_gate_words->handler != 0;
+  state.on = g_gate.in_chain();
+  state.gate = g_gate.code();
+  state.gate_open = g_gate.open();
   state.reached = g_reached.load();
   state.stepped = g_stepped.load();
   state.refused = g_refused.load();

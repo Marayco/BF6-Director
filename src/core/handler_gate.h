@@ -17,6 +17,11 @@
 // no non-volatile register. Its unwind data and a function entry naming it follow the code, for
 // RtlAddFunctionTable, so a stack walk through the gate (a fault in the handler, a crash dump)
 // finds its caller.
+//
+// Every vectored handler of the plugin goes into the chain through a VectoredGate (below), never
+// directly (tests/vectored_handlers_tests.py checks the sources for it).
+
+#include <windows.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -40,5 +45,37 @@ constexpr size_t kHandlerGateFunctionAt = 64;
 // length; the memory has to be executable before anything calls it. `words` is where the gate
 // reads the handler and keeps its count.
 size_t WriteHandlerGate(uint8_t* out, HandlerGateWords* words);
+
+// A gate of one's own in front of a vectored handler of the plugin's, as fault_skip and data_watch
+// keep theirs: made at the first Install in memory that is never freed (a page of code, its unwind
+// data registered for good, and a page for its words), and put in the chain of vectored handlers in
+// the handler's place. Its owner calls Install and Uninstall under a lock of its own. The object may
+// live in the plugin: the gate's code reads only its words, never the object.
+class VectoredGate {
+ public:
+  // Takes the gate out if it is in, then opens it on `handler` and puts it in the chain (first when
+  // `first`, else last). False when the gate could not be made or put in: it is then closed and out.
+  bool Install(PVECTORED_EXCEPTION_HANDLER handler, bool first);
+  // Closes the gate (an interlocked write, a full barrier), takes it out of the chain and then waits,
+  // with no time limit, until no call that found it open is left in the handler. A call that comes into
+  // the gate after the close finds it closed and never reaches the handler: once this returns, the
+  // handler's code may go.
+  void Uninstall();
+
+  bool in_chain() const { return registration_ != nullptr; }
+  // A call coming into the gate now would reach the handler.
+  bool open() const { return words_ && words_->handler != 0; }
+  // The code Windows calls: 0 until the first Install, then the same for good.
+  uintptr_t code() const { return reinterpret_cast<uintptr_t>(code_); }
+  // Calls inside the gate now.
+  uint64_t in_flight() const { return words_ ? words_->in_flight : 0; }
+
+ private:
+  bool Make();
+
+  uint8_t* code_ = nullptr;
+  HandlerGateWords* words_ = nullptr;
+  PVOID registration_ = nullptr;   // the gate's place in the chain
+};
 
 }  // namespace bf6d

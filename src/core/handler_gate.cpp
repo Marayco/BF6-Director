@@ -76,4 +76,54 @@ size_t WriteHandlerGate(uint8_t* out, HandlerGateWords* words) {
   return kLength;
 }
 
+// One page of code and one of words, both kept for good. The gate's unwind data is registered for
+// good too, so a stack walk through it (a fault in the handler, a crash dump) finds its caller.
+bool VectoredGate::Make() {
+  if (code_) return true;
+  auto* block = static_cast<uint8_t*>(VirtualAlloc(nullptr, 2 * 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+  if (!block) return false;
+  std::memset(block, 0xCC, 4096);
+  auto* words = reinterpret_cast<HandlerGateWords*>(block + 4096);
+  WriteHandlerGate(block, words);
+  DWORD old = 0;
+  if (!VirtualProtect(block, 4096, PAGE_EXECUTE_READ, &old)) {
+    VirtualFree(block, 0, MEM_RELEASE);   // never called: nothing can be in it
+    return false;
+  }
+  FlushInstructionCache(GetCurrentProcess(), block, 4096);
+  RtlAddFunctionTable(reinterpret_cast<PRUNTIME_FUNCTION>(block + kHandlerGateFunctionAt), 1,
+                      reinterpret_cast<DWORD64>(block));
+  code_ = block;
+  words_ = words;
+  return true;
+}
+
+bool VectoredGate::Install(PVECTORED_EXCEPTION_HANDLER handler, bool first) {
+  Uninstall();
+  if (!handler || !Make()) return false;
+  InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&words_->handler),
+                        static_cast<LONG64>(reinterpret_cast<uintptr_t>(handler)));
+  registration_ = AddVectoredExceptionHandler(first ? 1 : 0, reinterpret_cast<PVECTORED_EXCEPTION_HANDLER>(code_));
+  if (!registration_) {
+    Uninstall();
+    return false;
+  }
+  return true;
+}
+
+void VectoredGate::Uninstall() {
+  if (!words_) return;
+  // Closed (a full barrier): a call that comes into the gate from now on reads it closed and leaves
+  // without reaching the handler.
+  InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&words_->handler), 0);
+  if (registration_) {
+    RemoveVectoredExceptionHandler(registration_);
+    registration_ = nullptr;
+  }
+  // A call counted in before the close may still be in the handler: wait for it, however long it
+  // takes. Once the count reads 0 no thread is in the handler by this way, and one still on its way
+  // into the gate finds it closed.
+  while (words_->in_flight != 0) Sleep(1);
+}
+
 }  // namespace bf6d

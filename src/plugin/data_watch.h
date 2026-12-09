@@ -5,11 +5,11 @@
 #include <vector>
 
 // Research: which code of the game writes a given address. A hardware data breakpoint (the
-// thread's debug registers) on every thread of the game; a vectored handler notes the
-// instruction after each write and lets the thread go on. Nothing in the game is changed, only
-// the threads' debug registers, and Stop clears them. Threads started after Start are not
-// watched. One watch at a time, up to 4 addresses of 1, 2, 4 or 8 bytes, each aligned to its
-// size.
+// thread's debug registers) on every thread of the game; a vectored handler (behind a gate of
+// core/handler_gate, closed and waited on at Stop) notes the instruction after each write and
+// lets the thread go on. Nothing in the game is changed, only the threads' debug registers, and
+// Stop clears them. Threads started after Start are not watched. One watch at a time, up to 4
+// addresses of 1, 2, 4 or 8 bytes, each aligned to its size.
 namespace bf6d::data_watch {
 
 struct Hit {

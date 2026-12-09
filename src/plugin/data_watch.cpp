@@ -7,6 +7,8 @@
 #include <cstring>
 #include <mutex>
 
+#include "core/handler_gate.h"
+
 namespace bf6d::data_watch {
 namespace {
 
@@ -14,7 +16,10 @@ constexpr size_t kMaxHits = 64;   // distinct instructions kept
 
 std::mutex g_mutex;               // Start/Stop/Get; the handler takes no lock
 std::atomic<bool> g_on{false};
-PVOID g_handler = nullptr;
+// Windows calls the handler through a gate of its own (core/handler_gate) in memory that is never
+// freed: Stop closes it and waits for a call still in the handler, so a thread Windows sent to it as
+// it came out (and that runs only after the plugin is unmapped) finds it closed, not unmapped code.
+VectoredGate g_gate;
 std::vector<uintptr_t> g_addresses;
 uint32_t g_threads = 0;
 
@@ -148,8 +153,7 @@ bool Start(const std::vector<uintptr_t>& addresses, uint32_t size, std::string* 
     slot.rip = 0;
   }
   g_total = 0;
-  if (!g_handler) g_handler = AddVectoredExceptionHandler(1, Handler);
-  if (!g_handler) {
+  if (!g_gate.in_chain() && !g_gate.Install(&Handler, true)) {
     *error = "no exception handler";
     return false;
   }
@@ -161,15 +165,13 @@ bool Start(const std::vector<uintptr_t>& addresses, uint32_t size, std::string* 
 
 void Stop() {
   std::lock_guard<std::mutex> lock(g_mutex);
-  if (!g_on && !g_handler) return;
+  if (!g_on && !g_gate.in_chain()) return;
   Apply({}, 4);
   g_on = false;
-  // The handler stays registered while a breakpoint may still be in flight; removing it
-  // after the registers are clear is safe because no new single steps of ours can come.
-  if (g_handler) {
-    RemoveVectoredExceptionHandler(g_handler);
-    g_handler = nullptr;
-  }
+  // The handler stays in while a breakpoint may still be in flight; it comes out after the
+  // registers are clear, because no new single steps of ours can come then. The gate is closed
+  // and taken out, and a call that found it open is waited for, however long it takes.
+  g_gate.Uninstall();
 }
 
 State Get() {

@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <intrin.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 
@@ -211,11 +212,11 @@ void TheCallersValuesSurvive() {
 // Raised for real: Windows calls the gate as a vectored handler with the exception's own pointers.
 constexpr DWORD kOwnCode = 0xE0B6D001;
 
-bool Raised() {
+bool Raised(DWORD code = kOwnCode) {
   __try {
-    RaiseException(kOwnCode, 0, 0, nullptr);
+    RaiseException(code, 0, 0, nullptr);
     return false;
-  } __except (GetExceptionCode() == kOwnCode ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+  } __except (GetExceptionCode() == code ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
     return true;
   }
 }
@@ -241,6 +242,125 @@ void WindowsCallsItAsAVectoredHandler() {
   RemoveVectoredExceptionHandler(registered);
 }
 
+// A gate of one's own (VectoredGate), as fault_skip and data_watch keep theirs. The handler behind it
+// counts every call it gets and holds a call of kHoldCode until let go.
+constexpr DWORD kHoldCode = 0xE0B6D002;
+std::atomic<int> g_counted{0};
+HANDLE g_held = nullptr;      // set when a call is held
+HANDLE g_let_go = nullptr;
+
+LONG CALLBACK Counting(EXCEPTION_POINTERS* info) {
+  g_counted.fetch_add(1);
+  if (info->ExceptionRecord->ExceptionCode == kHoldCode) {
+    SetEvent(g_held);
+    WaitForSingleObject(g_let_go, INFINITE);
+  }
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+
+bool OutsideEveryModule(uintptr_t address) {
+  HMODULE module = nullptr;
+  return !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                             reinterpret_cast<LPCWSTR>(address), &module);
+}
+
+bool StillCode(uintptr_t address) {
+  MEMORY_BASIC_INFORMATION memory{};
+  return VirtualQuery(reinterpret_cast<const void*>(address), &memory, sizeof(memory)) == sizeof(memory) &&
+         memory.State == MEM_COMMIT && memory.Protect == PAGE_EXECUTE_READ;
+}
+
+// Made at the first Install outside every module, in the chain and open while in; out and closed
+// after Uninstall, its code still there, and a thread late into it does not reach the handler; in
+// again with the same code.
+void AGateOfOnesOwnIsClosedOnceOut() {
+  VectoredGate gate;
+  CHECK(!gate.in_chain() && !gate.open() && gate.code() == 0);
+  g_counted = 0;
+  CHECK(gate.Install(&Counting, true));
+  const uintptr_t code = gate.code();
+  CHECK(code != 0);
+  CHECK(gate.in_chain() && gate.open());
+  CHECK(OutsideEveryModule(code));
+  CHECK(Raised());
+  CHECK(g_counted == 1);
+  CHECK(gate.in_flight() == 0);
+  gate.Uninstall();
+  CHECK(!gate.in_chain() && !gate.open());
+  CHECK(gate.code() == code);
+  CHECK(StillCode(code));
+  CHECK(Raised());
+  CHECK(g_counted == 1);
+  Fault fault;
+  CHECK(reinterpret_cast<PVECTORED_EXCEPTION_HANDLER>(code)(&fault.info) == EXCEPTION_CONTINUE_SEARCH);
+  CHECK(g_counted == 1);
+  CHECK(gate.Install(&Counting, true));
+  CHECK(gate.code() == code && gate.in_chain() && gate.open());
+  CHECK(Raised());
+  CHECK(g_counted == 2);
+  gate.Uninstall();
+  CHECK(!gate.in_chain() && !gate.open());
+}
+
+DWORD WINAPI RaiseAndBeHeld(void*) {
+  Raised(kHoldCode);
+  return 0;
+}
+
+DWORD WINAPI UninstallTheGate(void* gate) {
+  static_cast<VectoredGate*>(gate)->Uninstall();
+  return 0;
+}
+
+// Uninstall closes the gate first and then waits, with no time limit, for a call that found it
+// open: while it waits the gate reads closed and a thread Windows sends to it does not get in.
+void UninstallClosesThenWaitsForACallInTheHandler() {
+  g_held = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  g_let_go = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  VectoredGate gate;
+  g_counted = 0;
+  CHECK(gate.Install(&Counting, true));
+  const HANDLE raising = CreateThread(nullptr, 0, RaiseAndBeHeld, nullptr, 0, nullptr);
+  CHECK(raising != nullptr);
+  CHECK(WaitForSingleObject(g_held, 10000) == WAIT_OBJECT_0);
+  CHECK(gate.in_flight() == 1);
+  const HANDLE uninstalling = CreateThread(nullptr, 0, UninstallTheGate, &gate, 0, nullptr);
+  CHECK(uninstalling != nullptr);
+  CHECK(WaitForSingleObject(uninstalling, 2000) == WAIT_TIMEOUT);
+  CHECK(!gate.open());
+  Fault fault;
+  CHECK(reinterpret_cast<PVECTORED_EXCEPTION_HANDLER>(gate.code())(&fault.info) == EXCEPTION_CONTINUE_SEARCH);
+  CHECK(g_counted == 1);
+  SetEvent(g_let_go);
+  CHECK(WaitForSingleObject(uninstalling, 10000) == WAIT_OBJECT_0);
+  CHECK(WaitForSingleObject(raising, 10000) == WAIT_OBJECT_0);
+  CHECK(gate.in_flight() == 0 && !gate.open() && !gate.in_chain());
+  CHECK(g_counted == 1);
+  if (uninstalling) CloseHandle(uninstalling);
+  if (raising) CloseHandle(raising);
+  CloseHandle(g_let_go);
+  CloseHandle(g_held);
+}
+
+// Two gates of their own (fault_skip's and data_watch's) do not share their state.
+void TwoGatesAreTwo() {
+  VectoredGate first, second;
+  g_counted = 0;
+  CHECK(first.Install(&Counting, true));
+  CHECK(second.Install(&Counting, false));
+  CHECK(first.code() != 0 && second.code() != 0 && first.code() != second.code());
+  CHECK(Raised());
+  CHECK(g_counted == 2);
+  first.Uninstall();
+  CHECK(!first.open() && second.open() && second.in_chain());
+  CHECK(Raised());
+  CHECK(g_counted == 3);
+  second.Uninstall();
+  CHECK(!second.open() && !second.in_chain());
+  CHECK(Raised());
+  CHECK(g_counted == 3);
+}
+
 }  // namespace
 
 int main() {
@@ -249,5 +369,8 @@ int main() {
   AStackWalkGoesThroughTheGate();
   TheCallersValuesSurvive();
   WindowsCallsItAsAVectoredHandler();
+  AGateOfOnesOwnIsClosedOnceOut();
+  TwoGatesAreTwo();
+  UninstallClosesThenWaitsForACallInTheHandler();
   return test::Finish("handler_gate_tests");
 }
