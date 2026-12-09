@@ -296,6 +296,7 @@ void DirectorUi::DrawOutliner() {
   if (in_use) DrawKeyList(list, width, fps, *in_use);   // removes a key only once its list is drawn
   DrawActorList(list, width);
   DrawLightList(list, width);   // lights_ui.cpp
+  DrawVehicleList(list, width);   // vehicles_ui.cpp
   ImGui::Dummy(ImVec2(width, px(12)));
   ImGui::EndChild();
   ImGui::PopStyleVar();
@@ -540,8 +541,8 @@ float DirectorUi::PageStrip(ImVec2 pos, float width) {
     Page page;
     const char* label;
   };
-  static const Tab tabs[] = {{Page::Camera, "Camera"}, {Page::Look, "Look"}, {Page::World, "World"}, {Page::Actor, "Actor"},
-                             {Page::Light, "Light"}};
+  static const Tab tabs[] = {{Page::Camera, "Camera"}, {Page::Look, "Look"},   {Page::World, "World"},
+                             {Page::Actor, "Actor"},   {Page::Light, "Light"}, {Page::Vehicle, "Vehicle"}};
   constexpr int kTabs = static_cast<int>(sizeof(tabs) / sizeof(tabs[0]));
   const float height = px(32);
   // Words only, the page shown in amber. Each tab is as wide as its word needs with room either
@@ -848,6 +849,10 @@ void DirectorUi::DrawPage(Page page) {
   }
   if (page == Page::Light) {
     DrawLightPage();   // lights_ui.cpp
+    return;
+  }
+  if (page == Page::Vehicle) {
+    DrawVehiclePage();   // vehicles_ui.cpp
     return;
   }
   if (page == Page::Look && host_->Has(Knob::LookVignette)) PresetRow();

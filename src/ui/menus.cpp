@@ -138,6 +138,10 @@ void DirectorUi::DrawMenu(int menu) {
         ImGui::Separator();
         MenuAction("add-light", picking_light_ ? "Stop picking a light" : "Add a light...", picking_light_);
       }
+      if (host_->CanVehicle()) {
+        if (!host_->CanLight()) ImGui::Separator();
+        MenuAction("add-vehicle", vehicle_picker_open_ ? "Close the vehicle picker" : "Add a vehicle...", vehicle_picker_open_);
+      }
       break;
     }
     case 2: {   // View
@@ -154,6 +158,7 @@ void DirectorUi::DrawMenu(int menu) {
       MenuAction("page-world", "World page", panels_.right && page_ == Page::World);
       MenuAction("page-actor", "Actor page", panels_.right && page_ == Page::Actor);
       MenuAction("page-light", "Light page", panels_.right && page_ == Page::Light);
+      MenuAction("page-vehicle", "Vehicle page", panels_.right && page_ == Page::Vehicle);
       if (host_->HasWindow()) {
         ImGui::Separator();
         MenuAction("full-screen", "Full screen", window_.full_screen);

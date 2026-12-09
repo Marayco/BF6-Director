@@ -10,4 +10,26 @@ bool ClientToPicture(int x, int y, int client_width, int client_height, uint32_t
   return true;
 }
 
+PointerGate::Heard PointerGate::Frame(bool in_front, bool over_host, uint32_t down) {
+  // A button let go is nobody's any more.
+  ours_ &= down;
+  elsewhere_ &= down;
+  Heard heard;
+  heard.pointer = in_front || over_host || ours_ != 0;
+  heard.keys = in_front;
+  if (!heard.pointer) {
+    elsewhere_ |= down;
+    return heard;
+  }
+  // What goes down now that it hears the pointer is the editor's; what was held before is not.
+  ours_ |= down & ~elsewhere_;
+  heard.buttons = ours_;
+  return heard;
+}
+
+void PointerGate::Away(uint32_t down) {
+  ours_ = 0;
+  elsewhere_ = down;
+}
+
 }  // namespace bf6d

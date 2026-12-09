@@ -24,8 +24,10 @@
 #include "plugin/game_window.h"
 #include "plugin/keys.h"
 #include "plugin/lights.h"
+#include "plugin/vehicles.h"
 #include "plugin/log.h"
 #include "plugin/overlay.h"
+#include "plugin/physics_guard.h"
 #include "plugin/pipe_server.h"
 #include "plugin/safe_point.h"
 #include "plugin/scratch_memory.h"
@@ -83,6 +85,8 @@ DWORD WINAPI Worker(LPVOID) {
 
   // The person's keys and editor size first: the watcher, the flight and the editor read them.
   keys::Load();
+  // Before anything that makes or takes away a vehicle: the game's own fault it guards against.
+  physics_guard::Init(context.build != nullptr);
   world_time::Init(context.build != nullptr);
   tweaks::Init(context.build != nullptr);
   actors::Init(context.build != nullptr);
@@ -90,6 +94,7 @@ DWORD WINAPI Worker(LPVOID) {
   ground::Init(context.build != nullptr);
   anim_library::Init(context.build != nullptr);
   lights::Init(context.build != nullptr);
+  vehicles::Init(context.build != nullptr);
   sl_tap::Init(context.build != nullptr);
   director::Init(context.build != nullptr);
   // Before the free camera: it comes on by itself within moments, and its first Block puts
@@ -118,10 +123,12 @@ DWORD WINAPI Worker(LPVOID) {
   tweaks::RestoreAll();
   director::Shutdown();
   lights::Shutdown();  // the lights back to the level's state, through the game view's probe
+  vehicles::Shutdown();  // the film's vehicles taken away, through the stage's call point
   walker::Shutdown();  // its thread calls into the stage
   stage::Shutdown();  // before the seek: its thread waits on a scan
   seek::Shutdown();   // a scan's thread must not outlive the plugin
   data_watch::Stop();  // the threads' debug registers, and the handler that is our code
+  physics_guard::Shutdown();  // after the vehicles are gone; its handler is our code too
   scratch_memory::Shutdown();  // blocks still out stay: the game may hold on to them
   world_time::Shutdown();
   const bool tables_clean = vtable_probe::RemoveAll();

@@ -56,6 +56,7 @@
 #include "plugin/overlay.h"
 #include "plugin/settings.h"
 #include "plugin/sl_tap.h"
+#include "plugin/vehicles.h"
 #include "plugin/walker.h"
 #include "plugin/world_time.h"
 #include "ui/files.h"
@@ -2082,6 +2083,91 @@ float DistanceBetween(const float* a, const float* b) {
   return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
+// The film's vehicles (plugin/vehicles.h): the keeper makes each one the film has, takes away those it
+// no longer has, and holds the rest where the film puts them. Flying or not: a take is recorded among
+// them, and a vehicle the film hides is taken away until it is shown again. Returns the keeper's serial.
+// Under g_mutex: the places the keeper was given last (core/vehicle_kinds ClearVehicleSpots: a vehicle
+// is never made inside another of the film's, live 2026-12-09: an F-16 made across a Marauder blew
+// up), the vehicles that wait for that, and how often each was asked to be made again (Make it again:
+// a wreck replaced; not kept in the film).
+std::vector<VehicleSpot> g_vehicle_spots;
+std::vector<VehicleWait> g_vehicle_waits;
+std::map<int, uint32_t> g_vehicle_takes;
+
+uint64_t FollowVehicles() {
+  std::vector<VehicleSpot> wanted;
+  std::map<int, uint32_t> kinds;
+  if (g_supported && g_doc) {
+    for (const Item& item : g_doc->shot().items) {
+      if (item.kind != ItemKind::Vehicle || item.hidden || item.kit.empty()) continue;
+      const uint32_t kind = vehicles::KindOf(item.kit);
+      if (kind == 0) continue;   // a kind this game has not (another build's film), or its catalog not read yet
+      kinds[item.id] = kind;
+      VehicleSpot spot;
+      spot.item = item.id;
+      for (int i = 0; i < 3; ++i) spot.position[i] = item.position[i];
+      spot.heading = item.heading * 3.14159265f / 180.0f;
+      spot.size = VehicleSizeOf(item.kit);
+      wanted.push_back(spot);
+    }
+  }
+  g_vehicle_spots = ClearVehicleSpots(wanted, g_vehicle_spots, &g_vehicle_waits);
+  std::vector<vehicles::Wish> wishes;
+  for (const VehicleSpot& spot : g_vehicle_spots) {
+    vehicles::Wish wish;
+    wish.item = spot.item;
+    wish.kind = kinds[spot.item];
+    for (int i = 0; i < 3; ++i) wish.position[i] = spot.position[i];
+    wish.position[1] += kVehicleRest;
+    wish.heading = spot.heading;
+    const auto take = g_vehicle_takes.find(spot.item);
+    wish.take = take == g_vehicle_takes.end() ? 0 : take->second;
+    wishes.push_back(wish);
+  }
+  return vehicles::Keep(std::move(wishes));
+}
+
+// The film's vehicle that `item` waits for, and whether it stays at its last place meanwhile; under
+// g_mutex.
+const VehicleWait* VehicleWaitOf(int item) {
+  for (const VehicleWait& wait : g_vehicle_waits) {
+    if (wait.item == item) return &wait;
+  }
+  return nullptr;
+}
+
+std::string VehicleNameOf(int item) {
+  if (g_doc) {
+    for (const Item& it : g_doc->shot().items) {
+      if (it.id == item) return it.name;
+    }
+  }
+  return "another vehicle";
+}
+
+// How the keeper has the film's vehicle `item` (Host::FilmVehicle).
+ui::FilmVehicleNow FilmVehicleOf(int item) {
+  ui::FilmVehicleNow out;
+  if (const VehicleWait* wait = VehicleWaitOf(item)) {
+    out.waiting = wait->inside;
+    out.note = "it would stand inside the " + VehicleNameOf(wait->inside) +
+               (wait->held ? ": it waits at its last clear place" : ": it is made once that place is clear");
+  }
+  vehicles::Held held;
+  if (!vehicles::HeldOf(item, &held)) return out;
+  out.looked = true;
+  out.made = held.vehicle != 0;
+  out.placed = held.placed && out.waiting == 0;
+  out.failed = held.failed;
+  out.stuck = held.stuck;
+  if (out.waiting == 0) out.note = held.note;
+  for (int i = 0; i < 3; ++i) out.position[i] = held.position[i];
+  out.crew = held.crew;
+  const fly::State camera = fly::Get();
+  if (camera.flying) out.distance = DistanceBetween(camera.position, held.position);
+  return out;
+}
+
 // The film's light that is `light`: one of the same kind within lights::kFindReach of it; 0 for none.
 int FilmLightItemAt(LightKind kind, const float position[3]) {
   if (!g_doc) return 0;
@@ -3598,6 +3684,12 @@ class GameHost : public ui::Host {
   }
   ui::FilmLightNow FilmLight(int item) const override { return FilmLightOf(item); }
 
+  // The film's vehicles (plugin/vehicles.h): the keeper makes and holds them; the editor shows how.
+  bool CanVehicle() const override { return g_supported; }
+  std::vector<VehicleKind> VehicleKinds() const override { return vehicles::Kinds(); }
+  ui::FilmVehicleNow FilmVehicle(int item) const override { return FilmVehicleOf(item); }
+  void RemakeVehicle(int item) override { ++g_vehicle_takes[item]; }
+
   ui::AnimListing Animations(const std::string& filter, size_t most) const override {
     ui::AnimListing out;
     const anim_library::Status status = anim_library::Get();
@@ -3770,6 +3862,7 @@ class GameHost : public ui::Host {
     const game_window::State s = game_window::Get();
     ui::WindowNow now;
     now.full_screen = s.full_screen;
+    now.active = game_window::InFront();
     now.resizing = s.resizing;
     now.resize_width = s.resize_to.width;
     now.resize_height = s.resize_to.height;
@@ -3836,6 +3929,7 @@ void Tick(float seconds) {
   FollowClips(g_doc->time(), PaceNow());
   Apply();
   FollowLights(g_doc->playhead(), g_doc->playing());
+  FollowVehicles();
 }
 
 std::string KnobName(Knob knob) {
@@ -3913,6 +4007,9 @@ void Shutdown() {
   // it while a light still stood as this film had it would take that for the level's own state, and
   // leave the light so when its film let go (2026-12-09).
   if (!lights::GiveBackAll(2500)) log::Line("lights: not every light was given back before the film was kept");
+  // And the vehicles taken away: the next plugin makes its own from the film, and two keepers never
+  // take turns with one spawner.
+  if (!vehicles::GiveBackAll(6000)) log::Line("vehicles: not every vehicle was taken away before the film was kept");
   std::lock_guard<std::mutex> lock(g_mutex);
   CarryFilmOut();
   g_ui.reset();
@@ -4300,6 +4397,7 @@ constexpr std::pair<ui::DirectorUi::Page, const char*> kPages[] = {
     {ui::DirectorUi::Page::World, "world"},
     {ui::DirectorUi::Page::Actor, "actor"},
     {ui::DirectorUi::Page::Light, "light"},
+    {ui::DirectorUi::Page::Vehicle, "vehicle"},
 };
 }  // namespace
 
@@ -4359,6 +4457,7 @@ std::vector<std::string> PopOuts() {
   // The export windows are not knobs' windows; named after their ids ("##export", "##still").
   if (g_ui->export_open()) out.push_back("export");
   if (g_ui->still_open()) out.push_back("still");
+  if (g_ui->vehicle_picker_open()) out.push_back("vehicles");
   return out;
 }
 
@@ -5116,6 +5215,179 @@ std::vector<LightState> FilmLights() {
     state.switches.resize(item.keys.size(), 1);
     state.here = LightAt(item, g_doc->playhead());
     state.now = FilmLightOf(item.id);
+    out.push_back(std::move(state));
+  }
+  return out;
+}
+
+namespace {
+
+const Item* VehicleItem(int item) {
+  for (const Item& one : g_doc->shot().items) {
+    if (one.id == item && one.kind == ItemKind::Vehicle) return &one;
+  }
+  return nullptr;
+}
+
+// The kind `words` names, from what the game has; false with the reason.
+bool VehicleKindNamed(const std::string& words, VehicleKind* out, std::string* error) {
+  const std::vector<VehicleKind> kinds = vehicles::Kinds();
+  if (kinds.empty()) {
+    *error = "the game's vehicle catalog cannot be read here";
+    return false;
+  }
+  const int found = FindVehicleKind(kinds, words);
+  if (found < 0) {
+    *error = "no vehicle of the game's is '" + words + "' (vehicle kinds lists them)";
+    return false;
+  }
+  *out = kinds[static_cast<size_t>(found)];
+  return true;
+}
+
+bool FinitePlace(const float ground[3]) {
+  return std::isfinite(ground[0]) && std::isfinite(ground[1]) && std::isfinite(ground[2]);
+}
+
+float WrappedDegrees(float degrees) {
+  degrees = std::fmod(degrees, 360.0f);
+  return degrees < 0 ? degrees + 360.0f : degrees;
+}
+
+// The film's shown vehicle, other than `except`, whose ground a vehicle of `path` at `ground` turned
+// `degrees` would meet; 0 for none. Under g_mutex.
+int VehicleInTheWay(int except, const std::string& path, const float ground[3], float degrees, std::string* error) {
+  const float heading = degrees * 3.14159265f / 180.0f;
+  for (const Item& other : g_doc->shot().items) {
+    if (other.kind != ItemKind::Vehicle || other.hidden || other.id == except) continue;
+    if (VehiclesOverlap(ground, heading, VehicleSizeOf(path), other.position, other.heading * 3.14159265f / 180.0f,
+                        VehicleSizeOf(other.kit))) {
+      *error = "it would stand inside " + other.name + " (item " + std::to_string(other.id) +
+               "): the game wrecks vehicles made inside each other";
+      return other.id;
+    }
+  }
+  return 0;
+}
+
+}  // namespace
+
+int AddVehicle(const std::string& kind_words, const float ground[3], float degrees, std::string* error) {
+  if (!g_supported) {
+    *error = "vehicles cannot be made on this build";
+    return 0;
+  }
+  if (!FinitePlace(ground) || !std::isfinite(degrees)) {
+    *error = "the place is no number";
+    return 0;
+  }
+  VehicleKind kind;
+  if (!VehicleKindNamed(kind_words, &kind, error)) return 0;
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  if (VehicleInTheWay(0, kind.path, ground, degrees, error)) return 0;
+  std::vector<std::string> taken;
+  for (const Item& item : g_doc->shot().items) {
+    if (item.kind == ItemKind::Vehicle) taken.push_back(item.name);
+  }
+  // As the editor's Place does: one undo step, the selection left on its camera.
+  const int id = g_doc->AddItem(ItemKind::Vehicle, NewVehicleName(taken, kind.title), "add-vehicle", false);
+  if (Item* item = g_doc->EditItem(id, "Add vehicle", "add-vehicle")) {
+    item->kit = kind.path;
+    item->detail = kind.version;
+    for (int i = 0; i < 3; ++i) item->position[i] = ground[i];
+    item->heading = WrappedDegrees(degrees);
+  }
+  g_doc->EndGesture();
+  return id;
+}
+
+bool MoveVehicle(int item, const float ground[3], float degrees, std::string* error) {
+  if (!FinitePlace(ground) || !std::isfinite(degrees)) {
+    *error = "the place is no number";
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* old = VehicleItem(item);
+  if (!old) {
+    *error = "no vehicle " + std::to_string(item) + " in the film";
+    return false;
+  }
+  if (VehicleInTheWay(item, old->kit, ground, degrees > -1000.0f ? degrees : old->heading, error)) return false;
+  Item* edit = g_doc->EditItem(item, "Move vehicle");
+  for (int i = 0; i < 3; ++i) edit->position[i] = ground[i];
+  if (degrees > -1000.0f) edit->heading = WrappedDegrees(degrees);
+  return true;
+}
+
+bool RemakeVehicle(int item, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  if (!VehicleItem(item)) {
+    *error = "no vehicle " + std::to_string(item) + " in the film";
+    return false;
+  }
+  ++g_vehicle_takes[item];
+  return true;
+}
+
+bool RemoveVehicle(int item, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  if (!VehicleItem(item)) {
+    *error = "no vehicle " + std::to_string(item) + " in the film";
+    return false;
+  }
+  Shot* shot = g_doc->EditShot("Remove vehicle");
+  shot->items.erase(std::remove_if(shot->items.begin(), shot->items.end(), [&](const Item& one) { return one.id == item; }),
+                    shot->items.end());
+  return true;
+}
+
+bool ShowVehicle(int item, bool shown, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  if (!VehicleItem(item)) {
+    *error = "no vehicle " + std::to_string(item) + " in the film";
+    return false;
+  }
+  g_doc->EditItem(item, shown ? "Show vehicle" : "Hide vehicle")->hidden = !shown;
+  return true;
+}
+
+bool RecastVehicle(int item, const std::string& kind_words, std::string* error) {
+  VehicleKind kind;
+  if (!VehicleKindNamed(kind_words, &kind, error)) return false;
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* old = VehicleItem(item);
+  if (!old) {
+    *error = "no vehicle " + std::to_string(item) + " in the film";
+    return false;
+  }
+  if (VehicleInTheWay(item, kind.path, old->position, old->heading, error)) return false;
+  Item* edit = g_doc->EditItem(item, "Change vehicle version");
+  edit->kit = kind.path;
+  edit->detail = kind.version;
+  return true;
+}
+
+std::vector<VehicleState> FilmVehicles() {
+  std::vector<VehicleState> out;
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  for (const Item& item : g_doc->shot().items) {
+    if (item.kind != ItemKind::Vehicle) continue;
+    VehicleState state;
+    state.item = item.id;
+    state.name = item.name;
+    state.kit = item.kit;
+    state.label = VehicleLabel(item.kit);
+    for (int i = 0; i < 3; ++i) state.position[i] = item.position[i];
+    state.heading = item.heading;
+    state.hidden = item.hidden;
+    state.now = FilmVehicleOf(item.id);
     out.push_back(std::move(state));
   }
   return out;

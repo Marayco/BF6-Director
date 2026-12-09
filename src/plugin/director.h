@@ -295,6 +295,32 @@ struct LightState {
 };
 std::vector<LightState> FilmLights();
 
+// The film's vehicles (plugin/vehicles.h), for commands. AddVehicle puts a vehicle of the kind `kind`
+// names (core/vehicle_kinds.h FindVehicleKind) into the film with its origin over `ground`, its front
+// turned to `degrees`, and returns its item, 0 with the reason; one undo step, as the editor's Place.
+int AddVehicle(const std::string& kind, const float ground[3], float degrees, std::string* error);
+// Where it stands and the way it faces; `degrees` below -1000 keeps the way it faces.
+bool MoveVehicle(int item, const float ground[3], float degrees, std::string* error);
+bool RemoveVehicle(int item, std::string* error);
+bool ShowVehicle(int item, bool shown, std::string* error);
+// Another version (or kind) of it: the game makes that one in its place.
+bool RecastVehicle(int item, const std::string& kind, std::string* error);
+// A new one of the same in its place (a wreck replaced); the film does not change.
+bool RemakeVehicle(int item, std::string* error);
+// Adding, moving and recasting refuse a place inside another of the film's vehicles (core/vehicle_kinds
+// VehiclesOverlap): the game wrecks vehicles made inside each other.
+struct VehicleState {
+  int item = 0;
+  std::string name;
+  std::string kit;              // the kind's path
+  std::string label;            // "M1 Abrams (Team)"
+  float position[3] = {};       // the ground under its middle, as the film has it
+  float heading = 0;            // degrees
+  bool hidden = false;
+  ui::FilmVehicleNow now;       // as the keeper has it
+};
+std::vector<VehicleState> FilmVehicles();
+
 // A video of the film as `settings` say (ui::Host::ExportVideo; core/export_settings.h). With no path
 // it goes to Documents\BF6 Director\Videos under the time: an MP4, or a folder of PNG frames. False
 // when one is being written; why the plan cannot be made is the outcome (VideoState).

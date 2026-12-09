@@ -945,6 +945,13 @@ void ToggleFullScreen() {
 
 bool Found() { return g_found.load(); }
 
+bool InFront() {
+  const HWND front = GetForegroundWindow();
+  DWORD pid = 0;
+  if (front) GetWindowThreadProcessId(front, &pid);
+  return front != nullptr && pid == GetCurrentProcessId();
+}
+
 State Get() {
   State state;
   {

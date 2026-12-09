@@ -22,6 +22,7 @@
 #include "plugin/actors.h"
 #include "plugin/anim_library.h"
 #include "plugin/data_watch.h"
+#include "plugin/physics_guard.h"
 #include "plugin/seek.h"
 #include "core/cast.h"
 #include "plugin/ground.h"
@@ -43,6 +44,7 @@
 #include "plugin/tweaks.h"
 #include "plugin/vtable_probe.h"
 #include "plugin/light_commands.h"
+#include "plugin/vehicle_commands.h"
 #include "plugin/walk_commands.h"
 #include "xhook/core/memory.hpp"
 
@@ -1191,7 +1193,7 @@ std::string Ui(const Tokens& t) {
     return Reply().Bool("ok", true).Done();
   }
   if (t.size() != 2 || (t[1] != "on" && t[1] != "off" && t[1] != "state")) {
-    return protocol::Error("usage: ui on | ui off | ui state | ui page <camera|look|world|actor|light> | ui run <action> | ui fault");
+    return protocol::Error("usage: ui on | ui off | ui state | ui page <camera|look|world|actor|light|vehicle> | ui run <action> | ui fault");
   }
   if (t[1] != "state") {
     std::string error;
@@ -1599,11 +1601,13 @@ std::string FilmCommand(const Tokens& t) {
                             "film play [cinematic] | film stop | film pause | film clear | film length <frames> | "
                             "film move <from> <to> | film ease <frame> <smooth|ease|ease-in|ease-out|linear|hold> | "
                             "film speed <0.05 to 4> | film view camera|free | film clip list|add|remove | "
-                            "film walk ... | film light list|add|key|use|remove";
+                            "film walk ... | film light list|add|key|use|remove | "
+                            "film vehicle list|add|move|turn|version|show|remove";
   if (t.size() < 2) return protocol::Error(usage);
   if (t[1] == "clip") return FilmClips(t);
   if (t[1] == "walk") return walk_commands::Film(t);
   if (t[1] == "light") return light_commands::Film(t);
+  if (t[1] == "vehicle") return vehicle_commands::Film(t);
   std::string error;
   bool done = true;
   int a = 0;
@@ -2434,6 +2438,43 @@ std::string Anim(const Tokens& t) {
 // in the game's memory (plugin/seek.h). Given a class's function table, its live objects.
 // watch <address>... [size <1|2|4|8>] | watch state | watch stop: which code writes an address
 // (plugin/data_watch.h). Each hit is the instruction after the write, with the registers then.
+std::string Guard(const Tokens& t) {
+  if (t.size() != 2 || t[1] != "state") return protocol::Error("usage: guard state");
+  const physics_guard::State s = physics_guard::Get();
+  std::string saved = "[";
+  for (size_t i = 0; i < s.saved.size(); ++i) {
+    const physics_guard::Saved& one = s.saved[i];
+    if (i) saved.push_back(',');
+    saved += Reply()
+                 .Addr("component", one.component)
+                 .Addr("owner", one.owner)
+                 .Addr("owner_table", one.owner_table)
+                 .U64("item", static_cast<uint64_t>(one.item))
+                 .Addr("resumed_at", one.resumed_at)
+                 .U64("count", one.count)
+                 .Done();
+  }
+  saved.push_back(']');
+  return Reply()
+      .Bool("ok", true)
+      .Bool("on", s.on)
+      .U64("stepped", s.stepped)
+      .U64("refused", s.refused)
+      .Raw("saved", saved)
+      .Bool("gated", s.gated)
+      .Bool("gate_adopted", s.adopted)
+      .Addr("gate", s.gate)
+      .U64("gate_skipped", s.gate_skipped)
+      .Addr("gate_last", s.gate_last)
+      .Addr("gate_caller", s.gate_caller)
+      .U64("gate_thread", s.gate_thread)
+      .U64("gate_tsc", s.gate_tsc)
+      .U64("gate_version", static_cast<uint64_t>(s.gate_version))
+      .Addr("gate_replaced", s.gate_replaced)
+      .Str("gate_note", s.gate_note)
+      .Done();
+}
+
 std::string Watch(const Tokens& t) {
   const std::string usage = "usage: watch <address>... [size <1|2|4|8>] | watch state | watch stop";
   if (t.size() == 2 && t[1] == "stop") {
@@ -3211,9 +3252,11 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "stage") return StageCommand(t);
   if (name == "ground") return GroundCommand(t);
   if (name == "light") return light_commands::Light(t);
+  if (name == "vehicle") return vehicle_commands::Vehicle(t);
   if (name == "anim") return Anim(t);
   if (name == "seek") return Seek(t);
   if (name == "watch") return Watch(t);
+  if (name == "guard") return Guard(t);
   if (name == "frame") return Frame(context, t);
   if (name == "setting") return Setting(t);
   if (name == "sltap") return SlTap(t);

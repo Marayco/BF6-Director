@@ -1,0 +1,124 @@
+#pragma once
+
+// The film's vehicles: a tank, a helicopter, a jet... of any kind the campaign has loaded, made by
+// the game's own vehicle spawner at the director's place and held there, as a prop. Measured live
+// 2026-12-09 in the Prologue:
+//   - The game's catalog of vehicle customizations ([0x149FDED30]: buckets [+0x10], count +0x18; a
+//     node {u32 key, flags +8, value +0x10, next +0x28}; the record [value], or [[value]] when the
+//     flags' low byte is set; its path at [record+0x18]) holds 106 records, every vehicle of the
+//     campaign, whichever mission is loaded (core/vehicle_kinds.h sorts them).
+//   - A ServerBFVehicleSpawnEntity (table 0x148610108) makes the vehicle whose key is at +0x15C,
+//     at the place at +0xF0 (a 64-byte transform, used while +0x16A is 1), when Spawn (0x14126EF80)
+//     runs on the server's thread; it keeps a handle to it at +0x130 ([[it]] - 8 is the server
+//     vehicle, table 0x1485D32B8) and refuses while that leads to a vehicle; Unspawn (0x14126F610)
+//     takes that one away. Any key will do: an Abrams, no part of the mission, was made and drawn.
+//   - So one spawner makes many: its handle, key, place and +0x138 are kept aside, ours written,
+//     Spawn run, and the level's put back, all in one call on the server's thread; to take ours
+//     away, its handle goes in for an Unspawn and the level's comes back the same way.
+//   - The level's beat answers the spawn: it sends a crew in (soldiers of its own spawners: a seat's
+//     occupant is a player P whose soldier is [P+0xE0], made by the spawner [soldier+0x130]) and
+//     starts a spline follower (table 0x1486237F8, state +0x130: 1 jumping, 2 running, 3 paused),
+//     which flies the vehicle away. A follower paused (its handler 0x1411FDD10, PauseSplineFollow)
+//     before the spawn does not take it; the crew's spawners take them away again (stage.h).
+//   - Placed or turned, a vehicle stays only through its motion machine's own transform
+//     (stage::MachineSlot), written from a thread of the plugin's; the game's teleports and the
+//     follower's pull do not. Its origin rests 0.07 to 0.1 m above the ground under it.
+//
+// The keeper: the director hands it the film's vehicles many times a second (Keep); its own thread
+// makes each one that has none, takes away those the film no longer has, and puts back any that is
+// not where and as the film says. Every call into the game waits on the stage's call point.
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "core/vehicle_kinds.h"
+
+namespace bf6d::vehicles {
+
+void Init(bool supported_build);
+
+// The kinds of vehicle the game has (core/vehicle_kinds.h), read from its catalog once it can be.
+std::vector<VehicleKind> Kinds();
+// The id of the kind whose path is `path` (Item::kit); 0 when the game has none such, or its catalog
+// cannot be read yet. Cheap: the director asks for each vehicle of the film at every step.
+uint32_t KindOf(const std::string& path);
+
+// A vehicle of the film's (core/vehicle_kinds.h).
+using Wish = VehicleWish;
+// The film's wishes (cheap; the keeper's thread acts on them). Returns a serial for WaitKept.
+uint64_t Keep(std::vector<Wish> wishes);
+// Waits up to `ms` for the keeper to have acted on the wishes of `serial`.
+bool WaitKept(uint64_t serial, int ms);
+// Every vehicle made taken away, the spawners and followers as the level had them, waiting up to
+// `ms` for it.
+bool GiveBackAll(int ms);
+
+// What the keeper holds, by the film's items.
+struct Held {
+  int item = 0;
+  uint32_t kind = 0;
+  uintptr_t vehicle = 0;        // the server vehicle; 0 while none is made
+  uintptr_t handle = 0;
+  uintptr_t spawner = 0;        // the spawner that made it
+  float position[3] = {0, 0, 0};   // where it stands now (the server's)
+  float heading = 0;            // and the way the film turns it
+  bool placed = false;          // it stands where the film says
+  uint32_t puts = 0;            // times it was put back
+  uint32_t crew = 0;            // soldiers of the level's taken out of it
+  bool failed = false;          // the last try to make it failed; `note` says why
+  bool stuck = false;           // taken away, the level in its way (core VehicleStuck), until the film moves it
+  std::string note;
+};
+struct State {
+  bool supported = false;
+  bool running = false;         // the keeper's thread
+  uint64_t serial = 0;
+  uint64_t kept = 0;
+  uint64_t made = 0;            // vehicles made since the plugin came
+  uint64_t removed = 0;
+  uint64_t waits = 0;           // passes on which a removal waited for a vehicle too young (VehicleMayGo)
+  uint64_t remove_thread = 0;   // the last Unspawn: the game's thread it ran on
+  uint64_t remove_from = 0;     // and the time stamp counter before and after it
+  uint64_t remove_to = 0;
+  uint64_t puts = 0;            // slot writes
+  uint64_t paused = 0;          // followers paused for the film
+  uint64_t resumed = 0;
+  size_t spawners = 0;          // the level's vehicle spawners the stage's last scan found
+  size_t followers = 0;
+  size_t kinds = 0;
+  bool quiet = true;            // vehicles are made without the level hearing of them (SetQuiet)
+  uint64_t quiet_makes = 0;     // made so
+  uint32_t last_cut = 0;        // what the last quiet make kept from the level (vehicles.cpp kCut*)
+  std::string error;            // the last thing that went wrong
+  std::vector<Held> held;
+};
+State Get();
+// What the keeper holds of the film's `item`, as of its last pass; false when it has nothing of it.
+// Cheap, for the editor's every frame (Get reads the level too).
+bool HeldOf(int item, Held* out);
+
+// The level's spline followers (for `vehicle followers`): the state the game keeps (1 jumping onto
+// its spline, 2 running, 3 paused), the body of the vehicle it moves, and the film's item that is.
+struct Follower {
+  uintptr_t address = 0;
+  uint32_t state = 0;
+  uintptr_t body = 0;
+  int item = 0;          // the film's vehicle it moves; 0 for none of the film's
+  bool held = false;     // the keeper holds it (paused or stopped) for the film
+};
+std::vector<Follower> Followers();
+// Sends a follower one of its events: "pause", "resume", "stop" or "start" (StartSplineFollow /
+// StopSplineFollow). For testing by hand; the keeper does its own.
+bool TellFollower(uintptr_t follower, const std::string& what, std::string* error);
+
+// A quiet make (the default) cuts the spawner's links to the level for the call to Spawn: its list
+// of vehicles, the values it pushes, the AI activity it links to the vehicle (vehicles.cpp, Quiet).
+// Off is the game's own way, which hands the vehicle to the level's crew and spline follower.
+void SetQuiet(bool on);
+// Names of what a quiet make's `cut` kept from the level, for `vehicle state`.
+std::string CutNames(uint32_t cut);
+
+void Shutdown();
+
+}  // namespace bf6d::vehicles

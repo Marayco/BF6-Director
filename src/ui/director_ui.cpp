@@ -143,6 +143,8 @@ void DirectorUi::BuildActions() {
       false, [this] {
     if (walk_focus_ && walk_item_ != 0) {
       RemovePickedWalk();   // walk_tool.cpp: the picked point, else the picked walk
+    } else if (vehicle_focus_ && ShownVehicle() != 0) {
+      RemoveVehicle(ShownVehicle());   // vehicles_ui.cpp
     } else if (clip_focus_ && clip_item_ != 0) {
       RemovePickedClip();
     } else if (actor_focus_ && !picks_.empty()) {
@@ -266,6 +268,39 @@ void DirectorUi::BuildActions() {
   add("page-light", "Show the light page", "View", ImGuiKey_None, 0, false, [this] {
     page_ = Page::Light;
     panels_.right = true;
+  });
+  add("page-vehicle", "Show the vehicle page", "View", ImGuiKey_None, 0, false, [this] {
+    page_ = Page::Vehicle;
+    panels_.right = true;
+  });
+  // vehicles_ui.cpp: the film's vehicles.
+  add("add-vehicle", "Add a vehicle: a tank, a helicopter, a jet...", "Vehicle", ImGuiKey_None, 0, false, [this] {
+    if (vehicle_picker_open_) {
+      CloseVehiclePicker();
+    } else {
+      OpenVehiclePicker();
+    }
+  });
+  add("place-vehicle", "Place the vehicle chosen in the picker", "Vehicle", ImGuiKey_None, 0, false, [this] {
+    if (!vehicle_picker_open_) OpenVehiclePicker();
+    if (!vehicle_picker_open_) return;
+    const std::vector<VehicleModel> models = ModelsOf(vehicle_kinds_, static_cast<VehicleGroup>(vehicle_tab_));
+    if (vehicle_model_ < 0 || vehicle_model_ >= static_cast<int>(models.size())) return;
+    const VehicleModel& model = models[static_cast<size_t>(vehicle_model_)];
+    if (vehicle_version_ < 0 || vehicle_version_ >= static_cast<int>(model.versions.size())) return;
+    const VehicleKind kind = model.versions[static_cast<size_t>(vehicle_version_)];
+    CloseVehiclePicker();
+    PlaceVehicle(kind);
+  });
+  add("put-vehicle-down", "Put the vehicle carried down where it is", "Vehicle", ImGuiKey_None, 0, false,
+      [this] { EndPlacingVehicle(true); });
+  add("remove-vehicle", "Remove this vehicle", "Vehicle", ImGuiKey_None, 0, false, [this] {
+    const int shown = ShownVehicle();
+    if (shown == 0) {
+      Notify("No vehicle to remove.");
+      return;
+    }
+    RemoveVehicle(shown);
   });
   // lights_ui.cpp: the film's lights.
   add("add-light", "Add a light: click one of the level's lights in the picture", "Light", ImGuiKey_None, 0, false, [this] {
@@ -991,7 +1026,12 @@ void DirectorUi::RemovePickedActors() {
 
 void DirectorUi::ToggleTurning() {
   if (ImGui::IsMouseDown(ImGuiMouseButton_Right)) return;   // flying: R levels the camera
-  if (dragging_) return;                                       // not halfway through a drag
+  if (dragging_ || vehicle_dragged_) return;                  // not halfway through a drag
+  // A vehicle taken last turns instead (vehicles_ui.cpp).
+  if ((vehicle_focus_ || vehicle_following_) && ShownVehicle() != 0 && !following_) {
+    ToggleVehicleTurning();
+    return;
+  }
   if (!settings_.turn_follows_mouse) {
     turning_ = !turning_;
     Notify(turning_ ? "Turning: drag an actor sideways to turn the picked ones. R moves them again."
@@ -1117,9 +1157,12 @@ void DirectorUi::DrawActorsInPicture() {
   if (monitor_.w <= 0 || monitor_.h <= 0 || !host_->View(&view)) {
     EndFollowing(true);
     EndPlacing(true);   // with no picture to point in, one carried stays where he stands
-    if (dragging_ || walk_dragging_) doc_->EndGesture();
+    EndPlacingVehicle(true);
+    EndVehicleFollowing(true);
+    if (dragging_ || walk_dragging_ || vehicle_dragged_) doc_->EndGesture();
     dragging_ = false;
     walk_dragging_ = false;
+    vehicle_dragged_ = 0;
     return;
   }
   const float aspect = monitor_.w / monitor_.h;
@@ -1220,10 +1263,20 @@ void DirectorUi::DrawActorsInPicture() {
   // walk_tool.cpp: the walks' points, and the walk tool's clicks on the ground.
   if (placing_) EndWalkTool();
   if (placing_ && picking_light_) EndPickingLight();
+  if (placing_ && placing_vehicle_) EndPlacingVehicle(true);
   // lights_ui.cpp: the level's lights while one is picked, and the one the Light page shows.
   const bool lights_took = !placing_ && !following_ && LightsInPicture(list, view, aspect, hovered, flying);
   if (lights_took) click_taken = true;
-  if (!placing_ && !following_ && !lights_took && WalkInput(list, view, aspect, u, v, hovered, flying)) click_taken = true;
+  // vehicles_ui.cpp: the film's vehicles, a new one carried by the pointer, and their drags. An actor
+  // under the pointer keeps the click.
+  const bool over_actor = hovered && !candidates.empty() && SoldierAt(view, aspect, u, v, candidates, kReach) != 0;
+  const bool vehicles_took = !placing_ && !following_ && !lights_took && !picking_light_ &&
+                             VehiclesInPicture(list, view, aspect, u, v, hovered, flying, over_actor);
+  if (vehicles_took) click_taken = true;
+  if (!placing_ && !following_ && !lights_took && !vehicles_took && !placing_vehicle_ && !vehicle_following_ &&
+      WalkInput(list, view, aspect, u, v, hovered, flying)) {
+    click_taken = true;
+  }
   // A new actor being placed. Once his soldier is there the actor himself goes where the pointer is
   // on the ground, facing the camera, and a click puts him down; before that his outline shows the
   // place, and a click is where he comes to. One put down before he came is shown where until he
@@ -1477,11 +1530,15 @@ void DirectorUi::HandleShortcuts() {
     if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) host_->CancelVideo();
     return;
   }
-  // So has the catalog, whose keys are its own (DrawCatalog).
-  if (catalog_open_) return;
+  // So has the catalog, whose keys are its own (DrawCatalog), and the vehicle picker.
+  if (catalog_open_ || vehicle_picker_open_) return;
   if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
     if (placing_) {
       EndPlacing(false);
+    } else if (placing_vehicle_) {
+      EndPlacingVehicle(false);   // vehicles_ui.cpp
+    } else if (vehicle_following_) {
+      EndVehicleFollowing(false);
     } else if (picking_light_) {
       EndPickingLight();   // lights_ui.cpp
     } else if (following_) {
@@ -1747,6 +1804,7 @@ void DirectorUi::Frame(const FrameInput& input) {
     const Rect& right = layout_.right;
     const bool on_page = at.x >= right.x && at.x < right.x + right.w && at.y >= right.y && at.y < right.y + right.h;
     if (!(on_page && page_ == Page::Actor)) actor_focus_ = false;
+    if (!(on_page && page_ == Page::Vehicle)) vehicle_focus_ = false;   // a click on one takes it again below
     if (!(on_page && page_ == Page::Camera)) key_focus_ = false;
     clip_focus_ = false;   // a click on a clip of the timeline, in the drawing below, takes it again
   }
@@ -1780,6 +1838,7 @@ void DirectorUi::Frame(const FrameInput& input) {
     DrawAnimBrowser();
   }
   DrawCatalog();
+  DrawVehiclePicker();   // vehicles_ui.cpp
   DrawSettingsWindow();
   DrawExportDialog();
   DrawStillDialog();
@@ -1791,6 +1850,23 @@ void DirectorUi::Frame(const FrameInput& input) {
   DrawUnsavedQuestion();
   DrawCloseQuestion();
   DrawWindowEdges();   // last: the sides are in front of everything else
+  DrawWindowOutline();
+}
+
+// A hairline around the window, as Windows 11 draws around every app's window: one pixel at any
+// scale, lighter while the window is in front. A picture that fills its screen has none, as a
+// maximised window has none.
+void DirectorUi::DrawWindowOutline() {
+  if (!host_->HasWindow() || window_.full_screen) return;
+  const float w = std::floor(in_->width);
+  const float h = std::floor(in_->height);
+  if (w < 2 || h < 2) return;
+  ImDrawList* list = ImGui::GetForegroundDrawList();
+  const ImU32 line = window_.active ? color::kWindowOutline : color::kWindowOutlineAway;
+  list->AddRectFilled(ImVec2(0, 0), ImVec2(w, 1), line);
+  list->AddRectFilled(ImVec2(0, h - 1), ImVec2(w, h), line);
+  list->AddRectFilled(ImVec2(0, 1), ImVec2(1, h - 1), line);
+  list->AddRectFilled(ImVec2(w - 1, 1), ImVec2(w, h - 1), line);
 }
 
 // --- picture ---------------------------------------------------------------------------------

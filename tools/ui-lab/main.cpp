@@ -27,7 +27,10 @@
 // (with actors in the film and a kind that cannot be made), catalog-preview (the one chosen shown
 // in the picture), lights (two of the level's lights in the film, the Light page on the first,
 // keyed off where the playhead stands), lights-empty (the Light page with no light yet),
-// light-picking (the level's lights marked in the picture to pick one). look-dof-opening,
+// light-picking (the level's lights marked in the picture to pick one), vehicles (two vehicles in
+// the film, the Vehicle page on the first), vehicle-picker (the Vehicles' picker open on the tanks),
+// vehicle-picker-helis (on the helicopters), vehicle-placing (the M1 Abrams chosen: with
+// `--script "wait; run place-vehicle; move x,y"` one is carried by the pointer). look-dof-opening,
 // browser-opening and settings-opening catch
 // that window as it pops out, 30 ms after it opened.
 //
@@ -60,6 +63,7 @@
 #include "core/settings_io.h"
 #include "core/take.h"
 #include "core/ui_layout.h"
+#include "core/vehicle_kinds.h"
 #include "core/walk_plan.h"
 #include "imgui.h"
 #include "ui/director_ui.h"
@@ -647,6 +651,49 @@ class LabHost : public ui::Host {
     }
     return out;
   }
+  // The game's vehicles, as the plugin reads them from its catalog (plugin/vehicles.h): some of the
+  // campaign's own, and the film's are made at once.
+  bool vehicles_ = false;
+  bool CanVehicle() const override { return vehicles_; }
+  std::vector<VehicleKind> VehicleKinds() const override {
+    static const char* const kPaths[] = {
+        "CombatGround/Vehicle_Abrams_SP",          "CombatGround/Vehicle_Abrams_Team_SP",
+        "CombatGround/Vehicle_Abrams_Enemy_SP",    "CombatGround/Vehicle_Abrams_Player_SP_M07_NoTurret",
+        "CombatGround/Vehicle_Abrams_PersistentWreck_SP", "CombatGround/Vehicle_CV90_Enemy_SP",
+        "CombatGround/Vehicle_Bradley_Team_SP",    "CombatGround/Vehicle_Leopard_Enemy_SP",
+        "CombatGround/Vehicle_Gepard_Enemy_SP",    "CombatGround/Vehicle_AAV7A1_Team_SP",
+        "CombatAir/Vehicle_AH64E_Team_SP",         "CombatAir/Vehicle_AH6M_Team_M05_Cine_SP",
+        "TransportAir/Vehicle_UH60_Team_Prologue_SP", "TransportAir/Vehicle_UH60_Enemy_SP",
+        "TransportAir/Vehicle_MH47_Team_SP",       "Planes/Vehicle_F16_Team_SP",
+        "Planes/Vehicle_JAS39_Enemy_SP",           "TransportGround/Vehicle_Marauder_Enemy_SP_LightsOn",
+        "TransportGround/Vehicle_QuadBike_Team_SP", "Exotics/Vehicle_TheBeast_MarineOne_SP",
+        "TransportGround/Vehicle_Vector_Player_Exotic_CarChase_SP", "Stationary/Vehicle_BGM-71TOW_Squad_SP",
+        "Stationary/Vehicle_M2MG_Enemy_SP",        "Stationary/Vehicle_GDF009_Enemy_SP",
+        "Exotics/Vehicle_RHIB_SP",                 "Vehicle_Drone_SP",
+    };
+    std::vector<VehicleKind> out;
+    uint32_t id = 0x3000;
+    for (const char* path : kPaths) {
+      VehicleKind kind;
+      if (!ParseVehicleKind(std::string("Game/GlacierSP/Gameplay/Hardware/Vehicles/CustomazationAssets/") + path, &kind)) continue;
+      kind.id = ++id;
+      out.push_back(kind);
+    }
+    return out;
+  }
+  ui::FilmVehicleNow FilmVehicle(int item_id) const override {
+    ui::FilmVehicleNow out;
+    if (!film_) return out;
+    for (const Item& item : film_->shot().items) {
+      if (item.id != item_id || item.kind != ItemKind::Vehicle) continue;
+      out.looked = true;
+      out.made = !item.hidden;
+      out.placed = out.made;
+      for (int i = 0; i < 3; ++i) out.position[i] = item.position[i];
+      out.distance = FromCamera(item.position);
+    }
+    return out;
+  }
   Document* film_ = nullptr;
   ui::StageNow StageState() const override {
     ui::StageNow out;
@@ -1161,6 +1208,48 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     editor->RunAction("page-light");
   }
   if (state == "lights-empty") editor->RunAction("page-light");
+  // "vehicles": a tank and a helicopter of the stand-in's in the film, the Vehicle page on the tank.
+  // "vehicle-picker" and "vehicle-picker-helis": the Vehicles' + clicked, on the tanks (the M1 Abrams
+  // and its Team version chosen) or the helicopters. "vehicle-placing": a tank carried by the pointer.
+  if (state.rfind("vehicle", 0) == 0) {
+    host->vehicles_ = true;
+    host->view_.position[0] = -963.0f;
+    host->view_.position[1] = 200.9f;
+    host->view_.position[2] = 177.0f;
+    host->view_.yaw = 0.0f;
+    host->view_.pitch = -0.10f;
+    host->view_.roll = 0.0f;
+  }
+  if (state == "vehicles") {
+    const int selected = doc->selected_id();
+    const int first = doc->AddItem(ItemKind::Vehicle, "M1 Abrams", "lab-vehicles", false);
+    Item* tank = doc->EditItem(first, "Add vehicle", "lab-vehicles");
+    tank->kit = "Game/GlacierSP/Gameplay/Hardware/Vehicles/CustomazationAssets/CombatGround/Vehicle_Abrams_Team_SP";
+    tank->detail = "Team";
+    tank->position[0] = -961.0f;
+    tank->position[1] = 199.1f;
+    tank->position[2] = 160.0f;
+    tank->heading = 300.0f;
+    const int second = doc->AddItem(ItemKind::Vehicle, "UH-60 Black Hawk", "lab-vehicles", false);
+    Item* heli = doc->EditItem(second, "Add vehicle", "lab-vehicles");
+    heli->kit = "Game/GlacierSP/Gameplay/Hardware/Vehicles/CustomazationAssets/TransportAir/Vehicle_UH60_Enemy_SP";
+    heli->detail = "Enemy";
+    heli->position[0] = -972.0f;
+    heli->position[1] = 199.1f;
+    heli->position[2] = 150.0f;
+    heli->heading = 30.0f;
+    doc->EndGesture();
+    doc->Select(selected);
+    editor->RunAction("page-vehicle");
+  }
+  if (state == "vehicle-picker" || state == "vehicle-picker-helis") {
+    editor->RunAction("add-vehicle");
+    if (state == "vehicle-picker") editor->ChooseVehicle(0, 4, 1);   // tanks by title: the M1 Abrams, its Enemy version
+    if (state == "vehicle-picker-helis") editor->ChooseVehicle(1, 0, 0);
+  }
+  // "vehicle-placing": the M1 Abrams chosen; `--script "wait; run place-vehicle; move x,y"` then
+  // carries one (the picture is only known once a frame has been drawn).
+  if (state == "vehicle-placing") editor->ChooseVehicle(0, 4, 0);
   if (state == "light-picking") editor->RunAction("add-light");
   if (state == "performance" || state == "performing" || state == "performance-timing") {
     // An actor with two performances on its track; in "performing", he plays one; in

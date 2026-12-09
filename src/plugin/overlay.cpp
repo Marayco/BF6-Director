@@ -125,6 +125,8 @@ struct Renderer {
   // The keyboard, as last read: for edges, and to repeat a held key's character.
   bool down[256] = {};
   double repeat_at[256] = {};
+  // Whether the editor hears the pointer and the keys this frame (core/screen_pointer.h).
+  PointerGate gate;
 };
 
 // A measurement of the game's frame, asked for by a command and taken on the presenting
@@ -855,20 +857,40 @@ bool GameInFront() {
   return front && pid == GetCurrentProcessId();
 }
 
+// The window under the cursor is the game's own: nothing covers it there. WindowFromPoint sends
+// nothing to a window of another thread (it hit-tests those by their rectangles), so the
+// presenting thread never waits on the game's window thread here.
+bool OverGameWindow(HWND game, POINT screen) {
+  const HWND under = WindowFromPoint(screen);
+  return game && under && GetAncestor(under, GA_ROOT) == game;
+}
+
 // Where the editor's pointer is this frame, in pixels of the picture. It is the system
 // cursor: while the free camera is on, the game's hold on the cursor is let go of
 // (plugin/game_input.h), so it moves as on the desktop and can leave the window. The game hides
 // it over its window; plugin/native_cursor.h shows it again in the editor's shapes, and where
 // that is not seen to work the pointer is drawn into the frame instead. While the right mouse
 // button flies the camera the cursor is held where it is and hidden; it is there again, in the
-// same place, when the button comes up.
-PointerMode PointerAt(Renderer& r, bool flying, ImVec2* at) {
-  if (!GameInFront()) return PointerMode::Away;
-  if (flying && fly::Steering()) return PointerMode::Flying;
-  POINT point{};
+// same place, when the button comes up. Behind another window the editor still hears the pointer
+// over the game's window (core/screen_pointer.h PointerGate): its title bar and sides take the
+// first click, as any window's do.
+PointerMode PointerAt(Renderer& r, bool flying, uint32_t buttons, ImVec2* at, PointerGate::Heard* heard) {
+  if (flying && fly::Steering()) {
+    r.gate.Away(buttons);
+    return PointerMode::Flying;
+  }
+  POINT screen{};
+  if (!r.window || !GetCursorPos(&screen)) {
+    r.gate.Away(buttons);
+    return PointerMode::Away;
+  }
+  const bool in_front = GameInFront();
+  *heard = r.gate.Frame(in_front, !in_front && OverGameWindow(r.window, screen), buttons);
+  if (!heard->pointer) return PointerMode::Away;
+  POINT point = screen;
   RECT client{};
   PicturePoint picture;
-  if (!r.window || !GetCursorPos(&point) || !ScreenToClient(r.window, &point) || !GetClientRect(r.window, &client) ||
+  if (!ScreenToClient(r.window, &point) || !GetClientRect(r.window, &client) ||
       !ClientToPicture(point.x, point.y, client.right, client.bottom, r.width, r.height, &picture)) {
     return PointerMode::Away;
   }
@@ -903,10 +925,8 @@ const std::string& StopKey() {
   return text;
 }
 
-// The mouse, the buttons and the keys all let go of, for the editor: the pointer is away.
-void LetGo(Renderer& r, ImGuiIO& io) {
-  io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
-  for (int b = 0; b < 5; ++b) io.AddMouseButtonEvent(b, false);
+// The keys all let go of, for the editor: another window has the keyboard, or nobody is heard.
+void LetGoOfKeys(Renderer& r, ImGuiIO& io) {
   for (int vk = 1; vk < 256; ++vk) {
     const ImGuiKey key = ui::ImGuiKeyOfVk(vk);
     if (r.down[vk] && key != ImGuiKey_None) io.AddKeyEvent(key, false);
@@ -915,6 +935,13 @@ void LetGo(Renderer& r, ImGuiIO& io) {
   io.AddKeyEvent(ImGuiKey_ModShift, false);
   io.AddKeyEvent(ImGuiKey_ModAlt, false);
   std::fill(std::begin(r.down), std::end(r.down), false);
+}
+
+// The mouse, the buttons and the keys all let go of, for the editor: the pointer is away.
+void LetGo(Renderer& r, ImGuiIO& io) {
+  io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+  for (int b = 0; b < 5; ++b) io.AddMouseButtonEvent(b, false);
+  LetGoOfKeys(r, io);
   fly::TakeWheel();
 }
 
@@ -922,8 +949,16 @@ void LetGo(Renderer& r, ImGuiIO& io) {
 // host is touched, and Dear ImGui hears about them on the one thread it lives on.
 void ReadInput(Renderer& r, ImGuiIO& io) {
   const fly::State flight = fly::Get();
+  // The buttons as the system has them: left, right, middle, then the side buttons, which are for
+  // the editor's actions a person gave them in Settings > Keys.
+  const bool raw = flight.flying && flight.input;
+  uint32_t buttons = 0;
+  for (int b = 0; b < 3; ++b) buttons |= ButtonDown(raw, b) ? 1u << b : 0u;
+  buttons |= Down(VK_XBUTTON1) ? 1u << 3 : 0u;
+  buttons |= Down(VK_XBUTTON2) ? 1u << 4 : 0u;
   ImVec2 at;
-  const PointerMode mode = PointerAt(r, flight.flying, &at);
+  PointerGate::Heard heard;
+  const PointerMode mode = PointerAt(r, flight.flying, buttons, &at, &heard);
   g_pointer_mode.store(static_cast<int>(mode));
   if (mode == PointerMode::Cursor) {
     g_pointer_x.store(at.x);
@@ -935,13 +970,14 @@ void ReadInput(Renderer& r, ImGuiIO& io) {
     return;
   }
   io.AddMousePosEvent(at.x, at.y);
-  const bool raw = flight.flying && flight.input;
-  for (int b = 0; b < 3; ++b) io.AddMouseButtonEvent(b, ButtonDown(raw, b));
+  for (int b = 0; b < 5; ++b) io.AddMouseButtonEvent(b, (heard.buttons & (1u << b)) != 0);
   const float wheel = fly::TakeWheel();
   if (wheel != 0) io.AddMouseWheelEvent(0, wheel);
-  // The side buttons, for the editor's actions a person gave them in Settings > Keys.
-  io.AddMouseButtonEvent(3, Down(VK_XBUTTON1));
-  io.AddMouseButtonEvent(4, Down(VK_XBUTTON2));
+  if (!heard.keys) {
+    // Behind another window: the pointer is the editor's, the keyboard that window's.
+    LetGoOfKeys(r, io);
+    return;
+  }
 
   // One reading of the keyboard, so every key's edge is seen against the same moment.
   bool now[256] = {};

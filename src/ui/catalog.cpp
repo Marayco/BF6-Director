@@ -72,6 +72,8 @@ void DirectorUi::OpenCatalog() {
   dragging_ = false;
   palette_open_ = false;
   menu_open_ = -1;
+  CloseVehiclePicker();       // one picker beside the outliner at a time
+  EndPlacingVehicle(true);
   catalog_open_ = true;
   catalog_age_ = 0;
   catalog_asked_at_ = -1;

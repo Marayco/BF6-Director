@@ -37,6 +37,7 @@
 #include "core/motion.h"
 #include "core/settings_io.h"
 #include "core/ui_layout.h"
+#include "core/vehicle_kinds.h"
 #include "imgui.h"
 #include "ui/files.h"
 #include "ui/ui_style.h"
@@ -112,6 +113,7 @@ enum class WindowAct {
 // The host's window as the editor shows it.
 struct WindowNow {
   bool full_screen = false;   // the picture fills the screen (up to the taskbar)
+  bool active = true;         // the host's window is in front: its outline is lighter, as Windows draws it
   bool resizing = false;      // a side or a corner is being dragged
   int resize_width = 0;       // while it is: the size the picture is being given
   int resize_height = 0;
@@ -149,6 +151,20 @@ struct FilmLightNow {
   int fights = 0;             // times the level switched it back and the film switched it again
   bool shared = false;        // another light of the film is the same light, and holds it
   float distance = -1;        // metres from the camera; below 0 with none
+};
+
+// A vehicle of the film as the host holds it (Host::FilmVehicle).
+struct FilmVehicleNow {
+  bool looked = false;        // the host has it in hand; until then (a few ms after an add) nothing is known
+  bool made = false;          // it stands in the level now
+  bool placed = false;        // where and as the film has it
+  bool failed = false;        // the last try to make it failed: `note` says why
+  std::string note;
+  float position[3] = {};     // where it stands now, metres
+  float distance = -1;        // metres from the camera; below 0 with none
+  uint32_t crew = 0;          // soldiers of the level's taken out of it
+  int waiting = 0;            // the film's vehicle it would stand inside: it is not put there (`note`)
+  bool stuck = false;         // the game threw it off its place again and again: taken away until moved (`note`)
 };
 
 // An animation clip of the level, as the animation browser lists it.
@@ -372,6 +388,15 @@ class Host {
   // Nearest the camera first, at most `most` of them within `metres`.
   virtual std::vector<LightInfo> LevelLights(float metres, size_t most) const { return {}; }
   virtual FilmLightNow FilmLight(int item) const { return {}; }
+  // The film's vehicles (plugin/vehicles.h): a vehicle item (ItemKind::Vehicle) whose kit is a
+  // kind's path is made by the game and held at its position, turned to its heading, for as long as
+  // the film has it and it is not hidden. CanVehicle: the host makes them at all. VehicleKinds:
+  // what it can make.
+  virtual bool CanVehicle() const { return false; }
+  virtual std::vector<VehicleKind> VehicleKinds() const { return {}; }
+  virtual FilmVehicleNow FilmVehicle(int item) const { return {}; }
+  // A new one of the same in the vehicle's place (a wreck replaced): the film does not change.
+  virtual void RemakeVehicle(int item) {}
   // The stage (plugin/stage.h): an actor's soldier moved and cued through the game's own code.
   // All of it are requests: the host does them away from the drawing, and StageNow says how the
   // last one went. The cues are the level's ready-made performances (MotionMachine states).
@@ -470,7 +495,7 @@ struct ClipTimingBoxes {
 
 class DirectorUi {
  public:
-  enum class Page { Camera, Look, World, Actor, Light };
+  enum class Page { Camera, Look, World, Actor, Light, Vehicle };
 
   DirectorUi(Document* document, Host* host);
 
@@ -547,6 +572,12 @@ class DirectorUi {
   bool placing() const { return placing_; }
   // True from the Lights' + until a light is taken or the picking given up.
   bool picking_light() const { return picking_light_; }
+  // The vehicle picker (vehicles_ui.cpp), and a vehicle carried by the pointer until a click.
+  bool vehicle_picker_open() const { return vehicle_picker_open_; }
+  int placing_vehicle() const { return placing_vehicle_; }
+  const Rect& vehicle_picker() const { return vehicle_picker_rect_; }
+  // For the lab and commands: the picker shows `tab` (a VehicleGroup), its `model` and `version`.
+  void ChooseVehicle(int tab, int model, int version);
   // The Settings window, a window of its own: the keys, each one changeable, and the editor.
   enum class SettingsPage { Keys, Editor };
   void OpenSettingsWindow(SettingsPage page);
@@ -810,6 +841,52 @@ class DirectorUi {
   std::vector<LightInfo> level_lights_;  // as last read while picking
   double level_lights_at_ = -1;          // ImGui time they were read
 
+  // vehicles_ui.cpp: the film's vehicles (plugin/vehicles.h). The Vehicles' + opens a small picker
+  // beside the outliner, a tab for each kind: the tab's models, the chosen one's versions, and
+  // Place. The vehicle placed is in the film at once and goes where the pointer is on the ground
+  // until a click (Esc gives up, as for a new actor). In the picture each vehicle has a ring and a
+  // tick the way it faces: a drag moves it along the ground, or turns it while R turns things. Its
+  // page has its kind, X Y Z, its heading, Visible and Remove.
+  void OpenVehiclePicker();
+  void CloseVehiclePicker();
+  void DrawVehiclePicker();
+  void PlaceVehicle(const VehicleKind& kind);   // from the picker: added, carried by the pointer
+  void EndPlacingVehicle(bool keep);
+  void DrawVehicleList(ImDrawList* list, float width);
+  void DrawVehiclePage();
+  // Rings at the film's vehicles, the one carried, and the drags that move and turn them. True when
+  // it took the click (`over_actor`: an actor is under the pointer, and the click is his).
+  bool VehiclesInPicture(ImDrawList* list, const CameraView& view, float aspect, float u, float v, bool hovered,
+                         bool flying, bool over_actor);
+  void MoveVehicle(int item_id, const float position[3], const char* label, const char* gesture);
+  void TurnVehicle(int item_id, float degrees, const char* label, const char* gesture);
+  void RemoveVehicle(int item_id);
+  int ShownVehicle() const;              // the vehicle the Vehicle page shows: the chosen one, else the first; 0 none
+  bool vehicles_open_ = true;            // the outliner lists them
+  bool vehicle_picker_open_ = false;
+  float vehicle_picker_age_ = 0;         // seconds since it opened
+  Rect vehicle_picker_rect_;             // where it stood in the last frame; empty while closed
+  int vehicle_tab_ = 0;                  // a VehicleGroup
+  int vehicle_model_ = 0;                // of the tab's models
+  int vehicle_version_ = 0;              // of the model's versions
+  std::vector<VehicleKind> vehicle_kinds_;   // as last read for the picker
+  double vehicle_kinds_at_ = -1;
+  int vehicle_ = 0;                      // the vehicle the Vehicle page shows
+  int placing_vehicle_ = 0;              // the vehicle carried by the pointer; 0 while none
+  int vehicle_dragged_ = 0;              // the vehicle a drag in the picture moves or turns
+  float vehicle_drag_origin_[3] = {};    // where on the ground the drag took it
+  float vehicle_drag_from_[3] = {};      // and where it stood then
+  float vehicle_drag_degrees_ = 0;       // and the way it faced
+  float vehicle_drag_x_ = 0;
+  bool vehicle_drag_moved_ = false;
+  bool vehicle_focus_ = false;           // the last click took a vehicle: Delete removes it, R turns it
+  // R with turn_follows_mouse, a vehicle taken last: it turns as the pointer goes sideways, no button
+  // held, until R or a click keeps the turn (Esc puts it back), as actors do.
+  bool vehicle_following_ = false;
+  float vehicle_follow_last_x_ = 0;
+  void ToggleVehicleTurning();
+  void EndVehicleFollowing(bool keep);
+
   // The World page's last row: the level's soldiers taken away, asked twice.
   void DrawClearLevel();
   Rect clear_rect_;                    // the button in the last frame; empty when it was not drawn
@@ -877,6 +954,7 @@ class DirectorUi {
   bool WindowButton(const char* action_id, Icon icon, ImVec2 pos, ImVec2 size, bool danger);
   // In the game the editor is the whole window: its sides and corners resize it.
   void DrawWindowEdges();
+  void DrawWindowOutline();
 
   // director_panels.cpp
   void DrawOutliner();

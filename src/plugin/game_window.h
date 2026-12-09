@@ -69,6 +69,8 @@ void ToggleFullScreen();
 
 // The game's window has been found.
 bool Found();
+// One of the game's windows is the foreground window now (asked of the system, from any thread).
+bool InFront();
 
 struct State {
   bool running = false;          // the thread is up

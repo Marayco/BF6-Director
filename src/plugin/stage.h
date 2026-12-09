@@ -105,6 +105,19 @@ Parts PartsOf(uintptr_t client_soldier);
 // For the walker (walker.h): runs function(args) on his brain's own update, on the server's AI
 // thread, one call into the game at a time with the stage's own, and gives what it returned (rax).
 bool CallOnBrain(uintptr_t client_soldier, uintptr_t function, const uint64_t args[4], uint64_t* result, std::string* error);
+// For the vehicles (vehicles.h), which the stage's scan finds too: the level's vehicle spawners
+// (ServerBFVehicleSpawnEntity, table 0x148610108) and spline followers (table 0x1486237F8), as the
+// last scan left them (Refresh first); each is checked by its table whenever it is used.
+std::vector<uintptr_t> VehicleSpawners();
+std::vector<uintptr_t> SplineFollowers();
+// Runs function(args) on the server's thread (a spawner's update, as the stage's own spawns are), one
+// call into the game at a time with the stage's own, and gives what it returned. Needs a scan.
+bool CallOnServer(uintptr_t function, const uint64_t args[4], uint64_t* result, std::string* error);
+// The transform slot of a server entity's motion machine (body [entity+0x208], see Face): 16 bytes of
+// place, then the turn (x y z w). A vehicle's too: writing it moves and turns the vehicle at once and
+// for good, a spline follower's pull included. With `writing` the slot may stand further from the
+// entity (core/cast SlotNearEnough). 0, with why, when it is not found.
+uintptr_t MachineSlot(uintptr_t server_entity, bool writing, std::string* error);
 // For research: his motion machine's own transform (position, then rotation; see Face) and where it
 // is; with `write`, its position is set to that first.
 bool MachinePlace(uintptr_t client_soldier, float out[8], uintptr_t* where, const float* write, std::string* error);

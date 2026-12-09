@@ -64,6 +64,9 @@ constexpr uintptr_t kKitClassInfo = 0x149303770;       // the kit's class: +0x38
 constexpr uintptr_t kCharacter = 0x1488A1F38;          // a character definition (CD_*): who a soldier is built as
 constexpr uintptr_t kCharacterComponent = 0x1488A1170; // the client soldier's component that keeps it at +0x60
 constexpr uintptr_t kKitReference = 0x14928A910;       // the type of a property record that holds a kit
+// For the vehicles (vehicles.h), found by the same scan.
+constexpr uintptr_t kVehicleSpawner = 0x148610108;     // ServerBFVehicleSpawnEntity
+constexpr uintptr_t kSplineFollower = 0x1486237F8;     // the level's exotic spline follower
 
 constexpr uint32_t kBrainUpdateSlot = 39;   // 30 a second, on the server's AI thread
 constexpr uint32_t kSpawnerUpdateSlot = 11; // a character spawner's: 30 a second, in a frozen world too
@@ -112,6 +115,10 @@ std::vector<uintptr_t> g_leave_standing;
 // scan found itself. One found once stays known (a scan reads only memory the game has in use, so
 // a spawner with no soldier is missed by some); each is checked by its table whenever it is used.
 std::vector<uintptr_t> g_spawners;
+// The level's vehicle spawners and spline followers the last scan found, under g_mutex (vehicles.h);
+// checked by their tables whenever they are used.
+std::vector<uintptr_t> g_vehicle_spawners;
+std::vector<uintptr_t> g_followers;
 // What a spawner was seen to give its soldiers (core/cast ArmsSeen, KitsSeen), under g_mutex. Known
 // by where it takes its kit from (FamilyOf): 23 of the Prologue's ambient spawners share one place,
 // and what one of them gives the others give.
@@ -722,8 +729,10 @@ void Scan() {
   // data of such entities by itself: the data stays loaded with the level when the entities go
   // (measured live 2026-12-07 in the Prologue: with every AI soldier taken away 6 of 44 entities
   // were left, and all 30 data objects with their states).
+  // And the level's vehicle spawners and spline followers (5 and 6), for the vehicles: one scan
+  // reads memory once for every value.
   const std::vector<std::string> values = {"0x148643910", "0x1489A7080", "0x1488B2298", "0x1488BAA98",
-                                           "0x148643230"};
+                                           "0x148643230", "0x148610108", "0x1486237F8"};
   {
     // Where each spawner takes its kit from is looked up again: a level that came since may have
     // put another spawner where one stood.
@@ -747,6 +756,8 @@ void Scan() {
   }
   std::vector<uintptr_t> soldiers;
   std::vector<uintptr_t> spawners;
+  std::vector<uintptr_t> vehicle_spawners;
+  std::vector<uintptr_t> followers;
   std::vector<Cue> cues;
   size_t warping = 0;
   for (size_t v = 0; v < values.size(); ++v) {
@@ -760,6 +771,13 @@ void Scan() {
       }
       if (v == 4) {
         if (IsSpawner(hit)) spawners.push_back(hit);
+        continue;
+      }
+      if (v == 5 || v == 6) {
+        // An object whose own table it is (a hit is any word that holds the value).
+        if (hit % 8 == 0 && vtable_probe::TableOf(hit) == (v == 5 ? kVehicleSpawner : kSplineFollower)) {
+          (v == 5 ? vehicle_spawners : followers).push_back(hit);
+        }
         continue;
       }
       // An entity keeps its data at +0x38; a hit on the data's table is the data.
@@ -819,6 +837,10 @@ void Scan() {
     it = std::binary_search(g_spawners.begin(), g_spawners.end(), *it) ? std::next(it) : g_walks.erase(it);
   }
   g_cues = std::move(cues);
+  std::sort(vehicle_spawners.begin(), vehicle_spawners.end());
+  std::sort(followers.begin(), followers.end());
+  g_vehicle_spawners = std::move(vehicle_spawners);
+  g_followers = std::move(followers);
   g_status.scanning = false;
   g_status.ready = true;
   g_scanned_at = std::chrono::steady_clock::now();
@@ -928,7 +950,8 @@ bool OnBrain(uintptr_t brain, uintptr_t function, const uint64_t args[4], std::s
 // Spawn event for an empty ambient spawner sent from another's update made its soldier 0.6 s
 // later, and Unspawn works the same way. So the one that answered last is asked first, then
 // `first`, then those that have soldiers, then the others in turn.
-bool OnSpawner(uintptr_t first, uintptr_t function, const uint64_t args[4], std::string* error) {
+bool OnSpawner(uintptr_t first, uintptr_t function, const uint64_t args[4], std::string* error,
+               uint64_t* result = nullptr) {
   std::vector<uintptr_t> known;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -949,7 +972,7 @@ bool OnSpawner(uintptr_t first, uintptr_t function, const uint64_t args[4], std:
   for (uintptr_t one : order) {
     if (g_stop || std::chrono::steady_clock::now() > until) break;
     const bool pump = one == g_pump;
-    switch (CallOn(one, kSpawnerUpdateSlot, function, args, pump ? 1000 : kPumpTimeoutMs, false, error)) {
+    switch (CallOn(one, kSpawnerUpdateSlot, function, args, pump ? 1000 : kPumpTimeoutMs, false, error, result)) {
       case Called::Done:
         g_pump = one;
         return true;
@@ -1193,7 +1216,8 @@ namespace {
 // of those that are set. Returns the rotation's address, after checking that the slot holds a turn
 // about the vertical axis and stands where he does: near him, or, with `writing` (its place is to
 // be written where he goes), no further than a jump may have left it (core/cast SlotNearEnough).
-uintptr_t RotationSlot(uintptr_t soldier, std::string* error, bool writing = false) {
+// Without `upright` any turn will do: a vehicle on a slope may lean.
+uintptr_t RotationSlot(uintptr_t soldier, std::string* error, bool writing = false, bool upright = true) {
   const auto refuse = [error](const char* why) {
     *error = std::string("his facing was not found (") + why + ")";
     return uintptr_t{0};
@@ -1233,7 +1257,8 @@ uintptr_t RotationSlot(uintptr_t soldier, std::string* error, bool writing = fal
                   fixed ? -1 : static_cast<int>(frame), value[0], value[1], value[2], at[0], at[1], at[2]);
     return refuse(why);
   }
-  if (std::fabs(length - 1) > 0.01f || std::fabs(value[4]) > 0.05f || std::fabs(value[6]) > 0.05f) {
+  if (std::fabs(length - 1) > 0.01f) return refuse("not a turn");
+  if (upright && (std::fabs(value[4]) > 0.05f || std::fabs(value[6]) > 0.05f)) {
     return refuse("not a turn about the vertical");
   }
   return slots + 32 * static_cast<uintptr_t>(slot_id) + 16;
@@ -1268,6 +1293,37 @@ bool StoreAim(uintptr_t soldier, float heading) {
 }
 
 }  // namespace
+
+uintptr_t MachineSlot(uintptr_t server_entity, bool writing, std::string* error) {
+  if (!g_supported) {
+    *error = "not the supported build";
+    return 0;
+  }
+  const uintptr_t rotation = RotationSlot(server_entity, error, writing, false);
+  return rotation ? rotation - 16 : 0;
+}
+
+std::vector<uintptr_t> VehicleSpawners() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  return g_vehicle_spawners;
+}
+
+std::vector<uintptr_t> SplineFollowers() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  return g_followers;
+}
+
+bool CallOnServer(uintptr_t function, const uint64_t args[4], uint64_t* result, std::string* error) {
+  if (!g_supported) {
+    *error = "not the supported build";
+    return false;
+  }
+  if (g_leaving) {
+    *error = "the plugin is leaving";
+    return false;
+  }
+  return OnSpawner(0, function, args, error, result);
+}
 
 bool Face(uintptr_t client_soldier, float heading, std::string* error) {
   Cast cast;
