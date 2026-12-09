@@ -878,19 +878,26 @@ bool FloorUnder(const Item& item, float* height) { return FloorAt(item.id, item.
 
 constexpr float kRadians = 3.14159265f / 180.0f;
 
-// What a cue does, by its name, read once (stage::TravelOf); a cue that goes nowhere is kept as none.
-std::map<std::string, std::unique_ptr<CueTravel>> g_cue_travels;
+// What a cue does, by its name (stage::TravelOf): what it found, and a cue that goes nowhere, kept for
+// good; a reading that failed is asked again once the stage has read the level anew or the library its
+// clips (core/root_motion TravelKeeper).
+TravelKeeper g_cue_travels;
 
 const CueTravel* CueTravelOf(const std::string& cue) {
-  const auto known = g_cue_travels.find(cue);
-  if (known != g_cue_travels.end()) return known->second.get();
-  if (!stage::Get().ready) return nullptr;   // the cues are not known yet: asked again later
-  if (IsClipPath(cue) && !anim_library::Get().done) return nullptr;   // nor the clips
-  CueTravel travel;
-  std::string why;
-  std::unique_ptr<CueTravel> kept;
-  if (stage::TravelOf(cue, &travel, &why) && Moves(travel)) kept = std::make_unique<CueTravel>(std::move(travel));
-  return (g_cue_travels[cue] = std::move(kept)).get();
+  stage::Status stage_now;
+  anim_library::Status library;
+  const auto era = [&] {
+    stage_now = stage::Get();
+    library = anim_library::Get();
+    return stage_now.readings + library.generation;
+  };
+  return g_cue_travels.Of(cue, era, [&](CueTravel* out) {
+    if (!stage_now.ready) return TravelKeeper::Read::NotYet;   // the cues are not known yet
+    if (IsClipPath(cue) && !library.done) return TravelKeeper::Read::NotYet;   // nor the clips
+    std::string why;
+    if (!stage::TravelOf(cue, out, &why)) return TravelKeeper::Read::Failed;
+    return Moves(*out) ? TravelKeeper::Read::Moves : TravelKeeper::Read::Nowhere;
+  });
 }
 
 // The heading an actor without a facing of his own (Item::faced) travels from: the one he had when a

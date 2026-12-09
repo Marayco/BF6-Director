@@ -358,6 +358,21 @@ bool Moves(const CueTravel& cue) {
   return false;
 }
 
+const CueTravel* TravelKeeper::Of(const std::string& cue, const std::function<uint64_t()>& era, const Reader& read) {
+  const auto found = known_.find(cue);
+  if (found != known_.end() && found->second.kept) return found->second.travel.get();
+  const uint64_t now = era ? era() : 0;
+  if (found != known_.end() && found->second.failed_in == now) return nullptr;
+  CueTravel travel;
+  const Read got = read ? read(&travel) : Read::Failed;
+  if (got == Read::NotYet) return nullptr;
+  Known& known = known_[cue];
+  known.kept = got != Read::Failed;
+  known.failed_in = now;
+  known.travel = got == Read::Moves ? std::make_unique<CueTravel>(std::move(travel)) : nullptr;
+  return known.travel.get();
+}
+
 Placement Moved(const Placement& from, const Travel& travel) {
   Placement out = from;
   float x = 0, z = 0;
