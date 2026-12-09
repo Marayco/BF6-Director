@@ -93,7 +93,7 @@ void Sample(const Trajectory& t, double frame, float rotation[4], float position
 
 bool DecodeDctTrajectory(const DctClip& clip, float rate, Trajectory* out, std::string* error) {
   const uint8_t* data = clip.data;
-  if (!data || clip.size < 12 || !clip.basis || !clip.frames) {
+  if (!data || clip.size < 12 || !clip.basis) {
     *error = "the clip's data is too short";
     return false;
   }
@@ -110,7 +110,7 @@ bool DecodeDctTrajectory(const DctClip& clip, float rate, Trajectory* out, std::
     *error = "the clip has no trajectory";
     return false;
   }
-  if (clip.frame_count < keys) {
+  if (clip.frames && clip.frame_count < keys) {
     *error = "the clip has fewer frames than keys";
     return false;
   }
@@ -192,7 +192,7 @@ bool DecodeDctTrajectory(const DctClip& clip, float rate, Trajectory* out, std::
       for (int i = 0; i < 4; ++i) length += value[0][i] * value[0][i];
       length = std::sqrt(length);
       TrajectoryKey& key = out->keys[f];
-      key.frame = clip.frames[f];
+      key.frame = clip.frames ? clip.frames[f] : static_cast<float>(f);   // no list: a key on every frame
       for (int i = 0; i < 4; ++i) key.rotation[i] = static_cast<float>(length > 0 ? value[0][i] / length : (i == 3 ? 1 : 0));
       for (int i = 0; i < 3; ++i) key.position[i] = static_cast<float>(value[1][i]);
     }

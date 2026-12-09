@@ -48,7 +48,9 @@ struct Trajectory {
 struct DctClip {
   const uint8_t* data = nullptr;
   size_t size = 0;
-  const uint16_t* frames = nullptr;   // the clip's frame of each key: as many as the data says keys
+  // The clip's frame of each key, as many as the data says keys; none (null) when the clip lists
+  // none (its record's count at +0 is 0): then a key on every frame, key i at frame i.
+  const uint16_t* frames = nullptr;
   size_t frame_count = 0;
   const float* basis = nullptr;       // the engine's table: 8 keys of a block x 8 terms x 4 floats
 };

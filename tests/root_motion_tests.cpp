@@ -146,6 +146,34 @@ void DataThatDoesNotAddUpIsRefused() {
   CHECK(!DecodeDctTrajectory(DctClip{two.bytes.data(), two.bytes.size(), frames, 1, basis.data()}, 60.0f, &t, &error));
 }
 
+// Regression (2026-12-08): 84 clips (deaths, sharp turns, leans) read "the clip's frames are not in
+// order". Their record lists no frames (its count, at +0, is 0, and its frame pointer is the data's
+// own): such a clip has a key on every frame (121 keys for a 120-frame death, 3 for a 2-frame
+// lean).
+void AClipWithNoFrameListHasAKeyOnEveryFrame() {
+  Blob blob;
+  blob.U16(3);   // keys
+  blob.U16(1);
+  blob.U16(1);
+  blob.U16(0);
+  blob.U16(1);
+  blob.bytes.push_back(0);
+  blob.bytes.push_back(0);
+  blob.bytes.push_back(0x10);
+  blob.bytes.push_back(0x10);
+  blob.S16(0); blob.S16(0); blob.S16(0); blob.S16(1); blob.U16(0);
+  blob.S16(0); blob.S16(0); blob.S16(2); blob.S16(0); blob.U16(0);
+  const std::vector<float> basis = TestBasis();
+  Trajectory t;
+  std::string error;
+  CHECK(DecodeDctTrajectory(DctClip{blob.bytes.data(), blob.bytes.size(), nullptr, 0, basis.data()}, 60.0f, &t, &error));
+  CHECK(error.empty());
+  CHECK(t.keys.size() == 3);
+  if (t.keys.size() != 3) return;
+  CHECK(Near(t.keys[0].frame, 0) && Near(t.keys[1].frame, 1) && Near(t.keys[2].frame, 2));
+  CHECK(Near(t.keys[2].position[2], 2));
+}
+
 TrajectoryKey Key(float frame, float yaw_degrees, float x, float y, float z) {
   TrajectoryKey key;
   key.frame = frame;
@@ -347,6 +375,7 @@ int main() {
   ConstantChannelsComeFromTheirBases();
   TermsAreReadBlockByBlock();
   DataThatDoesNotAddUpIsRefused();
+  AClipWithNoFrameListHasAKeyOnEveryFrame();
   TravelIsCountedFromTheFirstKey();
   OnlyTravelAlongTheGroundIsCarried();
   TravelsFollowOneAnother();

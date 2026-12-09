@@ -2360,9 +2360,9 @@ bool ReadClipTravel(uintptr_t clip, CueTravel* out, std::string* why) {
   const uintptr_t holder = Word(animation + 0x58) & ~uintptr_t{3};
   const uintptr_t record = holder ? Word(holder + 0x20) : 0;
   uintptr_t frames_at = 0, data_at = 0;
-  uint32_t size = 0;
-  if (!record || !Read(record + 4, &frames_at) || !Read(record + 0xC, &size) || !Read(record + 0x10, &data_at) ||
-      !frames_at || !data_at || size < 12 || size > kLargestClip) {
+  uint32_t listed = 0, size = 0;
+  if (!record || !Read(record, &listed) || !Read(record + 4, &frames_at) || !Read(record + 0xC, &size) ||
+      !Read(record + 0x10, &data_at) || !frames_at || !data_at || size < 12 || size > kLargestClip) {
     *why = "the cue's clip data was not found";
     return false;
   }
@@ -2372,15 +2372,17 @@ bool ReadClipTravel(uintptr_t clip, CueTravel* out, std::string* why) {
     return false;
   }
   const size_t keys = static_cast<size_t>(data[0] | (data[1] << 8));
-  std::vector<uint16_t> frames(keys);
+  // The record's count at +0 is how many frames it lists; 0 (its frame pointer then the data's own,
+  // seen live on deaths, sharp turns and leans): none, a key on every frame (core/root_motion DctClip).
+  std::vector<uint16_t> frames(listed ? keys : 0);
   static float basis[8 * 8 * 4];
-  if (!xhook::memory::ReadSafe(frames_at, frames.data(), keys * sizeof(uint16_t)) ||
+  if ((listed && !xhook::memory::ReadSafe(frames_at, frames.data(), keys * sizeof(uint16_t))) ||
       !xhook::memory::ReadSafe(kDctBasis, basis, sizeof(basis))) {
     *why = "the cue's keys could not be read";
     return false;
   }
   CueTravel travel;
-  if (!DecodeDctTrajectory(DctClip{data.data(), data.size(), frames.data(), frames.size(), basis}, rate,
+  if (!DecodeDctTrajectory(DctClip{data.data(), data.size(), listed ? frames.data() : nullptr, frames.size(), basis}, rate,
                            &travel.trajectory, why)) {
     return false;
   }
