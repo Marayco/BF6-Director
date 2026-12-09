@@ -181,6 +181,9 @@ std::atomic<bool> g_gone{false};      // the detours are out: both calls start w
 std::atomic<int> g_inside{0};
 
 std::atomic<bool> g_visible{false};
+// Counts up each time the editor is shown, before g_visible says so (Show): a hidden editor draws no
+// frame, and its pointer gate is told by the first frame of a new showing (PointerGate::Showing).
+std::atomic<uint64_t> g_showings{0};
 std::atomic<bool> g_recording{false};   // record mode (SetRecording)
 std::atomic<bool> g_closing{false};
 std::atomic<bool> g_broken{false};    // drawing faulted once: it is never tried again
@@ -945,17 +948,24 @@ void LetGo(Renderer& r, ImGuiIO& io) {
   fly::TakeWheel();
 }
 
-// The mouse and the keyboard, read where the frame is drawn: no window procedure of the
-// host is touched, and Dear ImGui hears about them on the one thread it lives on.
-void ReadInput(Renderer& r, ImGuiIO& io) {
-  const fly::State flight = fly::Get();
-  // The buttons as the system has them: left, right, middle, then the side buttons, which are for
-  // the editor's actions a person gave them in Settings > Keys.
+// The buttons as the system has them, a bit each: left, right, middle, then the side buttons, which
+// are for the editor's actions a person gave them in Settings > Keys.
+uint32_t ButtonsDown(const fly::State& flight) {
   const bool raw = flight.flying && flight.input;
   uint32_t buttons = 0;
   for (int b = 0; b < 3; ++b) buttons |= ButtonDown(raw, b) ? 1u << b : 0u;
   buttons |= Down(VK_XBUTTON1) ? 1u << 3 : 0u;
   buttons |= Down(VK_XBUTTON2) ? 1u << 4 : 0u;
+  return buttons;
+}
+
+// The mouse and the keyboard, read where the frame is drawn: no window procedure of the
+// host is touched, and Dear ImGui hears about them on the one thread it lives on.
+void ReadInput(Renderer& r, ImGuiIO& io) {
+  const fly::State flight = fly::Get();
+  const uint32_t buttons = ButtonsDown(flight);
+  // The first frame since the editor was shown: what is held was pressed while it heard nothing.
+  r.gate.Showing(g_showings.load(std::memory_order_acquire), buttons);
   ImVec2 at;
   PointerGate::Heard heard;
   const PointerMode mode = PointerAt(r, flight.flying, buttons, &at, &heard);
@@ -1508,6 +1518,9 @@ bool DrawFrame(IDXGISwapChain* swap) {
   io.MouseDrawCursor = !taking && !native_cursor::Showing();
   ImGui::GetStyle().MouseCursorScale = 1.0f;
   if (taking) {
+    // Only the take's timer is drawn. A button held meanwhile (firing in first person) is not the
+    // editor's when the take ends, until it is let go (core/screen_pointer.h PointerGate).
+    r.gate.Away(ButtonsDown(fly::Get()));
     LetGo(r, io);
   } else {
     ReadInput(r, io);
@@ -1786,6 +1799,7 @@ bool Show(bool visible, std::string* error) {
     if (!InstallHooks(error)) return false;
   }
   if (visible != g_visible.load()) log::Line(visible ? "interface: shown" : "interface: hidden");
+  if (visible && !g_visible.load()) g_showings.fetch_add(1, std::memory_order_acq_rel);
   if (!visible) g_pointer_mode.store(static_cast<int>(PointerMode::Away));
   g_visible.store(visible, std::memory_order_release);
   // While the editor is up the game's window has no frame of its own: the top bar stands in

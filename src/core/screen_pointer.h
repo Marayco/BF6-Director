@@ -38,12 +38,18 @@ class PointerGate {
   // One frame: whether the host is in front, whether the cursor is over its window, and the buttons
   // the system has down.
   Heard Frame(bool in_front, bool over_host, uint32_t down);
-  // The pointer is the flight's or nobody's this frame: what is held is not the editor's.
+  // The pointer is the flight's or nobody's this frame (the right button flies the camera, a take
+  // records): what is held is not the editor's.
   void Away(uint32_t down);
+  // Which showing of the editor a frame belongs to, before its Frame: `showing` counts up each time
+  // the editor is shown. No frame of it is drawn while it is hidden, so the gate hears nothing then;
+  // the first frame of a new showing is Away, and what is held then is not the editor's.
+  void Showing(uint64_t showing, uint32_t down);
 
  private:
   uint32_t ours_ = 0;        // pressed while the editor heard the pointer, still held
   uint32_t elsewhere_ = 0;   // held since before it heard the pointer
+  uint64_t showing_ = 0;     // the showing the last frame belonged to
 };
 
 }  // namespace bf6d

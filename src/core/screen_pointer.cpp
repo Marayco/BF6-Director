@@ -32,4 +32,10 @@ void PointerGate::Away(uint32_t down) {
   elsewhere_ = down;
 }
 
+void PointerGate::Showing(uint64_t showing, uint32_t down) {
+  if (showing == showing_) return;
+  showing_ = showing;
+  Away(down);
+}
+
 }  // namespace bf6d

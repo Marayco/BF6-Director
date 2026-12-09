@@ -129,6 +129,44 @@ void TestAwayForgetsTheEditorsButtons() {
   CHECK(gate.Frame(true, true, kRight).buttons == kRight);
 }
 
+// Regression (review 2026-12-09): while a take recorded, the gate heard nothing, so the button the
+// person fired with in first person became the editor's on the first frame after the take: a click
+// at the cursor that nobody made. Each frame of a take is Away.
+void TestAButtonHeldThroughATakeIsNotTheEditorsAfter() {
+  PointerGate gate;
+  gate.Showing(1, 0);
+  CHECK(gate.Frame(true, true, 0).buttons == 0);
+  gate.Away(0);        // the take begins
+  gate.Away(kLeft);    // the person fires
+  gate.Showing(1, kLeft);
+  const PointerGate::Heard after = gate.Frame(true, true, kLeft);   // the take stopped by its key, still firing
+  CHECK(after.pointer);
+  CHECK(after.buttons == 0);
+  CHECK(gate.Frame(true, true, 0).buttons == 0);
+  CHECK(gate.Frame(true, true, kLeft).buttons == kLeft);   // the next press is the editor's
+}
+
+// Regression (review 2026-12-09): while the editor is hidden no frame of it is drawn and the gate hears
+// nothing. Shown again with a button held, that button is somebody else's press, not a click of the
+// editor's; a press it already had before it was hidden is let go of too.
+void TestShownAgainWhatIsHeldIsNotTheEditors() {
+  PointerGate gate;
+  gate.Showing(1, 0);
+  CHECK(gate.Frame(true, true, kRight).buttons == kRight);   // the editor's press, then it is hidden
+  gate.Showing(2, kLeft | kRight);                           // shown again, both held
+  const PointerGate::Heard shown = gate.Frame(true, true, kLeft | kRight);
+  CHECK(shown.pointer);
+  CHECK(shown.buttons == 0);
+  gate.Showing(2, 0);                                        // the same showing: nothing new
+  CHECK(gate.Frame(true, true, 0).buttons == 0);
+  gate.Showing(2, kLeft);
+  CHECK(gate.Frame(true, true, kLeft).buttons == kLeft);
+  // The first frame of all is a showing too: a button held when the editor first comes is not its.
+  PointerGate first;
+  first.Showing(1, kLeft);
+  CHECK(first.Frame(true, true, kLeft).buttons == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -143,5 +181,7 @@ int main() {
   TestAButtonPressedElsewhereIsUpUntilLetGo();
   TestAPressOfTheEditorsKeepsThePointerUntilLetGo();
   TestAwayForgetsTheEditorsButtons();
+  TestAButtonHeldThroughATakeIsNotTheEditorsAfter();
+  TestShownAgainWhatIsHeldIsNotTheEditors();
   return test::Finish("screen_pointer_tests");
 }
