@@ -628,6 +628,38 @@ void AnOrderRefusedBeforeTheLevelWasReadIsAskedAgainAfter() {
   CHECK(orders.size() == 1 && Is(orders[0], 2, ClipOrder::What::Play, "Kneel", 32));
 }
 
+// Regression (2026-12-09, found in the actor stability audit): a clip's time scale (+0x50) is the
+// clip's own, shared by every actor posed in it (every copy of a cue, every walker of one gait), and
+// each pose wrote the cut its own actor wanted. Two walkers of one gait at paces 1 and 0.7, or one actor
+// at half speed beside another at full, wrote 1 and 1/2 in turn, and each one's held clock was read at
+// the other's scale: the wrong leg, or slow motion. Every actor in one clip is posed in one cut, and
+// while one of them plays it the others are posed in whole 60ths.
+void ActorsInOneClipArePosedInOneCut() {
+  Clip half = Make(10, 48, "Kneel");
+  half.speed = 0.5f;
+  const Shot shot = ShotWith({half}, {Make(10, 48, "Kneel")});
+  ClipFollower follower;
+  // Standing in both: A at half speed wants halves of a 60th, and B is posed in halves too.
+  std::vector<ClipOrder> orders = follower.Tick(shot, 22, 24, FilmPace::Standing, OneEach);
+  CHECK(orders.size() == 2);
+  CHECK(orders.size() == 2 && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 15) && orders[0].substeps == 2 &&
+        orders[0].units == 30);
+  CHECK(orders.size() == 2 && Is(orders[1], 3, ClipOrder::What::Pose, "Kneel", 30) && orders[1].substeps == 2 &&
+        orders[1].units == 60);
+  CHECK(follower.Tick(shot, 22, 24, FilmPace::Standing, OneEach).empty());
+  // Played: B plays the clip on the game's clock, and A is posed in whole 60ths beside him.
+  orders = follower.Tick(shot, 23, 24, FilmPace::Running, OneEach);
+  CHECK(orders.size() == 2 && Is(orders[0], 2, ClipOrder::What::Pose, "Kneel", 16) && orders[0].substeps == 1 &&
+        orders[0].units == 16);
+  CHECK(orders.size() == 2 && Is(orders[1], 3, ClipOrder::What::Play, "Kneel", 32));
+  // Another clip is no matter: each actor alone in his is posed in his own cut.
+  Clip other = Make(10, 48, "Crouch");
+  const Shot apart = ShotWith({half}, {other});
+  ClipFollower alone;
+  orders = alone.Tick(apart, 22, 24, FilmPace::Standing, OneEach);
+  CHECK(orders.size() == 2 && orders[0].substeps == 2 && orders[1].substeps == 1);
+}
+
 void AHandCueInASlowWorldIsPosedBetweenSixtieths() {
   HandCueDriver driver(false);
   HandStep step = driver.Tick(0.0, false, 4);
@@ -930,5 +962,6 @@ int main() {
   AFrozenWorldIsPosedAsFinelyAsTheGamePlays();
   AnActorTheFilmForgetsIsAskedAgain();
   AnOrderRefusedBeforeTheLevelWasReadIsAskedAgainAfter();
+  ActorsInOneClipArePosedInOneCut();
   return test::Finish("performance_tests");
 }

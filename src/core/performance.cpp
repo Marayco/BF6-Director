@@ -267,6 +267,14 @@ std::vector<ClipOrder> ClipFollower::Tick(const Shot& shot, double time, int fps
   // In step: the film ran at the last tick too, and the time went on by less than a quarter of a
   // second since. Otherwise it was moved, and a cue that plays is played from where the time now is.
   const bool in_step = ran_ && time >= time_ && time - time_ <= static_cast<double>(std::max(1, fps)) / 4.0;
+  // What each actor in a clip wants this tick, before it is weighed against what he was asked: the
+  // actors in one clip are first given one cut (below).
+  struct Want {
+    ClipOrder order;
+    int clip_start = 0;
+    double moment = 0;   // in 60ths of the clip, for a pose
+  };
+  std::vector<Want> wants;
   std::vector<int> actors;
   for (const Item& item : shot.items) {
     if (item.kind != ItemKind::Actor) continue;
@@ -294,15 +302,14 @@ std::vector<ClipOrder> ClipFollower::Tick(const Shot& shot, double time, int fps
                                                                      : static_cast<double>(End(*kept)) - 1e-3;
         // A stride locked to the ground (Clip::moment) is where the walk has him: its moment is it. A
         // reversed clip begins at the moment it would end at.
-        const int sixtieths = SixtiethsInto(*kept, edge, fps);
-        if (sixtieths != given.order.sixtieths || given.order.substeps != 1) {
-          ClipOrder order = given.order;
-          order.soldier = soldier;
-          order.sixtieths = order.units = sixtieths;
-          order.substeps = 1;
-          had->second.order = order;
-          orders.push_back(order);
-        }
+        Want want;
+        want.order = given.order;
+        want.order.soldier = soldier;
+        want.order.sixtieths = want.order.units = SixtiethsInto(*kept, edge, fps);
+        want.order.substeps = 1;
+        want.clip_start = given.clip_start;
+        want.moment = ClipMoment(*kept, edge, fps);
+        wants.push_back(want);
         continue;
       }
       end(item.id, soldier);
@@ -316,6 +323,7 @@ std::vector<ClipOrder> ClipFollower::Tick(const Shot& shot, double time, int fps
     order.cue = clip.label;
     order.sixtieths = order.units = SixtiethsInto(clip, time, fps);
     order.what = pace == FilmPace::Running ? ClipOrder::What::Play : ClipOrder::What::Pose;
+    const double moment = ClipMoment(clip, time, fps);
     // A slowed film, or one through a frozen world, is posed in parts of a 60th (PoseSubsteps,
     // FrozenPoseSubsteps), so that the body moves at every tick.
     if (!GamePlaysClip(clip)) {
@@ -332,19 +340,45 @@ std::vector<ClipOrder> ClipFollower::Tick(const Shot& shot, double time, int fps
       order.units = UnitsOf(ClipMoment(clip, time, fps), cut);
       order.sixtieths = order.units / cut;
     } else if ((pace == FilmPace::Slow || pace == FilmPace::ThroughFrozen) && substeps > 1) {
-      const double moment = ClipMoment(clip, time, fps);
       order.substeps = substeps;
       order.units = UnitsOf(moment, substeps);
       order.sixtieths = order.units / substeps;
     }
+    Want want;
+    want.order = order;
+    want.clip_start = clip.start;
+    want.moment = moment;
+    wants.push_back(want);
+  }
+  // One cut for each clip. The clip's time scale (ClipControllerAsset +0x50, stage.cpp CutClipLocked)
+  // is the clip's own, shared by every actor posed in it: each actor's pose wrote the cut he wanted, and
+  // the others' held clocks were read at that scale (regression, 2026-12-09: two walkers of one gait at
+  // paces 1 and 0.7 showed the wrong leg). The largest cut asked is everyone's; while one of them plays
+  // the clip on the game's clock (scale 1) the others are posed in whole 60ths.
+  std::map<std::string, int> cut_of;
+  for (const Want& want : wants) {
+    int& cut = cut_of.try_emplace(want.order.cue, 1).first->second;
+    if (want.order.what == ClipOrder::What::Play) cut = -1;   // played: whole 60ths for all
+    if (cut > 0) cut = std::max(cut, want.order.substeps);
+  }
+  for (Want& want : wants) {
+    const int cut = std::max(1, cut_of[want.order.cue]);
+    if (want.order.what != ClipOrder::What::Pose || want.order.substeps == cut) continue;
+    want.order.substeps = cut;
+    want.order.units = UnitsOf(want.moment, cut);
+    want.order.sixtieths = want.order.units / cut;
+  }
+  for (const Want& want : wants) {
+    const ClipOrder& order = want.order;
+    const auto had = given_.find(order.item);
     if (had != given_.end()) {
       const Given& given = had->second;
-      const bool same_clip = given.order.what == order.what && given.order.cue == order.cue && given.clip_start == clip.start;
+      const bool same_clip = given.order.what == order.what && given.order.cue == order.cue && given.clip_start == want.clip_start;
       // A cue that plays goes on by itself; a pose stands until the playhead says another moment.
       const bool same_moment = given.order.units == order.units && given.order.substeps == order.substeps;
       if (same_clip && (order.what == ClipOrder::What::Play ? in_step : same_moment)) continue;
     }
-    given_[item.id] = Given{order, clip.start};
+    given_[order.item] = Given{order, want.clip_start};
     orders.push_back(order);
   }
   // An actor taken out of the film: his soldier ends what it was at.
