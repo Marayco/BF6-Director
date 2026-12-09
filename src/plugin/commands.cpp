@@ -1875,20 +1875,27 @@ std::string StageCommand(const Tokens& t) {
     list.push_back(']');
     return Reply().Bool("ok", true).Raw("cues", list).Done();
   }
-  // Where a cue takes a soldier (stage.h TravelOf), by its number in `stage cues`: at its end, and
-  // at `seconds` into it when given.
+  // Where a cue takes a soldier (stage.h TravelOf), by its number in `stage cues` or a clip's path
+  // (`anim list`): at its end, and at `seconds` into it when given. A cycle's ahead / (length / 60)
+  // is the speed its feet keep to (the crouched walk's, walk_plan.cpp MeasuredGaits).
   if ((t.size() == 3 || t.size() == 4) && t[1] == "travel") {
     uint64_t cue = 0;
     float seconds = -1;
-    if (!protocol::ParseU64(t[2], &cue) || (t.size() == 4 && !ParseNumber(t[3], &seconds))) return protocol::Error(usage);
-    const std::vector<stage::Cue> cues = stage::Cues();
-    if (cue >= cues.size()) return protocol::Error("no such cue");
+    if (t.size() == 4 && !ParseNumber(t[3], &seconds)) return protocol::Error(usage);
+    std::string name;
+    if (protocol::ParseU64(t[2], &cue)) {
+      const std::vector<stage::Cue> cues = stage::Cues();
+      if (cue >= cues.size()) return protocol::Error("no such cue");
+      name = cues[static_cast<size_t>(cue)].name;
+    } else {
+      name = t[2];
+    }
     CueTravel travel;
-    if (!stage::TravelOf(cues[static_cast<size_t>(cue)].name, &travel, &error)) return protocol::Error(error);
+    if (!stage::TravelOf(name, &travel, &error)) return protocol::Error(error);
     const Travel end = TravelInto(travel, travel.length / 60.0);
     Reply reply;
     reply.Bool("ok", true)
-        .Str("cue", cues[static_cast<size_t>(cue)].name)
+        .Str("cue", name)
         .U64("keys", travel.trajectory.keys.size())
         .Raw("rate", Number(travel.trajectory.rate))
         .U64("length", static_cast<uint64_t>(std::max(0, travel.length)))

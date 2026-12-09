@@ -10,11 +10,14 @@
 
 namespace bf6d {
 
-// How he goes: the game's own walk or run (the path follower's DesiredMoveSpeed, see GaitMoveSpeed).
-enum class Gait { Walk, Run };
+// How he goes: the game's own walk or run (the path follower's DesiredMoveSpeed, see
+// GaitMoveSpeed), or crouched, in the game's crouched sneak; a crouched walk is always glided (the
+// path follower takes no stance).
+enum class Gait { Walk, Run, Crouch };
 
-const char* GaitName(Gait gait);   // "walk", "run": as a film saves it and commands name it
+const char* GaitName(Gait gait);   // "walk", "run", "crouch": as a film saves it and commands name it
 bool GaitFromName(std::string_view name, Gait* out);
+Gait NextGait(Gait gait);   // walk, run, crouch, walk: what a click on a walk's gait gives
 
 // A place on the floor (x, y, z: y up), as a mark is.
 using WalkPoint = std::array<float, 3>;

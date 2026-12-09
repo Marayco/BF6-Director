@@ -67,6 +67,14 @@ bool TakeRecordRequest();
 // plays, but for those a take leaves out (core/cast.h DrawnInTake): a soldier the director made
 // that no actor has, and an actor whose row hides him.
 void RecordingStarted();
+// An actor's take: before the view becomes the person's, the actor steps aside to where the
+// person's soldier stood and waits there, hidden, and the person's soldier is put in his place,
+// turned his way. False with the reason when that could not be done (the take is still his, played
+// from where he stands). Nothing for a camera take. Called after RecordingStarted.
+bool StepIntoTheActor(std::string* why);
+// The take ended (after AddTake): the person's soldier goes back to where it stood, and the actor
+// to his mark.
+void StepOutOfTheActor();
 
 // The film's cast is kept by itself while the free camera flies (core/cast.h PlanCast): an actor
 // of a kind whose soldier is not in the level gets one, made on his mark, and a soldier the
@@ -100,9 +108,9 @@ void RecordTakeFor(int item);
 // The actor a take being recorded is for, 0 for none (a camera take, or no take).
 int TakeActor();
 // A take (core/walk.h Walk::take, keys from core/walk_plan.h KeysOfBody) on an actor's track from the
-// frame `start`. When nothing of his moves him before it, his mark becomes the take's first place and
-// his facing its first heading: he plays it where the person went. One undo step; the film grows to
-// hold it. Returns the take's index among his walks, -1 with the reason.
+// frame `start`, played from where he stands when it begins, turned as he faces then. His mark stays;
+// one with no mark gets the take's first place. One undo step; the film grows to hold it. Returns the
+// take's index among his walks, -1 with the reason.
 int AddActorTake(int item, int start, const std::vector<BodyKey>& keys, std::string* error);
 // Where the editor showed the game's picture last, in the picture's pixels.
 void Monitor(float* x, float* y, float* w, float* h);

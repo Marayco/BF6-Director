@@ -192,8 +192,8 @@ std::string Stage(const Tokens& t) {
 
 std::string Film(const Tokens& t) {
   const std::string usage =
-      "usage: film walk list | film walk add <actor> <frame> walk|run <x> <y> <z> [...] | "
-      "film walk points <actor> <index> <x> <y> <z> [...] | film walk gait <actor> <index> walk|run | "
+      "usage: film walk list | film walk add <actor> <frame> walk|run|crouch <x> <y> <z> [...] | "
+      "film walk points <actor> <index> <x> <y> <z> [...] | film walk gait <actor> <index> walk|run|crouch | "
       "film walk start <actor> <index> <frame> | film walk curve <actor> <index> <0 to 1> | "
       "film walk pace <actor> <index> <0.4 to 1> | film walk remove <actor> <index> | film walk at <actor> <frame> | "
       "film walk take <actor> <frame> <file of [[seconds, x, y, z, heading], ...]>";

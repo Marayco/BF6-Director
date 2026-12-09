@@ -59,7 +59,7 @@ Value ViewValue(const CameraView& view) {
   return out;
 }
 
-// An actor's walks: [{"start": frame, "gait": "walk" | "run", "points": [[x, y, z], ...]}, ...], with
+// An actor's walks: [{"start": frame, "gait": "walk" | "run" | "crouch", "points": [[x, y, z], ...]}, ...], with
 // "curve" (0 to 1) and "pace" (a share of the gait's speed) where they are not a straight walk at the
 // gait's own pace.
 Value WalksValue(const std::vector<Walk>& walks) {

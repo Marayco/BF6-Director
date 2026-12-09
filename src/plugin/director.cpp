@@ -288,6 +288,16 @@ constexpr std::chrono::seconds kTakeAskedFor{3};
 int g_take_actor = 0;
 int g_take_frame = 0;
 bool g_taking = false;
+// The person in an actor's body for his take (StepIntoTheActor): he waits, hidden, where the
+// person's soldier stood, and both go back when it ends (StepOutOfTheActor).
+struct StandIn {
+  int actor = 0;              // 0: nobody stands in
+  uintptr_t soldier = 0;      // his soldier
+  float person_was[3] = {};   // where the person's soldier stood: he waits there
+  float person_heading = 0;
+  WalkPoint body{};           // where his body stood: the take begins once the person is there
+};
+StandIn g_stand_in;
 float g_monitor[4] = {};
 // Who is drawn (core/cast.h): the person's own soldier is hidden from the start, as a director
 // wants it, and stays hidden from one free camera to the next until the World page says
@@ -989,6 +999,13 @@ void KeepMarks() {
       if (!item || !item->marked) continue;
       stage::Keep keep;
       keep.client_soldier = lease.soldier;
+      if (g_stand_in.actor == id && g_stand_in.soldier == lease.soldier) {
+        // The person is in his place for his take: he waits where the person's soldier stood.
+        for (int i = 0; i < 3; ++i) keep.position[i] = g_stand_in.person_was[i];
+        keep.lift = kGroundLift;
+        marks.push_back(keep);
+        continue;
+      }
       for (int i = 0; i < 3; ++i) keep.position[i] = item->position[i];
       keep.faced = item->faced;
       keep.heading = item->heading * kRadians;
@@ -1967,8 +1984,9 @@ bool GameWalks(FilmPace) { return false; }
 
 // The cycles a glided walk's legs take (core/walk_plan.h ChooseStrides), looked for again every two
 // seconds: the game streams them in and out. With a gait left without one, the level's clips are read
-// again, at most every fifteen seconds (a reading keeps what it found before, plugin/anim_library).
-Strides StridesNow() {
+// again, at most every fifteen seconds (a reading keeps what it found before, plugin/anim_library); for
+// the crouched cycle only while a walk of the film is crouched.
+Strides StridesNow(const Shot& shot) {
   using Clock = std::chrono::steady_clock;
   static Strides chosen;
   static Clock::time_point looked{};
@@ -1983,7 +2001,10 @@ Strides StridesNow() {
         return anim_library::Lookup(path, &clip) && clip.loaded && clip.animation;
       },
       chosen);   // kept while it is in memory (a new one mid-walk is a blend mid-step)
-  if ((chosen.walk.empty() || chosen.run.empty()) && !anim_library::Get().scanning &&
+  const bool crouched = std::any_of(shot.items.begin(), shot.items.end(), [](const Item& item) {
+    return std::any_of(item.walks.begin(), item.walks.end(), [](const Walk& walk) { return walk.gait == Gait::Crouch; });
+  });
+  if ((chosen.walk.empty() || chosen.run.empty() || (crouched && chosen.crouch.empty())) && !anim_library::Get().scanning &&
       (asked == Clock::time_point{} || now - asked > std::chrono::seconds(15))) {
     asked = now;
     anim_library::Scan(nullptr);
@@ -2018,7 +2039,7 @@ void FollowClips(double time, FilmPace pace) {
   if (walks) {
     const bool game_walks = GameWalks(pace);
     strided = WithStrides(
-        doc.shot(), fps, MeasuredGaits(), StridesNow(),
+        doc.shot(), fps, MeasuredGaits(), StridesNow(doc.shot()),
         [game_walks](int item, int walk) { return !game_walks || g_walk_follower.GaveUp(item) == walk; }, time);
   }
   const std::vector<ClipOrder> orders = g_follower.Tick(
@@ -4007,6 +4028,109 @@ int TakeActor() {
   return g_taking ? g_take_actor : 0;
 }
 
+// The stage's moves wait for a brain's update (up to a tick): they are made outside the lock.
+bool StepIntoTheActor(std::string* why) {
+  int actor = 0;
+  uintptr_t soldier = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    actor = g_taking ? g_take_actor : 0;
+    if (!actor) return true;
+    CheckLeases();
+    const auto lease = g_leases.find(actor);
+    if (lease != g_leases.end()) soldier = lease->second.soldier;
+  }
+  if (!g_supported) {
+    *why = "not the supported build";
+    return false;
+  }
+  if (!soldier) {
+    *why = "he has no soldier in the level";
+    return false;
+  }
+  // Nothing moves unless the person's soldier can be moved too (he would wait where they stand, and
+  // push them).
+  if (!stage::CanMoveOwn(why)) return false;
+  const uintptr_t mine = actors::Mine();
+  StandIn in;
+  float body[3] = {};
+  float body_heading = 0;
+  if (!mine || !actors::Place(mine, in.person_was, &in.person_heading)) {
+    *why = "your soldier is not in the level";
+    return false;
+  }
+  if (!actors::Place(soldier, body, &body_heading)) {
+    *why = "his soldier could not be read";
+    return false;
+  }
+  in.actor = actor;
+  in.soldier = soldier;
+  for (size_t i = 0; i < 3; ++i) in.body[i] = body[i];
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_stand_in = in;
+    KeepMarks();
+  }
+  // He leaves first, so that the person's soldier does not land on him (soldiers push each other).
+  actors::SetVisible(soldier, false);
+  std::string error;
+  const bool parked = stage::Mark(soldier, in.person_was, &error);
+  const bool ok = parked && stage::MoveOwn(soldier, body, body_heading, &error);
+  if (!ok) {
+    std::string ignored;
+    if (parked) stage::Mark(soldier, body, &ignored);   // straight back where he stood
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_stand_in = StandIn{};
+    KeepMarks();   // and kept on his mark
+    actors::SetVisible(soldier, true);
+    *why = error;
+    return false;
+  }
+  // The server has him there; the person's own soldier (what the take samples and the view follows)
+  // follows a few ticks later. The take's timer starts once it is there (and its samples before that
+  // are left out all the same, AddTake).
+  const auto asked = std::chrono::steady_clock::now();
+  float now[3] = {};
+  float now_heading = 0;
+  bool there = false;
+  while (std::chrono::steady_clock::now() - asked < std::chrono::milliseconds(1500)) {
+    if (actors::Place(mine, now, &now_heading)) {
+      double apart = 0;
+      for (int i = 0; i < 3; ++i) apart += (static_cast<double>(now[i]) - body[i]) * (static_cast<double>(now[i]) - body[i]);
+      if (std::sqrt(apart) <= kArrivedWithin) {
+        there = true;
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  log::Line("take: the person stands in for actor %d at %.2f %.2f %.2f (heading %.1f deg; theirs %.1f deg, %s after %lld ms); "
+            "he waits at %.2f %.2f %.2f",
+            actor, body[0], body[1], body[2], body_heading / kRadians, now_heading / kRadians, there ? "there" : "NOT there",
+            static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - asked).count()),
+            in.person_was[0], in.person_was[1], in.person_was[2]);
+  return true;
+}
+
+void StepOutOfTheActor() {
+  StandIn in;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    in = g_stand_in;
+  }
+  if (!in.actor) return;
+  // The person's soldier goes back first: he is still there, and is pushed aside on his way to his
+  // mark next, where the take ended near enough for the person's soldier to have pushed him.
+  std::string error;
+  if (!stage::MoveOwn(in.soldier, in.person_was, in.person_heading, &error)) {
+    log::Line("take: the person's soldier stays where the take ended: %s", error.c_str());
+  }
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_stand_in = StandIn{};
+  KeepMarks();
+  ApplyCast(actors::List());   // drawn again as the film has him
+}
+
 CastKept CastKeeping() {
   std::lock_guard<std::mutex> lock(g_mutex);
   CastKept out = g_keeper.told;
@@ -4034,7 +4158,9 @@ int AddTake(const std::vector<TakeSample>& samples, const std::vector<BodySample
   g_taking = false;
   // An actor's take: on his track from where the take began, the actor picked, the playhead there.
   if (const int actor = std::exchange(g_take_actor, 0); actor != 0) {
-    if (AddActorTakeLocked(actor, g_take_frame, KeysOfBody(body), error) < 0) return 0;
+    // From his body: what came before is the person on the way there (core/walk_plan.h FromArrival).
+    const std::vector<BodySample> taken = g_stand_in.actor == actor ? FromArrival(body, g_stand_in.body, kArrivedWithin) : body;
+    if (AddActorTakeLocked(actor, g_take_frame, KeysOfBody(taken), error) < 0) return 0;
     g_doc->Select(actor);
     g_doc->SetPlayhead(g_take_frame);
     Apply();
@@ -4659,10 +4785,10 @@ int AddActorTakeLocked(int item, int start, const std::vector<BodyKey>& keys, st
   take.start = std::max(0, start);
   take.name = NextTakeName(g_doc->shot());
   take.take = keys;
-  // Nothing of his moves him before it: he plays it where the person went. One undo step with the walk.
-  const bool first = std::none_of(actor->walks.begin(), actor->walks.end(),
-                                  [&](const Walk& walk) { return walk.start < take.start; });
-  if (first || !actor->marked) {
+  // He plays it from where he stands when it begins, turned as he faces then (PathOfWalk), as the
+  // person did it from his body (StepIntoTheActor): his mark stays. Only an actor with no mark gets
+  // the take's first place as his, in the same undo step.
+  if (!actor->marked) {
     Item* marked = g_doc->EditItem(item, "Record a take", "director-walk");
     for (int i = 0; i < 3; ++i) marked->position[i] = keys.front().place[static_cast<size_t>(i)];
     marked->marked = true;

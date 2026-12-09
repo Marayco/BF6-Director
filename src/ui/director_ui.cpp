@@ -214,8 +214,8 @@ void DirectorUi::BuildActions() {
       StartWalkTool(actor_);
     }
   });
-  add("toggle-walk-gait", "Walk or run: the walk being drawn, and the next one", "Actor", ImGuiKey_None, 0, false,
-      [this] { walk_gait_ = walk_gait_ == Gait::Run ? Gait::Walk : Gait::Run; });
+  add("toggle-walk-gait", "Walk, run or crouch: the walk being drawn, and the next one", "Actor", ImGuiKey_None, 0, false,
+      [this] { walk_gait_ = NextGait(walk_gait_); });
 
   // N plays and pauses the timeline, never the world. In the game the key is the watcher's
   // (plugin/director.h TogglePlay).

@@ -640,6 +640,40 @@ bool DirectorUi::Section(const char* title, bool with_reset) {
   return clicked;
 }
 
+// A section that folds away to its title: a click on its title row folds or unfolds it. `aside` is
+// said faintly at the row's right end. True when clicked; `*at` is the title row.
+bool DirectorUi::FoldSection(const char* title, bool open, const std::string& aside, Rect* at_out) {
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  EtchH(list, at.x, at.x + row_width_, at.y + px(10));
+  const float height = fonts_.caption->FontSize + px(12);
+  const ImVec2 min(at.x, at.y + px(14));
+  ImGui::SetCursorScreenPos(min);
+  ImGui::PushID(title);
+  const bool clicked = ImGui::InvisibleButton("##fold", ImVec2(row_width_, height));
+  const bool hovered = ImGui::IsItemHovered();
+  ImGui::PopID();
+  if (at_out) *at_out = Rect{min.x, min.y, row_width_, height};
+  const ImU32 ink = hovered ? color::kText : color::kTextFaint;
+  // A small triangle: pointing right while folded, down while open.
+  const float s = px(4);
+  const ImVec2 c(min.x + s, min.y + px(6) + fonts_.caption->FontSize * 0.5f);
+  if (open) {
+    list->AddTriangleFilled(ImVec2(c.x - s, c.y - s * 0.6f), ImVec2(c.x + s, c.y - s * 0.6f), ImVec2(c.x, c.y + s * 0.7f), ink);
+  } else {
+    list->AddTriangleFilled(ImVec2(c.x - s * 0.6f, c.y - s), ImVec2(c.x - s * 0.6f, c.y + s), ImVec2(c.x + s * 0.7f, c.y), ink);
+  }
+  list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(min.x + s * 2 + px(6), min.y + px(6)), ink, title);
+  if (!aside.empty()) {
+    list->AddText(fonts_.caption, fonts_.caption->FontSize,
+                  ImVec2(min.x + row_width_ - TextWidth(fonts_.caption, aside), min.y + px(6)), color::kTextFaint, aside.c_str());
+  }
+  if (hovered) Tooltip(open ? std::string("Fold ") + title + " away" : std::string("Show ") + title, {});
+  ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(44)));
+  ImGui::Dummy(ImVec2(row_width_, 0));
+  return clicked;
+}
+
 // Draws the label and leaves the cursor at the control, with the control's width set.
 void DirectorUi::RowLabel(const char* label) {
   const ImVec2 at = ImGui::GetCursorScreenPos();
@@ -1522,9 +1556,29 @@ void DirectorUi::DrawStage(uint64_t soldier, const std::string& name) {
     if (!stage.note.empty()) Notify(stage.note, stage.failed ? 2 : 1);
   }
   ImDrawList* list = ImGui::GetWindowDrawList();
-  Section("Perform", false);
-
+  const bool open = settings_.perform_open;
+  const std::vector<StageCue> cues = stage.ready ? host_->StageCues() : std::vector<StageCue>{};
+  const std::string aside = open || !stage.ready ? std::string() : std::to_string(cues.size()) + " cues";
+  cues_at_ = Rect{};
+  if (FoldSection("Perform", open, aside, &perform_at_)) {
+    Settings settings = settings_;
+    settings.perform_open = !open;
+    ChangeSettings(settings);
+  }
   const ImVec2 at = ImGui::GetCursorScreenPos();
+  if (!open) {
+    // Folded, Stop is still there while he performs: it is the one thing of it wanted at once.
+    if (host_->Performing(soldier)) {
+      if (TextButton("##stop-cue", "Stop performing", ImVec2(at.x, at.y), ImVec2(at.x + row_width_, at.y + px(28)),
+                     "Ends what " + name + " is performing: he stands as he did") &&
+          !stage.busy) {
+        host_->StageStop(soldier);
+      }
+      ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(36)));
+      ImGui::Dummy(ImVec2(row_width_, 0));
+    }
+    return;
+  }
   if (!stage.ready) {
     const char* label = stage.scanning ? "Reading the level's cues..." : "Read the level's cues";
     if (TextButton("##read-cues", label, ImVec2(at.x, at.y + px(4)), ImVec2(at.x + row_width_, at.y + px(34)),
@@ -1536,9 +1590,10 @@ void DirectorUi::DrawStage(uint64_t soldier, const std::string& name) {
     ImGui::Dummy(ImVec2(row_width_, 0));
     return;
   }
-  const std::vector<StageCue> cues = host_->StageCues();
-  list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(at.x, at.y + px(2)), color::kTextFaint,
-                (std::to_string(cues.size()) + " cues: click to play, + for the timeline").c_str());
+  // Short of the Read again at its right end, which it ran into at a narrow panel.
+  DrawTextFit(list, fonts_.caption, ImVec2(at.x, at.y + px(2)),
+              row_width_ - TextWidth(fonts_.caption, "Read again") - px(18), color::kTextFaint,
+              std::to_string(cues.size()) + " cues: click to play, + for the timeline");
   if (CaptionButton("##cues-again", "Read again", ImVec2(at.x + row_width_, at.y - px(2)),
                     "Reads the level's soldiers and cues again, after the level changed")) {
     host_->StageRefresh();
@@ -1557,6 +1612,10 @@ void DirectorUi::DrawStage(uint64_t soldier, const std::string& name) {
   ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + top));
   const float row = px(26);
   const float height = std::min(static_cast<float>(cues.size()) * row, px(26) * 9) + px(4);
+  {
+    const ImVec2 list_at = ImGui::GetCursorScreenPos();
+    cues_at_ = Rect{list_at.x, list_at.y, row_width_, height};
+  }
   ImGui::BeginChild("##cues", ImVec2(row_width_, height), false);
   ImDrawList* rows = ImGui::GetWindowDrawList();
   const float plus = px(24);

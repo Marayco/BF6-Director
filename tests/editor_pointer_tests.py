@@ -698,6 +698,12 @@ def test_the_walk_tool() -> None:
     switched = lab(f"{draw_two}; run toggle-walk-gait; wait", state="actor-mark")
     check("choosing Run while drawing changes the walk drawn",
           len(walks(switched)) == 1 and walks(switched)[0].get("gait") == "run")
+    # Crouch: the gait after Run.
+    crouched = walks(lab(f"{draw_two}; run toggle-walk-gait; wait; run toggle-walk-gait; wait", state="actor-mark"))
+    check("a second turn of the gait crouches him",
+          len(crouched) == 1 and crouched[0].get("gait") == "crouch")
+    check("a crouched walk lasts as long as its path takes",
+          bool(drawn) and len(crouched) == 1 and crouched[0].get("frames", 0) >= drawn[0].get("frames", 0))
 
     ended = lab(f"run draw-walk; wait; move {a}; down; up; wait; esc; esc up; wait; move {b}; down; up; wait",
                 state="actor-mark")
@@ -783,6 +789,22 @@ def test_recording_an_actors_take() -> None:
     check("one undo takes the take away", walks(undone) == [])
 
 
+def test_folding_perform() -> None:
+    start = lab("wait", state="actor-mark")
+    title = box(start, "perform_at")
+    cues = box(start, "cues_at")
+    check("Perform is open at first, its cues listed",
+          start.get("perform_open") is True and title[2] > title[0] and cues[3] > cues[1])
+    folded = lab(f"move {middle_of(title)}; down; up; wait; wait", state="actor-mark")
+    after = box(folded, "record_take_at")
+    check("a click on its title folds it away: no list of cues",
+          folded.get("perform_open") is False and box(folded, "cues_at") == (0, 0, 0, 0))
+    check("and what comes after it moves up", after[1] < box(start, "record_take_at")[1] - 50)
+    unfolded = lab(f"move {middle_of(title)}; down; up; wait; move {middle_of(title)}; down; up; wait; wait",
+                   state="actor-mark")
+    check("another click brings it back", unfolded.get("perform_open") is True and box(unfolded, "cues_at")[3] > 0)
+
+
 def main() -> int:
     if not os.path.exists(LAB):
         print("SKIP editor_pointer_tests: the UI lab is not built (bf6 build, or scripts/build.ps1 -Target ui)")
@@ -806,6 +828,7 @@ def main() -> int:
     test_removing_an_actor_by_its_action()
     test_the_walk_tool()
     test_recording_an_actors_take()
+    test_folding_perform()
     print(f"{'PASS' if failures == 0 else 'FAIL'} editor_pointer_tests ({checks} checks, {failures} failed)")
     return 1 if failures else 0
 

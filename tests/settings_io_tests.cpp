@@ -195,6 +195,23 @@ void TestTheCatalogsPreviewComesBack() {
   CHECK(!Read(R"({"format": "bf6-director-settings", "catalog_preview": "yes"})").catalog_preview);
 }
 
+// The Actor page's Perform section folds away: open at first, and folded it stays folded the next
+// time.
+void TestPerformStaysFolded() {
+  const Settings defaults;
+  CHECK(defaults.perform_open);
+  bool ok = false;
+  CHECK(Read(SettingsToText(defaults), &ok).perform_open);
+  CHECK(ok);
+  Settings folded;
+  folded.perform_open = false;
+  const std::string text = SettingsToText(folded);
+  CHECK(text.find("\"perform_open\": false") != std::string::npos);
+  CHECK(!Read(text, &ok).perform_open);
+  CHECK(ok);
+  CHECK(Read(R"({"format": "bf6-director-settings", "version": 1})").perform_open);
+}
+
 // File > Export video keeps its last choices (2026-12-08): they come back as they were left; a file
 // without them (every file before) gives the Quick preset of the camera's path.
 void TestTheExportsChoicesComeBack() {
@@ -352,6 +369,7 @@ int main() {
   TestTheAccentComesBack();
   TestHowRTurnsActorsComesBack();
   TestTheCatalogsPreviewComesBack();
+  TestPerformStaysFolded();
   TestTheExportsChoicesComeBack();
   TestTheStillsChoicesComeBack();
   return test::Finish("settings_io_tests");

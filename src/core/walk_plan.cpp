@@ -192,6 +192,16 @@ std::vector<Stretch> StretchesOf(const std::vector<BodyKey>& take, const GaitTab
 
 }  // namespace
 
+std::vector<BodySample> FromArrival(const std::vector<BodySample>& samples, const WalkPoint& at, float reach) {
+  const auto arrived = std::find_if(samples.begin(), samples.end(), [&](const BodySample& s) {
+    double apart = 0;
+    for (size_t i = 0; i < 3; ++i) apart += (static_cast<double>(s.place[i]) - at[i]) * (static_cast<double>(s.place[i]) - at[i]);
+    return std::sqrt(apart) <= reach;
+  });
+  if (arrived == samples.end()) return samples;
+  return std::vector<BodySample>(arrived, samples.end());
+}
+
 std::vector<BodyKey> KeysOfBody(const std::vector<BodySample>& samples) {
   std::vector<BodySample> clean;
   clean.reserve(samples.size());
@@ -245,7 +255,7 @@ std::vector<WalkPoint> PathOfWalk(const Walk& walk, const WalkBlock& block) {
   return path;
 }
 
-const char* GaitName(Gait gait) { return gait == Gait::Run ? "run" : "walk"; }
+const char* GaitName(Gait gait) { return gait == Gait::Run ? "run" : gait == Gait::Crouch ? "crouch" : "walk"; }
 
 bool GaitFromName(std::string_view name, Gait* out) {
   Gait gait = Gait::Walk;
@@ -253,6 +263,8 @@ bool GaitFromName(std::string_view name, Gait* out) {
     gait = Gait::Walk;
   } else if (name == "run" || name == "running") {
     gait = Gait::Run;
+  } else if (name == "crouch" || name == "crouching") {
+    gait = Gait::Crouch;
   } else {
     return false;
   }
@@ -260,6 +272,16 @@ bool GaitFromName(std::string_view name, Gait* out) {
   return true;
 }
 
+Gait NextGait(Gait gait) {
+  switch (gait) {
+    case Gait::Walk: return Gait::Run;
+    case Gait::Run: return Gait::Crouch;
+    case Gait::Crouch: return Gait::Walk;
+  }
+  return Gait::Walk;
+}
+
+// The follower's request has no stance: a crouched walk is never the game's, only glided.
 int GaitMoveSpeed(Gait gait) { return gait == Gait::Run ? 4 : 3; }
 
 // W4, 2026-12-08: a made Friendlies Assault US on the navmesh, sent straight 5, 10 and 15 m with his AI
@@ -268,9 +290,15 @@ int GaitMoveSpeed(Gait gait) { return gait == Gait::Run ? 4 : 3; }
 // 2.2 s, 15 m 5.5 s). He moves 0.1 m after 0.13 s walking and 0.20 s running; the rest of the time
 // past L / v (0.30 s and 0.63 s) is split between gathering speed and coming to a stand.
 GaitTable MeasuredGaits() {
+  // The rifle's sneak forward takes him 5.2484 m in its 150 sixtieths (`stage travel <its path>`,
+  // 2026-12-08), its diagonal as far: 2.10 m/s.
+  constexpr float kCrouchSpeed = 5.2484f / 2.5f;
   GaitTable table;
   table.walk = GaitTiming{2.16f, 0.1f, 0.2f, 0.2f};
   table.run = GaitTiming{3.06f, 0.17f, 0.5f, 0.42f};
+  // Crouched: the speed the sneak cycle's own travel gives (its feet stay put at it), the starts and
+  // stops of a walk.
+  table.crouch = GaitTiming{kCrouchSpeed, 0.1f, 0.2f, 0.2f};
   return table;
 }
 
@@ -688,6 +716,11 @@ StrideCycles GameStrideCycles() {
       cycles.run.push_back(loco + body + "/Loco/C_3P_" + body + "_Stand_Run_" + aside + "_01");
     }
   }
+  // Crouched: no crouched walk exists; the sneak forward is the nearest (`anim list crouch sneak`,
+  // 2026-12-08: the rifle's sneak, 150 sixtieths a cycle). Only cycles at its speed: the slow sneak
+  // (1.05 m/s) would slide his feet at the gait's.
+  cycles.crouch.push_back(loco + "Rifle/Loco/C_3P_Rifle_Crouch_Sneak_Fwd_01");
+  cycles.crouch.push_back(loco + "Rifle/Loco/C_3P_Rifle_Crouch_Sneak_FwdRight_01");
   return cycles;
 }
 
@@ -705,6 +738,7 @@ Strides ChooseStrides(const StrideCycles& cycles, const std::function<bool(const
   Strides strides;
   strides.walk = choose(cycles.walk, before.walk);
   strides.run = choose(cycles.run, before.run);
+  strides.crouch = choose(cycles.crouch, before.crouch);
   return strides;
 }
 

@@ -505,6 +505,8 @@ class DirectorUi {
   void PickClip(int item_id, int index);
   // The Actor page's Record a take button, where it was drawn in the last frame; empty when it was not.
   const Rect& record_take_button() const { return record_take_at_; }
+  const Rect& perform_title() const { return perform_at_; }
+  const Rect& cue_list() const { return cues_at_; }   // empty while Perform is folded
   // What the editor said last in its notices; empty when it has said nothing that still shows.
   std::string last_notice() const { return toasts_.empty() ? std::string() : toasts_.back().text; }
   // The editor's regions as they were last laid out.
@@ -686,6 +688,8 @@ class DirectorUi {
   ClipTimingBoxes clip_boxes_;
   Rect field_box_;                     // the control of the last SliderField or ToggleField drawn
   Rect record_take_at_;                // the Actor page's Record a take button, last frame
+  Rect perform_at_;                    // its Perform section's title row, and its list of cues
+  Rect cues_at_;
   // Record mode for the actor `item_id`: the take is his (Host::RecordTake). Says why not when the
   // host cannot record.
   void StartActorTake(int item_id);
@@ -853,6 +857,7 @@ class DirectorUi {
   float KeyCapHeight(bool low = false) const;
   bool SectionHeader(const char* title, bool with_add, const char* add_tip);
   bool Section(const char* title, bool with_reset);
+  bool FoldSection(const char* title, bool open, const std::string& aside, Rect* at);
   void RowLabel(const char* label);
   bool SliderField(const char* label, float* value, float low, float high, const std::string& text);
   bool ToggleField(const char* label, bool* value);

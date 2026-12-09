@@ -1533,7 +1533,8 @@ int wmain(int argc, wchar_t** argv) {
                       "\"booth\":%s,\"made\":%d,\"catalog_preview\":%s,"
                       "\"clear_at\":%s,\"clears\":%d,\"level_soldiers\":%d,\"calm\":%s,\"monitor_at\":%s,\"said\":\"%s\",\"played\":\"%s\","
                       "\"clip_speed_at\":%s,\"clip_reverse_at\":%s,\"clip_in_at\":%s,\"clip_hold_at\":%s,\"clip_fit_at\":%s,"
-                      "\"record_take_at\":%s,\"took_for\":%d,\"recorded\":%s}\n",
+                      "\"record_take_at\":%s,\"took_for\":%d,\"recorded\":%s,"
+                      "\"perform_at\":%s,\"cues_at\":%s,\"perform_open\":%s}\n",
                       options.width, options.height, static_cast<double>(scale), options.state.c_str(),
                       AccentText(kept.accent).c_str(), kept.camera_label ? "true" : "false",
                       static_cast<double>(kept.interface_size), document.playhead(), document.shot().length,
@@ -1549,7 +1550,8 @@ int wmain(int argc, wchar_t** argv) {
                       protocol::Escape(host.played_clip_).c_str(), place(editor.clip_timing().speed).c_str(),
                       place(editor.clip_timing().reverse).c_str(), place(editor.clip_timing().in).c_str(),
                       place(editor.clip_timing().hold).c_str(), place(editor.clip_timing().fit).c_str(),
-                      place(editor.record_take_button()).c_str(), host.took_for_, flag(host.Recorded()));
+                      place(editor.record_take_button()).c_str(), host.took_for_, flag(host.Recorded()),
+                      place(editor.perform_title()).c_str(), place(editor.cue_list()).c_str(), flag(kept.perform_open));
           result = 0;
         } else {
           std::printf("{\"ok\":false,\"error\":\"cannot write the PNG\"}\n");

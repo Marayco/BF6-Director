@@ -5,9 +5,9 @@
 //   stage walking <soldier>                                       what his path follower is at
 //   stage halt <soldier>                                          the walk sent him ends
 //   film walk list                                                the actors' walks, timed
-//   film walk add <actor> <frame> walk|run <x> <y> <z> [...]       a walk of the film's (core/walk_plan.h)
+//   film walk add <actor> <frame> walk|run|crouch <x> <y> <z> [...]       a walk of the film's (core/walk_plan.h)
 //   film walk points <actor> <index> <x> <y> <z> [...]             its path anew
-//   film walk gait <actor> <index> walk|run
+//   film walk gait <actor> <index> walk|run|crouch
 //   film walk start <actor> <index> <frame>
 //   film walk remove <actor> <index>
 //   film walk at <actor> [frame]                                  where the plan has him

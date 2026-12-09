@@ -560,7 +560,11 @@ bool StartRecording(std::string* error) {
   std::string time_error;
   if (!world_time::Restore(&time_error)) log::Line("take: %s", time_error.c_str());
   director::RecordingStarted();
+  // An actor's take: the person's soldier is put in his place before the view becomes the person's.
+  std::string stand_in_error;
+  if (!director::StepIntoTheActor(&stand_in_error)) log::Line("take: not in the actor's place: %s", stand_in_error.c_str());
   if (objects.mode != kModeGame && !SetMode(objects, kModeGame, error)) {
+    director::StepOutOfTheActor();
     // Back into the flight, as if nothing had been asked.
     std::string ignored;
     EnterLocked(&ignored);
@@ -594,6 +598,7 @@ bool StopRecording(std::string* error) {
   }
   std::string take_error;
   const int take = director::AddTake(samples, body, &take_error);
+  director::StepOutOfTheActor();
   log::Line("take ended: %.1f s, %zu views of %llu frames (%llu unread), %zu of his soldier; %s", taken.seconds,
             samples.size(), static_cast<unsigned long long>(taken.frames), static_cast<unsigned long long>(taken.missed),
             body.size(), take ? "on the timeline" : take_error.c_str());

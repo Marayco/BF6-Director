@@ -20,7 +20,15 @@ constexpr const char* kPointGesture = "drag-walk-point";
 constexpr const char* kBarGesture = "drag-walk";
 constexpr float kPointReach = 0.014f;   // of the picture's height, around a point's dot
 
-const char* GaitTitle(Gait gait) { return gait == Gait::Run ? "Run" : "Walk"; }
+const char* GaitTitle(Gait gait) { return gait == Gait::Run ? "Run" : gait == Gait::Crouch ? "Crouch" : "Walk"; }
+
+// What a click on a walk's gait says it does: walk, run, crouch, walk again.
+std::string GaitTip(Gait gait) {
+  const char* now = gait == Gait::Run ? "Runs" : gait == Gait::Crouch ? "Crouches" : "Walks";
+  const Gait next = NextGait(gait);
+  const char* then = next == Gait::Run ? "run" : next == Gait::Crouch ? "crouch" : "walk";
+  return std::string(now) + ": click to " + then + " it";
+}
 
 // "Walk 12.0 m, 7.1 s"; a take by its name: "Take 3 12.0 m, 7.1 s".
 std::string WalkText(const Walk& walk, const WalkBlock& block) {
@@ -358,7 +366,7 @@ void DirectorUi::DrawWalkTool(ImDrawList* list) {
     const std::string title = drawing->name + "'s walk";
     const float title_w = TextWidth(fonts_.caption, title);
     const float button_w = px(52);
-    const float width = pad + title_w + pad + button_w * 3 + px(4) * 2 + pad;
+    const float width = pad + title_w + pad + button_w * 4 + px(4) * 3 + pad;
     const ImVec2 box_min(monitor_.x + px(10), monitor_.y + monitor_.h - h - pad * 2 - px(8));
     const ImVec2 box_max(box_min.x + width, box_min.y + h + pad * 2);
     Glass(list, box_min, box_max, px(6), 215);
@@ -374,6 +382,7 @@ void DirectorUi::DrawWalkTool(ImDrawList* list) {
     };
     if (choice("##walk-gait-walk", "Walk", walk_gait_ == Gait::Walk)) walk_gait_ = Gait::Walk;
     if (choice("##walk-gait-run", "Run", walk_gait_ == Gait::Run)) walk_gait_ = Gait::Run;
+    if (choice("##walk-gait-crouch", "Crouch", walk_gait_ == Gait::Crouch)) walk_gait_ = Gait::Crouch;
     const bool done = choice("##walk-done", "Done", false);
     // The gait of the walk being drawn follows the choice.
     if (walk_drawn_ >= 0 && drawing->walks[static_cast<size_t>(walk_drawn_)].gait != walk_gait_) {
@@ -415,7 +424,7 @@ void DirectorUi::DrawWalkSection(int item_id, const std::string& name) {
   record_take_at_ = Rect{at.x + row_width_ - half, at.y + px(4), half, px(30)};
   if (TextButton("##record-take", "Record a take", ImVec2(at.x + row_width_ - half, at.y + px(4)),
                  ImVec2(at.x + row_width_, at.y + px(34)),
-                 "Play it yourself in first person: the way you go becomes " + name + "'s, from the playhead. F6 ends it")) {
+                 "You take " + name + "'s place in first person: the way you go becomes his, from the playhead. F6 ends it")) {
     StartActorTake(item_id);
   }
   at.y += px(42);
@@ -436,9 +445,9 @@ void DirectorUi::DrawWalkSection(int item_id, const std::string& name) {
       DrawTextFit(list, fonts_.caption, ImVec2(at.x + px(4), at.y + std::round((row - px(2) - fonts_.caption->FontSize) * 0.5f)),
                   px(52), picked ? color::Accent() : color::kText, walk.name);
     } else if (TextButton("##gait", GaitTitle(walk.gait), ImVec2(at.x, at.y), ImVec2(at.x + px(52), at.y + row - px(2)),
-                   walk.gait == Gait::Run ? "Runs: click to walk it" : "Walks: click to run it")) {
+                   GaitTip(walk.gait))) {
       std::vector<Walk> walks = actor->walks;
-      walks[i].gait = walk.gait == Gait::Run ? Gait::Walk : Gait::Run;
+      walks[i].gait = NextGait(walk.gait);
       // The walk being drawn: the tool's choice follows (it would put the old gait back).
       if (walk_actor_ == item_id && walk_drawn_ == static_cast<int>(i)) walk_gait_ = walks[i].gait;
       StoreWalks(item_id, std::move(walks), "Change walk", "");
@@ -470,7 +479,7 @@ void DirectorUi::DrawWalkSection(int item_id, const std::string& name) {
       const bool curved = SliderField("Curve", &curve, 0.0f, 1.0f, shown);
       float pace = walk.pace;
       if (pace > kFastestPace - 0.005f) {
-        std::snprintf(shown, sizeof(shown), "%s's own", walk.gait == Gait::Run ? "Run" : "Walk");
+        std::snprintf(shown, sizeof(shown), "%s's own", GaitTitle(walk.gait));
       } else {
         std::snprintf(shown, sizeof(shown), "%d%%%s", static_cast<int>(std::lround(pace * 100.0f)),
                       pace < 0.6f ? ", slow" : "");

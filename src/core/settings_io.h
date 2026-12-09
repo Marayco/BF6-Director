@@ -33,6 +33,8 @@ struct Settings {
   // "Select your actor": the soldier chosen also stands in the game's picture, in front of the
   // camera, before he is placed (the eye in its window). Off: the cards' pictures are enough.
   bool catalog_preview = false;
+  // The Actor page's Perform section is unfolded; folded, only its title (and Stop) is there.
+  bool perform_open = true;
   // The last choices of File > Export video (core/export_settings.h), "export" in the file.
   ExportSettings video;
   // And of File > Export still (core/still_settings.h), "still" in the file.

@@ -603,6 +603,12 @@ void TestAnActorsWalksAreWrittenAndRead() {
   CHECK(Same(ItemOf(Opened(shaped), 0, 1).walks[0], actor.walks[0]));
   // An item with no walks writes none: a film without them reads as it was written before walks.
   CHECK(!Has(FilmToText(GameFilm()), "walks"));
+  // Crouched.
+  actor.walks[0].gait = Gait::Crouch;
+  film.shots[0].items.back() = actor;
+  const std::string crouched = FilmToText(film);
+  CHECK(Has(crouched, "\"gait\": \"crouch\""));
+  CHECK(ItemOf(Opened(crouched), 0, 1).walks[0].gait == Gait::Crouch);
 }
 
 // A take (a walk the person recorded) is written as its keys, [seconds, x, y, z, heading] each, with its

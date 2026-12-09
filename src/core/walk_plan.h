@@ -37,7 +37,8 @@ struct GaitTiming {
 struct GaitTable {
   GaitTiming walk;
   GaitTiming run;
-  const GaitTiming& operator[](Gait gait) const { return gait == Gait::Run ? run : walk; }
+  GaitTiming crouch;
+  const GaitTiming& operator[](Gait gait) const { return gait == Gait::Run ? run : gait == Gait::Crouch ? crouch : walk; }
 };
 // The game's own, as measured on its soldiers.
 GaitTable MeasuredGaits();
@@ -128,6 +129,11 @@ inline constexpr float kTakeMostSeconds = 0.5f;
 // The keys of a recording, their seconds from its first sample. A sample that does not come after the
 // one before is left out; fewer than two samples are no take (empty).
 std::vector<BodyKey> KeysOfBody(const std::vector<BodySample>& samples);
+// An actor's take is played by the person from his body (plugin/director.cpp StepIntoTheActor): the
+// samples from the first within `reach` of `at` (where his body stood), those before being the person
+// on the way there. None that near: all of them.
+inline constexpr float kArrivedWithin = 0.5f;
+std::vector<BodySample> FromArrival(const std::vector<BodySample>& samples, const WalkPoint& at, float reach);
 // Whether a walk is a take.
 bool IsTake(const Walk& walk);
 // The places a walk takes him through after where it sets off (`block`, WalkBlocks): a walk's rounded
@@ -168,7 +174,8 @@ WalkPick WalkPointAt(const std::vector<Walk>& walks, const CameraView& view, flo
 struct Strides {
   std::string walk;
   std::string run;
-  const std::string& operator[](Gait gait) const { return gait == Gait::Run ? run : walk; }
+  std::string crouch;
+  const std::string& operator[](Gait gait) const { return gait == Gait::Run ? run : gait == Gait::Crouch ? crouch : walk; }
 };
 // The game's cycles a gait may take, best first: the rifle's, which every kind of the director's
 // carries, then the sniper's and the unarmed body's, forward, then a little aside. Which are in memory
@@ -177,6 +184,7 @@ struct Strides {
 struct StrideCycles {
   std::vector<std::string> walk;
   std::vector<std::string> run;
+  std::vector<std::string> crouch;   // the crouched sneak (C_3P_<body>_Crouch_Sneak_...)
 };
 StrideCycles GameStrideCycles();
 // For each gait the first of its cycles `loaded` says can be played; empty where none can. The one

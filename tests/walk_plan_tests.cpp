@@ -32,6 +32,7 @@ GaitTable Table() {
   GaitTable table;
   table.walk = Timing(1.5f, 0.2f, 0.6f, 0.4f);
   table.run = Timing(4.5f, 0.2f, 0.8f, 0.6f);
+  table.crouch = Timing(1.0f, 0.2f, 0.5f, 0.3f);
   return table;
 }
 
@@ -51,9 +52,18 @@ void GaitsHaveNamesAndTheGamesSpeeds() {
   CHECK(gait == Gait::Walk);
   CHECK(GaitFromName("run", &gait));
   CHECK(gait == Gait::Run);
-  CHECK(!GaitFromName("crawl", &gait));
+  CHECK(GaitFromName("crouch", &gait));
+  CHECK(gait == Gait::Crouch);
+  CHECK(GaitFromName("crouching", &gait));
+  CHECK(gait == Gait::Crouch);
+  CHECK(!GaitFromName("crawl", &gait));   // no prone cycle: not a gait
   CHECK(std::string(GaitName(Gait::Walk)) == "walk");
   CHECK(std::string(GaitName(Gait::Run)) == "run");
+  CHECK(std::string(GaitName(Gait::Crouch)) == "crouch");
+  // The order a click on a walk's gait goes through.
+  CHECK(NextGait(Gait::Walk) == Gait::Run);
+  CHECK(NextGait(Gait::Run) == Gait::Crouch);
+  CHECK(NextGait(Gait::Crouch) == Gait::Walk);
   // The path follower's DesiredMoveSpeed.
   CHECK_EQ(GaitMoveSpeed(Gait::Walk), 3);
   CHECK_EQ(GaitMoveSpeed(Gait::Run), 4);
@@ -548,6 +558,38 @@ void TheFirstCycleInMemoryIsTaken() {
   for (const std::string& path : cycles.run) CHECK(ClipLoops(path));
 }
 
+// Crouch. The game has no crouched walk; its crouched cycle forward is the rifle's sneak (seen live
+// in the clip list, 2.5 s a cycle).
+void ACrouchedWalkSneaks() {
+  const StrideCycles cycles = GameStrideCycles();
+  CHECK(!cycles.crouch.empty());
+  CHECK_EQ(cycles.crouch[0], std::string("Animations/Glacier/Assets/3P/Common/Rifle/Loco/C_3P_Rifle_Crouch_Sneak_Fwd_01"));
+  for (const std::string& path : cycles.crouch) CHECK(ClipLoops(path));
+  for (const std::string& path : cycles.crouch) CHECK(path.find("Crouch") != std::string::npos);
+  const Strides all = ChooseStrides(cycles, [](const std::string&) { return true; });
+  CHECK_EQ(all.crouch, cycles.crouch[0]);
+  CHECK_EQ(all[Gait::Crouch], cycles.crouch[0]);
+  const Strides none = ChooseStrides(cycles, [](const std::string&) { return false; });
+  CHECK(none.crouch.empty());
+
+  // A crouched walk's length is a clip of the crouched cycle; it is slower than a walk.
+  const GaitTable table = Table();
+  Shot shot = ShotWith({MakeWalk(0, Gait::Crouch, {{6, 0, 0}})});
+  Strides strides;
+  strides.walk = "C_Walk";
+  strides.run = "C_Run";
+  strides.crouch = "C_Crouch";
+  const Shot strided = WithStrides(shot, 60, table, strides, [](int, int) { return true; });
+  CHECK_EQ(strided.items[0].clips.size(), size_t{1});
+  CHECK_EQ(strided.items[0].clips[0].label, std::string("C_Crouch"));
+  Shot walked = ShotWith({MakeWalk(0, Gait::Walk, {{6, 0, 0}})});
+  const std::vector<WalkBlock> crouched = WalkBlocksOf(shot.items[0], 60, table);
+  const std::vector<WalkBlock> upright = WalkBlocksOf(walked.items[0], 60, table);
+  CHECK(crouched[0].frames > upright[0].frames);
+  // The speed the sneak's own travel gives, so his feet keep to the ground (5.2484 m a 2.5 s cycle).
+  CHECK_NEAR(MeasuredGaits().crouch.speed, 2.0994, 0.001);
+}
+
 // The walk the game gave up is the one glided while the film plays; the one it walks him on is his.
 void TheWalkTheGameGaveUpIsKnown() {
   const GaitTable table = Table();
@@ -791,6 +833,25 @@ void ATakeIsThinnedToTheKeysItNeeds() {
   CHECK(KeysOfBody({}).empty());
 }
 
+// Regression (2026-12-08): the person is moved into the actor's body for his take, and the first samples
+// still had the person where they stood (83 m away), so the take "walked" 83 m in an instant and pushed
+// his next walk 41 s long. A take begins at the first sample in the body's place.
+void ATakeBeginsWhereThePersonArrived() {
+  std::vector<BodySample> samples;
+  for (int i = 0; i < 5; ++i) samples.push_back(Body(i * 0.01, 80, 0, 20, 0));   // still where they stood
+  for (int i = 5; i <= 105; ++i) samples.push_back(Body(i * 0.01, (i - 5) * 0.015f, 0, 0, 0));
+  const std::vector<BodySample> from = FromArrival(samples, WalkPoint{0, 0, 0}, kArrivedWithin);
+  CHECK_EQ(from.size(), size_t{101});
+  CHECK_NEAR(from.front().seconds, 0.05, 1e-9);
+  const std::vector<BodyKey> keys = KeysOfBody(from);
+  CHECK_NEAR(keys.front().place[0], 0.0, 1e-6);
+  CHECK_NEAR(keys.back().place[0], 1.5, 1e-4);
+  CHECK_NEAR(keys.back().seconds, 1.0, 1e-4);
+  // Never arrived (the move did not reach the game): the recording as it was.
+  CHECK_EQ(FromArrival(samples, WalkPoint{500, 0, 0}, kArrivedWithin).size(), samples.size());
+  CHECK(FromArrival({}, WalkPoint{0, 0, 0}, kArrivedWithin).empty());
+}
+
 // A take on his track is as long as it was recorded; the walk after it sets off where it left him.
 void ATakeIsABlockAsLongAsItWasRecorded() {
   const GaitTable table = Table();
@@ -920,5 +981,7 @@ int main() {
   AGlidedWalkIsStridedThroughItsLength();
   TheWalkTheGameGaveUpIsKnown();
   TheFirstCycleInMemoryIsTaken();
+  ACrouchedWalkSneaks();
+  ATakeBeginsWhereThePersonArrived();
   return test::Finish("walk_plan_tests");
 }

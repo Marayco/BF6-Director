@@ -82,6 +82,13 @@ uintptr_t ServerOf(uintptr_t client_soldier);
 bool Mark(uintptr_t client_soldier, const float position[3], std::string* error);
 // As Mark, turned to heading (radians, as actors::Actor::heading counts it).
 bool MarkFacing(uintptr_t client_soldier, const float position[3], float heading, std::string* error);
+// Moves the person's own soldier (a ServerSoldierEntity, with no brain of its own) to `position`
+// with the transform turned to `heading`, on the update of the brain of `via`, an AI soldier of the
+// level: his update is a point of the server's where its soldiers may be moved.
+bool MoveOwn(uintptr_t via_client_soldier, const float position[3], float heading, std::string* error);
+// Whether MoveOwn can find the person's soldier now; asked before anything else is moved for it. Starts
+// a reading of the level when the stage has none yet (right after a swap).
+bool CanMoveOwn(std::string* error);
 // Turns him to heading (radians, actors::Actor::heading's sense). His facing has two masters. While
 // he plays an external state it is his body's: the rotation of his motion machine's own transform
 // (core/cast HeadingRotation), from which the game's other copies are recomputed every tick. With

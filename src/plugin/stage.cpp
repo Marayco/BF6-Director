@@ -1142,6 +1142,45 @@ bool MarkFacing(uintptr_t client_soldier, const float position[3], float heading
 
 namespace {
 
+// The person's server soldier, 0 with the reason. Paired by position, so an AI soldier standing within
+// half a metre could be taken for him: his table says whose he is.
+uintptr_t OwnServer(std::string* error) {
+  const uintptr_t mine = actors::Mine();
+  if (!mine) {
+    *error = "the person's soldier is not in the level";
+    return 0;
+  }
+  const uintptr_t own = ServerOf(mine);
+  if (!own || vtable_probe::TableOf(own) != kServerSoldier) {
+    // Right after a swap the stage has not read the level yet (a scan takes about 9 s): one is
+    // started, and the next ask finds him.
+    const Status status = Get();
+    std::string ignored;
+    if (!status.scanning && !status.ready) Refresh(&ignored);
+    *error = status.scanning || !status.ready ? "the stage is still reading the level's soldiers: try again in a few seconds"
+                                              : "the person's soldier has no server half the stage knows of (stage refresh)";
+    return 0;
+  }
+  return own;
+}
+
+}  // namespace
+
+bool CanMoveOwn(std::string* error) { return OwnServer(error) != 0; }
+
+bool MoveOwn(uintptr_t via_client_soldier, const float position[3], float heading, std::string* error) {
+  const uintptr_t own = OwnServer(error);
+  if (!own) return false;
+  Cast via;
+  if (!Resolve(via_client_soldier, &via, error)) return false;
+  if (!MoveServer(own, via.brain, position, heading, error)) return false;
+  log::Line("stage: the person's soldier %p moved to %.2f %.2f %.2f", reinterpret_cast<void*>(own), position[0],
+            position[1], position[2]);
+  return true;
+}
+
+namespace {
+
 // Where the game keeps his facing (decompiled 2026-12-07): every tick his motion machine's
 // evaluation (0x143C27480) starts from a transform parameter of its own, turns it by the
 // animation's root motion and writes it back; the facing the game shows follows it. The parameter:
