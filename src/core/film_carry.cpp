@@ -8,7 +8,12 @@ namespace bf6d {
 bool FilmWorthCarrying(const Film& film) {
   for (const Shot& shot : film.shots) {
     for (const Item& item : shot.items) {
-      if (!item.keys.empty() || !item.clips.empty() || !item.walks.empty() || item.kind == ItemKind::Actor) return true;
+      // A film vehicle is kept as an actor is (regression, 2026-12-09: a film of vehicles alone was lost
+      // with a swap).
+      if (!item.keys.empty() || !item.clips.empty() || !item.walks.empty() || !item.drives.empty() ||
+          item.kind == ItemKind::Actor || item.kind == ItemKind::Vehicle) {
+        return true;
+      }
     }
   }
   return false;

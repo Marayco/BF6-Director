@@ -136,6 +136,15 @@ inline constexpr float kArrivedWithin = 0.5f;
 std::vector<BodySample> FromArrival(const std::vector<BodySample>& samples, const WalkPoint& at, float reach);
 // Whether a walk is a take.
 bool IsTake(const Walk& walk);
+// How long a take (its keys, core/walk.h Walk::take; a vehicle's drive keeps one the same way) lasts: its
+// last key's seconds.
+double TakeSeconds(const std::vector<BodyKey>& take);
+// Metres along the ground it has gone `seconds` into the take.
+double TakeMetres(const std::vector<BodyKey>& take, double seconds);
+// Where it is and the way it faces `seconds` into the take, played from `from` facing `facing` (radians):
+// its places moved so that its first is `from` and turned about it by the turn from its first heading to
+// `facing`.
+OnPath TakeAt(const std::vector<BodyKey>& take, const WalkPoint& from, float facing, double seconds);
 // The places a walk takes him through after where it sets off (`block`, WalkBlocks): a walk's rounded
 // points; a take's places, moved and turned as he plays it (from where he stands when it begins, turned
 // as he faces then).

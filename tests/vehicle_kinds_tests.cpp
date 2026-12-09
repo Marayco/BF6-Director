@@ -6,6 +6,7 @@
 
 #include "check.h"
 #include "core/cast.h"
+#include "core/drive_plan.h"
 
 #define CHECK_EQ(a, b) CHECK((a) == (b))
 
@@ -531,7 +532,172 @@ void AYoungVehicleIsNotTakenAway() {
 
 }  // namespace
 
+// How each kind moves on a drive (core/drive_plan.h): by its group (tanks and cars on the ground,
+// helicopters and jets in the air, guns never, the rest on the water), but for the models that go
+// otherwise than their group: the RHIB on the water and the drone in the air, though both are "Other".
+// A path the director cannot read is driven on the ground.
+void EachKindMovesAsItDoes() {
+  CHECK(MoverOf(kRoot + "CombatGround/Vehicle_Abrams_Team_SP") == VehicleMover::Ground);
+  CHECK(MoverOf(kRoot + "CombatGround/Vehicle_Bradley_SP") == VehicleMover::Ground);
+  CHECK(MoverOf(kRoot + "TransportGround/Vehicle_Marauder_SP") == VehicleMover::Ground);
+  CHECK(MoverOf(kRoot + "Exotics/Vehicle_TheBeast_MarineOne_SP") == VehicleMover::Ground);   // a car, kept with the boat
+  CHECK(MoverOf(kRoot + "CombatAir/Vehicle_AH64E_SP") == VehicleMover::Air);
+  CHECK(MoverOf(kRoot + "TransportAir/Vehicle_UH60_Team_SP") == VehicleMover::Air);
+  CHECK(MoverOf(kRoot + "Planes/Vehicle_F16_SP") == VehicleMover::Air);
+  CHECK(MoverOf(kRoot + "Stationary/Vehicle_M2MG_SP") == VehicleMover::Fixed);
+  CHECK(MoverOf(kRoot + "Stationary/Vehicle_BGM-71TOW_SP") == VehicleMover::Fixed);
+  CHECK(MoverOf(kRoot + "Exotics/Vehicle_RHIB_SP") == VehicleMover::Water);
+  CHECK(MoverOf(kRoot + "Exotics/Vehicle_Drone_SP") == VehicleMover::Air);
+  // A model the director does not know goes by its folder's group: one of "Other" on the water.
+  CHECK(MoverOf(kRoot + "Exotics/Vehicle_Hovercraft_SP") == VehicleMover::Water);
+  CHECK(MoverOf(kRoot + "CombatGround/Vehicle_T90_SP") == VehicleMover::Ground);
+  CHECK(MoverOf(kRoot + "Planes/Vehicle_Su57_SP") == VehicleMover::Air);
+  CHECK(MoverOf("") == VehicleMover::Ground);
+  CHECK(MoverOf("Game/Multiplayer/Vehicles/Vehicle_Abrams_MP") == VehicleMover::Ground);
+  // The kind gives the same as its path.
+  const VehicleKind boat = Parsed(kRoot + "Exotics/Vehicle_RHIB_SP");
+  CHECK(MoverOf(boat) == VehicleMover::Water);
+  CHECK(std::string(VehicleMoverName(VehicleMover::Air)) == "air");
+  CHECK(std::string(VehicleMoverName(VehicleMover::Fixed)) == "fixed");
+}
+
+// The rotation a vehicle is given on a drive: upright, exactly the turn an upright one has always had
+// (so nothing changes for a vehicle that does not tilt); its nose up with pitch, its right side down with
+// bank; and its heading read back whatever it pitches and banks.
+void AnAttitudeIsAHeadingAPitchAndABank() {
+  const float headings[] = {0.0f, 0.5f, -1.25f, 3.0f, -3.1f, 1.5707964f};
+  for (const float h : headings) {
+    float level[4], turn[4];
+    VehicleAttitude(h, 0, 0, level);
+    HeadingRotation(h, turn);
+    for (int i = 0; i < 4; ++i) CHECK(level[i] == turn[i]);
+  }
+  const auto rotate = [](const float q[4], const float v[3], float out[3]) {
+    // v' = v + 2w (q x v) + 2 q x (q x v)
+    const float t[3] = {2 * (q[1] * v[2] - q[2] * v[1]), 2 * (q[2] * v[0] - q[0] * v[2]), 2 * (q[0] * v[1] - q[1] * v[0])};
+    out[0] = v[0] + q[3] * t[0] + (q[1] * t[2] - q[2] * t[1]);
+    out[1] = v[1] + q[3] * t[1] + (q[2] * t[0] - q[0] * t[2]);
+    out[2] = v[2] + q[3] * t[2] + (q[0] * t[1] - q[1] * t[0]);
+  };
+  const float forward[3] = {0, 0, 1}, left[3] = {1, 0, 0};
+  const float h = 0.8f, p = 0.3f, b = 0.4f;
+  float q[4], f[3], l[3];
+  VehicleAttitude(h, p, 0, q);
+  rotate(q, forward, f);
+  CHECK(Near(f[0], -std::sin(h) * std::cos(p)) && Near(f[1], std::sin(p)) && Near(f[2], -std::cos(h) * std::cos(p)));
+  // Banked right: the left side goes up, the right down; the nose stays where it points.
+  VehicleAttitude(h, p, b, q);
+  rotate(q, left, l);
+  CHECK(l[1] > 0.3f);
+  float fb[3];
+  rotate(q, forward, fb);
+  CHECK(Near(fb[0], f[0]) && Near(fb[1], f[1]) && Near(fb[2], f[2]));
+  VehicleAttitude(h, 0, -b, q);
+  rotate(q, left, l);
+  CHECK(l[1] < -0.3f);
+  // The heading comes back through any pitch short of straight up and any bank, of q and -q alike.
+  const float pitches[] = {-1.4f, -0.6f, -0.1f, 0.0f, 0.25f, 0.9f, 1.4f};
+  const float banks[] = {-1.0f, -0.2f, 0.0f, 0.5f, 1.2f};
+  for (const float hh : headings) {
+    for (const float pp : pitches) {
+      for (const float bb : banks) {
+        float r[4];
+        VehicleAttitude(hh, pp, bb, r);
+        CHECK(HeadingApart(HeadingOfAttitude(r), hh) < 1e-4f);
+        const float minus[4] = {-r[0], -r[1], -r[2], -r[3]};
+        CHECK(HeadingApart(HeadingOfAttitude(minus), hh) < 1e-4f);
+      }
+    }
+    float turn[4];
+    HeadingRotation(hh, turn);
+    CHECK(HeadingApart(HeadingOfAttitude(turn), HeadingOfRotation(turn)) < 1e-5f);
+  }
+  // Straight up it still has one.
+  float up[4];
+  VehicleAttitude(0.7f, 1.5707964f, 0, up);
+  CHECK(std::isfinite(HeadingOfAttitude(up)) && HeadingApart(HeadingOfAttitude(up), 0.7f) < 1e-3f);
+}
+
+// A vehicle that leans where the film has it lean (a drive over a hill, a helicopter banking) has not
+// strayed for its heading: the keeper reads the heading through the tilt. Upright, nothing changed (the
+// tests above).
+void ATiltedVehicleIsNotPutBackForItsHeading() {
+  const float wanted[3] = {10, 5, -3};
+  const float h = -2.0f;
+  float tilted[4];
+  VehicleAttitude(h, 0.52f, 0.35f, tilted);   // 30 degrees up, 20 banked
+  CHECK(!VehicleStrayed(wanted, h, wanted, tilted));
+  float off[4];
+  VehicleAttitude(h + 0.03f, 0.52f, 0.35f, off);
+  CHECK(VehicleStrayed(wanted, h, wanted, off));
+}
+
+// A vehicle on a drive (VehicleSpot::moving) is always given where its track has it, and counts as
+// there for the others: the bake keeps it clear of every still vehicle's place and of the other movers,
+// so one standing in its way can only be one dragged there since, which waits.
+void AMovingVehicleIsGivenItsPlace() {
+  const auto spot = [](int item, float x, float z, bool moving) {
+    VehicleSpot s;
+    s.item = item;
+    s.position[0] = x;
+    s.position[2] = z;
+    s.size = {6, 3};
+    s.moving = moving;
+    return s;
+  };
+  std::vector<VehicleWait> waiting;
+  const std::vector<VehicleSpot> given = ClearVehicleSpots({spot(1, 0, 0, false), spot(2, 20, 0, true)}, {}, &waiting);
+  CHECK(given.size() == 2 && waiting.empty());
+  // The mover comes to where the still one stands: it is given its place all the same (listed first or
+  // second), and the still one waits for it, held where it was only while that is clear.
+  for (int order = 0; order < 2; ++order) {
+    const std::vector<VehicleSpot> wanted = order == 0 ? std::vector<VehicleSpot>{spot(1, 0, 0, false), spot(2, 1, 0, true)}
+                                                       : std::vector<VehicleSpot>{spot(2, 1, 0, true), spot(1, 0, 0, false)};
+    const std::vector<VehicleSpot> now = ClearVehicleSpots(wanted, given, &waiting);
+    bool mover = false, still = false;
+    for (const VehicleSpot& s : now) {
+      if (s.item == 2) mover = Near(s.position[0], 1);
+      if (s.item == 1) still = true;
+    }
+    CHECK(mover && !still);
+    CHECK(waiting.size() == 1 && waiting[0].item == 1 && waiting[0].inside == 2 && !waiting[0].held);
+  }
+  // A still one dragged into a mover's place waits where it was, as one dragged into a still one does.
+  const std::vector<VehicleSpot> dragged = ClearVehicleSpots({spot(1, 19, 0, false), spot(2, 20, 0, true)}, given, &waiting);
+  CHECK(dragged.size() == 2);
+  CHECK(waiting.size() == 1 && waiting[0].item == 1 && waiting[0].inside == 2 && waiting[0].held);
+  // Two movers are both given theirs (keeping them apart is the bake's).
+  const std::vector<VehicleSpot> both = ClearVehicleSpots({spot(3, 0, 50, true), spot(4, 0, 51, true)}, {}, &waiting);
+  CHECK(both.size() == 2 && waiting.empty());
+}
+
+// A wish that differs only in its track (core/drive_plan.h DriveTrack, by the object: the bake keeps the
+// one an edit did not touch) is a new wish; the same track, or none on either side, is not.
+void ADriveIsPartOfTheWish() {
+  VehicleWish one;
+  one.item = 4;
+  one.kind = 0x04B775FD;
+  one.position[0] = 3;
+  one.heading = 1;
+  const auto track = std::make_shared<DriveTrack>();
+  const auto other = std::make_shared<DriveTrack>();
+  VehicleWish driven = one;
+  driven.track = track;
+  CHECK(SameVehicleWishes({one}, {one}));
+  CHECK(!SameVehicleWishes({one}, {driven}));
+  VehicleWish same = driven;
+  CHECK(SameVehicleWishes({driven}, {same}));
+  VehicleWish rebaked = driven;
+  rebaked.track = other;
+  CHECK(!SameVehicleWishes({driven}, {rebaked}));
+}
+
 int main() {
+  EachKindMovesAsItDoes();
+  AnAttitudeIsAHeadingAPitchAndABank();
+  ATiltedVehicleIsNotPutBackForItsHeading();
+  AMovingVehicleIsGivenItsPlace();
+  ADriveIsPartOfTheWish();
   ThePointerReachesAVehicleUpToItsRoof();
   ACommandFindsAKindByItsWords();
   ANewVehicleIsNamedAfterItsModel();

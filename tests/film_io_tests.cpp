@@ -55,15 +55,39 @@ bool Same(const Walk& a, const Walk& b) {
   return true;
 }
 
+bool Same(const Drive& a, const Drive& b) {
+  if (a.start != b.start || a.points.size() != b.points.size() || !Exact(a.curve, b.curve) || !Exact(a.speed, b.speed) ||
+      a.rolling_start != b.rolling_start || a.rolling_end != b.rolling_end) {
+    return false;
+  }
+  if (a.name != b.name || a.take.size() != b.take.size()) return false;
+  for (size_t i = 0; i < a.take.size(); ++i) {
+    if (!Exact(a.take[i].seconds, b.take[i].seconds) || !Exact(a.take[i].heading, b.take[i].heading)) return false;
+    for (size_t k = 0; k < 3; ++k) {
+      if (!Exact(a.take[i].place[k], b.take[i].place[k])) return false;
+    }
+  }
+  for (size_t i = 0; i < a.points.size(); ++i) {
+    for (size_t k = 0; k < 3; ++k) {
+      if (!Exact(a.points[i][k], b.points[i][k])) return false;
+    }
+  }
+  return true;
+}
+
 bool Same(const Item& a, const Item& b) {
   if (a.id != b.id || a.kind != b.kind || a.name != b.name || a.detail != b.detail || a.tape != b.tape ||
       a.hidden != b.hidden || a.locked != b.locked || a.keys != b.keys || a.clips.size() != b.clips.size() ||
       a.views.size() != b.views.size() || a.animation != b.animation || a.hud != b.hud || a.kit != b.kit ||
-      a.walks.size() != b.walks.size() || a.rig != b.rig || a.subject != b.subject) {
+      a.walks.size() != b.walks.size() || a.drives.size() != b.drives.size() || a.rig != b.rig ||
+      a.subject != b.subject) {
     return false;
   }
   for (size_t i = 0; i < a.walks.size(); ++i) {
     if (!Same(a.walks[i], b.walks[i])) return false;
+  }
+  for (size_t i = 0; i < a.drives.size(); ++i) {
+    if (!Same(a.drives[i], b.drives[i])) return false;
   }
   for (size_t i = 0; i < a.clips.size(); ++i) {
     if (!Same(a.clips[i], b.clips[i])) return false;
@@ -181,6 +205,24 @@ Film Sample() {
   heli.position[1] = 40.0f;
   heli.heading = 110.0f;
   heli.speed = 1.2f;
+  // Its drives: a drawn flight at its own speed, starting at speed, and one recorded by hand.
+  Drive pass;
+  pass.start = 96;
+  pass.points = {{30.5f, 42.0f, -0.0f}, {-kMost, 1e-3f, kLeast}};
+  pass.curve = 0.875f;
+  pass.rolling_start = true;
+  Drive flown;
+  flown.start = 300;
+  flown.name = "Drive 1";
+  BodyKey off;
+  off.place = {1.0f, 40.0f, 2.0f};
+  off.heading = -1.5f;
+  BodyKey on;
+  on.seconds = 2.25f;
+  on.place = {9.5f, 41.25f, -6.0f};
+  on.heading = 3.0f;
+  flown.take = {off, on};
+  heli.drives = {pass, flown};
 
   Item world = NewItem(5, ItemKind::World, "World");
   world.tape = 6;
@@ -677,6 +719,114 @@ void TestWalksAreReadInOrderAndWhatIsNotAWalkIsLeftOut() {
   }
 }
 
+// A vehicle's drives (core/drive.h): written with the vehicle, read back exactly, each field by its
+// name; a drive recorded by hand as its keys and name only, as a walk's take is.
+void TestAVehiclesDrivesAreWrittenAndRead() {
+  Film film = GameFilm();
+  Item tank = NewItem(3, ItemKind::Vehicle, "M1 Abrams");
+  tank.kit = "Game/GlacierSP/Gameplay/Hardware/Vehicles/CustomazationAssets/CombatGround/Vehicle_Abrams_SP";
+  tank.position[0] = 10.0f;
+  tank.heading = 90.0f;
+  Drive drive;
+  drive.start = 30;
+  drive.points = {{20.0f, 1.5f, -4.0f}, {35.25f, 2.0f, 8.0f}};
+  drive.curve = 0.25f;
+  drive.speed = 11.5f;
+  drive.rolling_end = true;
+  tank.drives = {drive};
+  film.shots[0].items.push_back(tank);
+  const std::string text = FilmToText(film);
+  CHECK(Has(text, "\"drives\": [") && Has(text, "\"start\": 30") && Has(text, "\"curve\": 0.25") &&
+        Has(text, "\"speed\": 11.5") && Has(text, "\"rolling_end\": true") && Has(text, "\"rolling_start\": false"));
+  const Film opened = Opened(text);
+  const Item& read = ItemOf(opened, 0, 1);
+  CHECK(read.kind == ItemKind::Vehicle && read.drives.size() == 1);
+  if (read.drives.size() == 1) CHECK(Same(read.drives[0], drive));
+  // Its own speed (0) and the default curve are written as they are: the kind's speed is the reader's.
+  tank.drives[0].speed = 0;
+  tank.drives[0].curve = kDriveCurve;
+  film.shots[0].items.back() = tank;
+  const Film reopened = Opened(FilmToText(film));
+  const Item& plain = ItemOf(reopened, 0, 1);
+  CHECK(plain.drives.size() == 1 && Exact(plain.drives[0].speed, 0.0f) && Exact(plain.drives[0].curve, kDriveCurve));
+
+  // Recorded by hand: its name and keys, nothing of a drawn drive's.
+  Drive driven;
+  driven.start = 200;
+  driven.name = "Drive 2";
+  BodyKey a;
+  a.place = {10.0f, 0.0f, 0.0f};
+  a.heading = 1.5f;
+  BodyKey b;
+  b.seconds = 1.75f;
+  b.place = {30.0f, 0.5f, -2.0f};
+  b.heading = 1.25f;
+  driven.take = {a, b};
+  tank.drives.push_back(driven);
+  film.shots[0].items.back() = tank;
+  const std::string taken = FilmToText(film);
+  CHECK(Has(taken, "\"name\": \"Drive 2\"") && Has(taken, "\"take\": ["));
+  const Film retaken = Opened(taken);
+  const Item& back = ItemOf(retaken, 0, 1);
+  CHECK(back.drives.size() == 2);
+  if (back.drives.size() == 2) CHECK(Same(back.drives[1], driven) && back.drives[1].points.empty());
+}
+
+// Only an item that has drives writes them: a film without any is written exactly as before drives,
+// a vehicle without one included (TestTheFileAsWritten holds the rest of that text).
+void TestAFilmWithoutDrivesWritesNone() {
+  CHECK(!Has(FilmToText(GameFilm()), "drives"));
+  CHECK(!Has(FilmToText(GameFilm()), "rolling"));
+  Film film = GameFilm();
+  Item car = NewItem(3, ItemKind::Vehicle, "Marauder");
+  car.position[2] = 4.0f;
+  film.shots[0].items.push_back(car);
+  const std::string text = FilmToText(film);
+  CHECK(!Has(text, "drives") && !Has(text, "rolling"));
+  CHECK(ItemOf(Opened(text), 0, 1).drives.empty());
+}
+
+// A drive is read by its fields' names, and what does not fit is put right: by their starts (none before
+// frame 0), the curve inside 0..1 (the default when it is no number), the speed inside 0..400 m/s (its
+// kind's own when it is no number), a take of fewer than two keys left out, a point short of three
+// numbers made up with 0.
+void TestDrivesAreReadInOrderAndHeldInRange() {
+  const Film film = Opened(OneShot(
+      "{\"id\": 2, \"kind\": \"vehicle\", \"drives\": ["
+      "{\"start\": 500, \"points\": [[1, 0, 1]], \"curve\": 7, \"speed\": 9000},"
+      "{\"start\": -20, \"points\": [[2, 0, 2], \"far\", [3, 0], 4], \"curve\": -1, \"speed\": -5,"
+      " \"rolling_start\": true},"
+      "7,"
+      "{\"start\": 100, \"points\": [], \"curve\": \"round\", \"speed\": null},"
+      "{\"start\": 50, \"name\": \"Drive 1\", \"take\": [[0, 0, 0, 0, 0]]},"
+      "{\"start\": 60, \"name\": \"Drive 2\", \"take\": [[0, 0, 0, 0, 0], [0.5, 1, 0, 0, 0], [0.25, 2, 0, 0, 0]]}]}"));
+  const Item& vehicle = ItemOf(film, 0, 0);
+  CHECK(vehicle.drives.size() == 4);
+  if (vehicle.drives.size() == 4) {
+    const std::vector<Drive>& d = vehicle.drives;
+    CHECK(d[0].start == 0 && d[1].start == 60 && d[2].start == 100 && d[3].start == 500);
+    CHECK(Exact(d[0].curve, 0.0f) && Exact(d[0].speed, 0.0f) && d[0].rolling_start && !d[0].rolling_end);
+    CHECK(d[0].points.size() == 2 && Exact(d[0].points[1][0], 3.0f) && Exact(d[0].points[1][2], 0.0f));
+    // The take keeps its keys that come one after another; the third, earlier than the second, goes.
+    CHECK(d[1].name == "Drive 2" && d[1].take.size() == 2);
+    CHECK(Exact(d[2].curve, kDriveCurve) && Exact(d[2].speed, 0.0f) && d[2].points.empty());
+    CHECK(Exact(d[3].curve, 1.0f) && Exact(d[3].speed, 400.0f));
+  }
+}
+
+// Only a vehicle drives: "drives" on another kind of item is left out, and the rest of that item is
+// read as it would be without it (as a build from before drives reads every item: by name).
+void TestDrivesOfAnythingButAVehicleAreLeftOut() {
+  const Film film = Opened(OneShot(
+      "{\"id\": 2, \"kind\": \"actor\", \"name\": \"Lead\", \"kit\": \"k\","
+      " \"drives\": [{\"start\": 5, \"points\": [[1, 0, 1]]}],"
+      " \"walks\": [{\"start\": 7, \"gait\": \"run\", \"points\": [[2, 0, 2]]}], \"heading\": 45}"));
+  const Item& actor = ItemOf(film, 0, 0);
+  CHECK(actor.kind == ItemKind::Actor && actor.drives.empty());
+  CHECK(actor.name == "Lead" && actor.kit == "k" && Exact(actor.heading, 45.0f));
+  CHECK(actor.walks.size() == 1 && actor.walks[0].start == 7 && actor.walks[0].gait == Gait::Run);
+}
+
 void TestAKeysEaseIsWrittenByName() {
   Film film = GameFilm();
   Item& camera = film.shots[0].items[0];
@@ -805,6 +955,10 @@ int main() {
   TestAnActorsWalksAreWrittenAndRead();
   TestAnActorsTakeIsWrittenAndRead();
   TestWalksAreReadInOrderAndWhatIsNotAWalkIsLeftOut();
+  TestAVehiclesDrivesAreWrittenAndRead();
+  TestAFilmWithoutDrivesWritesNone();
+  TestDrivesAreReadInOrderAndHeldInRange();
+  TestDrivesOfAnythingButAVehicleAreLeftOut();
   TestAKeysEaseIsWrittenByName();
   TestAnEaseThatIsNoneIsSmooth();
   TestACamerasRigIsWrittenAndRead();

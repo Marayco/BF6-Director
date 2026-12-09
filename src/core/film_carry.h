@@ -15,7 +15,8 @@
 
 namespace bf6d {
 
-// A film with anything in it: a key, a clip, a walk or an actor. An empty one is not carried.
+// A film with anything in it: a key, a clip, a walk, a drive, an actor or a vehicle. An empty one is not
+// carried.
 bool FilmWorthCarrying(const Film& film);
 
 // The file's name for the game's process `pid` ("carried-film-1234.json"): another game, or the stand-in

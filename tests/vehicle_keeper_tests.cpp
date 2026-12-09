@@ -1,5 +1,6 @@
 #include "core/vehicle_keeper.h"
 
+#include <cmath>
 #include <string>
 
 #include "check.h"
@@ -84,9 +85,75 @@ void AStuckVehicleNotTakenAwayCleanlySaysSo() {
   CHECK(none.find("no vehicle spawner left") != std::string::npos);
 }
 
+bool Near(double a, double b, double within = 1e-9) { return std::fabs(a - b) <= within; }
+
+// The film's clock between two of the director's ticks: it runs on at its rate, a quarter of a second at
+// most past the tick (a director that stops ticking leaves its movers at rest), never before it; a clock
+// that stands stays where it is.
+void TheClockRunsOnBetweenTicksButNotFar() {
+  VehicleClock clock;
+  clock.frame = 120;
+  clock.rate = 60;
+  clock.wall_ns = 1'000'000'000;
+  CHECK(Near(ClockFrame(clock, clock.wall_ns), 120));
+  CHECK(Near(ClockFrame(clock, clock.wall_ns + 100'000'000), 126));   // 0.1 s on: six frames
+  CHECK(Near(ClockFrame(clock, clock.wall_ns + kClockReachNs), 135));
+  CHECK(Near(ClockFrame(clock, clock.wall_ns + 5'000'000'000LL), 135));   // stopped ticking: held
+  CHECK(Near(ClockFrame(clock, clock.wall_ns - 50'000'000), 120));        // a read from before the tick
+  clock.rate = 15;   // a quarter speed
+  CHECK(Near(ClockFrame(clock, clock.wall_ns + 200'000'000), 123));
+  clock.rate = 0;    // stopped, paused, held, or a frame of an export
+  CHECK(Near(ClockFrame(clock, clock.wall_ns + 200'000'000), 120));
+  clock.rate = -60;  // never asked for, but a clock that runs back keeps to its reach the same way
+  CHECK(Near(ClockFrame(clock, clock.wall_ns + 1'000'000'000), 105));
+}
+
+// A vehicle with a track is moved while the film runs and for a moment after its pose last changed (a
+// scrub), then held as a still one: the flip is at kSettlesAfterNs. One without a track is always still.
+void AMoverSettlesAMomentAfterItsPoseStops() {
+  CHECK(HoldWayOf(true, 60, 0) == HoldWay::Moving);
+  CHECK(HoldWayOf(true, 60, 10'000'000'000LL) == HoldWay::Moving);   // the film runs: whatever the pose did
+  CHECK(HoldWayOf(true, 0, 299'000'000) == HoldWay::Moving);
+  CHECK(HoldWayOf(true, 0, 301'000'000) == HoldWay::Still);
+  CHECK(HoldWayOf(true, 0, kSettlesAfterNs) == HoldWay::Still);
+  CHECK(HoldWayOf(false, 60, 0) == HoldWay::Still);
+  CHECK(HoldWayOf(false, 0, 0) == HoldWay::Still);
+}
+
+// A vehicle stands where it was put within 5 cm and half a degree, q and -q alike; a turn that is no
+// rotation or a place that is no number never does.
+void AVehicleIsPosedWithinItsLimits() {
+  const float wanted[3] = {10, 2, -4};
+  float turn[4];
+  VehicleAttitude(1.0f, 0.2f, 0.1f, turn);
+  CHECK(VehiclePosedWithin(wanted, turn, wanted, turn));
+  const float near[3] = {10.03f, 2.03f, -4.0f};   // 4.2 cm off
+  CHECK(VehiclePosedWithin(wanted, turn, near, turn));
+  const float far[3] = {10.04f, 2.04f, -4.0f};    // 5.7 cm off
+  CHECK(!VehiclePosedWithin(wanted, turn, far, turn));
+  float slightly[4], more[4];
+  VehicleAttitude(1.0f + 0.0075f, 0.2f, 0.1f, slightly);   // 0.43 degrees
+  VehicleAttitude(1.0f + 0.0100f, 0.2f, 0.1f, more);       // 0.57 degrees
+  CHECK(VehiclePosedWithin(wanted, turn, wanted, slightly));
+  CHECK(!VehiclePosedWithin(wanted, turn, wanted, more));
+  float banked[4];
+  VehicleAttitude(1.0f, 0.2f, 0.1f + 0.0100f, banked);     // a tilt counts as a turn
+  CHECK(!VehiclePosedWithin(wanted, turn, wanted, banked));
+  const float minus[4] = {-turn[0], -turn[1], -turn[2], -turn[3]};
+  CHECK(VehiclePosedWithin(wanted, turn, wanted, minus));
+  const float nothing[4] = {0, 0, 0, 0};
+  CHECK(!VehiclePosedWithin(wanted, turn, wanted, nothing));
+  const float lost[3] = {std::nanf(""), 2, -4};
+  CHECK(!VehiclePosedWithin(wanted, turn, lost, turn));
+  CHECK(VehiclePosedWithin(wanted, turn, far, turn, 0.1f));   // its own limits
+}
+
 }  // namespace
 
 int main() {
+  TheClockRunsOnBetweenTicksButNotFar();
+  AMoverSettlesAMomentAfterItsPoseStops();
+  AVehicleIsPosedWithinItsLimits();
   AVehicleMadeAgainStartsItsFightAfresh();
   ARemovalsNoteGoesWhenTheFilmWishesItAgain();
   ARemovalsEndIsItsCallsEnd();

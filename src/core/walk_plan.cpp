@@ -99,10 +99,6 @@ WalkPoint TakePlace(const std::vector<BodyKey>& take, const WalkPoint& from, flo
           static_cast<float>(from[2] - x * std::sin(d) + z * std::cos(d))};
 }
 
-double TakeSeconds(const std::vector<BodyKey>& take) {
-  return take.empty() ? 0.0 : std::max(0.0, static_cast<double>(take.back().seconds));
-}
-
 // The key a moment of the take lies after (the last before it), and how far on to the next.
 size_t KeyBefore(const std::vector<BodyKey>& take, double seconds, double* f) {
   size_t k = 0;
@@ -115,7 +111,12 @@ size_t KeyBefore(const std::vector<BodyKey>& take, double seconds, double* f) {
   return k;
 }
 
-// Metres along the ground he has gone `seconds` into the take.
+}  // namespace
+
+double TakeSeconds(const std::vector<BodyKey>& take) {
+  return take.empty() ? 0.0 : std::max(0.0, static_cast<double>(take.back().seconds));
+}
+
 double TakeMetres(const std::vector<BodyKey>& take, double seconds) {
   if (take.size() < 2) return 0;
   double f = 0;
@@ -126,7 +127,6 @@ double TakeMetres(const std::vector<BodyKey>& take, double seconds) {
   return metres;
 }
 
-// Where he is and the way he faces `seconds` into the take, played from `from` facing `facing`.
 OnPath TakeAt(const std::vector<BodyKey>& take, const WalkPoint& from, float facing, double seconds) {
   OnPath on;
   on.position = from;
@@ -143,6 +143,8 @@ OnPath TakeAt(const std::vector<BodyKey>& take, const WalkPoint& from, float fac
   on.heading = static_cast<float>(Wrapped(heading + (static_cast<double>(facing) - take.front().heading)));
   return on;
 }
+
+namespace {
 
 // A take's stretches that his legs go through (walking or running), by how fast he went between its
 // keys: still under kStillSpeed, a run from halfway between the gaits' speeds. One shorter than
