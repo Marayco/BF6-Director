@@ -10,8 +10,9 @@ double ClockFrame(const VehicleClock& clock, int64_t now_ns) {
   return clock.frame + clock.rate * static_cast<double>(since) / 1e9;
 }
 
-HoldWay HoldWayOf(bool has_track, double rate, int64_t ns_since_pose_change) {
+HoldWay HoldWayOf(bool has_track, double rate, int64_t ns_since_pose_change, bool flies) {
   if (!has_track) return HoldWay::Still;
+  if (flies) return HoldWay::Moving;
   return rate != 0 || ns_since_pose_change < kSettlesAfterNs ? HoldWay::Moving : HoldWay::Still;
 }
 

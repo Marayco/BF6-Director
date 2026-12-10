@@ -260,6 +260,7 @@ struct DriveTrack {
   bool profiled = true;   // false while the ground under one of its drives is not read (heights are its points')
   DriveClash clash;
   int moves_from = 0;     // its first drive's start
+  bool flies = false;     // a helicopter's, a jet's or a drone's (VehicleMover::Air): held all along (HoldWayOf)
 };
 // The pose at `frame` (with a part of a frame): between the frames' poses, the position straight and
 // the rotation the short way; before the first and after the last, those.

@@ -120,6 +120,18 @@ void AMoverSettlesAMomentAfterItsPoseStops() {
   CHECK(HoldWayOf(false, 0, 0) == HoldWay::Still);
 }
 
+// A flight on its drive is held every few milliseconds even while the film stands: the game lets a
+// helicopter or jet that was moved sink once the writes stop (live 2026-12-10, pid 15996: a UH-60 flown
+// along its drive and then left on its mark sank 1.2 m a second, was put back 23 times, thrown 17 m off
+// and taken away; an F-16 made in the air did the same). Fails if a flight goes back to Still.
+void AFlightOnItsDriveIsHeldWhileTheFilmStands() {
+  CHECK(HoldWayOf(true, 0, 10'000'000'000LL, true) == HoldWay::Moving);
+  CHECK(HoldWayOf(true, 0, kSettlesAfterNs, true) == HoldWay::Moving);
+  CHECK(HoldWayOf(true, 60, 0, true) == HoldWay::Moving);
+  CHECK(HoldWayOf(false, 0, 0, true) == HoldWay::Still);    // no track: it hovers on its mark as before
+  CHECK(HoldWayOf(true, 0, kSettlesAfterNs, false) == HoldWay::Still);
+}
+
 // A vehicle stands where it was put within 5 cm and half a degree, q and -q alike; a turn that is no
 // rotation or a place that is no number never does.
 void AVehicleIsPosedWithinItsLimits() {
@@ -153,6 +165,7 @@ void AVehicleIsPosedWithinItsLimits() {
 int main() {
   TheClockRunsOnBetweenTicksButNotFar();
   AMoverSettlesAMomentAfterItsPoseStops();
+  AFlightOnItsDriveIsHeldWhileTheFilmStands();
   AVehicleIsPosedWithinItsLimits();
   AVehicleMadeAgainStartsItsFightAfresh();
   ARemovalsNoteGoesWhenTheFilmWishesItAgain();

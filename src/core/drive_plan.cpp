@@ -983,6 +983,7 @@ DriveTracks BakeDrives(const std::vector<Item>& items, int fps, const DriveWorld
     track->poses = std::move(poses[i]);
     track->profiled = v.profiled;
     track->moves_from = v.plans.empty() ? 0 : v.plans.front().block.start;
+    track->flies = v.timing.mover == VehicleMover::Air;
     if (held[i].item != 0) {
       track->clash = held[i];
       tracks.clashes.push_back(held[i]);

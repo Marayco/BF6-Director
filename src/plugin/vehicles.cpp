@@ -540,6 +540,18 @@ bool SameTurn(const float a[4], const float b[4]) {
 // (core/vehicle_keeper.h ClockFrame); else its mark, upright. A pose that changed is held from now: the
 // fight of the pose before is forgotten (but for a lift: one made on the ground under its place in the
 // air still settles there first), and the vehicle is Moving for the next kSettlesAfterNs.
+// Whether the world stands frozen, read at most every 100 ms (world_time::Get looks the setting up). The
+// keeper's thread only.
+bool WorldFrozenLately(int64_t now_ns) {
+  static int64_t read_ns = 0;
+  static bool frozen = false;
+  if (read_ns == 0 || now_ns - read_ns >= 100'000'000) {
+    frozen = world_time::Get().frozen;
+    read_ns = now_ns;
+  }
+  return frozen;
+}
+
 Pose HeldPose(Record* record, const VehicleClock& clock, int64_t now_ns) {
   Pose pose;
   if (record->track) {
@@ -572,7 +584,10 @@ Pose HeldPose(Record* record, const VehicleClock& clock, int64_t now_ns) {
   }
   // A clock the director stopped anchoring (record mode) runs no more: ClockFrame holds it there.
   const double rate = now_ns - clock.wall_ns <= kClockReachNs ? clock.rate : 0.0;
-  record->moving = HoldWayOf(record->track != nullptr, rate, now_ns - record->held_changed_ns) == HoldWay::Moving;
+  // A flight is held all along while the world runs (it sinks without the writes); in a frozen world nothing
+  // falls, and holding it would keep the world breathing.
+  const bool flies = record->track && record->track->flies && !WorldFrozenLately(now_ns);
+  record->moving = HoldWayOf(record->track != nullptr, rate, now_ns - record->held_changed_ns, flies) == HoldWay::Moving;
   return pose;
 }
 

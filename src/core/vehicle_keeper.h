@@ -31,10 +31,11 @@ double ClockFrame(const VehicleClock& clock, int64_t now_ns);
 // How the keeper holds a vehicle that has a track: Moving, placed at its track's pose every few
 // milliseconds and spared the rules of a vehicle at rest; Still, held as one on its mark is, at its
 // track's pose. Moving while the film's clock runs, or the pose it is held at changed less than
-// kSettlesAfterNs ago (a scrub, a frame stepped).
+// kSettlesAfterNs ago (a scrub, a frame stepped). A flight's track (DriveTrack::flies) is Moving all
+// along: a helicopter or jet that was moved sinks as soon as the writes stop, so standing is no rest for it.
 enum class HoldWay { Still, Moving };
 inline constexpr int64_t kSettlesAfterNs = 300'000'000;
-HoldWay HoldWayOf(bool has_track, double rate, int64_t ns_since_pose_change);
+HoldWay HoldWayOf(bool has_track, double rate, int64_t ns_since_pose_change, bool flies = false);
 
 // Whether a vehicle the game holds at `place` turned by `turn` (x y z w) stands where it was put
 // (`wanted`, `wanted_turn`): within `metres` and `radians` of a turn (q and -q alike). What a video export

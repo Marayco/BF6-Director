@@ -519,6 +519,11 @@ void AFlightKeepsOffTheGround() {
     if (travelled > length) CHECK(p.position[1] >= hill(p.position[0], p.position[2]) + kAirClearance + kVehicleRest - 1e-3f);
   }
   CHECK(track->poses.back().position[1] > 9.9f && track->poses.back().position[1] < 10.5f);
+  CHECK(track->flies);   // the keeper holds it every few milliseconds (core/vehicle_keeper.h HoldWayOf)
+  Item tank = Vehicle(3, kTank, 30, 0, 0, 0);
+  tank.drives = {Through(0, {{30, 0, -60}})};
+  const std::shared_ptr<const DriveTrack> ground = TrackOf(BakeDrives({tank}, 60, WorldOver({tank}, 60, hill)), 3);
+  CHECK(ground && !ground->flies);
 }
 
 // A helicopter banks into a turn (its right side down in a turn to the right) and leans nose down as it
