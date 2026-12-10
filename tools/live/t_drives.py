@@ -93,7 +93,11 @@ def dist(a, b):
 
 
 def turn_apart(q, r):
-    d = abs(sum(q[i] * r[i] for i in range(4)))
+    # The plugin prints a rotation to 4 decimals: unnormalised, (0, 0.634, 0, -0.7733) with itself read as
+    # 1.2 degrees apart. Each is made a unit again first.
+    nq = math.sqrt(sum(v * v for v in q)) or 1.0
+    nr = math.sqrt(sum(v * v for v in r)) or 1.0
+    d = abs(sum(q[i] * r[i] for i in range(4))) / (nq * nr)
     return 2.0 * math.acos(min(1.0, d))
 
 
@@ -196,7 +200,10 @@ def run_play(label, item, film_speed=1.0, frozen=False):
     samples = play_and_watch(item, span)
     took = time.perf_counter() - t0
     m = mover(item)
-    lags = [s[3]["lag_ms"] for s in samples if s[2] and s[3]["moving"]]
+    # Not within half a metre of where it comes to rest: creeping to a stop (0.01 m/s at 0.25x), a tenth of a
+    # millimetre read back reads as 150 ms behind.
+    end_at, _ = pose_of(at(item, last))
+    lags = [s[3]["lag_ms"] for s in samples if s[2] and s[3]["moving"] and dist(s[3]["at"], end_at) >= 0.5]
     steady = lags[len(lags) // 4:] if lags else []
     lag = max(steady) if steady else float("inf")
     writes = (m["writes"] - writes0) / max(0.001, took)
@@ -318,14 +325,18 @@ try:
         p.command(f"film playhead {d0['start'] + d0['frames'] // 2}")
         made = wait_for(lambda: (mover(other) or {}).get("made") and mover(other), 10)
         frame = film_state()["time"]
-        check("clash: made again mid-path at its pose there", bool(made) and posed(other, frame)[0], str(posed(other, frame)))
+        # Made is not yet put: the keeper puts a new vehicle at its pose at its next look, as at any other.
+        there = bool(made) and wait_for(lambda: posed(other, frame)[0], 3)
+        check("clash: made again mid-path at its pose there", bool(there), str(posed(other, frame)))
 
     elif MODE == "air":
         base = at(ITEM, 0)
         for kit, height, extra in ((HELI, 30.0, ""), (JET, 150.0, "rolling")):
             # Its mark in the air (a flight's y is the height it flies), so that it is made on the ground
             # under it and lifted.
-            ground = [base["x"] + 40.0, base["y"] - 0.08, base["z"]]
+            # The jet 80 m beside the helicopter's spot: made over it, the ground cast under its mark met the
+            # helicopter and the two came down together.
+            ground = [base["x"] + 40.0 + (80.0 if extra else 0.0), base["y"] - 0.08, base["z"]]
             spot = [ground[0], ground[1] + height, ground[2]]
             r = p.command(f"film vehicle add {kit} {spot[0]:.3f} {spot[1]:.3f} {spot[2]:.3f} 0")
             v = r["item"]
@@ -428,8 +439,16 @@ try:
         for _ in saved:
             p.command(f"film drive remove {ITEM} 0")
         stop_film()
-        check("stability: a drive removed mid-play puts it back on its mark", bool(wait_for(lambda: posed(ITEM, 0)[0], 3)),
-              str(posed(ITEM, 0)))
+        # Without drives it is no mover any more (`vehicle drive state` lists only those): read it in the film's
+        # list, where it stands against its mark (the mark's height is the ground's; it rests a little over it).
+        def on_mark():
+            v = next((x for x in p.command("film vehicle list")["vehicles"] if x["item"] == ITEM), None)
+            if not v or not v.get("made"):
+                return None
+            off = math.hypot(v["at"][0] - v["position"][0], v["at"][2] - v["position"][2])
+            return (off, v["at"][1] - v["position"][1]) if off <= POSED_M and abs(v["at"][1] - v["position"][1]) < 0.3 else None
+        back_on = wait_for(on_mark, 3)
+        check("stability: a drive removed mid-play puts it back on its mark", bool(back_on), str(back_on))
         p.command("ui run undo")   # the drives back, one undo step each
         for _ in saved[1:]:
             p.command("ui run undo")
