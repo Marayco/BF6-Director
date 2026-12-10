@@ -1119,6 +1119,12 @@ def test_drawing_a_drive() -> None:
                 state="vehicles-apart")
     check("and a right click", len(drives_of(tank_of(right))) == 1 and drives_of(tank_of(right))[0].get("points") == 1
           and right.get("drive_tool") == 0)
+    # The right button held and moved flies the camera (MGSV Director's keys): the drawing goes on after it.
+    flown = lab(f"run draw-drive; wait; move {a}; down; up; wait; rdown; move {b}; wait; move {c}; wait; rup; wait; "
+                f"move {b}; down; up; wait", state="vehicles-apart")
+    check("but a right drag, flying the camera, does not: the next click is the drive's next point",
+          flown.get("drive_tool") == tank.get("id") and len(drives_of(tank_of(flown))) == 1
+          and drives_of(tank_of(flown))[0].get("points") == 2)
 
     given_up = lab(f"{draw_two}; esc; esc up; wait", state="vehicles-apart")
     check("Esc gives the drive being drawn up whole", drives_of(tank_of(given_up)) == [] and given_up.get("drive_tool") == 0)
@@ -1284,6 +1290,17 @@ def test_a_vehicle_on_its_drive() -> None:
     removed = lab(f"move {middle_of(named(start, 'drive:remove'))}; down; up; wait", state="vehicle-drive")
     check("Remove takes the drive away and leaves the tank", drives_of(tank_of(removed)) == [] and same_place(tank_of(removed), tank))
 
+    # "vehicle-drive-tool": the same, the tool on, the playhead inside the drive. A drive drawn now cannot set off
+    # while the tank is still on the first: it goes where that one ends (core/drive_plan.h SettleDrives).
+    tool = lab("wait", state="vehicle-drive-tool")
+    check("the tool's chip is up for the tank", tool.get("drive_tool") == tank.get("id")
+          and within(named(tool, "drive:done"), box(tool, "monitor_at")))
+    second = lab(f"move {in_picture(tool, 0.30, 0.80)}; down; up; wait", state="vehicle-drive-tool")
+    both = drives_of(tank_of(second))
+    check("a drive drawn from inside another sets off where that one ends",
+          len(both) == 2 and both[1].get("start") == both[0].get("start", 0) + both[0].get("frames", 0)
+          and both[0].get("where") == drive.get("where"))
+
 
 def test_drive_lanes() -> None:
     # "vehicle-drive-lanes": the tank with a drive from 60, a Marauder with drives from 30 and 400 (91 m, long
@@ -1318,6 +1335,27 @@ def test_drive_lanes() -> None:
     free = lab(f"alt on; move {mid[0]:.1f},{mid[1]:.0f}; down; wait; move {dragged_to(332)}; wait; up; wait; alt off",
                state="vehicle-drive-lanes")
     check("Alt held, it goes where the pointer says", near((drives_of(vehicle(free, "Marauder")) + [{}, {}])[1].get("start"), 332, 1))
+
+    # A vehicle drives one drive at a time (core/drive_plan.h SettleDrives): dragged onto the drive before it, a
+    # drive waits for that one to end; one slowed until it would run into the next pushes that one along.
+    first = (drives_of(car) + [{}])[0]
+    first_end = first.get("start", 0) + first.get("frames", 0)
+    onto = lab(f"alt on; move {mid[0]:.1f},{mid[1]:.0f}; down; wait; move {dragged_to(first.get('start', 0) + 40)}; wait; up; wait; "
+               f"alt off", state="vehicle-drive-lanes")
+    waited = drives_of(vehicle(onto, "Marauder")) + [{}, {}]
+    check("dragged onto the drive before it, it sets off where that one ends",
+          first_end > 40 and waited[1].get("start") == first_end and waited[0].get("start") == first.get("start"))
+    check("and stays the one picked", onto.get("drive_picked") == [c, 1])
+    first_bar = bars[f"drive-bar:{c}:0"]
+    row_y = centre(first_bar)[1]
+    past_next = lane_x + (second.get("start", 0) + 100) * per_frame
+    pushed = lab(f"alt on; move {first_bar[2] - 2:.1f},{row_y:.0f}; down; wait; move {past_next:.1f},{row_y:.0f}; wait; up; wait; "
+                 f"alt off", state="vehicle-drive-lanes")
+    slowed = drives_of(vehicle(pushed, "Marauder")) + [{}, {}]
+    check("its end dragged past the next drive's start pushes that one along",
+          slowed[0].get("start", 0) + slowed[0].get("frames", 0) > second.get("start", 0)
+          and slowed[1].get("start") == slowed[0].get("start", 0) + slowed[0].get("frames", 0)
+          and slowed[1].get("frames") == second.get("frames"))
 
     end = f"{bar[2] - 2:.1f},{mid[1]:.0f}"
     shorter = lab(f"move {end}; down; wait; move {bar[2] - 2 - 20 * per_frame:.1f},{mid[1]:.0f}; wait; up; wait",
