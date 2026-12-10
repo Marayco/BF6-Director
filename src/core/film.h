@@ -10,6 +10,7 @@
 
 #include "core/drive.h"
 #include "core/key_ease.h"
+#include "core/vehicle_cue.h"
 #include "core/walk.h"
 
 namespace bf6d {
@@ -111,6 +112,8 @@ struct Item {
   // SettleDrives). Where it is at any time follows from them and its mark (core/drive_plan.h
   // DriveTrack). Only a vehicle has any.
   std::vector<Drive> drives;
+  // A vehicle's cues (core/vehicle_cue.h): an Explode wrecks it at its frame. In the order of their frames.
+  std::vector<VehicleCue> cues;
   std::string animation;
   float speed = 1.0f;
 

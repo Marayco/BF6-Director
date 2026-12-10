@@ -170,6 +170,7 @@ struct FilmVehicleNow {
   int waiting = 0;            // the film's vehicle it would stand inside: it is not put there (`note`)
   bool stuck = false;         // the game threw it off its place again and again: taken away until moved (`note`)
   bool moving = false;        // it goes along one of its drives now (core/vehicle_keeper.h HoldWay::Moving)
+  bool wrecked = false;       // an Explode cue blew it up: a wreck now (core/vehicle_cue.h)
   float lag_ms = 0;           // how far behind its track it was when last read back, in milliseconds
 };
 
@@ -915,6 +916,9 @@ class DirectorUi {
   // The tool's pop-up in the picture's corner (a flight's height, Done): before the picture's input.
   void DrawDriveTool(ImDrawList* list);
   void DrawDriveSection(int item_id);   // the Vehicle page
+  // A vehicle's Explode cues (vehicle_cue_ui.cpp): the page's section, and a burst on its lane at each.
+  void DrawCueSection(int item_id);
+  void DrawCueMarks(ImDrawList* rows, const Item& item, float top, float row, float lane_x, float lane_w, float span, bool hovered);
   // The timeline: the drives of `item` as bars in its lane (x of a frame: lane_x + lane_w * frame /
   // span). True while a bar has the lane's drag.
   bool DriveBarInput(const Item& item, float lane_x, float lane_w, float span, bool hovered, bool activated, bool active,

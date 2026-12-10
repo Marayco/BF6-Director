@@ -450,6 +450,13 @@ void ARemakeIsANewWish() {
   VehicleWish other = one;
   other.kind = 0x339363EC;
   CHECK(!SameVehicleWishes(before, {other}));
+  // A wreck wished (an Explode cue the film has passed, core/vehicle_cue.h) is a new wish for the keeper:
+  // fails if the keeper is never told, or never told it is whole again.
+  VehicleWish wreck = one;
+  wreck.wrecked = true;
+  CHECK(!SameVehicleWishes(before, {wreck}));
+  CHECK(!SameVehicleWishes({wreck}, before));
+  CHECK(SameVehicleWishes({wreck}, {wreck}));
   CHECK(!SameVehicleWishes(before, {}));
   CHECK(!SameVehicleWishes(before, {one, again}));
 }

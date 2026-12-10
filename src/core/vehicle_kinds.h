@@ -228,6 +228,10 @@ struct VehicleWish {
   // Its drives' track (core/drive_plan.h), none for one that stands on its mark: the keeper moves it along
   // the track on the film's clock. `position` and `heading` stay its mark.
   std::shared_ptr<const DriveTrack> track;
+  // Wanted a wreck now (an Explode cue the film has passed, core/vehicle_cue.h): the keeper sends the game's
+  // Destroy once the vehicle is made, and stops holding it; wished whole again, it takes the wreck away
+  // and makes a new vehicle.
+  bool wrecked = false;
 };
 // Whether two lists of wishes ask the same of the keeper, item by item: anything that differs, the take
 // and the track (the same object, not the same poses: the bake hands out a new one only when they

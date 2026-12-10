@@ -357,6 +357,11 @@ bool ShowVehicle(int item, bool shown, std::string* error);
 bool RecastVehicle(int item, const std::string& kind, std::string* error);
 // A new one of the same in its place (a wreck replaced); the film does not change.
 bool RemakeVehicle(int item, std::string* error);
+// A vehicle's Explode cues (core/vehicle_cue.h): the game's Destroy at the frame, a new vehicle when the
+// playhead goes back before it. One undo step each.
+bool AddVehicleCue(int item, int frame, std::string* error);
+bool RemoveVehicleCue(int item, int frame, std::string* error);
+std::vector<VehicleCue> VehicleCuesOf(int item);
 // Adding, moving and recasting refuse a place inside another of the film's vehicles (core/vehicle_kinds
 // VehiclesOverlap): the game wrecks vehicles made inside each other.
 struct VehicleState {

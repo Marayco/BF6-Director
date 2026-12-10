@@ -68,6 +68,17 @@ std::string KindReply(const VehicleKind& kind) {
       .Done();
 }
 
+// "[{"frame": 120, "kind": "explode"}, ...]"
+std::string CuesOf(int item) {
+  std::string out = "[";
+  for (const VehicleCue& cue : director::VehicleCuesOf(item)) {
+    if (out.size() > 1) out.push_back(',');
+    out += Reply().U64("frame", static_cast<uint64_t>(cue.frame)).Str("kind", VehicleCueName(cue.kind)).Done();
+  }
+  out.push_back(']');
+  return out;
+}
+
 std::string FilmVehiclesReply() {
   std::string list = "[";
   for (const director::VehicleState& one : director::FilmVehicles()) {
@@ -90,6 +101,8 @@ std::string FilmVehiclesReply() {
                 .U64("crew", one.now.crew)
                 .Raw("distance", Number(one.now.distance))
                 .Bool("moving", one.now.moving)   // along one of its drives now
+                .Bool("wrecked", one.now.wrecked)
+                .Raw("cues", CuesOf(one.item))
                 .Raw("lag_ms", Number(one.now.lag_ms))
                 .Done();
   }
@@ -214,6 +227,7 @@ std::string Vehicle(const Tokens& t) {
                   .Bool("failed", one.failed)
                   .Bool("stuck", one.stuck)
                   .Bool("moving", one.moving)
+                  .Bool("wrecked", one.wrecked)
                   .Raw("lag_ms", Number(one.lag_ms))
                   .Str("note", one.note)
                   .Done();
@@ -251,7 +265,8 @@ std::string Film(const Tokens& t) {
   const std::string usage =
       "usage: film vehicle list | film vehicle add <kind> x y z [deg] | film vehicle add <kind> here [metres] [deg] | "
       "film vehicle move <item> x y z [deg] | film vehicle turn <item> <deg> | film vehicle version <item> <kind> | "
-      "film vehicle show <item> on|off | film vehicle remove <item> | film vehicle remake <item>";
+      "film vehicle show <item> on|off | film vehicle remove <item> | film vehicle remake <item> | "
+      "film vehicle cue <item> explode <frame> | film vehicle uncue <item> <frame>";
   if (t.size() < 3) return protocol::Error(usage);
   std::string error;
   const std::string& verb = t[2];
@@ -303,6 +318,14 @@ std::string Film(const Tokens& t) {
     done = director::ShowVehicle(item, t[4] == "on", &error);
   } else if (verb == "remove" && t.size() == 4) {
     done = director::RemoveVehicle(item, &error);
+  } else if (verb == "cue" && t.size() == 6 && t[4] == "explode") {
+    int frame = 0;
+    if (!ParseInt(t[5], &frame)) return protocol::Error(usage);
+    done = director::AddVehicleCue(item, frame, &error);
+  } else if (verb == "uncue" && t.size() == 5) {
+    int frame = 0;
+    if (!ParseInt(t[4], &frame)) return protocol::Error(usage);
+    done = director::RemoveVehicleCue(item, frame, &error);
   } else if (verb == "remake" && t.size() == 4) {
     done = director::RemakeVehicle(item, &error);
   } else {

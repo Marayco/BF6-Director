@@ -69,6 +69,7 @@ struct Held {
   bool failed = false;          // the last try to make it failed; `note` says why
   bool stuck = false;           // taken away, the level in its way (core VehicleStuck), until the film moves it
   bool moving = false;          // it goes along its drives now (core/vehicle_keeper.h HoldWay::Moving)
+  bool wrecked = false;         // the game's Destroy was sent to it (an Explode cue): a wreck, no longer held
   float lag_ms = 0;             // how far behind its track it was when last read back while the film played
   std::string note;
 };

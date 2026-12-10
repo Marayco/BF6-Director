@@ -793,6 +793,8 @@ class LabHost : public ui::Host {
         }
         out += "],\"at\":[" + shown + "]}";
       }
+      out += "],\"cues\":[";
+      for (size_t c = 0; c < item.cues.size(); ++c) out += (c ? "," : "") + std::to_string(item.cues[c].frame);
       out += "]";
       // Where its track has it now: the floor under it, as the mark is kept.
       float floor[3] = {item.position[0], item.position[1], item.position[2]};
@@ -1528,7 +1530,7 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
   // 91 m long. "vehicle-drive-clash": the tank's drive runs into a UH-60
   // standing across its way, past Actor 1 on his mark. "vehicle-gun": an M2 gun, which never moves.
   if (state == "vehicle-drive" || state == "vehicle-drive-tool" || state == "vehicle-flight" ||
-      state == "vehicle-drive-lanes" || state == "vehicle-drive-clash" || state == "vehicle-gun") {
+      state == "vehicle-drive-lanes" || state == "vehicle-drive-clash" || state == "vehicle-gun" || state == "vehicle-cue") {
     const int selected = doc->selected_id();
     const auto add = [&](const char* name, const char* path, float x, float z, float heading) {
       const int id = doc->AddItem(ItemKind::Vehicle, name, "lab-vehicles", false);
@@ -1549,9 +1551,14 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
       one.points = std::move(points);
       item->drives.push_back(std::move(one));
     };
-    if (state == "vehicle-drive" || state == "vehicle-drive-tool" || state == "vehicle-drive-lanes") {
+    if (state == "vehicle-drive" || state == "vehicle-drive-tool" || state == "vehicle-drive-lanes" || state == "vehicle-cue") {
       const int tank = add("M1 Abrams", "CombatGround/Vehicle_Abrams_Team_SP", -961.0f, 160.0f, 0.0f);
       drive(tank, 60, {{-961.0f, 199.1f, 150.0f}, {-956.0f, 199.1f, 141.0f}, {-950.0f, 199.1f, 134.0f}});
+      // "vehicle-cue": an explosion on its lane (core/vehicle_cue.h), and a second one later.
+      if (state == "vehicle-cue") {
+        Item* item = doc->EditItem(tank, "Add an explosion", "lab-vehicles");
+        item->cues = {{260, VehicleCueKind::Explode}, {420, VehicleCueKind::Explode}};
+      }
     }
     if (state == "vehicle-drive-lanes") {
       const int car = add("Marauder", "TransportGround/Vehicle_Marauder_Enemy_SP_LightsOn", -975.0f, 150.0f, 90.0f);
@@ -1588,7 +1595,7 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     if (end > doc->shot().length) doc->EditShot("Add vehicle", "lab-vehicles")->length = end;
     doc->EndGesture();
     doc->Select(selected);
-    if (state == "vehicle-drive" || state == "vehicle-drive-tool") doc->SetPlayhead(340);
+    if (state == "vehicle-drive" || state == "vehicle-drive-tool" || state == "vehicle-cue") doc->SetPlayhead(340);
     editor->RunAction("page-vehicle");
     if (state == "vehicle-drive-tool") editor->RunAction("draw-drive");
   }

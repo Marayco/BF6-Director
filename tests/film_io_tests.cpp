@@ -774,6 +774,27 @@ void TestAVehiclesDrivesAreWrittenAndRead() {
 
 // Only an item that has drives writes them: a film without any is written exactly as before drives,
 // a vehicle without one included (TestTheFileAsWritten holds the rest of that text).
+// A vehicle's cues (core/vehicle_cue.h): written with the vehicle, read back, put in order, an unknown kind
+// left out; a film without any writes none, and a cue on anything but a vehicle is not read.
+void TestAVehiclesCuesAreWrittenAndRead() {
+  Film film = GameFilm();
+  Item tank = NewItem(3, ItemKind::Vehicle, "M1 Abrams");
+  CHECK(!Has(FilmToText(film), "cues"));
+  tank.cues = {{400, VehicleCueKind::Explode}, {120, VehicleCueKind::Explode}};
+  film.shots[0].items.push_back(tank);
+  const std::string text = FilmToText(film);
+  CHECK(Has(text, "\"cues\": [") && Has(text, "\"frame\": 120") && Has(text, "\"kind\": \"explode\""));
+  const Film opened = Opened(text);
+  const Item& read = ItemOf(opened, 0, 1);
+  CHECK(read.cues.size() == 2 && read.cues[0].frame == 120 && read.cues[1].frame == 400);
+  const Film odd = Opened(OneShot(
+      "{\"id\": 2, \"kind\": \"vehicle\", \"cues\": [{\"frame\": 90, \"kind\": \"explode\"}, "
+      "{\"frame\": 50, \"kind\": \"sink\"}, {\"frame\": -4, \"kind\": \"explode\"}, 7]},"
+      "{\"id\": 3, \"kind\": \"actor\", \"cues\": [{\"frame\": 10, \"kind\": \"explode\"}]}"));
+  CHECK(ItemOf(odd, 0, 0).cues.size() == 2 && ItemOf(odd, 0, 0).cues[0].frame == 0 && ItemOf(odd, 0, 0).cues[1].frame == 90);
+  CHECK(ItemOf(odd, 0, 1).cues.empty());
+}
+
 void TestAFilmWithoutDrivesWritesNone() {
   CHECK(!Has(FilmToText(GameFilm()), "drives"));
   CHECK(!Has(FilmToText(GameFilm()), "rolling"));
@@ -956,6 +977,7 @@ int main() {
   TestAnActorsTakeIsWrittenAndRead();
   TestWalksAreReadInOrderAndWhatIsNotAWalkIsLeftOut();
   TestAVehiclesDrivesAreWrittenAndRead();
+  TestAVehiclesCuesAreWrittenAndRead();
   TestAFilmWithoutDrivesWritesNone();
   TestDrivesAreReadInOrderAndHeldInRange();
   TestDrivesOfAnythingButAVehicleAreLeftOut();

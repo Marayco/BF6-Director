@@ -896,6 +896,8 @@ void DirectorUi::DrawVehiclePage() {
 
   // Where it goes (drive_tool.cpp): its drives or flights, drawn in the picture; a gun has none.
   DrawDriveSection(item.id);
+  // What happens to it on the timeline: Explode (vehicle_cue_ui.cpp).
+  DrawCueSection(item.id);
 
   // How the game keeps it, when there is something to say.
   std::string note;

@@ -130,6 +130,18 @@ Value DrivesValue(const std::vector<Drive>& drives) {
   return list;
 }
 
+// A vehicle's cues: [{"frame": n, "kind": "explode"}, ...].
+Value CuesValue(const std::vector<VehicleCue>& cues) {
+  Value list = Value::Array();
+  for (const VehicleCue& cue : cues) {
+    Value entry = Value::Object();
+    entry.Set("frame", Value::Number(cue.frame));
+    entry.Set("kind", Value::String(VehicleCueName(cue.kind)));
+    list.Push(std::move(entry));
+  }
+  return list;
+}
+
 Value ItemValue(const Item& item) {
   Value out = Value::Object();
   out.Set("id", Value::Number(item.id));
@@ -184,6 +196,7 @@ Value ItemValue(const Item& item) {
   if (!item.walks.empty()) out.Set("walks", WalksValue(item.walks));
   // The same for drives: a film without any is written as before drives were.
   if (!item.drives.empty()) out.Set("drives", DrivesValue(item.drives));
+  if (!item.cues.empty()) out.Set("cues", CuesValue(item.cues));
   out.Set("animation", Value::String(item.animation));
   out.Set("speed", Value::Number(item.speed));
   out.Set("focal_mm", Value::Number(item.focal_mm));
@@ -367,6 +380,18 @@ void ReadDrives(const Value& object, Item* item) {
   std::stable_sort(item->drives.begin(), item->drives.end(), [](const Drive& a, const Drive& b) { return a.start < b.start; });
 }
 
+// A vehicle's cues, as drives are read: a kind this build does not know is left out, the rest settled.
+void ReadCues(const Value& object, Item* item) {
+  for (const Value& entry : ListField(object, "cues")) {
+    if (!entry.is_object()) continue;
+    VehicleCue cue;
+    cue.frame = std::max(0, IntField(entry, "frame", 0));
+    if (!VehicleCueFromName(TextField(entry, "kind").c_str(), &cue.kind)) continue;
+    item->cues.push_back(cue);
+  }
+  SettleVehicleCues(&item->cues);
+}
+
 // An item's keys: in order of frame, one a frame, none before frame 0. A camera's keys keep the
 // views they came with, the n-th view of the file with the n-th key; a key without a view gets a
 // default one, and a view without a key goes. A light's keys keep their switches the same way; a
@@ -445,7 +470,10 @@ void ReadItem(const Value& object, Item* item) {
   item->kit = TextField(object, "kit");
   ReadWalks(object, item);
   // Only a vehicle drives: drives on any other item are left out.
-  if (item->kind == ItemKind::Vehicle) ReadDrives(object, item);
+  if (item->kind == ItemKind::Vehicle) {
+    ReadDrives(object, item);
+    ReadCues(object, item);
+  }
   item->animation = TextField(object, "animation");
   item->speed = FloatField(object, "speed", defaults.speed);
   item->focal_mm = FloatField(object, "focal_mm", defaults.focal_mm);

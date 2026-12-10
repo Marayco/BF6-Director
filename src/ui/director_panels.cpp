@@ -2591,6 +2591,7 @@ void DirectorUi::DrawTimeline() {
     }
     rows->PushClipRect(lane_min, lane_max, true);
     DrawDriveBars(rows, item, at.y, row, lane_x, lane_w, length, lane_hovered);
+    DrawCueMarks(rows, item, at.y, row, lane_x, lane_w, length, lane_hovered);
     rows->PopClipRect();
   }
   for (const Item& item : shot.items) {

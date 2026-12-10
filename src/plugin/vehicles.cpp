@@ -275,6 +275,8 @@ struct VehicleEventOrder {
 };
 #pragma warning(pop)
 
+constexpr uint32_t kDestroyEvent = 0xEFA23F67;   // djb2-xor of "Destroy"
+
 uint64_t RunVehicleEvent(uint64_t order_address, uint64_t, uint64_t, uint64_t) {
   auto* order = reinterpret_cast<VehicleEventOrder*>(order_address);
   if (VehicleOf(order->handle) != order->vehicle) return 0;
@@ -282,6 +284,24 @@ uint64_t RunVehicleEvent(uint64_t order_address, uint64_t, uint64_t, uint64_t) {
   using Handler = void (*)(uintptr_t, Event*, uint64_t, uint64_t);
   reinterpret_cast<Handler>(kVehicleOnEvent)(order->vehicle, &order->event, 0, 0);
   return 1;
+}
+
+// An entity event to the server vehicle `vehicle` (the one `handle` leads to), on the server's thread. False,
+// with why, when the vehicle is not that one any more or the server did not take the call.
+bool SendVehicleEvent(uintptr_t vehicle, uintptr_t handle, uint32_t event, std::string* error) {
+  if (!vehicle || !handle) {
+    *error = "the keeper holds no vehicle of that item";
+    return false;
+  }
+  VehicleEventOrder order{vehicle, handle, Event{kEntityEvent, event, 0}};
+  const uint64_t args[4] = {reinterpret_cast<uint64_t>(&order), 0, 0, 0};
+  uint64_t ran = 0;
+  if (!stage::CallOnServer(reinterpret_cast<uintptr_t>(&RunVehicleEvent), args, &ran, error)) return false;
+  if (!ran) {
+    *error = "the vehicle is not the one its handle leads to any more";
+    return false;
+  }
+  return true;
 }
 
 // --- reading the level ---------------------------------------------------------------------------
@@ -379,6 +399,7 @@ struct Record : VehicleFight {
   float ground = NAN;       // the ground's height under its place, when known (VehicleAirborne)
   uint32_t puts = 0;
   bool stuck = false;       // taken away, the level being in its way (VehicleStuck), until the film moves it
+  bool destroyed = false;   // the game's Destroy was sent to the vehicle it made (Wish::wrecked): it is a wreck, not held
   uint32_t crew = 0;
   bool failed = false;
   std::string note;        // of making it or taking it away
@@ -1117,6 +1138,8 @@ void Pass(const std::vector<Wish>& wishes, const VehicleClock& clock) {
     bool keep = wished.count(it->first) != 0;
     for (const Wish& wish : wishes) {
       if (wish.item == it->first && (wish.kind != record.kind || wish.take != record.take)) keep = false;
+      // A wreck the film wishes whole again goes, and a new vehicle is made where it stood.
+      if (wish.item == it->first && record.destroyed && !wish.wrecked) keep = false;
     }
     record.wished = keep;
     // A note of taking it away (it waits, it failed) tells of nothing once the film wishes it again (found
@@ -1141,6 +1164,7 @@ void Pass(const std::vector<Wish>& wishes, const VehicleClock& clock) {
       record.take = wish.take;
     }
     if (record.kind != wish.kind || record.take != wish.take) continue;   // the old one is still being taken away
+    if (record.destroyed && !wish.wrecked) continue;                      // so is a wreck the film wishes whole
     record.wished = true;   // a record made for this wish is the film's from its first pass
     bool moved = record.heading != wish.heading;
     for (int i = 0; i < 3; ++i) {
@@ -1168,11 +1192,25 @@ void Pass(const std::vector<Wish>& wishes, const VehicleClock& clock) {
     }
     if (record.stuck) continue;   // nothing made until the film moves it
     if (record.handle && !VehicleOf(record.handle)) {
-      // Gone (taken by the level, or destroyed): made again.
-      log::Line("vehicles: item %d: its vehicle is gone; made again", record.item);
-      record.handle = 0;
+      if (record.destroyed) {
+        // A wreck the game cleared away: left gone, the film wishes it a wreck (making it again would blow
+        // up a new one).
+        log::Line("vehicles: item %d: its wreck is gone", record.item);
+        record.handle = 0;
+        record.hold_note = "its wreck is gone";
+      } else {
+        // Gone (taken by the level, or destroyed): made again.
+        log::Line("vehicles: item %d: its vehicle is gone; made again", record.item);
+        record.handle = 0;
+      }
     }
     const Pose pose = HeldPose(&record, clock, now_ns);
+    if (record.destroyed && !record.handle) {
+      record.placed = true;
+      record.read = false;
+      record.posed = true;
+      continue;
+    }
     if (!record.handle) {
       record.hold_note.clear();   // nothing held to tell of
       record.read = false;
@@ -1181,6 +1219,28 @@ void Pass(const std::vector<Wish>& wishes, const VehicleClock& clock) {
         made_one = true;   // one at a time: each waits on the game's server thread
         Make(&record, now, pose);
       }
+      continue;
+    }
+    if (wish.wrecked && !record.destroyed && VehicleMayGo(now - record.made_at)) {
+      // An Explode cue the film has passed: the game's own Destroy, once, when the game has set the vehicle up.
+      // From then on it is the game's wreck and is not held.
+      std::string error;
+      if (SendVehicleEvent(VehicleOf(record.handle), record.handle, kDestroyEvent, &error)) {
+        record.destroyed = true;
+        record.moving = false;
+        log::Line("vehicles: item %d: wrecked (an Explode cue; vehicle %p)", record.item,
+                  reinterpret_cast<void*>(VehicleOf(record.handle)));
+      } else if (error != record.note) {
+        record.note = error;
+        log::Line("vehicles: item %d: could not be wrecked: %s", record.item, error.c_str());
+      }
+    }
+    if (record.destroyed) {
+      record.placed = true;
+      record.posed = true;
+      record.moving = false;
+      record.hold_note = "a wreck";
+      Uncrew(&record, now);
       continue;
     }
     if (record.track && record.moving) {
@@ -1226,6 +1286,7 @@ void Pass(const std::vector<Wish>& wishes, const VehicleClock& clock) {
     held.failed = record.failed;
     held.stuck = record.stuck;
     held.moving = record.track && record.moving;
+    held.wrecked = record.destroyed;
     held.lag_ms = record.lag_ms;
     held.note = record.note.empty() ? record.hold_note : record.note;
     shown.push_back(held);
@@ -1250,7 +1311,7 @@ bool GlideRound(const VehicleClock& clock) {
   const bool glide = g_glide;
   bool any = false;
   for (auto& [item, record] : g_records) {
-    if (!record.track || !record.wished || record.stuck || !VehicleOf(record.handle)) {
+    if (!record.track || !record.wished || record.stuck || record.destroyed || !VehicleOf(record.handle)) {
       record.last_glide_ns = 0;
       continue;
     }
@@ -1295,7 +1356,7 @@ std::vector<Mover> MoversNow() {
     mover.clock_frame = record.clock_frame;
     mover.posed_epoch = record.posed_epoch;
     mover.posed = record.posed;
-    mover.waited = !record.stuck && !record.failed;
+    mover.waited = !record.stuck && !record.failed && !record.destroyed;
     for (int i = 0; i < 3; ++i) mover.wanted[i] = record.held_at[i];
     for (int i = 0; i < 4; ++i) mover.wanted_turn[i] = record.held_turn[i];
     if (record.read) {
@@ -1535,14 +1596,7 @@ bool TellVehicle(int item, const std::string& what, uint32_t* sent, std::string*
     *error = "the keeper holds no vehicle of that item";
     return false;
   }
-  VehicleEventOrder order{held.vehicle, held.handle, Event{kEntityEvent, event, 0}};
-  const uint64_t args[4] = {reinterpret_cast<uint64_t>(&order), 0, 0, 0};
-  uint64_t ran = 0;
-  if (!stage::CallOnServer(reinterpret_cast<uintptr_t>(&RunVehicleEvent), args, &ran, error)) return false;
-  if (!ran) {
-    *error = "the vehicle is not the one its handle leads to any more";
-    return false;
-  }
+  if (!SendVehicleEvent(held.vehicle, held.handle, event, error)) return false;
   *sent = event;
   log::Line("vehicles: item %d sent event 0x%08X (vehicle %p)", item, event, reinterpret_cast<void*>(held.vehicle));
   return true;

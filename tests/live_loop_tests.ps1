@@ -1064,6 +1064,29 @@ try {
   Check 'film drive at: along the drive, ahead and never back' ($a1.drive -eq 0 -and $a2.drive -eq 0 -and $a1.z -lt -0.01 -and
     $a2.z -lt $a1.z -and $a2.z -gt -40 -and [math]::Abs($a2.x) -lt 0.01 -and [math]::Abs($a2.heading) -lt 0.1)
   Check 'film drive at: at the end where its point is' ($a3.drive -eq -1 -and [math]::Abs($a3.z + 40) -lt 0.01 -and [math]::Abs($a3.x) -lt 0.01)
+  # An Explode cue (core/vehicle_cue.h): kept in order, one to a frame, refused for what is no vehicle. The stand-in
+  # makes no vehicle, so nothing is wrecked here; the keeper's side is checked in the game (tools/live/t_cues.py).
+  $r = Tool cmd --pid $b.id film vehicle cue 3 explode 90
+  $h = @($r.json.vehicles | Where-Object { $_.item -eq 3 })[0]
+  Check 'film vehicle cue: an explosion on the helicopter at frame 90' ($r.code -eq 0 -and @($h.cues).Count -eq 1 -and $h.cues[0].frame -eq 90 -and
+    $h.cues[0].kind -eq 'explode' -and $h.wrecked -eq $false)
+  $r = Tool cmd --pid $b.id film vehicle cue 3 explode 40
+  $r = Tool cmd --pid $b.id film vehicle cue 3 explode 90
+  $h = @($r.json.vehicles | Where-Object { $_.item -eq 3 })[0]
+  Check 'film vehicle cue: in order of frame, one to a frame' ($r.code -eq 0 -and @($h.cues).Count -eq 2 -and $h.cues[0].frame -eq 40 -and $h.cues[1].frame -eq 90)
+  $r = Tool cmd --pid $b.id film vehicle cue 8 explode 10
+  Check 'film vehicle cue: an actor is no vehicle' ($r.code -ne 0 -and "$($r.json.error)" -match 'no vehicle 8')
+  $r = Tool cmd --pid $b.id film vehicle cue 3 explode -5
+  Check 'film vehicle cue: before frame 0 is refused' ($r.code -ne 0)
+  $r = Tool cmd --pid $b.id film vehicle cue 3 sink 10
+  Check 'film vehicle cue: another kind is a usage error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage: film vehicle')
+  $r = Tool cmd --pid $b.id film vehicle uncue 3 77
+  Check 'film vehicle uncue: a frame with none is refused' ($r.code -ne 0 -and "$($r.json.error)" -match 'no cue at frame 77')
+  $r = Tool cmd --pid $b.id film vehicle uncue 3 40
+  $h = @($r.json.vehicles | Where-Object { $_.item -eq 3 })[0]
+  Check 'film vehicle uncue: takes one away' ($r.code -eq 0 -and @($h.cues).Count -eq 1 -and $h.cues[0].frame -eq 90)
+  $r = Tool cmd --pid $b.id film vehicle uncue 3 90
+  Check 'film vehicle uncue: and the last' ($r.code -eq 0 -and @((@($r.json.vehicles | Where-Object { $_.item -eq 3 })[0]).cues).Count -eq 0)
   $r = Tool cmd --pid $b.id film drive at 3 50
   Check 'film drive at: a vehicle without drives stands on its mark' ($r.code -eq 0 -and $r.json.track -eq $false -and
     [math]::Abs($r.json.x - 200) -lt 0.001 -and [math]::Abs($r.json.y - 30.08) -lt 0.001)

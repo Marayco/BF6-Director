@@ -1345,6 +1345,31 @@ def test_a_vehicle_on_its_drive() -> None:
           and both[0].get("where") == drive.get("where"))
 
 
+def test_a_vehicles_explosions() -> None:
+    # "vehicle-cue": the tank with two Explode cues (frames 260 and 420), its page and its lane. Explode here
+    # puts one at the playhead; a row's Here moves it; its x takes it away; every one is a step of undo.
+    start = lab("wait", state="vehicle-cue")
+    tank = tank_of(start)
+    check("the lab has the tank with its two cues", tank.get("cues") == [260, 420])
+    check("a burst on its lane for each", all(named(start, f"cue:{tank.get('id')}:{i}")[2] > 0 for i in range(2)))
+    explode = named(start, "cue-explode")
+    check("the page has Explode here", explode[2] > explode[0])
+    added = lab(f"move {middle_of(explode)}; down; up; wait", state="vehicle-cue")
+    check("Explode here puts a cue at the playhead (340), in order", tank_of(added).get("cues") == [260, 340, 420])
+    again = lab(f"move {middle_of(explode)}; down; up; wait; move {middle_of(explode)}; down; up; wait", state="vehicle-cue")
+    check("and not a second at the same frame", tank_of(again).get("cues") == [260, 340, 420])
+    undone = lab(f"move {middle_of(explode)}; down; up; wait; run undo; wait", state="vehicle-cue")
+    check("one undo takes it away again", tank_of(undone).get("cues") == [260, 420])
+    here = named(start, "cue-here:0")
+    moved = lab(f"move {middle_of(here)}; down; up; wait", state="vehicle-cue")
+    check("Here moves the first cue to the playhead", tank_of(moved).get("cues") == [340, 420])
+    gone = named(start, "cue-remove:0")
+    removed = lab(f"move {middle_of(gone)}; down; up; wait", state="vehicle-cue")
+    check("the x takes a cue away", tank_of(removed).get("cues") == [420])
+    back = lab(f"move {middle_of(gone)}; down; up; wait; run undo; wait", state="vehicle-cue")
+    check("and one undo brings it back", tank_of(back).get("cues") == [260, 420])
+
+
 def test_drive_lanes() -> None:
     # "vehicle-drive-lanes": the tank with a drive from 60, a Marauder with drives from 30 and 400 (91 m, long
     # enough for it to reach its speed and more).
@@ -1937,7 +1962,7 @@ def main() -> int:
              test_copying_performances, test_moving_an_actor_in_time, test_recasting_an_actor, test_poses,
              test_favourite_and_recent_clips, test_vehicles_and_walks, test_turning_a_vehicle,
              test_dragging_a_vehicle, test_the_vehicle_pickers_list, test_vehicles_give_way, test_drawing_a_drive,
-             test_drawing_a_flight, test_a_vehicle_on_its_drive, test_drive_lanes, test_a_drive_running_into_something,
+             test_drawing_a_flight, test_a_vehicle_on_its_drive, test_a_vehicles_explosions, test_drive_lanes, test_a_drive_running_into_something,
              test_the_drive_tool_gives_way]
     # The longest go first (drawing a drive runs the lab 24 times, the walk tool 21, the key list and the
     # timeline 13).
