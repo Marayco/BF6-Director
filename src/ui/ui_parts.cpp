@@ -1,8 +1,10 @@
 #include "ui/ui_parts.h"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 #include "ui/ui_style.h"
 
@@ -40,6 +42,23 @@ void FocusRim(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding) {
 
 void Note(ImFont* font, float x, float y, float width, const char* text) {
   Note(font, x, y, width, text, color::kTextFaint);
+}
+
+void GlowPath(ImDrawList* list, const std::vector<std::vector<ImVec2>>& runs, ImU32 line, float width, bool lit, float scale) {
+  const auto px = [scale](float units) { return std::round(units * scale); };
+  // The glow under it.
+  const ImU32 wash = lit ? color::Accent() : IM_COL32(255, 255, 255, 255);
+  constexpr float kGlow[][2] = {{24.0f, 9.0f}, {16.0f, 14.0f}, {10.0f, 22.0f}, {6.0f, 32.0f}};
+  for (const std::vector<ImVec2>& run : runs) {
+    if (run.size() < 2) continue;
+    const int n = static_cast<int>(run.size());
+    for (const auto& glow : kGlow) {
+      const uint32_t alpha = static_cast<uint32_t>(glow[1] * (lit ? 1.0f : 0.6f));
+      list->AddPolyline(run.data(), n, WithAlpha(wash, alpha), ImDrawFlags_None, px(glow[0]) + width);
+    }
+    list->AddPolyline(run.data(), n, IM_COL32(0, 0, 0, 120), ImDrawFlags_None, width + px(2));
+    list->AddPolyline(run.data(), n, line, ImDrawFlags_None, width);
+  }
 }
 
 void Note(ImFont* font, float x, float y, float width, const char* text, ImU32 colour) {

@@ -75,6 +75,7 @@ void DirectorUi::StartPickingLight() {
   if (placing_) EndPlacing(false);
   if (following_) EndFollowing(true);
   if (walk_actor_ != 0) EndWalkTool();
+  if (drive_vehicle_ != 0) EndDriveTool(true);   // drive_tool.cpp: the drive drawn so far stays
   // vehicles_ui.cpp: the vehicles leave the picture's clicks to the lights while one is picked, so one
   // carried is put down, as Select your actor puts it down, and one turned with the mouse keeps its turn.
   if (placing_vehicle_) EndPlacingVehicle(true);

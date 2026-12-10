@@ -1084,6 +1084,410 @@ def test_vehicles_give_way() -> None:
     check("picking a light puts down the vehicle carried", carried.get("placing_vehicle") == 0 and len(vehicles(carried)) == 3)
 
 
+# --- Vehicles' drives. The lab bakes the drives on flat ground with nobody in the
+# way (Host::DriveTracksNow); a test reads what the editor drew from the boxes it noted, and holds it to
+# what the lab works out on its own (VehiclesJson: each drive's points, where its track has the vehicle).
+
+def drives_of(one: dict) -> list:
+    return one.get("drives") or []
+
+
+def tank_of(result: dict) -> dict:
+    return vehicle(result, "M1 Abrams")
+
+
+def point_at(drive: dict, index: int) -> str:
+    """A point of a drive where the picture shows it."""
+    x, y = (drive.get("at") or [])[index]
+    return f"{x:.0f},{y:.0f}"
+
+
+def centre(rect: tuple) -> tuple:
+    return ((rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2)
+
+
+def screen_apart(a, b) -> float:
+    return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def moved_by(before: dict, after: dict) -> tuple:
+    return tuple(a - b for a, b in zip(where(after), where(before)))
+
+
+def test_drawing_a_drive() -> None:
+    # "vehicles-apart": the M1 Abrams ahead to the right, a UH-60 far off to the left, the Vehicle page on the tank;
+    # the playhead at 240.
+    start = lab("wait", state="vehicles-apart")
+    tank, heli = tank_of(start), vehicle(start, "UH-60 Black Hawk")
+    check("the tank has no drive to begin with", drives_of(tank) == [] and start.get("drive_tool") == 0)
+    a, b, c = in_picture(start, 0.35, 0.62), in_picture(start, 0.25, 0.55), in_picture(start, 0.15, 0.58)
+    draw_two = f"run draw-drive; wait; move {a}; down; up; wait; move {b}; down; up; wait"
+
+    on = lab("run draw-drive; wait", state="vehicles-apart")
+    check("Draw a drive turns the tool on for the vehicle shown", on.get("drive_tool") == tank.get("id"))
+    plain = lab(f"move {a}; down; up; wait", state="vehicles-apart")
+    check("without the tool a click on the ground makes no drive", drives_of(tank_of(plain)) == [])
+
+    two = lab(draw_two, state="vehicles-apart")
+    drawn = drives_of(tank_of(two))
+    check("each click on the ground adds a point to one drive", len(drawn) == 1 and drawn[0].get("points") == 2)
+    check("the drive sets off at the playhead", bool(drawn) and drawn[0].get("start") == start.get("playhead"))
+    check("it lasts as long as its path takes at the tank's own speed",
+          bool(drawn) and drawn[0].get("frames", 0) > 60 and drawn[0].get("speed") == 0)
+    check("the drive is one undo step", two.get("undo") == "Draw drive")
+    check("the tank keeps its mark", same_place(tank_of(two), tank))
+    check("and the tool stays on", two.get("drive_tool") == tank.get("id"))
+
+    # With the tool on, a press on a vehicle's own ground is a point of the drive: nothing is taken or dragged.
+    pressed = lab(f"run draw-drive; wait; move {on_screen(tank)}; down; wait; move {on_screen(tank, 40)}; wait; up; wait",
+                  state="vehicles-apart")
+    check("with the tool a press on the tank's ground adds a point", len(drives_of(tank_of(pressed))) == 1 and
+          drives_of(tank_of(pressed))[0].get("points") == 1)
+    check("and does not drag the tank", same_place(tank_of(pressed), tank))
+    other = lab(f"run draw-drive; wait; move {on_screen(heli)}; down; up; wait", state="vehicles-apart")
+    check("a click on another vehicle adds a point too, and does not show that one",
+          len(drives_of(tank_of(other))) == 1 and other.get("shown_vehicle") == tank.get("id")
+          and same_place(vehicle(other, "UH-60 Black Hawk"), heli))
+
+    entered = lab(f"{draw_two}; enter; enter up; wait; move {c}; down; up; wait", state="vehicles-apart")
+    check("Enter ends the drawing: the drive stays, the next click adds nothing",
+          len(drives_of(tank_of(entered))) == 1 and drives_of(tank_of(entered))[0].get("points") == 2
+          and entered.get("drive_tool") == 0)
+    twice = lab(f"run draw-drive; wait; move {a}; down; up; wait; move {b}; down; up; down; up; wait; move {c}; down; up; wait",
+                state="vehicles-apart")
+    check("so does a double click, which adds no point of its own",
+          len(drives_of(tank_of(twice))) == 1 and drives_of(tank_of(twice))[0].get("points") == 2
+          and twice.get("drive_tool") == 0)
+    right = lab(f"run draw-drive; wait; move {a}; down; up; wait; rdown; rup; wait; move {b}; down; up; wait",
+                state="vehicles-apart")
+    check("and a right click", len(drives_of(tank_of(right))) == 1 and drives_of(tank_of(right))[0].get("points") == 1
+          and right.get("drive_tool") == 0)
+    # The right button held and moved flies the camera (MGSV Director's keys): the drawing goes on after it.
+    flown = lab(f"run draw-drive; wait; move {a}; down; up; wait; rdown; move {b}; wait; move {c}; wait; rup; wait; "
+                f"move {b}; down; up; wait", state="vehicles-apart")
+    check("but a right drag, flying the camera, does not: the next click is the drive's next point",
+          flown.get("drive_tool") == tank.get("id") and len(drives_of(tank_of(flown))) == 1
+          and drives_of(tank_of(flown))[0].get("points") == 2)
+
+    given_up = lab(f"{draw_two}; esc; esc up; wait", state="vehicles-apart")
+    check("Esc gives the drive being drawn up whole", drives_of(tank_of(given_up)) == [] and given_up.get("drive_tool") == 0)
+    check("with nothing of it to undo or redo",
+          given_up.get("undo") == start.get("undo") and given_up.get("can_redo") == start.get("can_redo"))
+    undone = "run add-camera; wait; run undo; wait"
+    redo = lab(undone, state="vehicles-apart")
+    kept = lab(f"{undone}; {draw_two}; esc; esc up; wait", state="vehicles-apart")
+    check("Esc gives back what there was to redo before the drive",
+          redo.get("can_redo") is True and kept.get("can_redo") is True and kept.get("redo") == redo.get("redo"))
+    back = "key backspace; key backspace up; wait"
+    one_back = lab(f"{draw_two}; {back}", state="vehicles-apart")
+    check("Backspace takes the last point back, and the tool stays on",
+          len(drives_of(tank_of(one_back))) == 1 and drives_of(tank_of(one_back))[0].get("points") == 1
+          and one_back.get("drive_tool") == tank.get("id"))
+    all_back = lab(f"{draw_two}; {back}; {back}; move {c}; down; up; wait", state="vehicles-apart")
+    check("Backspace on the last point takes the drive; the next click starts it again",
+          len(drives_of(tank_of(all_back))) == 1 and drives_of(tank_of(all_back))[0].get("points") == 1)
+    deleted = lab(f"{draw_two}; run unkey; wait", state="vehicles-apart")
+    check("Delete while drawing takes the last point back too",
+          len(drives_of(tank_of(deleted))) == 1 and drives_of(tank_of(deleted))[0].get("points") == 1)
+
+    # The user's Ctrl+Z of 2026-12-08 with the walk tool (it read past the end of his walks): the same for drives.
+    mid = lab(f"{draw_two}; run undo; wait; wait", state="vehicles-apart")
+    check("undo while drawing takes the drive away and the editor goes on", bool(mid) and drives_of(tank_of(mid)) == [])
+    fresh = lab(f"{draw_two}; run undo; wait; move {c}; down; up; wait", state="vehicles-apart")
+    check("and the tool's next click starts a new drive",
+          len(drives_of(tank_of(fresh))) == 1 and drives_of(tank_of(fresh))[0].get("points") == 1)
+    again = lab(f"{draw_two}; enter; enter up; wait; run draw-drive; wait; move {c}; down; up; wait", state="vehicles-apart")
+    first, second = (drives_of(tank_of(again)) + [{}, {}])[:2]
+    check("the tool again draws a second drive, after the first",
+          len(drives_of(tank_of(again))) == 2 and second.get("start", 0) >= first.get("start", 0) + first.get("frames", 0))
+
+    late = lab(f"run to-end; wait; {draw_two}", state="vehicles-apart")
+    late_drives = drives_of(tank_of(late))
+    check("a drive past the end of the film makes the film long enough for it",
+          len(late_drives) == 1 and late.get("length") == late_drives[0].get("start", 0) + late_drives[0].get("frames", 0)
+          and late.get("length", 0) > start.get("length", 0))
+
+    point = lab(f"{draw_two}; enter; enter up; wait", state="vehicles-apart")
+    drive = (drives_of(tank_of(point)) or [{}])[0]
+    dragged = lab(f"{draw_two}; enter; enter up; wait; move {point_at(drive, 1)}; down; wait; move {c}; wait; up; wait",
+                  state="vehicles-apart")
+    moved = (drives_of(tank_of(dragged)) or [{}])[0]
+    check("a point of the shown vehicle's drive is dragged along the ground",
+          moved.get("points") == 2 and apart(moved.get("where", [[0, 0, 0]] * 2)[1], drive.get("where", [[0, 0, 0]] * 2)[1]) > 1
+          and apart(moved.get("where", [[0, 0, 0]])[0], drive.get("where", [[0, 0, 0]])[0]) < 0.001)
+    check("in one undo step, the tank left where it stands",
+          dragged.get("undo") == "Move drive point" and same_place(tank_of(dragged), tank))
+    picked = lab(f"{draw_two}; enter; enter up; wait; move {point_at(drive, 1)}; down; up; wait; run unkey; wait",
+                 state="vehicles-apart")
+    check("Delete after a click on a point removes that point, and leaves the tank",
+          len(drives_of(tank_of(picked))) == 1 and drives_of(tank_of(picked))[0].get("points") == 1
+          and len(vehicles(picked)) == 2)
+
+
+def test_drawing_a_flight() -> None:
+    # "vehicle-flight": a UH-60 with a flight of three points 20 m up, from frame 60; the camera looks a little up.
+    start = lab("wait", state="vehicle-flight")
+    heli = vehicle(start, "UH-60 Black Hawk")
+    flight = (drives_of(heli) or [{}])[0]
+    check("the lab's helicopter has its flight", flight.get("points") == 3)
+    ground = heli.get("y", 0.0)
+    a, b = in_picture(start, 0.30, 0.82), in_picture(start, 0.20, 0.76)
+
+    def new_points(result: dict) -> list:
+        found = drives_of(vehicle(result, "UH-60 Black Hawk"))
+        return found[1].get("where", []) if len(found) == 2 else []
+
+    one = lab(f"run draw-drive; wait; move {a}; down; up; wait", state="vehicle-flight")
+    points = new_points(one)
+    check("a flight's new point is 30 m over the ground under the pointer, a helicopter's height",
+          len(points) == 1 and abs(points[0][1] - (ground + 30)) < 0.01)
+    chip = lab("run draw-drive; wait", state="vehicle-flight")
+    plus, minus = named(chip, "drive:height+"), named(chip, "drive:height-")
+    check("the tool's chip has a height's - and +", plus[2] > plus[0] and minus[2] > minus[0]
+          and within(plus, box(chip, "monitor_at")))
+    higher = new_points(lab(f"run draw-drive; wait; move {middle_of(plus)}; down; up; wait; move {a}; down; up; wait",
+                            state="vehicle-flight"))
+    check("+ puts the next point 5 m higher", len(higher) == 1 and abs(higher[0][1] - (ground + 35)) < 0.01)
+    lower = new_points(lab(f"run draw-drive; wait; move {middle_of(minus)}; down; up; wait; move {a}; down; up; wait",
+                           state="vehicle-flight"))
+    check("- 5 m lower", len(lower) == 1 and abs(lower[0][1] - (ground + 25)) < 0.01)
+    wheeled = new_points(lab(f"run draw-drive; wait; move {a}; wheel 2; wait; down; up; wait", state="vehicle-flight"))
+    check("the wheel over the picture changes the height too", len(wheeled) == 1 and abs(wheeled[0][1] - (ground + 40)) < 0.01)
+    both = new_points(lab(f"run draw-drive; wait; move {a}; down; up; wait; move {middle_of(plus)}; down; up; wait; "
+                          f"move {b}; down; up; wait", state="vehicle-flight"))
+    check("a height changed while drawing is the next point's; the one put down keeps its own",
+          len(both) == 2 and abs(both[0][1] - (ground + 30)) < 0.01 and abs(both[1][1] - (ground + 35)) < 0.01)
+
+    # Each point of a flight is drawn up in the air with a stalk down to its shadow on the ground.
+    heli_id = heli.get("id")
+    lifted, shadow = named(start, f"drive-point:{heli_id}:0:0"), named(start, f"drive-shadow:{heli_id}:0:0")
+    check("a flight's point is drawn where it flies", lifted[2] > lifted[0] and
+          screen_apart(centre(lifted), flight.get("at", [[0, 0]])[0]) < 2)
+    check("with its shadow below it on the ground", shadow[2] > shadow[0] and centre(shadow)[1] > centre(lifted)[1] + 10)
+
+    raise_button, lower_button = named(start, "drive:raise"), named(start, "drive:lower")
+    check("the page raises and lowers a flight", within(raise_button, box(start, "properties_at"))
+          and within(lower_button, box(start, "properties_at")))
+    raised = (drives_of(vehicle(lab(f"move {middle_of(raise_button)}; down; up; wait", state="vehicle-flight"),
+                                "UH-60 Black Hawk")) or [{}])[0]
+    check("Raise lifts every point of it 5 m", [round(p[1] - q[1], 3) for p, q in zip(raised.get("where", []), flight.get("where", []))]
+          == [5.0, 5.0, 5.0])
+    lowered = (drives_of(vehicle(lab(f"move {middle_of(lower_button)}; down; up; wait", state="vehicle-flight"),
+                                 "UH-60 Black Hawk")) or [{}])[0]
+    check("Lower brings them 5 m down", [round(p[1] - q[1], 3) for p, q in zip(lowered.get("where", []), flight.get("where", []))]
+          == [-5.0, -5.0, -5.0])
+    rolling = named(start, "drive:rolling-start")
+    rolled = (drives_of(vehicle(lab(f"move {middle_of(rolling)}; down; up; wait", state="vehicle-flight"),
+                                "UH-60 Black Hawk")) or [{}])[0]
+    check("Rolling start sets it off at speed", flight.get("rolling_start") is False and rolled.get("rolling_start") is True
+          and rolled.get("frames", 0) < flight.get("frames", 0))
+
+
+def test_a_vehicle_on_its_drive() -> None:
+    # "vehicle-drive": the M1 Abrams with a drive of three points from frame 60 (29 m), the playhead at 340.
+    start = lab("wait", state="vehicle-drive")
+    tank = tank_of(start)
+    drive = (drives_of(tank) or [{}])[0]
+    track_at, mark_at = tank.get("track_at") or [-1, -1], tank.get("at") or [-1, -1]
+    check("the lab has the tank on its drive at the playhead", tank.get("tracked") is True and screen_apart(track_at, mark_at) > 20)
+    check("away from the drive's points (the test presses on it there)",
+          all(screen_apart(track_at, p) > 14 for p in drive.get("at", [])))
+    drawn = named(start, f"vehicle:{tank.get('id')}")
+    check("the editor draws it where its track has it, not on its mark", screen_apart(centre(drawn), track_at) < 2)
+    mark = named(start, f"vehicle-mark:{tank.get('id')}")
+    check("and its mark dim where it set off", screen_apart(centre(mark), mark_at) < 2)
+    home = lab("run to-start; wait", state="vehicle-drive")
+    check("before its drive it stands on its mark", screen_apart(centre(named(home, f"vehicle:{tank.get('id')}")), mark_at) < 2)
+
+    press = f"{track_at[0]:.0f},{track_at[1]:.0f}"
+    to = f"{track_at[0] + 40:.0f},{track_at[1] + 12:.0f}"
+    dragged = lab(f"move {press}; down; wait; move {to}; wait; up; wait", state="vehicle-drive")
+    after = tank_of(dragged)
+    shift = moved_by(tank, after)
+    check("a drag of a vehicle with a drive moves it", math.hypot(shift[0], shift[2]) > 0.5 and dragged.get("undo") == "Move vehicle")
+    new_points = (drives_of(after) or [{}])[0].get("where", [])
+    check("and every point of its drive with it, by as much",
+          len(new_points) == 3 and all(apart(tuple(q[i] - p[i] for i in range(3)), shift) < 0.001
+                                       for p, q in zip(drive.get("where", []), new_points)))
+    check("its drive starts when it did", (drives_of(after) or [{}])[0].get("start") == drive.get("start"))
+    alone = lab(f"alt on; move {press}; down; wait; move {to}; wait; up; wait; alt off", state="vehicle-drive")
+    check("with Alt held the mark moves alone",
+          math.hypot(*moved_by(tank, tank_of(alone))[::2]) > 0.5
+          and (drives_of(tank_of(alone)) or [{}])[0].get("where") == drive.get("where"))
+    undone = lab(f"move {press}; down; wait; move {to}; wait; up; wait; run undo; wait", state="vehicle-drive")
+    check("one undo puts the mark and the drive back", same_place(tank_of(undone), tank)
+          and (drives_of(tank_of(undone)) or [{}])[0].get("where") == drive.get("where"))
+
+    # Its speed on its page: the slider's ends are the slowest and the fastest a tank goes.
+    speed = named(start, "drive:speed")
+    check("the page has the drive's speed", within(speed, box(start, "properties_at")))
+    slow = lab(f"move {speed[0] + 1:.0f},{(speed[1] + speed[3]) / 2:.0f}; down; up; wait", state="vehicle-drive")
+    fast = lab(f"move {speed[2] - 1:.0f},{(speed[1] + speed[3]) / 2:.0f}; down; up; wait", state="vehicle-drive")
+    slow_drive, fast_drive = (drives_of(tank_of(slow)) or [{}])[0], (drives_of(tank_of(fast)) or [{}])[0]
+    check("the slowest makes it longer", 0 < slow_drive.get("speed", 0) < 1.5 and slow_drive.get("frames", 0) > drive.get("frames", 0))
+    # 29 m is too short for a tank to gather its own 8 m/s (core/drive_plan.h DriveSeconds): asked to go faster
+    # it still takes as long, as a real one would. A drive long enough is made quicker (test_drive_lanes).
+    check("the fastest is kept, and a drive too short to reach it takes as long as before",
+          fast_drive.get("speed", 0) > 18 and fast_drive.get("frames", 0) == drive.get("frames", 0))
+    check("each one undo step", slow.get("undo") == "Change drive speed")
+    removed = lab(f"move {middle_of(named(start, 'drive:remove'))}; down; up; wait", state="vehicle-drive")
+    check("Remove takes the drive away and leaves the tank", drives_of(tank_of(removed)) == [] and same_place(tank_of(removed), tank))
+
+    # "vehicle-drive-tool": the same, the tool on, the playhead inside the drive. A drive drawn now cannot set off
+    # while the tank is still on the first: it goes where that one ends (core/drive_plan.h SettleDrives).
+    tool = lab("wait", state="vehicle-drive-tool")
+    check("the tool's chip is up for the tank", tool.get("drive_tool") == tank.get("id")
+          and within(named(tool, "drive:done"), box(tool, "monitor_at")))
+    second = lab(f"move {in_picture(tool, 0.30, 0.80)}; down; up; wait", state="vehicle-drive-tool")
+    both = drives_of(tank_of(second))
+    check("a drive drawn from inside another sets off where that one ends",
+          len(both) == 2 and both[1].get("start") == both[0].get("start", 0) + both[0].get("frames", 0)
+          and both[0].get("where") == drive.get("where"))
+
+
+def test_drive_lanes() -> None:
+    # "vehicle-drive-lanes": the tank with a drive from 60, a Marauder with drives from 30 and 400 (91 m, long
+    # enough for it to reach its speed and more).
+    start = lab("wait", state="vehicle-drive-lanes")
+    tank, car = tank_of(start), vehicle(start, "Marauder")
+    t, c = tank.get("id"), car.get("id")
+    bars = {name: named(start, name) for name in (f"drive-bar:{t}:0", f"drive-bar:{c}:0", f"drive-bar:{c}:1")}
+    timeline = box(start, "timeline_at")
+    check("each drive is a bar on the timeline", all(within(bar, timeline) for bar in bars.values()))
+    tank_lane, car_lane = named(start, f"track:{t}"), named(start, f"track:{c}")
+    check("in its vehicle's own lane", tank_lane[3] > tank_lane[1] and car_lane[1] >= tank_lane[3] - 1 and
+          all(lane[1] - 1 <= centre(bars[name])[1] <= lane[3] + 1
+              for name, lane in ((f"drive-bar:{t}:0", tank_lane), (f"drive-bar:{c}:0", car_lane), (f"drive-bar:{c}:1", car_lane))))
+    second = drives_of(car)[1] if len(drives_of(car)) == 2 else {}
+    bar = bars[f"drive-bar:{c}:1"]
+    per_frame = (bar[2] - bar[0]) / max(1, second.get("frames", 1))
+    lane_x = bar[0] - second.get("start", 0) * per_frame
+    mid = centre(bar)
+    check("its bar is as long as the drive lasts", second.get("frames", 0) > 30 and per_frame > 0.2)
+
+    def dragged_to(frame: float) -> str:
+        return f"{mid[0] + (frame - second.get('start', 0)) * per_frame:.1f},{mid[1]:.0f}"
+
+    moved = lab(f"move {mid[0]:.1f},{mid[1]:.0f}; down; wait; move {dragged_to(372)}; wait; up; wait", state="vehicle-drive-lanes")
+    check("a drag moves the drive's start", near((drives_of(vehicle(moved, "Marauder")) + [{}, {}])[1].get("start"), 372, 1))
+    check("in one undo step", moved.get("undo") == "Move drive")
+    check("and picks it", moved.get("drive_picked") == [c, 1])
+    # The key at 330 is two frames off: it lands on it (core/timeline_snap.h), Alt held it does not.
+    snapped = lab(f"move {mid[0]:.1f},{mid[1]:.0f}; down; wait; move {dragged_to(332)}; wait; up; wait", state="vehicle-drive-lanes")
+    check("near a key it snaps to it", (drives_of(vehicle(snapped, "Marauder")) + [{}, {}])[1].get("start") == 330)
+    free = lab(f"alt on; move {mid[0]:.1f},{mid[1]:.0f}; down; wait; move {dragged_to(332)}; wait; up; wait; alt off",
+               state="vehicle-drive-lanes")
+    check("Alt held, it goes where the pointer says", near((drives_of(vehicle(free, "Marauder")) + [{}, {}])[1].get("start"), 332, 1))
+
+    # A vehicle drives one drive at a time (core/drive_plan.h SettleDrives): dragged onto the drive before it, a
+    # drive waits for that one to end; one slowed until it would run into the next pushes that one along.
+    first = (drives_of(car) + [{}])[0]
+    first_end = first.get("start", 0) + first.get("frames", 0)
+    onto = lab(f"alt on; move {mid[0]:.1f},{mid[1]:.0f}; down; wait; move {dragged_to(first.get('start', 0) + 40)}; wait; up; wait; "
+               f"alt off", state="vehicle-drive-lanes")
+    waited = drives_of(vehicle(onto, "Marauder")) + [{}, {}]
+    check("dragged onto the drive before it, it sets off where that one ends",
+          first_end > 40 and waited[1].get("start") == first_end and waited[0].get("start") == first.get("start"))
+    check("and stays the one picked", onto.get("drive_picked") == [c, 1])
+    first_bar = bars[f"drive-bar:{c}:0"]
+    row_y = centre(first_bar)[1]
+    past_next = lane_x + (second.get("start", 0) + 100) * per_frame
+    pushed = lab(f"alt on; move {first_bar[2] - 2:.1f},{row_y:.0f}; down; wait; move {past_next:.1f},{row_y:.0f}; wait; up; wait; "
+                 f"alt off", state="vehicle-drive-lanes")
+    slowed = drives_of(vehicle(pushed, "Marauder")) + [{}, {}]
+    check("its end dragged past the next drive's start pushes that one along",
+          slowed[0].get("start", 0) + slowed[0].get("frames", 0) > second.get("start", 0)
+          and slowed[1].get("start") == slowed[0].get("start", 0) + slowed[0].get("frames", 0)
+          and slowed[1].get("frames") == second.get("frames"))
+
+    end = f"{bar[2] - 2:.1f},{mid[1]:.0f}"
+    shorter = lab(f"move {end}; down; wait; move {bar[2] - 2 - 20 * per_frame:.1f},{mid[1]:.0f}; wait; up; wait",
+                  state="vehicle-drive-lanes")
+    quick = (drives_of(vehicle(shorter, "Marauder")) + [{}, {}])[1]
+    check("its end dragged in makes it go faster", quick.get("speed", 0) > 14 and quick.get("frames", 0) < second.get("frames", 0))
+    check("as one undo step", shorter.get("undo") == "Change drive speed")
+    longer = lab(f"move {end}; down; wait; move {bar[2] - 2 + 30 * per_frame:.1f},{mid[1]:.0f}; wait; up; wait",
+                 state="vehicle-drive-lanes")
+    slow = (drives_of(vehicle(longer, "Marauder")) + [{}, {}])[1]
+    check("dragged out, slower", 0 < slow.get("speed", 0) < 14 and slow.get("frames", 0) > second.get("frames", 0))
+    past = lab(f"move {end}; down; wait; move {bar[0] + 3:.1f},{mid[1]:.0f}; wait; up; wait", state="vehicle-drive-lanes")
+    fastest = (drives_of(vehicle(past, "Marauder")) + [{}, {}])[1]
+    # It cannot do 91 m in a few frames: it goes as fast as makes the run shortest (faster than that it would
+    # spend longer gathering and losing speed than it gains, core/drive_plan.h SpeedForSeconds), and its bar
+    # stays as long as that takes.
+    check("dragged in past what it can make, it goes as quick as it can, and its bar is as long as that takes",
+          14 < fastest.get("speed", 0) <= 33 and 3 < fastest.get("frames", 0) <= quick.get("frames", 0))
+    further = lab(f"move {end}; down; wait; move {bar[0] + 3:.1f},{mid[1]:.0f}; wait; move {bar[0] + 1:.1f},{mid[1]:.0f}; wait; "
+                  f"up; wait", state="vehicle-drive-lanes")
+    check("further in it stays at its shortest",
+          (drives_of(vehicle(further, "Marauder")) + [{}, {}])[1].get("frames") == fastest.get("frames"))
+    check("a bar's drag leaves the other vehicle's drive as it was",
+          (drives_of(tank_of(past)) or [{}])[0].get("start") == (drives_of(tank) or [{}])[0].get("start"))
+
+    jumped = lab(f"move {mid[0]:.1f},{mid[1]:.0f}; down; up; down; up; wait", state="vehicle-drive-lanes")
+    check("a double click on a bar goes to the drive's start", jumped.get("playhead") == second.get("start"))
+    removed = lab(f"move {mid[0]:.1f},{mid[1]:.0f}; down; up; wait; run unkey; wait", state="vehicle-drive-lanes")
+    check("Delete after a click on a bar removes that drive", len(drives_of(vehicle(removed, "Marauder"))) == 1
+          and (drives_of(vehicle(removed, "Marauder")) or [{}])[0].get("start") == (drives_of(car) or [{}])[0].get("start"))
+    check("and leaves the vehicle", len(vehicles(removed)) == 2 and removed.get("drive_picked") == [0, -1])
+    shown = lab(f"move {centre(car_lane)[0]:.0f},{centre(car_lane)[1]:.0f}; down; up; wait", state="vehicle-drive-lanes")
+    check("a click on a vehicle's lane name shows it on its page", shown.get("shown_vehicle") == c)
+    check("the lab's frame width agrees with the lane", abs(lane_x - (bars[f"drive-bar:{c}:0"][0]
+                                                                    - (drives_of(car) or [{}])[0].get("start", 0) * per_frame)) < 2)
+
+
+def test_a_drive_running_into_something() -> None:
+    # "vehicle-drive-clash": the tank's drive from frame 30 runs into a UH-60 standing across its way, past Actor 1.
+    start = lab("wait", state="vehicle-drive-clash")
+    tank, heli = tank_of(start), vehicle(start, "UH-60 Black Hawk")
+    him = (actors(start) or [{}])[0]
+    clashes = [one for one in start.get("clashes", []) if one.get("item") == tank.get("id")]
+    check("the bake holds the tank where it would run into the helicopter",
+          len(clashes) == 1 and clashes[0].get("blocker") == heli.get("id") and clashes[0].get("still") is False)
+    warned = [one for one in start.get("drive_warnings", []) if one.get("item") == tank.get("id") and one.get("actor") == him.get("id")]
+    check("and tells of the actor it passes through", len(warned) >= 1)
+    note = named(start, "drive:clash")
+    check("the page says where it stops, and why", within(note, box(start, "properties_at")))
+    went = lab(f"move {middle_of(note)}; down; up; wait", state="vehicle-drive-clash")
+    check("a click on it goes to where it stops", bool(clashes) and went.get("playhead") == clashes[0].get("frame"))
+    warning = named(start, "drive:warning:0")
+    check("the page tells of the actor", within(warning, box(start, "properties_at")))
+    first_warned = min((one.get("frame", 0) for one in warned), default=-1)
+    told = lab(f"move {middle_of(warning)}; down; up; wait", state="vehicle-drive-clash")
+    check("a click on that goes to where it reaches him", told.get("playhead") == first_warned)
+    marker = named(start, f"clash:{tank.get('id')}")
+    check("the picture marks where it stops", within(marker, box(start, "monitor_at"), slack=20))
+    lanes = named(start, f"track:{him.get('id')}"), named(start, f"track:{tank.get('id')}")
+    check("the vehicles' lanes come after the actors'", lanes[0][3] > lanes[0][1] and lanes[1][1] >= lanes[0][3] - 1)
+
+
+def test_the_drive_tool_gives_way() -> None:
+    # "vehicle-walk": Actor 1 on his mark, the tank ahead to his right; the Actor page on him.
+    start = lab("wait", state="vehicle-walk")
+    clear = in_picture(start, 0.40, 0.86)
+    walk_then = lab(f"run draw-drive; wait; run draw-walk; wait; move {clear}; down; up; wait", state="vehicle-walk")
+    check("the walk tool ends the drive tool", walk_then.get("drive_tool") == 0 and len(walks(walk_then)) == 1
+          and drives_of(tank_of(walk_then)) == [])
+    drive_then = lab(f"run draw-walk; wait; run draw-drive; wait; move {clear}; down; up; wait", state="vehicle-walk")
+    check("and the drive tool the walk tool", drive_then.get("drive_tool") == tank_of(start).get("id")
+          and walks(drive_then) == [] and len(drives_of(tank_of(drive_then))) == 1)
+
+    apart_ = lab("wait", state="vehicles-apart")
+    lit = lab("run draw-drive; wait; run add-light; wait", state="vehicles-apart")
+    check("picking a light ends the drive tool", lit.get("drive_tool") == 0)
+    gone = lab(f"run draw-drive; wait; move {in_picture(apart_, 0.35, 0.62)}; down; up; wait; run remove-vehicle; wait",
+               state="vehicles-apart")
+    check("removing the vehicle ends its drive tool", gone.get("drive_tool") == 0 and len(vehicles(gone)) == 1)
+
+    gun = lab("wait", state="vehicle-gun")
+    check("a gun's page has no Draw a drive", named(gun, "drive:draw") == (0, 0, 0, 0) and len(vehicles(gun)) == 1)
+    tried = lab("run draw-drive; wait", state="vehicle-gun")
+    check("and the action says it stays where it is put",
+          tried.get("drive_tool") == 0 and "stays where it is put" in tried.get("said", ""))
+    tank_page = lab("wait", state="vehicle-drive")
+    check("a tank's page has Draw a drive", within(named(tank_page, "drive:draw"), box(tank_page, "properties_at")))
+
+
 def test_the_panels_edges() -> None:
     # The outliner's right edge, the properties panel's left edge and the timeline's top drag their
     # panel's size; a double click gives it back to the layout. The top bar is the window's title
@@ -1532,9 +1936,12 @@ def main() -> int:
              test_a_camera_that_works_with_an_actor, test_an_actors_menu, test_duplicating_an_actor,
              test_copying_performances, test_moving_an_actor_in_time, test_recasting_an_actor, test_poses,
              test_favourite_and_recent_clips, test_vehicles_and_walks, test_turning_a_vehicle,
-             test_dragging_a_vehicle, test_the_vehicle_pickers_list, test_vehicles_give_way]
-    # The longest go first (the walk tool runs the lab 21 times, the key list and the timeline 13).
-    first = [test_the_walk_tool, test_the_key_list, test_the_timeline]
+             test_dragging_a_vehicle, test_the_vehicle_pickers_list, test_vehicles_give_way, test_drawing_a_drive,
+             test_drawing_a_flight, test_a_vehicle_on_its_drive, test_drive_lanes, test_a_drive_running_into_something,
+             test_the_drive_tool_gives_way]
+    # The longest go first (drawing a drive runs the lab 24 times, the walk tool 21, the key list and the
+    # timeline 13).
+    first = [test_drawing_a_drive, test_the_walk_tool, test_drive_lanes, test_the_key_list, test_the_timeline]
     order = first + [test for test in tests if test not in first]
 
     def run(test) -> list[str]:

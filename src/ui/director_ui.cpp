@@ -149,6 +149,8 @@ void DirectorUi::BuildActions() {
       false, [this] {
     if (walk_focus_ && walk_item_ != 0) {
       RemovePickedWalk();   // walk_tool.cpp: the picked point, else the picked walk
+    } else if (drive_focus_ && drive_item_ != 0) {
+      RemovePickedDrive();   // drive_tool.cpp: the picked point, else the picked drive
     } else if (vehicle_focus_ && ShownVehicle() != 0) {
       RemoveVehicle(ShownVehicle());   // vehicles_ui.cpp
     } else if (clip_focus_ && clip_item_ != 0) {
@@ -331,6 +333,23 @@ void DirectorUi::BuildActions() {
       return;
     }
     RemoveVehicle(shown);
+  });
+  // drive_tool.cpp: the vehicle the Vehicle page shows drives (or flies) where the ground is clicked.
+  add("draw-drive", "Draw a drive for the vehicle: click the ground for each point", "Vehicle", ImGuiKey_None, 0, false,
+      [this] {
+        if (drive_vehicle_ != 0) {
+          EndDriveTool(true);
+        } else {
+          StartDriveTool(ShownVehicle());
+        }
+      });
+  add("remove-drive", "Remove the picked drive of the vehicle", "Vehicle", ImGuiKey_None, 0, false, [this] {
+    if (!PickedDrive(nullptr, nullptr)) {
+      Notify("No drive is picked: click one in the picture or on the timeline.");
+      return;
+    }
+    drive_point_ = -1;
+    RemovePickedDrive();
   });
   // lights_ui.cpp: the film's lights.
   add("add-light", "Add a light: click one of the level's lights in the picture", "Light", ImGuiKey_None, 0, false, [this] {
@@ -575,6 +594,7 @@ void DirectorUi::PickedAKey() {
   actor_focus_ = false;
   clip_focus_ = false;
   walk_focus_ = false;
+  drive_focus_ = false;
 }
 
 void DirectorUi::PickKey(int item_id, const std::vector<int>& keys, int frame, bool toggle, bool extend) {
@@ -681,6 +701,7 @@ void DirectorUi::AddClip(int item_id, const StageCue& cue, int start) {
   clip_last_ = -1;
   clip_focus_ = true;
   walk_focus_ = false;
+  drive_focus_ = false;
   panels_.timeline = true;
   Notify(name + " performs it from " + FormatTimecode(placed, fps) + " when the film plays.", 1);
 }
@@ -1124,6 +1145,7 @@ const ActorInfo* DirectorUi::ActorInfoOf(int item_id) const {
 
 void DirectorUi::PickActor(int item_id, bool toggle) {
   walk_focus_ = false;   // Delete is the actors' now
+  drive_focus_ = false;
   if (toggle && picks_.count(item_id)) {
     picks_.erase(item_id);
     if (actor_ == item_id && !picks_.empty()) actor_ = *picks_.begin();
@@ -1207,9 +1229,10 @@ void DirectorUi::DrawActorsInPicture() {
     EndPlacing(true);   // with no picture to point in, one carried stays where he stands
     EndPlacingVehicle(true);
     EndVehicleFollowing(true);
-    if (dragging_ || walk_dragging_ || vehicle_dragged_) doc_->EndGesture();
+    if (dragging_ || walk_dragging_ || drive_dragging_ || vehicle_dragged_) doc_->EndGesture();
     dragging_ = false;
     walk_dragging_ = false;
+    drive_dragging_ = false;
     vehicle_dragged_ = 0;
     return;
   }
@@ -1238,6 +1261,7 @@ void DirectorUi::DrawActorsInPicture() {
     return true;
   };
   DrawWalksInPicture(list, view, aspect);   // walk_tool.cpp: under the rings
+  DrawDrivesInPicture(list, view, aspect);  // drive_tool.cpp: the vehicles' drives and flights
   // A ring on the ground under each actor (its mark when it has one), lit when picked, and its name
   // over the picked ones.
   for (const Item& item : doc_->shot().items) {
@@ -1296,6 +1320,7 @@ void DirectorUi::DrawActorsInPicture() {
   }
 
   DrawWalkTool(list);   // walk_tool.cpp: a chip with buttons, while a walk is drawn
+  DrawDriveTool(list);  // drive_tool.cpp: the same while a drive is drawn
   // The input: one button over the whole picture, submitted last so that the chips on it win.
   ImGui::SetCursorScreenPos(Min(monitor_));
   ImGui::InvisibleButton("##picture-input", ImVec2(monitor_.w, monitor_.h));
@@ -1310,6 +1335,7 @@ void DirectorUi::DrawActorsInPicture() {
   bool click_taken = false;   // the click that ended a turn picks nobody
   // walk_tool.cpp: the walks' points, and the walk tool's clicks on the ground.
   if (placing_) EndWalkTool();
+  if (placing_) EndDriveTool(true);
   if (placing_ && picking_light_) EndPickingLight();
   if (placing_ && placing_vehicle_) EndPlacingVehicle(true);
   // lights_ui.cpp: the level's lights while one is picked, and the one the Light page shows.
@@ -1322,9 +1348,13 @@ void DirectorUi::DrawActorsInPicture() {
   const bool vehicles_took = !placing_ && !following_ && !lights_took && !picking_light_ &&
                              VehiclesInPicture(list, view, aspect, u, v, hovered, flying, over_actor, over_walk_point);
   if (vehicles_took) click_taken = true;
-  if (!placing_ && !following_ && !lights_took && !vehicles_took && !placing_vehicle_ && !vehicle_following_ &&
-      WalkInput(list, view, aspect, u, v, hovered, flying)) {
-    click_taken = true;
+  // walk_tool.cpp and drive_tool.cpp: the points of walks and drives, and the clicks of the tool that is
+  // on (the drive tool's first: while it draws, a click on a walk's point is a point of the drive).
+  if (!placing_ && !following_ && !lights_took && !vehicles_took && !placing_vehicle_ && !vehicle_following_) {
+    const bool took = drive_vehicle_ != 0
+                          ? DriveInput(list, view, aspect, u, v, hovered, flying) || WalkInput(list, view, aspect, u, v, hovered, flying)
+                          : WalkInput(list, view, aspect, u, v, hovered, flying) || DriveInput(list, view, aspect, u, v, hovered, flying);
+    if (took) click_taken = true;
   }
   // A new actor being placed. Once his soldier is there the actor himself goes where the pointer is
   // on the ground, facing the camera, and a click puts him down; before that his outline shows the
@@ -1489,9 +1519,10 @@ void DirectorUi::DrawActorsInPicture() {
   }
   // A right click on an actor opens his menu (actor_menu.cpp): a right press let go at once where
   // it began. Held or moved it was the free camera's flight, as everywhere in the picture, and
-  // opens nothing. The walk tool's right click ends the walk instead.
+  // opens nothing. The walk tool's right click ends the walk instead, and the drive tool's the
+  // drive.
   if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right) && !placing_ && !following_ && walk_actor_ == 0 &&
-      !picking_light_) {
+      drive_vehicle_ == 0 && !picking_light_) {
     right_press_actor_ = static_cast<int>(SoldierAt(view, aspect, u, v, candidates, kReach));
     right_press_at_ = ImGui::GetTime();
   }
@@ -1614,6 +1645,8 @@ void DirectorUi::HandleShortcuts() {
       EndPickingLight();   // lights_ui.cpp
     } else if (following_) {
       EndFollowing(false);
+    } else if (drive_vehicle_ != 0) {
+      EndDriveTool(false);   // drive_tool.cpp: the drive being drawn is given up whole
     } else if (walk_actor_ != 0) {
       EndWalkTool();   // walk_tool.cpp: the walk drawn so far stays
     } else if (close_question_) {
@@ -1884,6 +1917,7 @@ void DirectorUi::Frame(const FrameInput& input) {
     const bool on_page = at.x >= right.x && at.x < right.x + right.w && at.y >= right.y && at.y < right.y + right.h;
     if (!(on_page && page_ == Page::Actor)) actor_focus_ = false;
     if (!(on_page && page_ == Page::Vehicle)) vehicle_focus_ = false;   // a click on one takes it again below
+    if (!(on_page && page_ == Page::Vehicle)) drive_focus_ = false;     // so does a click on a drive's point or bar
     if (!(on_page && page_ == Page::Camera)) key_focus_ = false;
     clip_focus_ = false;   // a click on a clip of the timeline, in the drawing below, takes it again
   }
