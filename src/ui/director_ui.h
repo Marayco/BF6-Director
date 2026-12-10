@@ -890,6 +890,64 @@ class DirectorUi {
   int walk_bar_item_ = 0;              // the actor whose walk bar is dragged on the timeline
   int walk_bar_grab_ = 0;              // frames from its start to where it was grabbed
 
+  // drive_tool.cpp: a vehicle's drives (core/drive.h). Draw a drive (a flight for the air's) on the
+  // Vehicle page: each click on the ground is a point of a new drive from the playhead, a flight's
+  // that far over the ground (the chip's - and + and the wheel change how far); Enter, a double
+  // click or a right click ends it, Esc gives it up, Backspace takes the last point back. A point
+  // is dragged along the ground and removed with Delete. Each drive is a bar in its vehicle's lane
+  // on the timeline: dragged to move it, its end dragged for its speed. The vehicle is drawn where
+  // its track has it (core/drive_plan.h).
+  void StartDriveTool(int item_id);
+  // keep: the drive drawn so far stays; else it is given up whole (Esc).
+  void EndDriveTool(bool keep);
+  void DrawDrivesInPicture(ImDrawList* list, const CameraView& view, float aspect);
+  // The picture's input for drives: a point added, picked or dragged. True when it took the click.
+  bool DriveInput(ImDrawList* list, const CameraView& view, float aspect, float u, float v, bool hovered, bool flying);
+  // The point of a drive at (u, v) of the picture that a click picks (the drives of the vehicle shown,
+  // of the tool's and of the one picked; a flight's at its height or at its shadow), with its vehicle,
+  // drive and point. The one place that decides it: DriveInput picks with it, and the vehicles under
+  // such a point leave it the click.
+  bool DrivePointUnder(const CameraView& view, float aspect, float u, float v, int* item_id = nullptr, int* drive = nullptr,
+                       int* point = nullptr) const;
+  // The ground under a point of a vehicle's drive (the host's, else the vehicle's mark's height).
+  float GroundUnderDrivePoint(const Item& item, const WalkPoint& point) const;
+  // The tool's pop-up in the picture's corner (a flight's height, Done): before the picture's input.
+  void DrawDriveTool(ImDrawList* list);
+  void DrawDriveSection(int item_id);   // the Vehicle page
+  // The timeline: the drives of `item` as bars in its lane (x of a frame: lane_x + lane_w * frame /
+  // span). True while a bar has the lane's drag.
+  bool DriveBarInput(const Item& item, float lane_x, float lane_w, float span, bool hovered, bool activated, bool active,
+                     bool deactivated);
+  void DrawDriveBars(ImDrawList* rows, const Item& item, float top, float row, float lane_x, float lane_w, float span,
+                     bool hovered);
+  void RemovePickedDrive();
+  // Puts a vehicle's drives in order (SettleDrives), makes the shot long enough for them, and stores
+  // them: in one undo step `gesture` makes, or one of its own when it is empty.
+  void StoreDrives(int item_id, std::vector<Drive> drives, const char* label, const char* gesture);
+  // The drive being drawn, found again among the vehicle's when the film changed under the tool (an
+  // undo, a drag of its bar), as FollowDrawnWalk does for walks.
+  void FollowDrawnDrive();
+  // Every point of a vehicle's drives moved by `by`: those on the ground onto the floor under where they
+  // go, the others as much higher or lower as `by` says. `from`: the drives before the move.
+  std::vector<Drive> DrivesMovedBy(const Item& item, const std::vector<Drive>& from, const float by[3]) const;
+  int drive_vehicle_ = 0;              // the vehicle the tool draws a drive for; 0: the tool is off
+  int drive_drawn_ = -1;               // the drive it draws, once its first point is down
+  Drive drawn_drive_;                  // that drive as the tool last saw it
+  uint64_t drive_revision_ = 0;        // the film's revision when the tool last wrote it
+  float drive_height_ = 30.0f;         // a flight's new points are this far over the ground
+  int drive_item_ = 0;                 // the drive picked: its vehicle, the drive, and a point of it (-1 none)
+  int drive_index_ = -1;
+  int drive_point_ = -1;
+  bool drive_focus_ = false;           // the last click picked a drive or a point of one: Delete removes it
+  bool drive_dragging_ = false;        // a point of the picked drive follows the pointer
+  float drive_drag_over_ = 0;          // how far over the ground the dragged point of a flight is
+  bool drive_shaping_ = false;         // a drive's slider is held: one undo step for the drag
+  int drive_bar_item_ = 0;             // the vehicle whose drive bar is dragged on the timeline
+  int drive_bar_grab_ = 0;             // frames from its start to where it was grabbed
+  bool drive_bar_end_ = false;         // its end is dragged (its speed), not the whole bar
+  std::vector<Drive> vehicle_drag_drives_;   // a vehicle's drives when a drag in the picture took it
+  bool vehicle_drag_aloft_ = false;    // that drag took it up in the air on its flight: it moves at that height
+
   // catalog.cpp: the catalog, "Select your actor". The kinds of soldier as cards with their
   // portraits, the one chosen standing in the booth in the middle, what is known of him beside
   // it; Select goes on to placing him, Back gives up.

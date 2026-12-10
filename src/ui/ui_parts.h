@@ -3,6 +3,7 @@
 // Small pieces the editor's panels and its animation browser both draw with.
 
 #include <string>
+#include <vector>
 
 #include "imgui.h"
 
@@ -26,5 +27,11 @@ void FocusRim(ImDrawList* list, ImVec2 min, ImVec2 max, float rounding);
 void Note(ImFont* font, float x, float y, float width, const char* text);
 // The same in another colour, for a note that must be read.
 void Note(ImFont* font, float x, float y, float width, const char* text, ImU32 colour);
+
+// A path on the ground in the picture, in runs of the points of it that are in view: a soft glow under
+// it, widest and faintest first and brighter when `lit` (in the accent then, else white), a dark edge,
+// then the line itself in `line`, `width` pixels wide. `scale`: the editor's size (DirectorUi::px).
+// An actor's walks and a vehicle's drives are drawn with it, so they look alike.
+void GlowPath(ImDrawList* list, const std::vector<std::vector<ImVec2>>& runs, ImU32 line, float width, bool lit, float scale);
 
 }  // namespace bf6d::ui

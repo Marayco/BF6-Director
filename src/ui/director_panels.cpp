@@ -8,6 +8,7 @@
 
 #include "core/anim_names.h"
 #include "core/cast.h"
+#include "core/drive_plan.h"
 #include "core/motion.h"
 #include "core/performance.h"
 #include "core/time_control.h"
@@ -2494,6 +2495,72 @@ void DirectorUi::DrawTimeline() {
     }
     rows->PopClipRect();
   }
+  // The vehicles' lanes, after the actors' (drive_tool.cpp): a bar for each drive, dragged to move it, its
+  // end dragged for how fast it goes. A click on the name shows the vehicle on its page.
+  for (const Item& item : shot.items) {
+    if (item.kind != ItemKind::Vehicle) continue;
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    const bool current = page_ == Page::Vehicle && panels_.right && ShownVehicle() == item.id;
+    ImGui::PushID(item.id);
+    if (ImGui::InvisibleButton("##head", ImVec2(header, row))) {
+      vehicle_ = item.id;
+      vehicle_focus_ = true;
+      walk_focus_ = false;
+      drive_focus_ = false;
+      page_ = Page::Vehicle;
+      panels_.right = true;
+    }
+    const bool head_hovered = ImGui::IsItemHovered();
+    NoteBox("track:" + std::to_string(item.id));
+    ImGui::SameLine(0, 0);
+    ImGui::InvisibleButton("##lane", ImVec2(area.w - header, row));
+    const bool lane_hovered = ImGui::IsItemHovered();
+    const bool activated = ImGui::IsItemActivated();
+    const bool active = ImGui::IsItemActive();
+    const bool deactivated = ImGui::IsItemDeactivated();
+    ImGui::PopID();
+    const bool on_bar = DriveBarInput(item, lane_x, lane_w, length, lane_hovered, activated, active, deactivated);
+    if (activated && !on_bar) {
+      // An empty place of the lane: the playhead goes there, as on the ruler, and no drive is picked.
+      if (drive_item_ == item.id) {
+        drive_index_ = -1;
+        drive_point_ = -1;
+        drive_focus_ = false;
+      }
+    }
+    if (active && !on_bar) {
+      StopPlayback();
+      doc_->SetPlayhead(x_frame(mouse.x));
+    }
+    if (head_hovered) Tooltip(item.name + ": click to show it on its page", {});
+
+    // The name plate, on the panel.
+    RowPlate(rows, ImVec2(at.x + px(6), at.y + px(1)), ImVec2(at.x + header - px(6), at.y + row - px(1)), current,
+             head_hovered || lane_hovered);
+    TapeStrip(rows, ImVec2(at.x + px(14), at.y + px(8)), ImVec2(at.x + px(19), at.y + row - px(8)), Tape(item.tape), px(1.5f));
+    DrawIcon(rows, Icon::Vehicle, ImVec2(at.x + px(34), at.y + row * 0.5f), px(15), current ? color::kText : color::kTextDim);
+    DrawTextFit(rows, fonts_.body, ImVec2(at.x + px(50), at.y + std::round((row - fonts_.body->FontSize) * 0.5f)),
+                header - px(62), item.hidden ? color::kTextFaint : current ? color::kText : Hex(0xC8C8C8), item.name);
+
+    // The lane, in the well.
+    const ImVec2 lane_min(area.x + header + Pixel(), at.y);
+    const ImVec2 lane_max(area.right(), at.y + row);
+    if (current) {
+      rows->AddRectFilled(lane_min, lane_max, Hex(0x1D1D1D));
+    } else if (head_hovered || lane_hovered) {
+      rows->AddRectFilled(lane_min, lane_max, Hex(0x181818));
+    }
+    HLine(rows, lane_min.x, lane_max.x, at.y + row - Pixel(), Hex(0x0B0B0B));
+    if (item.drives.empty() && (current || lane_hovered)) {
+      const bool fixed = DriveTimingOf(item.kit).mover == VehicleMover::Fixed;
+      rows->AddText(fonts_.caption, fonts_.caption->FontSize,
+                    ImVec2(lane_x + px(4), at.y + std::round((row - fonts_.caption->FontSize) * 0.5f)), color::kTextFaint,
+                    fixed ? "A gun stays where it is put" : "No drive yet: Draw a drive on its page, then click the ground");
+    }
+    rows->PushClipRect(lane_min, lane_max, true);
+    DrawDriveBars(rows, item, at.y, row, lane_x, lane_w, length, lane_hovered);
+    rows->PopClipRect();
+  }
   for (const Item& item : shot.items) {
     if (item.kind == ItemKind::Light) keyed_track(item);
   }
@@ -2511,8 +2578,8 @@ void DirectorUi::DrawTimeline() {
   const ImVec2 clip_min = ImGui::GetWindowPos();
   const float head_w = std::max(1.0f, std::round(s_));
   rows->PushClipRect(ImVec2(area.x + header, clip_min.y), ImVec2(area.right(), clip_min.y + rows_height), true);
-  // The edge a dragged clip or walk has snapped to, as a thin guide through every row.
-  if (snap_line_ >= 0 && (clip_drag_ != 0 || walk_bar_item_ != 0)) {
+  // The edge a dragged clip, walk or drive has snapped to, as a thin guide through every row.
+  if (snap_line_ >= 0 && (clip_drag_ != 0 || walk_bar_item_ != 0 || drive_bar_item_ != 0)) {
     const float guide_x = frame_x(snap_line_);
     rows->AddLine(ImVec2(guide_x, clip_min.y), ImVec2(guide_x, clip_min.y + rows_height), WithAlpha(color::Accent(), 170),
                   std::max(1.0f, Pixel()));

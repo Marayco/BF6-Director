@@ -11,6 +11,7 @@
 #include "core/timeline_snap.h"
 #include "core/walk_plan.h"
 #include "ui/director_ui.h"
+#include "ui/ui_parts.h"
 
 namespace bf6d::ui {
 namespace {
@@ -116,6 +117,7 @@ void DirectorUi::StartWalkTool(int item_id) {
   }
   if (placing_) return;
   EndWalkTool();
+  EndDriveTool(true);   // drive_tool.cpp: one tool at a time
   StopPlayback();
   PickActor(item_id, false);
   walk_actor_ = item_id;
@@ -192,19 +194,8 @@ void DirectorUi::DrawWalksInPicture(ImDrawList* list, const CameraView& view, fl
       };
       add(blocks[w].from);
       for (const WalkPoint& point : PathOfWalk(walk, blocks[w])) add(point);
-      // Under it a soft glow, widest and faintest first, brighter on an actor who is picked.
-      const ImU32 wash = lit ? color::Accent() : IM_COL32(255, 255, 255, 255);
-      constexpr float kGlow[][2] = {{24.0f, 9.0f}, {16.0f, 14.0f}, {10.0f, 22.0f}, {6.0f, 32.0f}};
-      for (const std::vector<ImVec2>& run : runs) {
-        if (run.size() < 2) continue;
-        const int n = static_cast<int>(run.size());
-        for (const auto& glow : kGlow) {
-          const uint32_t alpha = static_cast<uint32_t>(glow[1] * (lit ? 1.0f : 0.6f));
-          list->AddPolyline(run.data(), n, WithAlpha(wash, alpha), ImDrawFlags_None, px(glow[0]) + width);
-        }
-        list->AddPolyline(run.data(), n, IM_COL32(0, 0, 0, 120), ImDrawFlags_None, width + px(2));
-        list->AddPolyline(run.data(), n, line, ImDrawFlags_None, width);
-      }
+      // Under it a soft glow (ui_parts.h), brighter on an actor who is picked.
+      GlowPath(list, runs, line, width, lit, s_);
       // The dots: where he goes through, the last one larger (where the walk ends).
       for (size_t p = 0; p < walk.points.size(); ++p) {
         ImVec2 here;
@@ -243,6 +234,7 @@ bool DirectorUi::WalkInput(ImDrawList* list, const CameraView& view, float aspec
       walk_index_ = pick.walk;
       walk_point_ = pick.point;
       walk_focus_ = true;
+      drive_focus_ = false;
       walk_dragging_ = true;
       took = true;
     } else if (drawing) {
@@ -268,6 +260,7 @@ bool DirectorUi::WalkInput(ImDrawList* list, const CameraView& view, float aspec
         walk_index_ = walk_drawn_;
         walk_point_ = static_cast<int>(drawing->walks[static_cast<size_t>(walk_drawn_)].points.size()) - 1;
         walk_focus_ = true;
+        drive_focus_ = false;
       }
       took = true;
     }
@@ -517,6 +510,7 @@ bool DirectorUi::WalkBarInput(const Item& item, bool clip_under, float lane_x, f
       walk_index_ = static_cast<int>(i);
       walk_point_ = -1;
       walk_focus_ = true;   // Delete is the walk's now
+      drive_focus_ = false;
       clip_focus_ = false;
       actor_focus_ = false;
       key_focus_ = false;

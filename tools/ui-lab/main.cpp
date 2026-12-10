@@ -41,8 +41,13 @@
 // makes soldiers and has lights), vehicles-drag-turn (apart, and R switches a drag to turning, as
 // Settings > Editor can have it), vehicle-walk (an actor on his mark and a tank beside where his
 // walk goes), vehicle-picker (the Vehicles' picker open on the tanks), vehicle-picker-helis (on the
-// helicopters), vehicle-picker-many (on eleven tanks, more than it shows at once),
-// vehicle-placing (the M1 Abrams chosen: with
+// helicopters), vehicle-picker-many (on eleven tanks, more than it shows at once), vehicle-drive (a
+// tank with a drive of three points, the playhead partway along it), vehicle-drive-tool (the same, the
+// drive tool drawing it another), vehicle-flight (a helicopter with a flight of three points 20 m up),
+// vehicle-drive-lanes (a tank with one drive and a car with two, as bars on the timeline),
+// vehicle-drive-clash (a tank whose drive runs into a helicopter standing in its way, past an actor
+// on his mark), vehicle-gun (an M2 gun on its page: it has no drives), vehicle-placing (the M1 Abrams
+// chosen: with
 // `--script "wait; run place-vehicle; move x,y"` one is carried by the pointer), actor-cast (an actor
 // of a kind on a mark, with two performances, and one of the level's soldiers), actor-menu (his own
 // menu open), actor-time (Move in time open), keep-pose (Keep a pose open on his first performance),
@@ -64,6 +69,7 @@
 #include <cstdlib>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -115,7 +121,7 @@ struct Options {
   float click_y = 0;
   // --script "move 100,190; down; move 100,238; up; ctrl on; run unkey": what a person does with
   // the pointer and the keys before the shot, a step a frame. Steps: move x,y; down; up; wheel n;
-  // ctrl on|off; shift on|off; type <text>; run <editor action>; wait; scale n (the editor's size
+  // ctrl on|off; shift on|off; alt on|off; type <text>; run <editor action>; wait; scale n (the editor's size
   // from the next frame on, as when the window or the size in Settings changes); and the keys
   // enter, esc, left, right, arrow-up and arrow-down, each pressed by its name and let go of by
   // "<name> up".
@@ -725,34 +731,112 @@ class LabHost : public ui::Host {
   bool more_tanks_ = false;
   // The film's vehicles as the shot left them, and where each stands in the picture (the middle of its
   // ground, as x and y in pixels; -1 when it is not in front of the camera) and its row in the
-  // outliner.
+  // outliner. With its drives (core/drive.h): each one's start, how many frames its bar lasts, its
+  // speed (0: its kind's own), its points where they are and where they are in the picture; and where
+  // its track (core/drive_plan.h, as this host bakes it) has it at the film's time, in the world and in
+  // the picture, worked out here on their own so a test can hold the editor to them.
   std::string VehiclesJson(const ui::DirectorUi& editor) const {
     std::string out;
     if (!film_) return out;
     CameraView view;
     View(&view);
     const Rect monitor = editor.monitor();
+    const auto screen = [&](const float world[3], float* x, float* y) {
+      float u = 0, v = 0;
+      *x = -1;
+      *y = -1;
+      if (monitor.w > 0 && monitor.h > 0 && PictureOf(view, monitor.w / monitor.h, world, &u, &v)) {
+        *x = monitor.x + u * monitor.w;
+        *y = monitor.y + v * monitor.h;
+      }
+    };
+    const int fps = std::max(1, film_->film().fps);
+    const std::shared_ptr<const DriveTracks> tracks = DriveTracksNow(*film_);
     for (const Item& item : film_->shot().items) {
       if (item.kind != ItemKind::Vehicle) continue;
-      float u = 0, v = 0;
       float x = -1, y = -1;
-      if (monitor.w > 0 && monitor.h > 0 && PictureOf(view, monitor.w / monitor.h, item.position, &u, &v)) {
-        x = monitor.x + u * monitor.w;
-        y = monitor.y + v * monitor.h;
-      }
+      screen(item.position, &x, &y);
       const Rect row = editor.vehicle_row(item.id);
-      char text[512];
+      char text[640];
       std::snprintf(text, sizeof(text),
                     "%s{\"id\":%d,\"name\":\"%s\",\"x\":%.3f,\"y\":%.3f,\"z\":%.3f,\"heading\":%.3f,\"hidden\":%s,"
-                    "\"at\":[%.1f,%.1f],\"row\":[%.1f,%.1f,%.1f,%.1f]}",
+                    "\"at\":[%.1f,%.1f],\"row\":[%.1f,%.1f,%.1f,%.1f]",
                     out.empty() ? "" : ",", item.id, protocol::Escape(item.name).c_str(),
                     static_cast<double>(item.position[0]), static_cast<double>(item.position[1]),
                     static_cast<double>(item.position[2]), static_cast<double>(item.heading), item.hidden ? "true" : "false",
                     static_cast<double>(x), static_cast<double>(y), static_cast<double>(row.x), static_cast<double>(row.y),
                     static_cast<double>(row.w), static_cast<double>(row.h));
       out += text;
+      // Its drives.
+      const std::vector<DriveBlock> blocks = DriveBlocks(item, fps);
+      out += ",\"drives\":[";
+      for (size_t d = 0; d < item.drives.size(); ++d) {
+        const Drive& drive = item.drives[d];
+        const DriveBlock block = d < blocks.size() ? blocks[d] : DriveBlock{};
+        std::snprintf(text, sizeof(text),
+                      "%s{\"start\":%d,\"frames\":%d,\"points\":%d,\"speed\":%.4f,\"curve\":%.3f,\"rolling_start\":%s,"
+                      "\"rolling_end\":%s,\"metres\":%.3f,\"where\":[",
+                      d ? "," : "", drive.start, block.frames, static_cast<int>(drive.points.size()),
+                      static_cast<double>(drive.speed), static_cast<double>(drive.curve), drive.rolling_start ? "true" : "false",
+                      drive.rolling_end ? "true" : "false", block.metres);
+        out += text;
+        std::string shown;
+        for (size_t p = 0; p < drive.points.size(); ++p) {
+          const WalkPoint& point = drive.points[p];
+          std::snprintf(text, sizeof(text), "%s[%.3f,%.3f,%.3f]", p ? "," : "", static_cast<double>(point[0]),
+                        static_cast<double>(point[1]), static_cast<double>(point[2]));
+          out += text;
+          float px = -1, py = -1;
+          screen(point.data(), &px, &py);
+          std::snprintf(text, sizeof(text), "%s[%.1f,%.1f]", p ? "," : "", static_cast<double>(px), static_cast<double>(py));
+          shown += text;
+        }
+        out += "],\"at\":[" + shown + "]}";
+      }
+      out += "]";
+      // Where its track has it now: the floor under it, as the mark is kept.
+      float floor[3] = {item.position[0], item.position[1], item.position[2]};
+      float heading = item.heading;
+      bool tracked = false;
+      if (tracks) {
+        if (const std::shared_ptr<const DriveTrack> track = TrackOf(*tracks, item.id)) {
+          const VehiclePose pose = TrackAt(*track, film_->time());
+          floor[0] = pose.position[0];
+          floor[1] = pose.position[1] - kVehicleRest;
+          floor[2] = pose.position[2];
+          heading = pose.heading * 180.0f / 3.14159265f;
+          tracked = true;
+        }
+      }
+      float tx = -1, ty = -1;
+      screen(floor, &tx, &ty);
+      std::snprintf(text, sizeof(text), ",\"tracked\":%s,\"track\":[%.3f,%.3f,%.3f],\"track_heading\":%.3f,\"track_at\":[%.1f,%.1f]}",
+                    tracked ? "true" : "false", static_cast<double>(floor[0]), static_cast<double>(floor[1]),
+                    static_cast<double>(floor[2]), static_cast<double>(heading), static_cast<double>(tx), static_cast<double>(ty));
+      out += text;
     }
     return out;
+  }
+  // What the bake of the film's drives says: which vehicles stop where (and run into what), and which
+  // actors one passes through.
+  std::string DriveNotesJson() const {
+    std::string clashes, warnings;
+    if (film_) {
+      if (const std::shared_ptr<const DriveTracks> tracks = DriveTracksNow(*film_)) {
+        char text[160];
+        for (const DriveClash& clash : tracks->clashes) {
+          std::snprintf(text, sizeof(text), "%s{\"item\":%d,\"frame\":%d,\"blocker\":%d,\"still\":%s}", clashes.empty() ? "" : ",",
+                        clash.item, clash.frame, clash.blocker, clash.still ? "true" : "false");
+          clashes += text;
+        }
+        for (const DriveWarning& warning : tracks->warnings) {
+          std::snprintf(text, sizeof(text), "%s{\"item\":%d,\"frame\":%d,\"actor\":%d}", warnings.empty() ? "" : ",",
+                        warning.item, warning.frame, warning.actor);
+          warnings += text;
+        }
+      }
+    }
+    return "\"clashes\":[" + clashes + "],\"drive_warnings\":[" + warnings + "]";
   }
   ui::FilmVehicleNow FilmVehicle(int item_id) const override {
     ui::FilmVehicleNow out;
@@ -1429,6 +1513,78 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     host->MarksChanged();
     editor->ShowPage(ui::DirectorUi::Page::Actor);
   }
+  // Vehicles with drives (core/drive.h). "vehicle-drive": an M1 Abrams seventeen metres ahead, its nose
+  // away from the camera, with a drive of three points from frame 60 (29 m: too short for it to reach its
+  // speed); the playhead at 340, between its first and second points. "vehicle-drive-tool": the same, the
+  // drive tool on for it. "vehicle-flight": a UH-60 with a flight of three points twenty metres up, the
+  // camera looking a little up. "vehicle-drive-lanes": the tank and a Marauder with two drives, the second
+  // 91 m long. "vehicle-drive-clash": the tank's drive runs into a UH-60
+  // standing across its way, past Actor 1 on his mark. "vehicle-gun": an M2 gun, which never moves.
+  if (state == "vehicle-drive" || state == "vehicle-drive-tool" || state == "vehicle-flight" ||
+      state == "vehicle-drive-lanes" || state == "vehicle-drive-clash" || state == "vehicle-gun") {
+    const int selected = doc->selected_id();
+    const auto add = [&](const char* name, const char* path, float x, float z, float heading) {
+      const int id = doc->AddItem(ItemKind::Vehicle, name, "lab-vehicles", false);
+      Item* item = doc->EditItem(id, "Add vehicle", "lab-vehicles");
+      item->kit = std::string("Game/GlacierSP/Gameplay/Hardware/Vehicles/CustomazationAssets/") + path;
+      VehicleKind kind;
+      if (ParseVehicleKind(item->kit, &kind)) item->detail = kind.version;
+      item->position[0] = x;
+      item->position[1] = 199.1f;
+      item->position[2] = z;
+      item->heading = heading;
+      return id;
+    };
+    const auto drive = [&](int id, int start, std::vector<WalkPoint> points) {
+      Item* item = doc->EditItem(id, "Add vehicle", "lab-vehicles");
+      Drive one = NewDrive(DriveTimingOf(item->kit));
+      one.start = start;
+      one.points = std::move(points);
+      item->drives.push_back(std::move(one));
+    };
+    if (state == "vehicle-drive" || state == "vehicle-drive-tool" || state == "vehicle-drive-lanes") {
+      const int tank = add("M1 Abrams", "CombatGround/Vehicle_Abrams_Team_SP", -961.0f, 160.0f, 0.0f);
+      drive(tank, 60, {{-961.0f, 199.1f, 150.0f}, {-956.0f, 199.1f, 141.0f}, {-950.0f, 199.1f, 134.0f}});
+    }
+    if (state == "vehicle-drive-lanes") {
+      const int car = add("Marauder", "TransportGround/Vehicle_Marauder_Enemy_SP_LightsOn", -975.0f, 150.0f, 90.0f);
+      drive(car, 30, {{-985.0f, 199.1f, 150.0f}, {-990.0f, 199.1f, 140.0f}});
+      // Long enough (91 m) that a car gets up to its speed and past it: its bar's end changes how fast it goes.
+      drive(car, 400, {{-995.0f, 199.1f, 130.0f}, {-1000.0f, 199.1f, 50.0f}});
+    }
+    if (state == "vehicle-flight") {
+      const int heli = add("UH-60 Black Hawk", "TransportAir/Vehicle_UH60_Enemy_SP", -961.0f, 160.0f, 0.0f);
+      drive(heli, 60, {{-961.0f, 219.1f, 135.0f}, {-952.0f, 219.1f, 120.0f}, {-940.0f, 219.1f, 118.0f}});
+      host->view_.pitch = 0.10f;
+    }
+    if (state == "vehicle-drive-clash") {
+      const int tank = add("M1 Abrams", "CombatGround/Vehicle_Abrams_Team_SP", -961.0f, 165.0f, 0.0f);
+      drive(tank, 30, {{-961.0f, 199.1f, 150.0f}, {-961.0f, 199.1f, 125.0f}});
+      add("UH-60 Black Hawk", "TransportAir/Vehicle_UH60_Enemy_SP", -961.0f, 135.0f, 90.0f);
+      doc->EndGesture();
+      const int actor = doc->AddItem(ItemKind::Actor, "Actor 1");
+      host->GiveSoldier(actor, 0x1001);
+      Item* placed = doc->EditItem(actor, "Place actor");
+      placed->position[0] = -961.0f;
+      placed->position[1] = 199.1f;
+      placed->position[2] = 154.0f;
+      placed->marked = true;
+      host->MarksChanged();
+      doc->SetPlayhead(0);
+    }
+    if (state == "vehicle-gun") add("M2 Browning", "Stationary/Vehicle_M2MG_Enemy_SP", -961.0f, 165.0f, 0.0f);
+    // The film as long as its drives and two seconds more, as the editor makes it when they are drawn.
+    int end = doc->shot().length;
+    for (const Item& item : doc->shot().items) {
+      if (item.kind == ItemKind::Vehicle) end = std::max(end, DrivesEnd(DriveBlocks(item, std::max(1, doc->film().fps))) + 120);
+    }
+    if (end > doc->shot().length) doc->EditShot("Add vehicle", "lab-vehicles")->length = end;
+    doc->EndGesture();
+    doc->Select(selected);
+    if (state == "vehicle-drive" || state == "vehicle-drive-tool") doc->SetPlayhead(340);
+    editor->RunAction("page-vehicle");
+    if (state == "vehicle-drive-tool") editor->RunAction("draw-drive");
+  }
   if (state == "vehicle-picker-many") host->more_tanks_ = true;
   if (state == "vehicle-picker" || state == "vehicle-picker-helis" || state == "vehicle-picker-many") {
     editor->RunAction("add-vehicle");
@@ -1921,6 +2077,8 @@ int wmain(int argc, wchar_t** argv) {
           io.AddKeyEvent(ImGuiKey_ModCtrl, step == "ctrl on");
         } else if (step == "shift on" || step == "shift off") {
           io.AddKeyEvent(ImGuiKey_ModShift, step == "shift on");
+        } else if (step == "alt on" || step == "alt off") {
+          io.AddKeyEvent(ImGuiKey_ModAlt, step == "alt on");
         } else if (step.rfind("run ", 0) == 0) {
           run = step.substr(4);
         } else if (step.rfind("type ", 0) == 0) {
@@ -1938,14 +2096,15 @@ int wmain(int argc, wchar_t** argv) {
         } else if (step == "arrow-down" || step == "arrow-down up") {
           io.AddKeyEvent(ImGuiKey_DownArrow, step == "arrow-down");
         } else if (step.rfind("key ", 0) == 0) {
-          // A key by its letter, or delete: pressed, and let go of with " up" after it ("key d",
-          // "key d up"); with "ctrl on" before it, Ctrl+D.
+          // A key by its letter, delete or backspace: pressed, and let go of with " up" after it
+          // ("key d", "key d up"); with "ctrl on" before it, Ctrl+D.
           std::string name = step.substr(4);
           const bool up = name.size() > 3 && name.compare(name.size() - 3, 3, " up") == 0;
           if (up) name.resize(name.size() - 3);
           ImGuiKey key = ImGuiKey_None;
           if (name.size() == 1 && name[0] >= 'a' && name[0] <= 'z') key = static_cast<ImGuiKey>(ImGuiKey_A + (name[0] - 'a'));
           if (name == "delete") key = ImGuiKey_Delete;
+          if (name == "backspace") key = ImGuiKey_Backspace;
           if (key == ImGuiKey_None) {
             std::fprintf(stderr, "not a key of a script: %s\n", step.c_str());
             script_failed = true;
@@ -2104,6 +2263,15 @@ int wmain(int argc, wchar_t** argv) {
           const float* grab = editor.vehicle_grab();
           std::printf("\"vehicle_grab\":[%.3f,%.3f,%.3f],", static_cast<double>(grab[0]), static_cast<double>(grab[1]),
                       static_cast<double>(grab[2]));
+          // The drive tool's vehicle (0: off), the drive picked (its vehicle and its index; 0 and -1 for
+          // none), and what the bake of the drives says.
+          int picked_drive_item = 0, picked_drive = -1;
+          if (!editor.PickedDrive(&picked_drive_item, &picked_drive)) {
+            picked_drive_item = 0;
+            picked_drive = -1;
+          }
+          std::printf("\"drive_tool\":%d,\"drive_picked\":[%d,%d],%s,", editor.DriveToolItem(), picked_drive_item, picked_drive,
+                      host.DriveNotesJson().c_str());
           std::printf("\"actor_menu\":%d,\"actor_menu_at\":%s,\"copied\":%d,\"clip_run\":[%d,%d,%d],\"time_open\":%s,"
                       "\"keep_pose_open\":%s,\"keep_pose_at\":%s,\"shelf\":{\"poses\":[%s],\"favourites\":%s,\"recent\":%s},"
                       "\"shelf_at\":%s,\"first_pose_at\":%s,\"typing\":%s,\"browser_open\":%s,\"boxes\":{%s}}\n",

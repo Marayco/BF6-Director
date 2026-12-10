@@ -3,16 +3,20 @@
 // versions as chips, and Place. The vehicle placed is in the film at once, made by the game, and
 // goes where the pointer is on the ground until a click, as a new actor does. In the picture each
 // vehicle has a ring and a tick the way it faces; a drag moves it along the ground, or turns it
-// while R turns things, and R turns the one taken last with the mouse.
+// while R turns things, and R turns the one taken last with the mouse. A vehicle with drives
+// (drive_tool.cpp) is drawn where its track has it at the playhead, its mark dim where it sets off;
+// a drag moves the mark and its drives together, or with Alt held the mark alone.
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "core/cast.h"
+#include "core/drive_plan.h"
 #include "core/vehicle_kinds.h"
 #include "imgui_internal.h"
 #include "ui/director_ui.h"
@@ -73,6 +77,15 @@ const Item* InTheWay(const Shot& shot, const Item& item, const float position[3]
     }
   }
   return nullptr;
+}
+
+// Whether two lists of drives set off at the same frames through the same points.
+bool SamePaths(const std::vector<Drive>& a, const std::vector<Drive>& b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (a[i].start != b[i].start || a[i].points != b[i].points) return false;
+  }
+  return true;
 }
 
 // A strip of mark tape, as the outliner's other rows have.
@@ -411,6 +424,7 @@ void DirectorUi::PlaceVehicle(const VehicleKind& kind) {
   }
   if (vehicle_following_) EndVehicleFollowing(true);   // before the step that adds this one begins
   if (placing_vehicle_) EndPlacingVehicle(false);
+  if (drive_vehicle_ != 0) EndDriveTool(true);   // drive_tool.cpp: the drive drawn so far stays
   StopPlayback();
   std::vector<std::string> taken;
   for (const Item& item : doc_->shot().items) {
@@ -442,6 +456,7 @@ void DirectorUi::PlaceVehicle(const VehicleKind& kind) {
   vehicle_ = id;
   vehicle_focus_ = true;
   walk_focus_ = false;   // Delete is the vehicle's now
+  drive_focus_ = false;
   page_ = Page::Vehicle;
   panels_.right = true;
   vehicles_open_ = true;
@@ -519,6 +534,7 @@ void DirectorUi::RemoveVehicle(int item_id) {
   }
   if (name.empty()) return;
   if (vehicle_following_) EndVehicleFollowing(true);
+  if (drive_vehicle_ == item_id) EndDriveTool(true);   // its drive being drawn goes with it
   Shot* shot = doc_->EditShot("Remove vehicle");
   shot->items.erase(std::remove_if(shot->items.begin(), shot->items.end(),
                                    [&](const Item& item) { return item.id == item_id && item.kind == ItemKind::Vehicle; }),
@@ -816,7 +832,9 @@ void DirectorUi::DrawVehiclePage() {
   {
     const ImVec2 note_at = ImGui::GetCursorScreenPos();
     Note(fonts_.caption, note_at.x, note_at.y, row_width_,
-         "Drag it in the picture to move it; R turns it with the mouse. It stays where it is put.");
+         item.drives.empty() ? "Drag it in the picture to move it; R turns it with the mouse. It stays where it is put."
+                             : "Where it sets off. Drag it in the picture to move it with its drives, Alt held to move this "
+                               "alone; R turns it with the mouse.");
     ImGui::Dummy(ImVec2(row_width_, px(6)));
   }
   float position[3] = {item.position[0], item.position[1], item.position[2]};
@@ -875,6 +893,9 @@ void DirectorUi::DrawVehiclePage() {
     ImGui::SetCursorScreenPos(ImVec2(fields_at.x, fields_at.y + px(68)));
     ImGui::Dummy(ImVec2(row_width_, 0));
   }
+
+  // Where it goes (drive_tool.cpp): its drives or flights, drawn in the picture; a gun has none.
+  DrawDriveSection(item.id);
 
   // How the game keeps it, when there is something to say.
   std::string note;
@@ -949,18 +970,37 @@ bool DirectorUi::VehiclesInPicture(ImDrawList* list, const CameraView& view, flo
   const int shown = page_ == Page::Vehicle && panels_.right ? ShownVehicle() : 0;
   int under = 0;
   float under_along = 1e30f;
-  // The ground each vehicle covers (its real size, core/vehicle_kinds VehicleSize), with a tick out of
-  // its front; lit when it is the one shown, carried or dragged, red where it would stand inside another
-  // of the film's (the game wrecks vehicles made inside each other); its name over the lit one.
-  for (const Item& item : doc_->shot().items) {
-    if (item.kind != ItemKind::Vehicle || item.hidden) continue;
-    const bool lit = item.id == shown || item.id == placing_vehicle_ || item.id == vehicle_dragged_;
-    const bool blocked = InTheWay(doc_->shot(), item, item.position, item.heading) != nullptr;
-    const ImU32 colour = blocked ? color::kRecord : lit ? color::Accent() : WithAlpha(Tape(item.tape), 170);
+  bool under_aloft = false;     // the one under the pointer was taken up in the air, on its flight
+  float under_height = 0;       // and at this height
+  // Where a vehicle with drives is at the playhead: on its track (core/drive_plan.h; the floor under it, or
+  // in the air the height it flies), else on its mark. `held`: it stopped where it would run into something.
+  const std::shared_ptr<const DriveTracks> tracks = host_->DriveTracksNow(*doc_);
+  const double time = doc_->time();
+  const auto pose_of = [&](const Item& item, float place[3], float* radians, bool* held) {
+    for (int i = 0; i < 3; ++i) place[i] = item.position[i];
+    *radians = Radians(item.heading);
+    *held = false;
+    if (!tracks || item.drives.empty()) return false;
+    const std::shared_ptr<const DriveTrack> track = TrackOf(*tracks, item.id);
+    if (!track || track->poses.empty()) return false;
+    const VehiclePose pose = TrackAt(*track, time);
+    place[0] = pose.position[0];
+    place[1] = pose.position[1] - kVehicleRest;
+    place[2] = pose.position[2];
+    *radians = pose.heading;
+    *held = track->clash.frame >= 0 && time >= track->clash.frame;
+    return true;
+  };
+  const auto note = [&](const std::string& name, const float world[3]) {
+    ImVec2 middle;
+    if (at(world, &middle)) boxes_[name] = Rect{middle.x - px(3), middle.y - px(3), px(6), px(6)};
+  };
+  // The ground a vehicle covers at `place` turned `h` (its real size, core/vehicle_kinds VehicleSize), with a
+  // tick out of its front.
+  const auto footprint = [&](const Item& item, const float place[3], float h, ImU32 colour, float width, float edge) {
     const VehicleSize size = VehicleSizeOf(item.kit);
-    const float h = Radians(item.heading);
     float corners[8];
-    VehicleFootprint(item.position, h, size, corners);
+    VehicleFootprint(place, h, size, corners);
     // Each side in short pieces, so that a side partly behind the camera is drawn where it can be.
     constexpr int kPieces = 10;
     for (int side = 0; side < 4; ++side) {
@@ -968,26 +1008,65 @@ bool DirectorUi::VehiclesInPicture(ImDrawList* list, const CameraView& view, flo
       const float* b = corners + ((side + 1) % 4) * 2;
       for (int i = 0; i < kPieces; ++i) {
         const float t0 = static_cast<float>(i) / kPieces, t1 = static_cast<float>(i + 1) / kPieces;
-        const float p0[3] = {a[0] + (b[0] - a[0]) * t0, item.position[1], a[1] + (b[1] - a[1]) * t0};
-        const float p1[3] = {a[0] + (b[0] - a[0]) * t1, item.position[1], a[1] + (b[1] - a[1]) * t1};
+        const float p0[3] = {a[0] + (b[0] - a[0]) * t0, place[1], a[1] + (b[1] - a[1]) * t0};
+        const float p1[3] = {a[0] + (b[0] - a[0]) * t1, place[1], a[1] + (b[1] - a[1]) * t1};
         ImVec2 s0, s1;
         if (!at(p0, &s0) || !at(p1, &s1)) continue;
-        list->AddLine(s0, s1, IM_COL32(0, 0, 0, 110), px(lit || blocked ? 4.0f : 3.0f));
-        list->AddLine(s0, s1, colour, px(lit || blocked ? 2.0f : 1.25f));
+        if (edge > 0) list->AddLine(s0, s1, IM_COL32(0, 0, 0, 110), edge);
+        list->AddLine(s0, s1, colour, width);
       }
     }
     const float fx = -std::sin(h), fz = -std::cos(h);
     const float front = size.length * 0.5f;
-    const float inner[3] = {item.position[0] + fx * front, item.position[1], item.position[2] + fz * front};
-    const float outer[3] = {item.position[0] + fx * (front + kTickMetres), item.position[1],
-                            item.position[2] + fz * (front + kTickMetres)};
+    const float inner[3] = {place[0] + fx * front, place[1], place[2] + fz * front};
+    const float outer[3] = {place[0] + fx * (front + kTickMetres), place[1], place[2] + fz * (front + kTickMetres)};
     ImVec2 from, to;
     if (at(inner, &from) && at(outer, &to)) {
-      list->AddLine(from, to, IM_COL32(0, 0, 0, 110), px(lit ? 4.0f : 3.0f));
-      list->AddLine(from, to, colour, px(lit ? 2.0f : 1.25f));
+      if (edge > 0) list->AddLine(from, to, IM_COL32(0, 0, 0, 110), edge);
+      list->AddLine(from, to, colour, width);
     }
+  };
+  // Whether the pointer is on a vehicle at `place` turned `h`: on its ground or near its upright middle, and
+  // how far along the line of sight.
+  const auto hit_at = [&](const Item& item, const float place[3], float h, float* along) {
+    const float apart = DistanceToUpright(origin, direction, place, kUprightMetres, along);
+    bool hit = apart <= kReachMetres;
+    if (direction[1] < -1e-4f) {
+      const float t = (place[1] - origin[1]) / direction[1];
+      const float ground[3] = {origin[0] + direction[0] * t, place[1], origin[2] + direction[2] * t};
+      if (t > 0 && OnVehicleFootprint(ground, place, h, VehicleSizeOf(item.kit), kGroundMargin)) {
+        if (!hit || t < *along) *along = t;
+        hit = true;
+      }
+    }
+    return hit;
+  };
+  // Each vehicle where it is at the playhead: lit when it is the one shown, carried or dragged, red where
+  // it would stand inside another of the film's (the game wrecks vehicles made inside each other) or where
+  // its drive stopped it; its name over the lit one. One on a drive leaves its mark dim where it sets off.
+  for (const Item& item : doc_->shot().items) {
+    if (item.kind != ItemKind::Vehicle || item.hidden) continue;
+    const bool lit = item.id == shown || item.id == placing_vehicle_ || item.id == vehicle_dragged_ || item.id == drive_vehicle_;
+    const bool blocked = InTheWay(doc_->shot(), item, item.position, item.heading) != nullptr;
+    float place[3];
+    float h = 0;
+    bool held = false;
+    const bool tracked = pose_of(item, place, &h, &held);
+    const float off = std::hypot(place[0] - item.position[0], place[2] - item.position[2]);
+    const bool away = tracked && (off > 0.05f || std::fabs(place[1] - item.position[1]) > 0.05f ||
+                                  std::fabs(std::remainder(h - Radians(item.heading), 2.0f * kPi)) > 0.01f);
+    const bool red = blocked || held;
+    const ImU32 colour = red ? color::kRecord : lit ? color::Accent() : WithAlpha(Tape(item.tape), 170);
+    if (away) {
+      // Its mark, where it sets off: a thin faint outline.
+      footprint(item, item.position, Radians(item.heading), blocked ? WithAlpha(color::kRecord, 150) : IM_COL32(255, 255, 255, lit ? 90 : 55),
+                std::max(1.0f, px(1.0f)), 0.0f);
+    }
+    footprint(item, place, h, colour, px(lit || red ? 2.0f : 1.25f), px(lit || red ? 4.0f : 3.0f));
+    note("vehicle:" + std::to_string(item.id), place);
+    if (tracked) note("vehicle-mark:" + std::to_string(item.id), item.position);
     if (lit) {
-      const float roof[3] = {item.position[0], item.position[1] + 3.4f, item.position[2]};
+      const float roof[3] = {place[0], place[1] + 3.4f, place[2]};
       ImVec2 top;
       if (at(roof, &top)) {
         const float width = TextWidth(fonts_.caption, item.name) + px(14);
@@ -998,23 +1077,21 @@ bool DirectorUi::VehiclesInPicture(ImDrawList* list, const CameraView& view, flo
                       item.name.c_str());
       }
     }
-    // The one under the pointer: the nearest to the camera of those it points at, on their ground or near
-    // their upright middle.
+    // The one under the pointer: the nearest to the camera of those it points at, where it is now or on its
+    // mark.
     if (hovered && !flying && item.id != placing_vehicle_) {
       float along = 0;
-      const float apart = DistanceToUpright(origin, direction, item.position, kUprightMetres, &along);
-      bool hit = apart <= kReachMetres;
-      if (direction[1] < -1e-4f) {
-        const float t = (item.position[1] - origin[1]) / direction[1];
-        const float ground[3] = {origin[0] + direction[0] * t, item.position[1], origin[2] + direction[2] * t};
-        if (t > 0 && OnVehicleFootprint(ground, item.position, h, size, kGroundMargin)) {
-          if (!hit || t < along) along = t;
-          hit = true;
-        }
-      }
-      if (hit && along < under_along) {
+      if (hit_at(item, place, h, &along) && along < under_along) {
         under = item.id;
         under_along = along;
+        // Up in the air on its flight it is dragged along the height it is at, so it stays under the pointer.
+        under_aloft = away && place[1] - item.position[1] > 1.0f;
+        under_height = place[1];
+      }
+      if (away && hit_at(item, item.position, Radians(item.heading), &along) && along < under_along) {
+        under = item.id;
+        under_along = along;
+        under_aloft = false;
       }
     }
   }
@@ -1081,9 +1158,10 @@ bool DirectorUi::VehiclesInPicture(ImDrawList* list, const CameraView& view, flo
   }
 
   bool took = false;
-  // An actor under the pointer has the click, and so has a walk: a point of one (walk_tool.cpp drags it),
-  // or the ground anywhere while one is drawn (each click is a point of it).
-  const bool walks_click = over_walk_point || walk_actor_ != 0;
+  // An actor under the pointer has the click, and so has a walk or a drive: a point of one (walk_tool.cpp
+  // and drive_tool.cpp drag it), or the ground anywhere while one is drawn (each click is a point of it).
+  const bool walks_click =
+      over_walk_point || walk_actor_ != 0 || drive_vehicle_ != 0 || (hovered && !flying && DrivePointUnder(view, aspect, u, v));
   // A press on a vehicle takes it: shown on its page, and dragged along the ground (or turned, while R
   // turns things).
   if (ImGui::IsItemActivated() && !flying && under && !over_actor && !walks_click) {
@@ -1091,17 +1169,24 @@ bool DirectorUi::VehiclesInPicture(ImDrawList* list, const CameraView& view, flo
     vehicle_ = under;
     vehicle_focus_ = true;
     walk_focus_ = false;   // Delete is the vehicle's now
+    drive_focus_ = false;
     page_ = Page::Vehicle;
     panels_.right = true;
     took = true;
     if (item) {
       for (int i = 0; i < 3; ++i) vehicle_drag_from_[i] = item->position[i];
       vehicle_drag_degrees_ = item->heading;
+      // Its drives go where the drag takes it (with Alt held they stay).
+      vehicle_drag_drives_ = item->drives;
       // Where on the ground it was taken, even for a turn: a drag that turns it can become one that moves
-      // it, and from a place left over from an earlier drag it jumped.
+      // it, and from a place left over from an earlier drag it jumped. Taken up in the air on its flight:
+      // where on the level it flies at, so that it stays under the pointer.
+      vehicle_drag_aloft_ = under_aloft;
       bool grounded = false;
-      const bool on_ground = PlaceAt(view, aspect, u, v, item->position[1], vehicle_drag_origin_, &grounded) ||
-                             GroundAt(view, aspect, u, v, item->position[1], kFarthest, vehicle_drag_origin_);
+      const bool on_ground =
+          under_aloft ? GroundAt(view, aspect, u, v, under_height, kFarthest, vehicle_drag_origin_)
+                      : PlaceAt(view, aspect, u, v, item->position[1], vehicle_drag_origin_, &grounded) ||
+                            GroundAt(view, aspect, u, v, item->position[1], kFarthest, vehicle_drag_origin_);
       if (!on_ground) {
         for (int i = 0; i < 3; ++i) vehicle_drag_origin_[i] = item->position[i];
       }
@@ -1123,14 +1208,26 @@ bool DirectorUi::VehiclesInPicture(ImDrawList* list, const CameraView& view, flo
       } else {
         float now[3];
         bool grounded = false;
-        if (PlaceAt(view, aspect, u, v, vehicle_drag_origin_[1], now, &grounded) ||
-            GroundAt(view, aspect, u, v, vehicle_drag_origin_[1], kFarthest, now)) {
+        const bool on = vehicle_drag_aloft_
+                            ? GroundAt(view, aspect, u, v, vehicle_drag_origin_[1], kFarthest, now)
+                            : PlaceAt(view, aspect, u, v, vehicle_drag_origin_[1], now, &grounded) ||
+                                  GroundAt(view, aspect, u, v, vehicle_drag_origin_[1], kFarthest, now);
+        if (on) {
           float to[3] = {vehicle_drag_from_[0] + now[0] - vehicle_drag_origin_[0],
                          vehicle_drag_from_[1] + now[1] - vehicle_drag_origin_[1],
                          vehicle_drag_from_[2] + now[2] - vehicle_drag_origin_[2]};
           float floor = 0;
           if (FloorUnder(to, &floor)) to[1] = floor;
           MoveVehicle(vehicle_dragged_, to, "Move vehicle", kDragVehicleGesture);
+          // Its drives with it, in the same step: every point by as much as its mark (a point on the ground
+          // onto the floor where it goes). With Alt held its mark moves alone and they stay as they were.
+          if (!vehicle_drag_drives_.empty()) {
+            if (const Item* item = find(vehicle_dragged_)) {
+              const float by[3] = {to[0] - vehicle_drag_from_[0], to[1] - vehicle_drag_from_[1], to[2] - vehicle_drag_from_[2]};
+              std::vector<Drive> drives = io.KeyAlt ? vehicle_drag_drives_ : DrivesMovedBy(*item, vehicle_drag_drives_, by);
+              if (!SamePaths(drives, item->drives)) StoreDrives(vehicle_dragged_, std::move(drives), "Move vehicle", kDragVehicleGesture);
+            }
+          }
           vehicle_drag_moved_ = true;
         }
       }
@@ -1158,11 +1255,17 @@ bool DirectorUi::VehiclesInPicture(ImDrawList* list, const CameraView& view, flo
               TurnVehicle(vehicle_dragged_, vehicle_drag_degrees_, "Move vehicle", kDragVehicleGesture);
             }
           }
+          // And its drives where they were.
+          if (const Item* item = find(vehicle_dragged_); item && !SamePaths(item->drives, vehicle_drag_drives_)) {
+            StoreDrives(vehicle_dragged_, vehicle_drag_drives_, "Move vehicle", kDragVehicleGesture);
+          }
         }
         doc_->EndGesture();
       }
       vehicle_dragged_ = 0;
       vehicle_drag_moved_ = false;
+      vehicle_drag_aloft_ = false;
+      vehicle_drag_drives_.clear();
     }
     ImGui::SetMouseCursor(turning_ ? ImGuiMouseCursor_ResizeEW : ImGuiMouseCursor_ResizeAll);
   } else if (under && !over_actor && !walks_click && !flying && !dragging_) {
