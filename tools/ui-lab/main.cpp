@@ -1092,11 +1092,18 @@ class LabHost : public ui::Host {
       const std::vector<WalkBlock> blocks = WalkBlocksOf(item, std::max(1, film_->film().fps), MeasuredGaits());
       for (size_t w = 0; w < item.walks.size() && w < blocks.size(); ++w) {
         char walk[160];
-        std::snprintf(walk, sizeof(walk), "%s{\"start\":%d,\"gait\":\"%s\",\"points\":%d,\"frames\":%d,\"take\":\"%s\"}",
+        std::snprintf(walk, sizeof(walk), "%s{\"start\":%d,\"gait\":\"%s\",\"points\":%d,\"frames\":%d,\"take\":\"%s\",\"gait_keys\":[",
                       w ? "," : "", item.walks[w].start, GaitName(item.walks[w].gait),
                       static_cast<int>(item.walks[w].points.size()), blocks[w].frames,
                       protocol::Escape(item.walks[w].name).c_str());
         out += walk;
+        for (size_t k = 0; k < item.walks[w].gait_keys.size(); ++k) {
+          char key[64];
+          std::snprintf(key, sizeof(key), "%s{\"at\":%d,\"gait\":\"%s\"}", k ? "," : "", item.walks[w].gait_keys[k].at,
+                        GaitName(item.walks[w].gait_keys[k].gait));
+          out += key;
+        }
+        out += "]}";
       }
       out += "]}";
     }
@@ -1373,6 +1380,7 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
       walk.start = 110;
       walk.points = {{-960.0f, 199.1f, 168.0f}, {-952.0f, 199.1f, 166.0f}};
       placed->walks.push_back(walk);
+      doc->SetPlayhead(200);   // 90 frames into it
     }
     doc->Select(selected);
     doc->EndGesture();

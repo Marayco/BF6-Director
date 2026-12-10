@@ -39,6 +39,7 @@ bool Same(const Clip& a, const Clip& b) {
 
 bool Same(const Walk& a, const Walk& b) {
   if (a.start != b.start || a.gait != b.gait || a.points.size() != b.points.size()) return false;
+  if (!(a.gait_keys == b.gait_keys)) return false;
   if (!Exact(a.curve, b.curve) || !Exact(a.pace, b.pace)) return false;
   if (a.name != b.name || a.take.size() != b.take.size()) return false;
   for (size_t i = 0; i < a.take.size(); ++i) {
@@ -655,6 +656,23 @@ void TestAnActorsWalksAreWrittenAndRead() {
   const std::string crouched = FilmToText(film);
   CHECK(Has(crouched, "\"gait\": \"crouch\""));
   CHECK(ItemOf(Opened(crouched), 0, 1).walks[0].gait == Gait::Crouch);
+  // Gait keys (core/walk.h GaitKey): written with the walk, read back in order, none written when there are none.
+  CHECK(!Has(crouched, "gait_keys"));
+  actor.walks[0].gait = Gait::Walk;
+  actor.walks[0].gait_keys = {{240, Gait::Crouch}, {90, Gait::Run}};
+  film.shots[0].items.back() = actor;
+  const std::string keyed = FilmToText(film);
+  CHECK(Has(keyed, "\"gait_keys\": [") && Has(keyed, "\"at\": 90") && Has(keyed, "\"gait\": \"crouch\""));
+  const Film keyed_back = Opened(keyed);
+  const std::vector<GaitKey>& keys = ItemOf(keyed_back, 0, 1).walks[0].gait_keys;
+  CHECK(keys.size() == 2 && (keys[0] == GaitKey{90, Gait::Run}) && (keys[1] == GaitKey{240, Gait::Crouch}));
+  // What is no key is left out, none sits before frame 1, two at a frame are one.
+  const Film odd = Opened(OneShot(
+      "{\"id\": 2, \"kind\": \"actor\", \"walks\": [{\"start\": 0, \"gait\": \"walk\", \"points\": [[1, 0, 1]], "
+      "\"gait_keys\": [{\"at\": 60, \"gait\": \"run\"}, 5, {\"at\": 0, \"gait\": \"crouch\"}, {\"at\": 60, \"gait\": \"crouch\"}, "
+      "{\"at\": 30, \"gait\": \"sprint\"}]}]}"));
+  const std::vector<GaitKey>& left = ItemOf(odd, 0, 0).walks[0].gait_keys;
+  CHECK(left.size() == 2 && (left[0] == GaitKey{1, Gait::Crouch}) && (left[1] == GaitKey{60, Gait::Crouch}));
 }
 
 // A take (a walk the person recorded) is written as its keys, [seconds, x, y, z, heading] each, with its

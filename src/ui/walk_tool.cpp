@@ -452,14 +452,75 @@ void DirectorUi::DrawWalkSection(int item_id, const std::string& name) {
     if (open && !IsTake(walk)) {
       ImGui::SetCursorScreenPos(at);
       static const Choice kGaits[] = {{0.0f, "Walk", "He walks"}, {1.0f, "Run", "He runs"}, {2.0f, "Crouch", "He moves crouched"}};
-      const int gait = ChoiceField("Gait", kGaits, 3, static_cast<float>(static_cast<int>(walk.gait)));
+      // A key diamond before the label: it keys the gait at the playhead, so that he changes from
+      // walking to crouching to running along the walk. The row shows the gait at the playhead;
+      // with keys, a gait chosen is keyed there, as a property with keyframes takes a value at the
+      // time it is set; without, it is the walk's own.
+      const int fps_here = std::max(1, doc_->film().fps);
+      const int into = doc_->playhead() - walk.start;
+      const bool inside = into >= 1 && into < blocks[i].frames;
+      const bool keyed = !walk.gait_keys.empty();
+      const bool key_here = std::any_of(walk.gait_keys.begin(), walk.gait_keys.end(), [&](const GaitKey& key) { return key.at == into; });
+      const Gait now = keyed && into >= 0 ? GaitAtSeconds(walk, static_cast<double>(into) / fps_here, fps_here) : walk.gait;
+      const float diamond = px(20);
+      const ImVec2 diamond_min(at.x, at.y + std::round((px(28) - diamond) * 0.5f));
+      ImGui::SetCursorScreenPos(diamond_min);
+      const bool diamond_hit = ImGui::InvisibleButton("##gait-key", ImVec2(diamond, diamond));
+      const bool diamond_hovered = ImGui::IsItemHovered();
+      NoteBox("walk:gait-key");
+      {
+        const ImVec2 c(diamond_min.x + diamond * 0.5f, diamond_min.y + diamond * 0.5f);
+        const float r = px(diamond_hovered ? 6.5f : 5.5f);
+        const ImU32 tint = key_here ? color::Accent() : keyed ? WithAlpha(color::Accent(), 200) : (diamond_hovered ? color::kText : color::kTextDim);
+        const ImVec2 pts[4] = {ImVec2(c.x, c.y - r), ImVec2(c.x + r, c.y), ImVec2(c.x, c.y + r), ImVec2(c.x - r, c.y)};
+        if (key_here) {
+          list->AddConvexPolyFilled(pts, 4, tint);
+        } else {
+          list->AddPolyline(pts, 4, tint, ImDrawFlags_Closed, std::max(1.0f, px(1.4f)));
+        }
+        if (diamond_hovered) {
+          Tooltip(key_here ? "A gait key is here: click to take it away"
+                           : inside ? "Key the gait here: from this frame on he goes in the gait chosen, until the next key"
+                                    : "Put the playhead inside the walk, past its first frame, to key the gait there",
+                  {});
+        }
+      }
+      ImGui::SetCursorScreenPos(at);
+      label_indent_ = diamond + px(6);
+      Rect gait_well;
+      const int gait = ChoiceField("Gait", kGaits, 3, static_cast<float>(static_cast<int>(now)), &gait_well);
+      boxes_["walk:gait-well"] = gait_well;
+      label_indent_ = 0;
       const Gait chosen = gait == 1 ? Gait::Run : gait == 2 ? Gait::Crouch : Gait::Walk;
-      if (gait >= 0 && chosen != walk.gait) {
-        std::vector<Walk> walks = actor->walks;
-        walks[i].gait = chosen;
-        // The walk being drawn: the tool's choice follows (it would put the old gait back).
-        if (walk_actor_ == item_id && walk_drawn_ == static_cast<int>(i)) walk_gait_ = chosen;
-        StoreWalks(item_id, std::move(walks), "Change walk", "");
+      std::vector<Walk> walks = actor->walks;
+      bool changed = false;
+      if (diamond_hit) {
+        if (key_here) {
+          auto& keys = walks[i].gait_keys;
+          keys.erase(std::remove_if(keys.begin(), keys.end(), [&](const GaitKey& key) { return key.at == into; }), keys.end());
+          changed = true;
+        } else if (inside) {
+          walks[i].gait_keys.push_back(GaitKey{into, now});
+          changed = true;
+        } else {
+          Notify("Put the playhead inside " + actor->name + "'s walk, past its first frame: the gait is keyed there.", 2);
+        }
+      } else if (gait >= 0 && chosen != now) {
+        if (keyed && inside) {
+          walks[i].gait_keys.push_back(GaitKey{into, chosen});   // a key at this frame says it, or a new one
+          changed = true;
+        } else if (!keyed || into < 1) {
+          walks[i].gait = chosen;
+          // The walk being drawn: the tool's choice follows (it would put the old gait back).
+          if (walk_actor_ == item_id && walk_drawn_ == static_cast<int>(i)) walk_gait_ = chosen;
+          changed = true;
+        } else {
+          Notify("Put the playhead inside the walk to change its gait from there.", 2);
+        }
+      }
+      if (changed) {
+        SettleGaitKeys(&walks[i].gait_keys);
+        StoreWalks(item_id, std::move(walks), diamond_hit ? "Key walk gait" : "Change walk", "");
         ImGui::PopID();
         break;
       }
@@ -602,6 +663,17 @@ void DirectorUi::DrawWalkBars(ImDrawList* rows, const Item& item, float top, flo
     if (max.x - min.x > px(8)) {
       const float thickness = px(item.walks[i].gait == Gait::Run ? 2.5f : 1.5f);
       rows->AddLine(ImVec2(min.x + px(4), mid + px(5)), ImVec2(max.x - px(4), mid + px(5)), WithAlpha(tape, lit ? 230u : 170u), thickness);
+    }
+    // Where its gait changes (core/walk.h GaitKey): a small diamond on the bar at each key.
+    for (size_t k = 0; k < item.walks[i].gait_keys.size(); ++k) {
+      const float x = x_of(blocks[i].start + item.walks[i].gait_keys[k].at);
+      if (x < min.x || x > max.x) continue;
+      const float r = px(4.0f);
+      const ImVec2 pts[4] = {ImVec2(x, max.y - px(2) - r * 2), ImVec2(x + r, max.y - px(2) - r), ImVec2(x, max.y - px(2)), ImVec2(x - r, max.y - px(2) - r)};
+      rows->AddConvexPolyFilled(pts, 4, color::Accent());
+      rows->AddPolyline(pts, 4, IM_COL32(0, 0, 0, 160), ImDrawFlags_Closed, Pixel());
+      boxes_["walk-gait-key:" + std::to_string(item.id) + ":" + std::to_string(i) + ":" + std::to_string(k)] =
+          Rect{x - r, max.y - px(2) - r * 2, r * 2, r * 2};
     }
     if (max.x - min.x > px(30)) {
       rows->PushClipRect(ImVec2(min.x + px(2), min.y), ImVec2(max.x - px(3), max.y), true);

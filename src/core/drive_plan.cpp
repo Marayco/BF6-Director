@@ -1032,6 +1032,10 @@ uint64_t FingerprintOf(const Document& doc) {
     for (const Walk& walk : item.walks) {
       h = MixInt(h, walk.start);
       h = MixInt(h, static_cast<int64_t>(walk.gait));
+      for (const GaitKey& key : walk.gait_keys) {
+        h = MixInt(h, key.at);
+        h = MixInt(h, static_cast<int64_t>(key.gait));
+      }
       h = MixFloat(h, walk.curve);
       h = MixFloat(h, walk.pace);
       for (const WalkPoint& point : walk.points) {

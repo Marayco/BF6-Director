@@ -2156,7 +2156,10 @@ Strides StridesNow(const Shot& shot) {
       },
       chosen);   // kept while it is in memory (a new one mid-walk is a blend mid-step)
   const bool crouched = std::any_of(shot.items.begin(), shot.items.end(), [](const Item& item) {
-    return std::any_of(item.walks.begin(), item.walks.end(), [](const Walk& walk) { return walk.gait == Gait::Crouch; });
+    return std::any_of(item.walks.begin(), item.walks.end(), [](const Walk& walk) {
+      return walk.gait == Gait::Crouch ||
+             std::any_of(walk.gait_keys.begin(), walk.gait_keys.end(), [](const GaitKey& key) { return key.gait == Gait::Crouch; });
+    });
   });
   if ((chosen.walk.empty() || chosen.run.empty() || (crouched && chosen.crouch.empty())) && !anim_library::Get().scanning &&
       (asked == Clock::time_point{} || now - asked > std::chrono::seconds(15))) {

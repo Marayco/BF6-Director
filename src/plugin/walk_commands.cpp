@@ -1,5 +1,6 @@
 #include "plugin/walk_commands.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -126,6 +127,17 @@ std::string WalkerReply(uintptr_t soldier) {
       .Done();
 }
 
+// "[{"at": 90, "gait": "run"}, ...]": frames after the walk's start.
+std::string GaitKeys(const std::vector<GaitKey>& keys) {
+  std::string out = "[";
+  for (const GaitKey& key : keys) {
+    if (out.size() > 1) out.push_back(',');
+    out += Reply().U64("at", static_cast<uint64_t>(key.at)).Str("gait", GaitName(key.gait)).Done();
+  }
+  out.push_back(']');
+  return out;
+}
+
 std::string WalkList() {
   std::string list = "[";
   for (const director::WalkState& walk : director::Walks()) {
@@ -136,6 +148,7 @@ std::string WalkList() {
                 .U64("start", static_cast<uint64_t>(walk.walk.start))
                 .U64("frames", static_cast<uint64_t>(walk.frames))
                 .Str("gait", GaitName(walk.walk.gait))
+                .Raw("gait_keys", GaitKeys(walk.walk.gait_keys))
                 .Raw("curve", Number(walk.walk.curve))
                 .Raw("pace", Number(walk.walk.pace))
                 .Raw("metres", Number(walk.metres))
@@ -195,6 +208,7 @@ std::string Film(const Tokens& t) {
       "usage: film walk list | film walk add <actor> <frame> walk|run|crouch <x> <y> <z> [...] | "
       "film walk points <actor> <index> <x> <y> <z> [...] | film walk gait <actor> <index> walk|run|crouch | "
       "film walk start <actor> <index> <frame> | film walk curve <actor> <index> <0 to 1> | "
+      "film walk gaitkey <actor> <index> <frame> walk|run|crouch | film walk ungaitkey <actor> <index> <frame> | "
       "film walk pace <actor> <index> <0.4 to 1> | film walk remove <actor> <index> | film walk at <actor> <frame> | "
       "film walk take <actor> <frame> <file of [[seconds, x, y, z, heading], ...]>";
   std::string error;
@@ -260,6 +274,22 @@ std::string Film(const Tokens& t) {
     if (!ParsePoints(t, 5, &walk.points)) return protocol::Error(usage);
   } else if (t[2] == "gait" && t.size() == 6) {
     if (!GaitFromName(t[5], &walk.gait)) return protocol::Error(usage);
+  } else if (t[2] == "gaitkey" && t.size() == 7) {
+    // The gait he goes in from a film frame on: a key `frame - start` frames into the walk.
+    int frame = 0;
+    Gait gait = Gait::Walk;
+    if (!ParseInt(t[5], &frame) || !GaitFromName(t[6], &gait)) return protocol::Error(usage);
+    if (frame <= walk.start) return protocol::Error("a gait key goes after the walk's first frame: his gait there is the walk's own");
+    walk.gait_keys.push_back(GaitKey{frame - walk.start, gait});
+    SettleGaitKeys(&walk.gait_keys);
+  } else if (t[2] == "ungaitkey" && t.size() == 6) {
+    int frame = 0;
+    if (!ParseInt(t[5], &frame)) return protocol::Error(usage);
+    const size_t before = walk.gait_keys.size();
+    walk.gait_keys.erase(std::remove_if(walk.gait_keys.begin(), walk.gait_keys.end(),
+                                        [&](const GaitKey& key) { return walk.start + key.at == frame; }),
+                         walk.gait_keys.end());
+    if (walk.gait_keys.size() == before) return protocol::Error("no gait key at frame " + std::to_string(frame));
   } else if (t[2] == "start" && t.size() == 6) {
     if (!ParseInt(t[5], &walk.start)) return protocol::Error(usage);
   } else if (t[2] == "curve" && t.size() == 6) {

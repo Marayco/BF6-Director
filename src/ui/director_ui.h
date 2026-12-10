@@ -1359,6 +1359,7 @@ class DirectorUi {
   bool FoldHeader(const char* title, bool* open, const std::string& folded_note, bool with_add, const char* add_tip);
   float row_width_ = 0;                // properties content width for the current frame
   float label_share_ = 0.42f;          // of a row's width, what its label takes
+  float label_indent_ = 0;             // room kept before the next row's label (the Gait row's key diamond sits in it)
 
   std::vector<ActorInfo> actors_;      // as the host gave them for this frame
   int actor_ = 0;                      // the film's actor (an item) the actor page shows

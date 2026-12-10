@@ -2,7 +2,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <memory>
 #include <set>
+#include <string>
+#include <vector>
 
 #include "core/cast.h"
 
@@ -378,6 +382,119 @@ double WalkSeconds(double metres, const GaitTiming& timing) {
   return std::max(0.0, static_cast<double>(timing.delay)) + p.up + p.cruise + p.down;
 }
 
+namespace {
+
+// A walk with gait keys, stepped: the metres gone at each step of kRunStep seconds, from his setting off
+// to his coming to rest on the end of the path.
+constexpr double kRunStep = 1.0 / 240.0;
+struct KeyedRun {
+  std::vector<float> metres;   // index n: after n * kRunStep seconds
+  double seconds = 0;
+};
+
+std::shared_ptr<const KeyedRun> RunOf(const Walk& walk, double metres, const GaitTable& gaits, int fps) {
+  // A few of the last asked kept: a frame of the editor asks the same walk several times.
+  struct Entry {
+    std::string key;
+    std::shared_ptr<const KeyedRun> run;
+  };
+  static thread_local std::vector<Entry> cache;
+  char text[512];
+  int n = std::snprintf(text, sizeof(text), "%.6f|%d|%.4f|%d|", metres, static_cast<int>(walk.gait), static_cast<double>(walk.pace), fps);
+  for (const Gait g : {Gait::Walk, Gait::Run, Gait::Crouch}) {
+    const GaitTiming& t = gaits[g];
+    n += std::snprintf(text + n, sizeof(text) - static_cast<size_t>(n), "%.4f,%.4f,%.4f,%.4f|", static_cast<double>(t.speed),
+                       static_cast<double>(t.delay), static_cast<double>(t.speed_up), static_cast<double>(t.slow_down));
+  }
+  std::string key(text);
+  for (const GaitKey& k : walk.gait_keys) key += std::to_string(k.at) + ":" + std::to_string(static_cast<int>(k.gait)) + ",";
+  for (const Entry& entry : cache) {
+    if (entry.key == key) return entry.run;
+  }
+  auto run = std::make_shared<KeyedRun>();
+  run->metres.push_back(0.0f);
+  const double delay = std::max(0.0, static_cast<double>(gaits[walk.gait].delay));
+  double t = 0, d = 0, v = 0;
+  double brake = 0;   // once he must stop, the even slowing that ends on the path's end
+  for (int steps = 0; steps < 240 * 900; ++steps) {
+    t += kRunStep;
+    if (t <= delay) {
+      run->metres.push_back(0.0f);
+      continue;
+    }
+    const GaitTiming timing = PacedTiming(gaits[GaitAtSeconds(walk, t, fps)], walk.pace);
+    const double speed = std::max(0.01, static_cast<double>(timing.speed));
+    const double up = timing.speed_up > 1e-6f ? speed / timing.speed_up : 1e9;
+    const double down = timing.slow_down > 1e-6f ? speed / timing.slow_down : 1e9;
+    const double stop = v * v / (2.0 * down);   // the way he needs to come to rest at this gait's rate
+    if (brake == 0.0 && metres - d <= stop) brake = std::max(1e-6, v * v / (2.0 * std::max(1e-9, metres - d)));
+    const double before = v;
+    if (brake > 0.0) {
+      v = std::max(0.0, v - brake * kRunStep);
+    } else if (v < speed) {
+      v = std::min(speed, v + up * kRunStep);
+    } else if (v > speed) {
+      v = std::max(speed, v - down * kRunStep);
+    }
+    d += (before + v) * 0.5 * kRunStep;
+    if (d >= metres - 1e-9 || (brake > 0.0 && v <= 1e-6)) {
+      d = metres;
+      run->metres.push_back(static_cast<float>(d));
+      break;
+    }
+    run->metres.push_back(static_cast<float>(d));
+  }
+  run->seconds = static_cast<double>(run->metres.size() - 1) * kRunStep;
+  if (cache.size() >= 8) cache.erase(cache.begin());
+  cache.push_back(Entry{key, run});
+  return run;
+}
+
+}  // namespace
+
+Gait GaitAtSeconds(const Walk& walk, double seconds, int fps) {
+  Gait gait = walk.gait;
+  const double rate = static_cast<double>(std::max(1, fps));
+  for (const GaitKey& key : walk.gait_keys) {
+    if (static_cast<double>(key.at) / rate <= seconds + 1e-9) gait = key.gait;
+  }
+  return gait;
+}
+
+void SettleGaitKeys(std::vector<GaitKey>* keys) {
+  if (!keys) return;
+  for (GaitKey& key : *keys) key.at = std::max(1, key.at);
+  std::stable_sort(keys->begin(), keys->end(), [](const GaitKey& a, const GaitKey& b) { return a.at < b.at; });
+  std::vector<GaitKey> kept;
+  for (const GaitKey& key : *keys) {
+    if (!kept.empty() && kept.back().at == key.at) {
+      kept.back() = key;   // the later says it
+    } else {
+      kept.push_back(key);
+    }
+  }
+  *keys = std::move(kept);
+}
+
+double WalkSecondsOf(const Walk& walk, double metres, const GaitTable& gaits, int fps) {
+  if (walk.gait_keys.empty()) return WalkSeconds(metres, PacedTiming(gaits[walk.gait], walk.pace));
+  if (!(metres > 0)) return 0;
+  return RunOf(walk, metres, gaits, fps)->seconds;
+}
+
+double DistanceAtOf(const Walk& walk, double seconds, double metres, const GaitTable& gaits, int fps) {
+  if (walk.gait_keys.empty()) return DistanceAt(seconds, metres, PacedTiming(gaits[walk.gait], walk.pace));
+  if (!(metres > 0) || !(seconds > 0)) return 0;
+  const std::shared_ptr<const KeyedRun> run = RunOf(walk, metres, gaits, fps);
+  if (seconds >= run->seconds) return metres;
+  const double at = seconds / kRunStep;
+  const size_t i = static_cast<size_t>(at);
+  const double f = at - static_cast<double>(i);
+  const double a = run->metres[i];
+  const double b = i + 1 < run->metres.size() ? run->metres[i + 1] : metres;
+  return std::clamp(a + (b - a) * f, 0.0, metres);
+}
+
 double DistanceAt(double seconds, double metres, const GaitTiming& timing) {
   if (!(metres > 0)) return 0;
   double s = seconds - std::max(0.0, static_cast<double>(timing.delay));
@@ -465,7 +582,7 @@ std::vector<WalkBlock> WalkBlocks(const std::vector<Walk>& walks, const WalkPoin
     }
     const std::vector<WalkPoint> path = RoundedPath(at, walk.points, walk.curve);
     block.metres = PathLength(at, path);
-    block.seconds = WalkSeconds(block.metres, PacedTiming(gaits[walk.gait], walk.pace));
+    block.seconds = WalkSecondsOf(walk, block.metres, gaits, rate);
     block.frames = std::max(1, static_cast<int>(std::ceil(block.seconds * rate - 1e-9)));
     blocks.push_back(block);
     if (block.metres > kSamePlace) facing = AlongPath(at, path, block.metres).heading;
@@ -506,7 +623,7 @@ Stand StandAt(const std::vector<Walk>& walks, const WalkPoint& mark, float headi
     if (time < static_cast<double>(block.start) + block.frames) {
       stand.walk = static_cast<int>(i);
       stand.seconds = (time - block.start) / rate;
-      stand.metres = DistanceAt(stand.seconds, block.metres, PacedTiming(gaits[walk.gait], walk.pace));
+      stand.metres = DistanceAtOf(walk, stand.seconds, block.metres, gaits, rate);
       const OnPath on = AlongPath(block.from, RoundedPath(block.from, walk.points, walk.curve), stand.metres);
       stand.position = on.position;
       stand.heading = on.heading;
@@ -774,6 +891,37 @@ Shot WithStrides(const Shot& shot, int fps, const GaitTable& gaits, const Stride
           stride.label = cycle;
           stride.rate = ClampedPace(static_cast<float>(metres / std::max(1e-6, stretch.to - stretch.from) / speed));
           const double covered = TakeMetres(walk.take, std::clamp(now, stretch.from, stretch.to)) - before;
+          stride.moment = std::max(0.0, covered) / speed * 60.0;
+          item.clips.push_back(std::move(stride));
+        }
+        continue;
+      }
+      if (!walk.gait_keys.empty()) {
+        // Gait keys: a stride for each stretch, in its gait's cycle, the moment locked to the ground covered in it.
+        if (glided && !glided(item.id, static_cast<int>(w))) continue;
+        const WalkBlock& block = blocks[w];
+        const double now = std::clamp((time - static_cast<double>(block.start)) / rate, 0.0, std::max(0.0, block.seconds));
+        std::vector<double> edges = {0.0};
+        for (const GaitKey& key : walk.gait_keys) {
+          const double at = static_cast<double>(key.at) / rate;
+          if (at > edges.back() + 1e-9 && at < block.seconds - 1e-9) edges.push_back(at);
+        }
+        edges.push_back(block.seconds);
+        for (size_t s = 0; s + 1 < edges.size(); ++s) {
+          const Gait gait = GaitAtSeconds(walk, edges[s], fps);
+          const std::string& cycle = strides[gait];
+          const double speed = static_cast<double>(gaits[gait].speed);
+          if (cycle.empty() || !(speed > 0)) continue;
+          const int first = block.start + static_cast<int>(std::floor(edges[s] * rate + 1e-9));
+          const int last = s + 2 == edges.size() ? block.start + block.frames
+                                                  : block.start + static_cast<int>(std::floor(edges[s + 1] * rate + 1e-9));
+          Clip stride;
+          stride.start = first;
+          stride.length = std::max(1, last - first);
+          stride.label = cycle;
+          stride.rate = ClampedPace(walk.pace);
+          const double before = DistanceAtOf(walk, edges[s], block.metres, gaits, fps);
+          const double covered = DistanceAtOf(walk, std::clamp(now, edges[s], edges[s + 1]), block.metres, gaits, fps) - before;
           stride.moment = std::max(0.0, covered) / speed * 60.0;
           item.clips.push_back(std::move(stride));
         }

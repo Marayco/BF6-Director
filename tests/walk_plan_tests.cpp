@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -967,7 +968,113 @@ void ATakesLegsWalkAndRunAsHeDid() {
   CHECK(WithStrides(still, 60, table, strides, [](int, int) { return true; }, 30).items[0].clips.empty());
 }
 
+// A walk's gait changed on the way (core/walk.h GaitKey): it goes at the new gait's speed from the
+// key on, gathering or losing speed as that gait does. Without keys everything is as it was; a key
+// that changes nothing changes nothing; the walk is as long as its keys make it; he is never back,
+// and is where the path ends at the walk's end.
+void AWalkChangesGaitWhereItIsKeyed() {
+  const GaitTable table = Table();
+  Walk plain = MakeWalk(0, Gait::Walk, {{40, 0, 0}});
+  const double metres = 40;
+  const double base = WalkSecondsOf(plain, metres, table, 60);
+  CHECK_NEAR(base, WalkSeconds(metres, table.walk), 1e-9);   // no keys: the plan as it was
+  CHECK_NEAR(DistanceAtOf(plain, 7.0, metres, table, 60), DistanceAt(7.0, metres, table.walk), 1e-9);
+
+  // A key to the gait it is in changes nothing (the stepping agrees with the plan within a few frames).
+  Walk same = plain;
+  same.gait_keys = {{120, Gait::Walk}};
+  CHECK_NEAR(WalkSecondsOf(same, metres, table, 60), base, 0.03);
+  CHECK_NEAR(DistanceAtOf(same, 10.0, metres, table, 60), DistanceAt(10.0, metres, table.walk), 0.05);
+
+  // Walking, then running from 3 s: faster than all walking, slower than all running.
+  Walk faster = plain;
+  faster.gait_keys = {{180, Gait::Run}};
+  const double all_run = WalkSeconds(metres, table.run);
+  const double mixed = WalkSecondsOf(faster, metres, table, 60);
+  CHECK(mixed < base - 1.0 && mixed > all_run + 1.0);
+  // Before the key he is where the walk has him; after it he goes at the run's speed.
+  CHECK_NEAR(DistanceAtOf(faster, 2.5, metres, table, 60), DistanceAt(2.5, metres, table.walk), 0.02);
+  const double a = DistanceAtOf(faster, 6.0, metres, table, 60);
+  const double b = DistanceAtOf(faster, 7.0, metres, table, 60);
+  CHECK_NEAR(b - a, table.run.speed, 0.05);
+  // Never back, all of it at the end and after.
+  double last = 0;
+  for (double s = 0; s <= mixed + 1.0; s += 0.05) {
+    const double d = DistanceAtOf(faster, s, metres, table, 60);
+    CHECK(d >= last - 1e-9);
+    last = d;
+  }
+  CHECK_NEAR(DistanceAtOf(faster, mixed, metres, table, 60), metres, 0.02);
+  CHECK_NEAR(DistanceAtOf(faster, mixed + 3.0, metres, table, 60), metres, 1e-9);
+
+  // Crouching from 2 s slows him; running, then walking, then crouching goes in order.
+  Walk slower = plain;
+  slower.gait_keys = {{120, Gait::Crouch}};
+  CHECK(WalkSecondsOf(slower, metres, table, 60) > base + 3.0);
+  Walk three = MakeWalk(0, Gait::Run, {{60, 0, 0}});
+  three.gait_keys = {{120, Gait::Walk}, {300, Gait::Crouch}};
+  CHECK_EQ(GaitAtSeconds(three, 0.5, 60), Gait::Run);
+  CHECK_EQ(GaitAtSeconds(three, 2.0, 60), Gait::Walk);
+  CHECK_EQ(GaitAtSeconds(three, 4.9, 60), Gait::Walk);
+  CHECK_EQ(GaitAtSeconds(three, 5.0, 60), Gait::Crouch);
+  CHECK_EQ(GaitAtSeconds(plain, 99.0, 60), Gait::Walk);
+
+  // A walk too short to reach its speed before a key still comes to rest at its end.
+  Walk short_walk = MakeWalk(0, Gait::Walk, {{1.2f, 0, 0}});
+  short_walk.gait_keys = {{30, Gait::Run}};
+  CHECK_NEAR(DistanceAtOf(short_walk, WalkSecondsOf(short_walk, 1.2, table, 60), 1.2, table, 60), 1.2, 0.02);
+  CHECK(WalkSecondsOf(short_walk, 1.2, table, 60) > 0.2);
+
+  // The timeline's block is as long as its keys make it, and he stands along it by them.
+  Item actor;
+  actor.id = 7;
+  actor.kind = ItemKind::Actor;
+  actor.walks = {faster};
+  actor.walks[0].points = {{40, 0, 0}};
+  const std::vector<WalkBlock> blocks = WalkBlocksOf(actor, 60, table);
+  CHECK_EQ(blocks.size(), size_t{1});
+  CHECK(blocks[0].frames == static_cast<int>(std::ceil(mixed * 60 - 1e-9)));
+  const Stand early = StandOf(actor, 60.0, 60, table);   // 1 s in, walking
+  CHECK_NEAR(early.metres, DistanceAt(1.0, metres, table.walk), 0.02);
+  const Stand late = StandOf(actor, blocks[0].frames + 30.0, 60, table);
+  CHECK_NEAR(late.position[0], 40.0, 0.01);
+}
+
+// The legs follow the keys: a stride of each gait for the stretch it is in, each at its own cycle, the
+// moment locked to the ground covered inside that stretch.
+void AKeyedWalkHasAStrideForEachGait() {
+  const GaitTable table = Table();
+  Walk walk = MakeWalk(0, Gait::Walk, {{40, 0, 0}});
+  walk.gait_keys = {{180, Gait::Run}, {420, Gait::Crouch}};
+  Shot shot = ShotWith({walk});
+  Strides strides;
+  strides.walk = "C_Walk";
+  strides.run = "C_Run";
+  strides.crouch = "C_Crouch";
+  const Shot seen = WithStrides(shot, 60, table, strides, [](int, int) { return true; }, 300.0);   // 5 s in
+  const std::vector<Clip>& clips = seen.items[0].clips;
+  CHECK_EQ(clips.size(), size_t{3});
+  CHECK_EQ(clips[0].label, std::string("C_Walk"));
+  CHECK_EQ(clips[1].label, std::string("C_Run"));
+  CHECK_EQ(clips[2].label, std::string("C_Crouch"));
+  CHECK_EQ(clips[0].start, 0);
+  CHECK_EQ(clips[0].length, 180);
+  CHECK_EQ(clips[1].start, 180);
+  CHECK_EQ(clips[1].length, 240);
+  CHECK_EQ(clips[2].start, 420);
+  const std::vector<WalkBlock> blocks = WalkBlocksOf(seen.items[0], 60, table);
+  CHECK_EQ(clips[2].start + clips[2].length, blocks[0].frames);
+  // 5 s in he is 2 s into the run: its moment is the ground covered in it over its speed; the walk's is
+  // all of its stretch (it has ended), the crouch's not begun.
+  const double into_run = DistanceAtOf(walk, 5.0, 40, table, 60) - DistanceAtOf(walk, 3.0, 40, table, 60);
+  CHECK_NEAR(clips[1].moment, into_run / table.run.speed * 60.0, 0.5);
+  CHECK(clips[0].moment > 0);
+  CHECK_NEAR(clips[2].moment, 0.0, 1e-6);
+}
+
 int main() {
+  AWalkChangesGaitWhereItIsKeyed();
+  AKeyedWalkHasAStrideForEachGait();
   ATakeIsThinnedToTheKeysItNeeds();
   ATakeIsABlockAsLongAsItWasRecorded();
   ATakeIsPlayedWhereHeStandsWhenItBegins();

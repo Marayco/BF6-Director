@@ -692,8 +692,9 @@ bool DirectorUi::FoldSection(const char* title, bool open, const std::string& as
 void DirectorUi::RowLabel(const char* label) {
   const ImVec2 at = ImGui::GetCursorScreenPos();
   const float label_width = std::round(row_width_ * label_share_);
-  DrawTextFit(ImGui::GetWindowDrawList(), fonts_.body, ImVec2(at.x, at.y + std::round((px(28) - fonts_.body->FontSize) * 0.5f)),
-              label_width - px(8), color::kTextDim, label);
+  DrawTextFit(ImGui::GetWindowDrawList(), fonts_.body,
+              ImVec2(at.x + label_indent_, at.y + std::round((px(28) - fonts_.body->FontSize) * 0.5f)),
+              label_width - px(8) - label_indent_, color::kTextDim, label);
   ImGui::SetCursorScreenPos(ImVec2(at.x + label_width, at.y));
   ImGui::SetNextItemWidth(row_width_ - label_width);
 }

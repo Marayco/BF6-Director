@@ -12,6 +12,7 @@
 #include "core/camera_rig.h"
 #include "core/json.h"
 #include "core/light_track.h"
+#include "core/walk_plan.h"
 
 namespace bf6d {
 namespace {
@@ -94,6 +95,16 @@ Value WalksValue(const std::vector<Walk>& walks) {
       continue;
     }
     entry.Set("gait", Value::String(GaitName(walk.gait)));
+    if (!walk.gait_keys.empty()) {
+      Value keys = Value::Array();
+      for (const GaitKey& key : walk.gait_keys) {
+        Value one = Value::Object();
+        one.Set("at", Value::Number(key.at));
+        one.Set("gait", Value::String(GaitName(key.gait)));
+        keys.Push(std::move(one));
+      }
+      entry.Set("gait_keys", std::move(keys));
+    }
     if (walk.curve != 0.0f) entry.Set("curve", Value::Number(walk.curve));
     if (walk.pace != 1.0f) entry.Set("pace", Value::Number(walk.pace));
     Value points = Value::Array();
@@ -346,6 +357,15 @@ void ReadWalks(const Value& object, Item* item) {
     Walk walk;
     walk.start = std::max(0, IntField(entry, "start", 0));
     if (const Value* gait = entry.Find("gait"); gait && gait->is_string()) GaitFromName(gait->as_string(), &walk.gait);
+    for (const Value& key : ListField(entry, "gait_keys")) {
+      if (!key.is_object()) continue;
+      GaitKey one;
+      one.at = std::max(1, IntField(key, "at", 1));
+      const Value* name = key.Find("gait");
+      if (!name || !name->is_string() || !GaitFromName(name->as_string(), &one.gait)) continue;
+      walk.gait_keys.push_back(one);
+    }
+    SettleGaitKeys(&walk.gait_keys);
     walk.curve = std::clamp(ToFloat(entry.Find("curve"), 0.0f), 0.0f, 1.0f);
     walk.pace = std::clamp(ToFloat(entry.Find("pace"), 1.0f), 0.4f, 1.0f);   // walk_plan.h kSlowestPace, kFastestPace
     walk.points = ReadPoints(entry);

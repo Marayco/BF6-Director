@@ -70,6 +70,19 @@ double WalkSeconds(double metres, const GaitTiming& timing);
 // at WalkSeconds and after.
 double DistanceAt(double seconds, double metres, const GaitTiming& timing);
 
+// The gait he goes in `seconds` into a walk (Walk::gait_keys: the last key at or before it, else the
+// walk's own).
+Gait GaitAtSeconds(const Walk& walk, double seconds, int fps);
+// Puts a walk's gait keys right: in the order of their frames, none before the first frame after its start,
+// one to a frame (the later of two says it).
+void SettleGaitKeys(std::vector<GaitKey>* keys);
+// WalkSeconds and DistanceAt of a walk with its keys. Without any, they are those of its gait and pace as
+// they were; with them, he goes at each gait's speed from its key on, gathering speed over that gait's
+// speed_up and losing it over its slow_down (a faster gait is gathered, a slower one lost), and stops
+// at the path's end over the last gait's slow_down. Pure: the same walk gives the same answer.
+double WalkSecondsOf(const Walk& walk, double metres, const GaitTable& gaits, int fps);
+double DistanceAtOf(const Walk& walk, double seconds, double metres, const GaitTable& gaits, int fps);
+
 // A place `metres` along the path and the way he faces there: along the path (a soldier at heading
 // h looks along (-sin h, 0, -cos h), core/cast.h), turning round each corner over kCornerTurn
 // metres rather than on it. The height follows the points. Before the start, the start; past the

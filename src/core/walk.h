@@ -30,12 +30,24 @@ struct BodyKey {
   float heading = 0;
 };
 
+// A change of gait on the way: `at` frames after the walk's start he goes the way `gait` says,
+// gathering or losing speed as that gait does, until the next key. Kept with the walk (a walk moved
+// along the timeline takes its keys with it).
+struct GaitKey {
+  int at = 1;
+  Gait gait = Gait::Walk;
+  bool operator==(const GaitKey& other) const { return at == other.at && gait == other.gait; }
+};
+
 // A path he walks from the frame `start`: he sets off from where he stands then (his mark, or where
 // the walk before left him), so the first point of the path is never stored, and goes through
 // `points` in order. Its length on the timeline follows from the path and the gait.
 struct Walk {
   int start = 0;
   Gait gait = Gait::Walk;
+  // How he goes from then on, key by key, in the order of their frames (core/walk_plan.h SettleGaitKeys);
+  // `gait` is how he sets off. A take has none.
+  std::vector<GaitKey> gait_keys;
   std::vector<WalkPoint> points;
   // How round its corners are: 0 straight through each point, 1 as round as the legs allow.
   // core/walk_plan.h RoundedPath.

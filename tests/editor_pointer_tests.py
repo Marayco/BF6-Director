@@ -696,6 +696,41 @@ def walks(result: dict) -> list:
     return (found[0].get("walks") or []) if found else []
 
 
+def test_gait_keys() -> None:
+    # "actor-walk": Actor 1 with a walk from frame 110, the playhead at 200 (90 frames into it). The
+    # diamond before Gait keys the gait there; with keys, a gait chosen at the playhead is keyed
+    # there; without, it is the walk's own. Tall: the walk section sits below the fold of the usual
+    # window.
+    def tall(script: str) -> dict:
+        return lab(script, state="actor-walk", size="1551x1300")
+
+    start = tall("wait")
+    check("the lab has the walk with no gait keys", len(walks(start)) == 1 and walks(start)[0].get("gait_keys") == [])
+    diamond, well = named(start, "walk:gait-key"), named(start, "walk:gait-well")
+    check("the Gait row has its diamond, left of its choices", diamond[2] > diamond[0] and diamond[2] <= well[0] + 90)
+    x0, x1, y = well[0], well[2], (well[1] + well[3]) / 2
+
+    def at(share: float) -> str:
+        return f"{x0 + (x1 - x0) * share:.0f},{y:.0f}"
+
+    plain = tall(f"move {at(0.43)}; down; up; wait")
+    check("a gait chosen with no keys is the walk's own", walks(plain)[0].get("gait") == "run" and walks(plain)[0].get("gait_keys") == [])
+    keyed = tall(f"move {middle_of(diamond)}; down; up; wait")
+    check("the diamond keys the gait at the playhead, 90 frames in",
+          walks(keyed)[0].get("gait_keys") == [{"at": 90, "gait": "walk"}] and walks(keyed)[0].get("gait") == "walk")
+    crouched = tall(f"move {middle_of(diamond)}; down; up; wait; move {at(0.85)}; down; up; wait")
+    check("with a key, a gait chosen is keyed there and the walk's own stays",
+          walks(crouched)[0].get("gait_keys") == [{"at": 90, "gait": "crouch"}] and walks(crouched)[0].get("gait") == "walk")
+    gone = tall(f"move {middle_of(diamond)}; down; up; wait; move {middle_of(diamond)}; down; up; wait")
+    check("the diamond again takes the key away", walks(gone)[0].get("gait_keys") == [])
+    undone = tall(f"move {middle_of(diamond)}; down; up; wait; run undo; wait")
+    check("and a key is one step of undo", walks(undone)[0].get("gait_keys") == [])
+    longer = tall(f"move {middle_of(diamond)}; down; up; wait; move {at(0.85)}; down; up; wait")
+    check("a walk that crouches from its middle takes longer", walks(longer)[0].get("frames", 0) > walks(start)[0].get("frames", 0))
+    bar_key = named(longer, "walk-gait-key:" + str(actors(longer)[0].get("id")) + ":0:0")
+    check("and shows its key as a diamond on its bar", bar_key[2] > bar_key[0])
+
+
 def test_the_walk_tool() -> None:
     # "actor-mark": Actor 1 stands on a mark a few metres in front of the camera; the Actor page shows him.
     start = lab("wait", state="actor-mark")
@@ -1975,7 +2010,7 @@ def main() -> int:
              test_placing_a_new_actor, test_giving_a_new_actor_up, test_the_catalogs_eye,
              test_selecting_while_the_game_is_busy, test_the_catalogs_cards, test_removing_the_levels_soldiers,
              test_the_animation_browser, test_a_performances_timing, test_removing_an_actor_by_its_action,
-             test_the_walk_tool, test_recording_an_actors_take, test_folding_perform, test_the_panels_edges,
+             test_the_walk_tool, test_gait_keys, test_recording_an_actors_take, test_folding_perform, test_the_panels_edges,
              test_a_camera_that_works_with_an_actor, test_an_actors_menu, test_duplicating_an_actor,
              test_copying_performances, test_moving_an_actor_in_time, test_recasting_an_actor, test_poses,
              test_favourite_and_recent_clips, test_vehicles_and_walks, test_turning_a_vehicle,
@@ -1984,7 +2019,7 @@ def main() -> int:
              test_the_drive_tool_gives_way]
     # The longest go first (drawing a drive runs the lab 24 times, the walk tool 21, the key list and the
     # timeline 13).
-    first = [test_drawing_a_drive, test_the_walk_tool, test_drive_lanes, test_the_key_list, test_the_timeline]
+    first = [test_drawing_a_drive, test_the_walk_tool, test_gait_keys, test_drive_lanes, test_the_key_list, test_the_timeline]
     order = first + [test for test in tests if test not in first]
 
     def run(test) -> list[str]:
