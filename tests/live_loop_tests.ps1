@@ -834,6 +834,34 @@ try {
   $r = Tool cmd --pid $b.id film actor 0 0 -10 0
   $actor = [int]$r.json.item
   Check 'film actor: an actor on a mark, without a soldier' ($r.code -eq 0 -and $actor -gt 0)
+  # A vehicle's drives (core/drive_plan.h): the stand-in has no vehicle kinds, so the keeper never runs,
+  # but the film's commands answer, and refuse what is no vehicle's drive, as they do in the game.
+  $r = Tool cmd --pid $b.id film drive list 999
+  Check 'film drive list: no vehicle 999 in the film' ($r.code -ne 0 -and "$($r.json.error)" -match 'no vehicle 999')
+  $r = Tool cmd --pid $b.id film drive add $actor 0 0 0 0 1 0 1
+  Check 'film drive add: an actor is not a vehicle' ($r.code -ne 0 -and "$($r.json.error)" -match 'not a vehicle')
+  $r = Tool cmd --pid $b.id film drive speed 999 0 5
+  Check 'film drive speed: no drive of a vehicle the film does not have' ($r.code -ne 0 -and "$($r.json.error)" -match 'no vehicle 999')
+  $r = Tool cmd --pid $b.id film drive at $actor 10
+  Check 'film drive at: an actor has no track' ($r.code -ne 0 -and "$($r.json.error)" -match 'not a vehicle')
+  $r = Tool cmd --pid $b.id film drive clashes
+  Check 'film drive clashes: none in a film without vehicles' ($r.code -eq 0 -and @($r.json.clashes).Count -eq 0 -and
+    @($r.json.warnings).Count -eq 0)
+  $r = Tool cmd --pid $b.id film drive sideways 1
+  Check 'film drive: an unknown word is a usage error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage: film drive')
+  $r = Tool cmd --pid $b.id vehicle drive state
+  Check 'vehicle drive state: not supported in another program, gliding and tilting by default' ($r.code -eq 0 -and
+    $r.json.supported -eq $false -and $r.json.glide -eq $true -and $r.json.tilt -eq $true -and @($r.json.movers).Count -eq 0)
+  $r = Tool cmd --pid $b.id vehicle drive tilt off
+  Check 'vehicle drive tilt off: upright from now on' ($r.code -eq 0 -and $r.json.tilt -eq $false)
+  $r = Tool cmd --pid $b.id vehicle drive tilt on
+  Check 'vehicle drive tilt on: leaning again' ($r.code -eq 0 -and $r.json.tilt -eq $true)
+  $r = Tool cmd --pid $b.id vehicle drive glide off
+  Check 'vehicle drive glide off: the keeper''s passes only' ($r.code -eq 0 -and $r.json.glide -eq $false)
+  $r = Tool cmd --pid $b.id vehicle drive glide on
+  Check 'vehicle drive glide on: gliding again' ($r.code -eq 0 -and $r.json.glide -eq $true)
+  $r = Tool cmd --pid $b.id vehicle drive tilt sideways
+  Check 'vehicle drive: an unknown word is a usage error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage: vehicle drive')
   $r = Tool cmd --pid $b.id film rig
   Check 'film rig: a camera is its own at first, and sees nothing without keys' ($r.code -eq 0 -and $r.json.rig -eq 'own' -and
     $r.json.subject -eq 0 -and $r.json.seen -eq $false)
@@ -894,6 +922,119 @@ try {
     (Near $s.x 4) -and (Near $s.z 0) -and [math]::Abs($s.yaw - 0.3805) -lt 0.002)
   $null = Tool cmd --pid $b.id film clear
   $null = Tool cmd --pid $b.id film view camera
+
+  # Drives on a film of vehicles (core/drive_plan.h). The stand-in cannot make a vehicle, so the film is
+  # put where a swap leaves one for the next plugin (core/film_carry.h): a tank with a drive 40 m ahead,
+  # a helicopter and a gun without one, and far off a second tank whose way a still Marauder blocks, past
+  # an actor. Nothing of the ground is read here: heights are the points' own (profiled false).
+  $kitRoot = 'Game/GlacierSP/Gameplay/Hardware/Vehicles/CustomazationAssets/'
+  $plantedFilm = '{"format":"bf6-director-film","version":1,"fps":60,"shots":[{"id":1,"name":"Shot 1","length":120,"items":[' +
+    '{"id":1,"kind":"camera","name":"Camera 1"},' +
+    '{"id":2,"kind":"vehicle","name":"Tank 1","kit":"' + $kitRoot + 'CombatGround/Vehicle_Abrams_SP","position":[0,0,0],"heading":0,' +
+    '"drives":[{"start":30,"points":[[0,0,-40]],"curve":0.6,"speed":0,"rolling_start":false,"rolling_end":false}]},' +
+    '{"id":3,"kind":"vehicle","name":"Heli 1","kit":"' + $kitRoot + 'TransportAir/Vehicle_UH60_SP","position":[200,30,0],"heading":0},' +
+    '{"id":4,"kind":"vehicle","name":"Gun 1","kit":"' + $kitRoot + 'Stationary/Vehicle_M2MG_SP","position":[-200,0,0],"heading":0},' +
+    '{"id":6,"kind":"vehicle","name":"Tank 2","kit":"' + $kitRoot + 'CombatGround/Vehicle_Abrams_SP","position":[100,0,0],"heading":0,' +
+    '"drives":[{"start":0,"points":[[100,0,-40]],"curve":0.6,"speed":0,"rolling_start":false,"rolling_end":false}]},' +
+    '{"id":7,"kind":"vehicle","name":"Marauder 1","kit":"' + $kitRoot + 'CombatGround/Vehicle_Marauder_SP","position":[100,0,-25],"heading":0},' +
+    '{"id":8,"kind":"actor","name":"Actor 1","position":[100,0,-10],"marked":true,"heading":0}]}]}'
+  $carriedB = Join-Path ([Environment]::GetFolderPath('MyDocuments')) ("BF6 Director\carried-film-{0}.json" -f $b.id)
+  New-Item -ItemType Directory -Force -Path (Split-Path $carriedB) | Out-Null
+  $written = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 1
+  [IO.File]::WriteAllText($carriedB, "written $written`n$plantedFilm", (New-Object Text.UTF8Encoding $false))
+  $r = ReadWhen { Tool cmd --pid $b.id film drive list 2 } { param($x) $x.code -eq 0 } 4
+  $d = @($r.json.drives)
+  Check 'film drive list: a carried film brings its vehicles'' drives' ($r.code -eq 0 -and $r.json.mover -eq 'ground' -and $d.Count -eq 1 -and
+    -not (Test-Path -LiteralPath $carriedB))
+  # 40 m from a stand to a stand at a tank's 8 m/s, gathering 1.5 and losing 3 m/s a second: 8/3 + 40/8 + 8/6 = 9 s.
+  Check 'film drive list: a tank''s 40 m take 9 s, 540 frames from frame 30' ($d.Count -eq 1 -and $d[0].start -eq 30 -and
+    $d[0].frames -eq 540 -and [math]::Abs($d[0].metres - 40) -lt 0.05 -and [math]::Abs($d[0].seconds - 9) -lt 0.01 -and
+    [math]::Abs($d[0].speed - 8) -lt 0.001 -and $d[0].asked -eq 0 -and $r.json.profiled -eq $false)
+  if ($d.Count -ge 1 -and -not ($d[0].frames -eq 540)) { Write-Host "  drive: $($r.raw)" }
+  $a0 = (Tool cmd --pid $b.id film drive at 2 0).json
+  $a1 = (Tool cmd --pid $b.id film drive at 2 150).json
+  $a2 = (Tool cmd --pid $b.id film drive at 2 300).json
+  $a3 = (Tool cmd --pid $b.id film drive at 2 570).json
+  Check 'film drive at: on its mark before the drive, its rest over the ground' ($a0.track -eq $true -and $a0.drive -eq -1 -and
+    [math]::Abs($a0.x) -lt 0.001 -and [math]::Abs($a0.y - 0.08) -lt 0.001 -and [math]::Abs($a0.z) -lt 0.001)
+  Check 'film drive at: along the drive, ahead and never back' ($a1.drive -eq 0 -and $a2.drive -eq 0 -and $a1.z -lt -0.01 -and
+    $a2.z -lt $a1.z -and $a2.z -gt -40 -and [math]::Abs($a2.x) -lt 0.01 -and [math]::Abs($a2.heading) -lt 0.1)
+  Check 'film drive at: at the end where its point is' ($a3.drive -eq -1 -and [math]::Abs($a3.z + 40) -lt 0.01 -and [math]::Abs($a3.x) -lt 0.01)
+  $r = Tool cmd --pid $b.id film drive at 3 50
+  Check 'film drive at: a vehicle without drives stands on its mark' ($r.code -eq 0 -and $r.json.track -eq $false -and
+    [math]::Abs($r.json.x - 200) -lt 0.001 -and [math]::Abs($r.json.y - 30.08) -lt 0.001)
+  $r = Tool cmd --pid $b.id film drive add 4 0 -200 0 -10
+  Check 'film drive add: a gun stays where it is put' ($r.code -ne 0 -and "$($r.json.error)" -match 'gun stays')
+  $r = Tool cmd --pid $b.id film drive speed 2 1 5
+  Check 'film drive speed: no such drive' ($r.code -ne 0 -and "$($r.json.error)" -match 'no such drive')
+  $r = Tool cmd --pid $b.id film drive speed 2 0 30
+  Check 'film drive speed: past a tank''s fastest is refused' ($r.code -ne 0 -and "$($r.json.error)" -match '19')
+  $r = Tool cmd --pid $b.id film drive seconds 2 0 18
+  $d = @($r.json.drives)
+  $len = (Tool cmd --pid $b.id film state).json.length
+  Check 'film drive seconds: the speed that makes it last 18 s, the film made long enough' ($r.code -eq 0 -and $d.Count -eq 1 -and
+    [math]::Abs($d[0].seconds - 18) -lt 0.05 -and $d[0].speed -lt 8 -and $d[0].speed -ge 1 -and $len -ge ($d[0].start + $d[0].frames))
+  $r = Tool cmd --pid $b.id film drive speed 2 0 0
+  Check 'film drive speed 0: its kind''s own again' ($r.code -eq 0 -and [math]::Abs(@($r.json.drives)[0].seconds - 9) -lt 0.01)
+  $r = Tool cmd --pid $b.id film drive add 2 600 0 0 -80
+  $d = @($r.json.drives)
+  Check 'film drive add: a second drive sets off where the first left it' ($r.code -eq 0 -and $d.Count -eq 2 -and $d[1].start -eq 600 -and
+    $d[1].frames -eq 540 -and [math]::Abs($d[1].metres - 40) -lt 0.05)
+  $r = Tool cmd --pid $b.id film drive start 2 1 100
+  Check 'film drive start: drives never overlap' ($r.code -eq 0 -and @($r.json.drives)[1].start -eq 570)
+  $r = Tool cmd --pid $b.id film drive curve 2 1 2
+  Check 'film drive curve: past 1 is refused' ($r.code -ne 0)
+  $r = Tool cmd --pid $b.id film drive curve 2 1 0.3
+  Check 'film drive curve: rounder or sharper corners' ($r.code -eq 0 -and [math]::Abs(@($r.json.drives)[1].curve - 0.3) -lt 0.001)
+  $r = Tool cmd --pid $b.id film drive rolling 2 1 end on
+  Check 'film drive rolling: still at speed as it ends, so sooner over' ($r.code -eq 0 -and @($r.json.drives)[1].rolling_end -eq $true -and
+    @($r.json.drives)[1].seconds -lt 9)
+  $r = Tool cmd --pid $b.id film drive lift 2 0 5
+  Check 'film drive lift: only a flight is lifted' ($r.code -ne 0 -and "$($r.json.error)" -match 'flight')
+  $r = Tool cmd --pid $b.id film drive remove 2 1
+  Check 'film drive remove: the vehicle keeps its other drives' ($r.code -eq 0 -and @($r.json.drives).Count -eq 1)
+  $r = Tool cmd --pid $b.id film drive remove 2 5
+  Check 'film drive remove: no such drive' ($r.code -ne 0 -and "$($r.json.error)" -match 'no such drive')
+  $r = Tool cmd --pid $b.id film drive points 2 0 0 0 -60
+  Check 'film drive points: a new way, its length with it' ($r.code -eq 0 -and [math]::Abs(@($r.json.drives)[0].metres - 60) -lt 0.05)
+  # A drive taken by hand (Drive::take): samples [seconds, x, y, z, heading] as `record` takes them.
+  $takeFile = Join-Path $scratch 'drive take.json'
+  $samples = @(0..40 | ForEach-Object { '[{0},0,0,{1},0]' -f ($_ * 0.1), (-60 - 2 * $_ * 0.1) })
+  [IO.File]::WriteAllText($takeFile, '[' + ($samples -join ',') + ']', (New-Object Text.UTF8Encoding $false))
+  $r = Tool cmd --pid $b.id film drive take 2 1500 $takeFile
+  $taken = @(@($r.json.drives) | Where-Object { $_.take -ne '' })
+  Check 'film drive take: a drive taken by hand, after the drawn one' ($r.code -eq 0 -and @($r.json.drives).Count -eq 2 -and
+    $taken.Count -eq 1 -and $taken[0].take -match 'Drive take' -and $taken[0].take_keys -ge 2 -and $taken[0].start -eq 1500)
+  Remove-Item -LiteralPath $takeFile -ErrorAction SilentlyContinue
+  # A flight: lifted, and banked into its corner unless vehicles are kept upright.
+  $r = Tool cmd --pid $b.id film drive add 3 0 200 30 -60 260 30 -60
+  $r = Tool cmd --pid $b.id film drive lift 3 0 5
+  $h = @($r.json.drives)
+  Check 'film drive lift: a flight''s points 5 m higher' ($r.code -eq 0 -and $r.json.mover -eq 'air' -and $h.Count -eq 1 -and
+    [math]::Abs($h[0].points[0][1] - 35) -lt 0.001 -and [math]::Abs($h[0].points[1][1] - 35) -lt 0.001)
+  $frames = if ($h.Count -eq 1) { @(1..11 | ForEach-Object { [int]($h[0].start + $h[0].frames * $_ / 12) }) } else { @() }
+  $bankOn = @($frames | ForEach-Object { [math]::Abs((Tool cmd --pid $b.id film drive at 3 $_).json.bank) }) | Measure-Object -Maximum
+  $null = Tool cmd --pid $b.id vehicle drive tilt off
+  $upright = @($frames | ForEach-Object { (Tool cmd --pid $b.id film drive at 3 $_).json })
+  $null = Tool cmd --pid $b.id vehicle drive tilt on
+  Check 'film drive at: a flight banks into its corner' ($bankOn.Maximum -gt 3)
+  Check 'vehicle drive tilt off: every pose upright' ($upright.Count -eq 11 -and
+    @($upright | Where-Object { [math]::Abs($_.bank) -gt 0.0001 -or [math]::Abs($_.pitch) -gt 0.0001 -or
+      [math]::Abs($_.rotation[0]) -gt 0.0001 -or [math]::Abs($_.rotation[2]) -gt 0.0001 }).Count -eq 0)
+  # The second tank holds where it was last clear of the Marauder, and the actor it passes is told of.
+  $r = Tool cmd --pid $b.id film drive clashes
+  $clash = @(@($r.json.clashes) | Where-Object { $_.item -eq 6 })
+  $warned = @(@($r.json.warnings) | Where-Object { $_.item -eq 6 -and $_.actor -eq 8 })
+  Check 'film drive clashes: the tank holds short of the Marauder' ($r.code -eq 0 -and $clash.Count -eq 1 -and $clash[0].blocker -eq 7 -and
+    $clash[0].still -eq $false -and $clash[0].frame -gt 0)
+  Check 'film drive clashes: the actor in its way is told of, not held' ($warned.Count -ge 1)
+  $r = Tool cmd --pid $b.id film drive at 6 2000
+  Check 'film drive at: held where it was clear' ($r.code -eq 0 -and $r.json.held -eq $true -and $r.json.z -gt -22 -and $r.json.z -lt -5)
+  $r = Tool cmd --pid $b.id vehicle drive state
+  Check 'vehicle drive state: no ground read and no mover held in another program' ($r.code -eq 0 -and $r.json.reading -eq $false -and
+    $r.json.profiles -eq 0 -and @($r.json.movers).Count -eq 0)
+  $null = Tool cmd --pid $b.id film clear
+  Remove-Item -LiteralPath $carriedB -ErrorAction SilentlyContinue
 
   # What the editor's pages change, by name. Outside the game only the camera's own reach.
   $r = Tool cmd --pid $b.id look state
@@ -1279,6 +1420,8 @@ try {
     # ui page: the editor's Properties panel turns to a page in its next frame.
     $r = Tool cmd --pid $g.id ui state
     Check 'ui page: the editor starts on the Camera page' ($r.code -eq 0 -and $r.json.page -eq 'camera')
+    Check 'ui state: no drive is being drawn or picked' ($r.code -eq 0 -and $r.json.drive_tool -eq 0 -and
+      $null -ne $r.json.drive_picked -and $r.json.drive_picked.item -eq 0 -and $r.json.drive_picked.index -eq -1)
     $r = Tool cmd --pid $g.id ui page actor
     Check 'ui page: asks for the Actor page' ($r.code -eq 0 -and $r.json.ok -eq $true -and $r.json.page -eq 'actor')
     $null = ReadWhen { (Tool cmd --pid $g.id ui state).json } { param($u) $u.page -eq 'actor' }
@@ -1560,12 +1703,34 @@ try {
     $null = Tool cmd --pid $g.id ui on
     $null = ReadWhen { U64Of (Tool cmd --pid $g.id r $g.drawnPixels 8) } { param($d) $d -gt 500 }
     Check 'ui: on again' ((U64Of (Tool cmd --pid $g.id r $g.drawnPixels 8)) -gt 500)
+    # A film of vehicles alone, one with a drive, goes along to the next plugin too (core/film_carry.h
+    # FilmWorthCarrying; regression, 2026-12-09: a film without keys, clips or actors was not carried).
+    $carriedG = Join-Path ([Environment]::GetFolderPath('MyDocuments')) ("BF6 Director\carried-film-{0}.json" -f $g.id)
+    $vehiclesOnly = '{"format":"bf6-director-film","version":1,"fps":60,"shots":[{"id":1,"name":"Shot 1","length":600,"items":[' +
+      '{"id":1,"kind":"camera","name":"Camera 1"},' +
+      '{"id":2,"kind":"vehicle","name":"Tank 1","kit":"Game/GlacierSP/Gameplay/Hardware/Vehicles/CustomazationAssets/CombatGround/' +
+      'Vehicle_Abrams_SP","position":[0,0,0],"heading":0,"drives":[{"start":30,"points":[[0,0,-40],[20,0,-60]],"curve":0.6,' +
+      '"speed":5,"rolling_start":false,"rolling_end":false}]}]}]}'
+    $null = Tool cmd --pid $g.id film clear
+    New-Item -ItemType Directory -Force -Path (Split-Path $carriedG) | Out-Null
+    $written = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 1
+    [IO.File]::WriteAllText($carriedG, "written $written`n$vehiclesOnly", (New-Object Text.UTF8Encoding $false))
+    $before = ReadWhen { Tool cmd --pid $g.id film drive list 2 } { param($x) $x.code -eq 0 } 4
+    Check 'film drive: a film of vehicles alone is opened from where a swap leaves it' ($before.code -eq 0 -and
+      @($before.json.drives).Count -eq 1)
     $r = Tool eject --pid $g.id
     Check 'ui: eject with the interface up succeeds' ($r.code -eq 0 -and $r.json.ok -eq $true)
+    Check 'film drive: a film of vehicles alone is kept for the next plugin' (Test-Path -LiteralPath $carriedG)
     Start-Sleep -Milliseconds 500
     Check 'ui: the host survives the plugin leaving' (-not $g.proc.HasExited)
     $r = Tool inject --pid $g.id --dll $dll
     Check 'ui: inject after leaving succeeds' ($r.code -eq 0 -and $r.json.ok -eq $true)
+    $after = ReadWhen { Tool cmd --pid $g.id film drive list 2 } { param($x) $x.code -eq 0 } 4
+    $was = @($before.json.drives)
+    $now = @($after.json.drives)
+    Check 'film drive: the next plugin has the vehicle and its drive as they were' ($after.code -eq 0 -and $now.Count -eq 1 -and
+      $was.Count -eq 1 -and $now[0].start -eq $was[0].start -and $now[0].frames -eq $was[0].frames -and
+      [math]::Abs($now[0].speed - 5) -lt 0.001 -and @($now[0].points).Count -eq 2)
     $f1 = U64Of (Tool cmd --pid $g.id r $g.frames 8)
     Start-Sleep -Milliseconds 700
     $f2 = U64Of (Tool cmd --pid $g.id r $g.frames 8)

@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -27,6 +28,7 @@
 #include "core/camera_rig.h"
 #include "core/camera_track.h"
 #include "core/cast.h"
+#include "core/drive_plan.h"
 #include "core/export_settings.h"
 #include "core/film.h"
 #include "core/film_carry.h"
@@ -2255,20 +2257,62 @@ std::vector<VehicleSpot> g_vehicle_spots;
 std::vector<VehicleWait> g_vehicle_waits;
 std::map<int, uint32_t> g_vehicle_takes;
 
+// --- the film's drives (core/drive_plan.h) ---
+// Under g_mutex: what the drives move through (the ground read under their paths, the person's soldier
+// to whole metres) and the baker the editor shares (Host::DriveTracksNow), so a track is baked once for
+// the editor, the keeper and a video alike.
+DriveWorld g_drive_world;
+DriveBakery g_drive_bakery;
+// The paths of the film's drives and those whose ground is still to be read, as of the film and the
+// world they were asked for; the path being read, cast by cast, in the editor's frames (ReadDriveGround).
+std::vector<ProfileWant> g_drive_paths;
+std::vector<ProfileWant> g_drive_wants;
+uint64_t g_drive_paths_doc = ~0ull, g_drive_paths_revision = ~0ull, g_drive_paths_world = ~0ull;
+int g_drive_paths_shot = -1;
+std::unique_ptr<ProfileReader> g_drive_reader;
+uint64_t g_drive_casts = 0;
+std::chrono::steady_clock::time_point g_own_read_at{};
+// A video's frames that went out before every vehicle on a drive was read back at its pose, and those
+// that had any (VideoVehicleLag); written by the video's thread.
+std::atomic<uint64_t> g_video_vehicle_lag{0}, g_video_vehicle_frames{0};
+
+constexpr int kDriveCastsAFrame = 48;             // casts for the drives' ground in one of the editor's frames
+constexpr double kDriveCastMs = 1.5;              // and the time they may take of it
+constexpr auto kOwnSoldierEvery = std::chrono::milliseconds(250);
+constexpr size_t kStaleProfiles = 32;             // profiles of paths the film no longer has, kept for an undo
+constexpr auto kVehiclePreRoll = std::chrono::seconds(10);
+
+// The tracks of the film's vehicles on a drive, baked again only when the film or the world changed.
+std::shared_ptr<const DriveTracks> DriveTracksLocked() { return g_drive_bakery.Get(*g_doc, g_drive_world); }
+
 uint64_t FollowVehicles() {
   std::vector<VehicleSpot> wanted;
   std::map<int, uint32_t> kinds;
+  std::map<int, const Item*> marks;
+  std::shared_ptr<const DriveTracks> tracks;
   if (g_supported && g_doc) {
+    tracks = DriveTracksLocked();
+    const double now = g_doc->time();
     for (const Item& item : g_doc->shot().items) {
       if (item.kind != ItemKind::Vehicle || item.hidden || item.kit.empty()) continue;
       const uint32_t kind = vehicles::KindOf(item.kit);
       if (kind == 0) continue;   // a kind this game has not (another build's film), or its catalog not read yet
       kinds[item.id] = kind;
+      marks[item.id] = &item;
       VehicleSpot spot;
       spot.item = item.id;
       for (int i = 0; i < 3; ++i) spot.position[i] = item.position[i];
       spot.heading = item.heading * 3.14159265f / 180.0f;
       spot.size = VehicleSizeOf(item.kit);
+      // One on a drive is where its track has it at the playhead, and that place is always its (the
+      // bake keeps it clear of every other vehicle of the film's: ClearVehicleSpots).
+      if (const std::shared_ptr<const DriveTrack> track = tracks ? TrackOf(*tracks, item.id) : nullptr) {
+        const VehiclePose pose = TrackAt(*track, now);
+        for (int i = 0; i < 3; ++i) spot.position[i] = pose.position[i];
+        spot.position[1] -= kVehicleRest;
+        spot.heading = pose.heading;
+        spot.moving = true;
+      }
       wanted.push_back(spot);
     }
   }
@@ -2281,11 +2325,119 @@ uint64_t FollowVehicles() {
     for (int i = 0; i < 3; ++i) wish.position[i] = spot.position[i];
     wish.position[1] += kVehicleRest;
     wish.heading = spot.heading;
+    if (spot.moving && tracks) {
+      // Its mark in the wish, as always, and its track: the keeper puts it on the track at the film's
+      // clock (vehicles::SetClock).
+      const Item* mark = marks[spot.item];
+      for (int i = 0; i < 3; ++i) wish.position[i] = mark->position[i];
+      wish.position[1] += kVehicleRest;
+      wish.heading = mark->heading * 3.14159265f / 180.0f;
+      wish.track = TrackOf(*tracks, spot.item);
+    }
     const auto take = g_vehicle_takes.find(spot.item);
     wish.take = take == g_vehicle_takes.end() ? 0 : take->second;
     wishes.push_back(wish);
   }
   return vehicles::Keep(std::move(wishes));
+}
+
+// Where the person's own soldier stands, to whole metres, for the drives to keep clear of (core/drive_plan.h
+// OwnSoldierSpot), read four times a second. Not while a take is recorded: a drive's track must not
+// change under the person as they walk.
+void ReadOwnSoldier() {
+  if (!g_supported || g_taking) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (now - g_own_read_at < kOwnSoldierEvery) return;
+  g_own_read_at = now;
+  const uintptr_t mine = actors::Mine();
+  float raw[3] = {};
+  float heading = 0;
+  if (!mine || !actors::Place(mine, raw, &heading)) {
+    if (g_drive_world.has_own) {
+      g_drive_world.has_own = false;
+      ++g_drive_world.serial;
+    }
+    return;
+  }
+  float spot[3];
+  OwnSoldierSpot(raw, spot);
+  if (g_drive_world.has_own && spot[0] == g_drive_world.own[0] && spot[1] == g_drive_world.own[1] &&
+      spot[2] == g_drive_world.own[2]) {
+    return;
+  }
+  g_drive_world.has_own = true;
+  for (int i = 0; i < 3; ++i) g_drive_world.own[i] = spot[i];
+  ++g_drive_world.serial;
+}
+
+// The paths of the film's drives, and those whose ground is not read yet: asked again only when the film
+// or the world changed. Profiles of paths the film no longer has go once more than kStaleProfiles of them
+// are kept (they do not change a bake: no new serial).
+void AskDrivePaths() {
+  if (g_drive_paths_doc == g_doc->serial() && g_drive_paths_revision == g_doc->revision() &&
+      g_drive_paths_shot == g_doc->shot_index() && g_drive_paths_world == g_drive_world.serial) {
+    return;
+  }
+  g_drive_paths_doc = g_doc->serial();
+  g_drive_paths_revision = g_doc->revision();
+  g_drive_paths_shot = g_doc->shot_index();
+  g_drive_paths_world = g_drive_world.serial;
+  DriveWorld bare;
+  bare.tilt = g_drive_world.tilt;
+  g_drive_paths = ProfilesWanted(g_doc->shot().items, std::max(1, g_doc->film().fps), bare);
+  g_drive_wants.clear();
+  for (const ProfileWant& want : g_drive_paths) {
+    if (!g_drive_world.profiles.count(want.key)) g_drive_wants.push_back(want);
+  }
+  if (g_drive_world.profiles.size() > g_drive_paths.size() + kStaleProfiles) {
+    std::set<ProfileKey> used;
+    for (const ProfileWant& want : g_drive_paths) used.insert(want.key);
+    for (auto it = g_drive_world.profiles.begin(); it != g_drive_world.profiles.end();) {
+      it = used.count(it->first) ? std::next(it) : g_drive_world.profiles.erase(it);
+    }
+  }
+}
+
+// The ground under the film's drives, read in the editor's frame (on the game's thread: ground.h), at
+// most kDriveCastsAFrame casts or kDriveCastMs of it a frame, one path at a time. A path read is put into
+// the world, and the tracks are baked again with it. Under g_mutex.
+void ReadDriveGround() {
+  if (!g_doc) return;
+  ReadOwnSoldier();
+  AskDrivePaths();
+  if (g_drive_reader) {
+    const ProfileKey key = g_drive_reader->key();
+    const bool still_wanted = std::any_of(g_drive_wants.begin(), g_drive_wants.end(),
+                                          [&key](const ProfileWant& want) { return want.key == key; });
+    if (!still_wanted) g_drive_reader.reset();   // its path changed or went: what it read is of no use
+  }
+  if (g_drive_wants.empty() || !g_supported) return;
+  const ground::State ground_before = ground::Get();
+  if (!ground_before.usable) return;
+  if (!g_drive_reader) g_drive_reader = std::make_unique<ProfileReader>(g_drive_wants.front());
+  const auto began = std::chrono::steady_clock::now();
+  const uint64_t faults = ground_before.faults;
+  int casts = 0;
+  ProfileReader::Cast cast;
+  while (casts < kDriveCastsAFrame && g_drive_reader->NextCast(&cast)) {
+    const float from[3] = {cast.x, cast.from_y, cast.z};
+    const float to[3] = {cast.x, cast.from_y - cast.depth, cast.z};
+    float hit[3] = {};
+    const bool found = ground::Cast(from, to, hit);
+    g_drive_reader->Took(found, found ? hit[1] : 0.0f);
+    ++casts;
+    if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count() >= kDriveCastMs) break;
+  }
+  g_drive_casts += static_cast<uint64_t>(casts);
+  if (ground::Get().faults != faults) {
+    // A cast faulted: the ground cannot be asked any more (ground.h), and what this path read is not trusted.
+    g_drive_reader.reset();
+    return;
+  }
+  if (!g_drive_reader->Done()) return;
+  g_drive_world.profiles[g_drive_reader->key()] = g_drive_reader->Profile();
+  ++g_drive_world.serial;
+  g_drive_reader.reset();
 }
 
 // The film's vehicle that `item` waits for, and whether it stays at its last place meanwhile; under
@@ -2324,6 +2476,8 @@ ui::FilmVehicleNow FilmVehicleOf(int item) {
   if (out.waiting == 0) out.note = held.note;
   for (int i = 0; i < 3; ++i) out.position[i] = held.position[i];
   out.crew = held.crew;
+  out.moving = held.moving;
+  out.lag_ms = held.lag_ms;
   const fly::State camera = fly::Get();
   if (camera.flying) out.distance = DistanceBetween(camera.position, held.position);
   return out;
@@ -2899,7 +3053,9 @@ bool WriteVideoFrame16(VideoOut* out, const uint16_t* rgb, uint32_t stride, int 
                         error);
 }
 
-bool CloseVideoOut(VideoOut* out, const ExportPlan& plan, int written, double film_fps, double speed, std::string* error) {
+// `vehicle_lag`: frames that went out before every vehicle on a drive was read back at its pose.
+bool CloseVideoOut(VideoOut* out, const ExportPlan& plan, int written, double film_fps, double speed, uint64_t vehicle_lag,
+                   std::string* error) {
   if (!out->opened) return true;
   if (!out->png) return out->mp4.Close(error);
   // timing.json beside the frames, for an editing program (as MGSV Director writes one).
@@ -2913,6 +3069,7 @@ bool CloseVideoOut(VideoOut* out, const ExportPlan& plan, int written, double fi
   timing.Set("last_film_frame", json::Value::Number(plan.last));
   timing.Set("film_fps", json::Value::Number(film_fps));
   timing.Set("film_speed", json::Value::Number(speed));
+  timing.Set("vehicle_lag", json::Value::Number(static_cast<double>(vehicle_lag)));
   timing.Set("names", json::Value::String(std::filesystem::u8path(out->stem).filename().u8string() + "000001.png"));
   return ui::WriteText(out->path + "\\timing.json", json::Write(timing), error);
 }
@@ -3048,6 +3205,42 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
     std::string ignored;
     world_time::SetScale(static_cast<float>(speed_before / (plan.fps * frame_seconds)), &ignored);
   }
+  // The film's vehicles on a drive (core/drive_plan.h), ready at the first frame before it is taken:
+  // made, the ground under their paths read (when the game's ground can be asked), and read back where
+  // their tracks have them; for kVehiclePreRoll at most. A video that goes on without them says so.
+  g_video_vehicle_lag.store(0);
+  g_video_vehicle_frames.store(0);
+  std::string vehicle_note;
+  {
+    const bool ground_usable = g_supported && ground::Get().usable;
+    const Clock::time_point until = Clock::now() + kVehiclePreRoll;
+    bool ready = false;
+    std::string waited_for;
+    while (!ready && !g_video_cancel.load()) {
+      uint64_t epoch = 0;
+      bool movers = false, profiled = true;
+      {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_doc->SetTime(plan.first);
+        const std::shared_ptr<const DriveTracks> tracks = DriveTracksLocked();
+        movers = g_supported && tracks && !tracks->by_item.empty();
+        profiled = !ground_usable || !tracks || tracks->profiled;
+        FollowVehicles();
+        epoch = vehicles::SetClockFrame(plan.first);
+      }
+      if (!movers) break;
+      const bool posed = vehicles::WaitPosed(epoch, 500);
+      ready = posed && profiled;
+      waited_for = !profiled ? "the ground under a drive was still being read" : "a vehicle on a drive was not in its place yet";
+      if (!ready && Clock::now() >= until) {
+        vehicle_note = " It began before every vehicle on a drive was ready (" + waited_for + ").";
+        log::Line("video: began after %d s without every vehicle on a drive ready: %s",
+                  static_cast<int>(kVehiclePreRoll.count()), waited_for.c_str());
+        break;
+      }
+      if (!ready) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+  }
   VideoOut out;
   out.png = settings.format != ExportFormat::Mp4;
   out.deep = settings.format == ExportFormat::Png16Sequence;
@@ -3069,6 +3262,8 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
     const double frame = std::min(static_cast<double>(plan.last), plan.first + i * plan.step);
     const Clock::time_point placed = Clock::now();
     uint64_t lights_asked = 0;
+    uint64_t vehicle_epoch = 0;
+    bool has_movers = false;
     {
       std::lock_guard<std::mutex> lock(g_mutex);
       if (!fly::Get().flying) {
@@ -3101,8 +3296,19 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
       // The lights as the film has them at this frame, switched at once: a frame shows what the film
       // says there, whatever came before.
       lights_asked = FollowLights(static_cast<int>(std::floor(frame + 1e-6)), false);
+      // The vehicles on a drive where their tracks have them at this frame (the film's clock stands
+      // there: SetClockFrame), the same poses as the editor showed at that playhead.
+      const std::shared_ptr<const DriveTracks> tracks = DriveTracksLocked();
+      has_movers = g_supported && tracks && !tracks->by_item.empty();
+      FollowVehicles();
+      vehicle_epoch = vehicles::SetClockFrame(frame);
     }
     lights::WaitKept(lights_asked, 500);   // before the frames counted below: they show the switch
+    if (has_movers) {
+      // A frame taken before they are there counts against the video (`vehicle_lag`).
+      g_video_vehicle_frames.fetch_add(1);
+      if (!vehicles::WaitPosed(vehicle_epoch, 500)) g_video_vehicle_lag.fetch_add(1);
+    }
     const uint64_t placed_presents = overlay::Get().presents;
     // A frame that took longer than its share starts the clock again from here.
     if (Clock::now() > due + std::chrono::milliseconds(40)) due = Clock::now();
@@ -3175,7 +3381,14 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
     std::this_thread::sleep_until(due);
   }
   std::string closing;
-  const bool closed = CloseVideoOut(&out, plan, written, film_fps, speed, &closing);
+  const uint64_t vehicle_lag = g_video_vehicle_lag.load();
+  const bool closed = CloseVideoOut(&out, plan, written, film_fps, speed, vehicle_lag, &closing);
+  if (vehicle_lag > 0) {
+    vehicle_note += " " + std::to_string(vehicle_lag) + (vehicle_lag == 1 ? " frame was" : " frames were") +
+                    " taken before a vehicle on a drive was in its place.";
+    log::Line("video: %llu of %llu frames with vehicles on a drive went out before they were in place",
+              static_cast<unsigned long long>(vehicle_lag), static_cast<unsigned long long>(g_video_vehicle_frames.load()));
+  }
   if (!closed && error.empty()) error = "the file could not be finished (" + closing + ")";
   // Everything back as it was: the world's speed, the interface, the camera, the playhead.
   if (running) {
@@ -3226,7 +3439,8 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
     std::snprintf(text, sizeof(text), " (%d frames, %ux%u, %d fps, %.1f s%s%s; it took %.0f s)", written, out.width, out.height,
                   plan.fps, static_cast<double>(written) / plan.fps, out.deep ? ", 16 bits a channel" : "",
                   scaled ? (supersample >= 2.0f ? ", drawn at 2x" : ", drawn at 1.5x") : "", took);
-    VideoDone(true, (out.png ? "Saved the frames in " : "Saved the video ") + file + " " + where + text + "." + rig_note);
+    VideoDone(true, (out.png ? "Saved the frames in " : "Saved the video ") + file + " " + where + text + "." + rig_note +
+                        vehicle_note);
   }
 }
 
@@ -3897,6 +4111,11 @@ class GameHost : public ui::Host {
   std::vector<VehicleKind> VehicleKinds() const override { return vehicles::Kinds(); }
   ui::FilmVehicleNow FilmVehicle(int item) const override { return FilmVehicleOf(item); }
   void RemakeVehicle(int item) override { ++g_vehicle_takes[item]; }
+  // The tracks the keeper moves the vehicles along, with the level's ground and the person's soldier
+  // (g_drive_world): the editor draws what the game will do. Under g_mutex, as every call of the editor's.
+  std::shared_ptr<const DriveTracks> DriveTracksNow(const Document& doc) const override {
+    return g_drive_bakery.Get(doc, g_drive_world);
+  }
 
   ui::AnimListing Animations(const std::string& filter, size_t most) const override {
     ui::AnimListing out;
@@ -4140,6 +4359,8 @@ void Tick(float seconds) {
   Apply();
   FollowLights(g_doc->playhead(), g_doc->playing());
   FollowVehicles();
+  // The film's clock for the vehicles on a drive: the keeper's thread reads it on between these ticks.
+  vehicles::SetClock(g_doc->time(), g_doc->playing() ? static_cast<double>(g_doc->speed()) * std::max(1, g_doc->film().fps) : 0.0);
 }
 
 std::string KnobName(Knob knob) {
@@ -4308,6 +4529,8 @@ uint32_t Frame(const ui::Fonts& fonts, const FrameArgs& args) {
   ground::Pump();
   std::lock_guard<std::mutex> lock(g_mutex);
   Ensure();
+  // The ground under the film's drives, while this is a thread of the game's (ReadDriveGround).
+  ReadDriveGround();
   EditorFrameArgs pass;
   pass.fonts = &fonts;
   pass.args = &args;
@@ -4397,6 +4620,9 @@ bool TakeRecordRequest() { return g_record_request.exchange(false); }
 void RecordingStarted() {
   std::lock_guard<std::mutex> lock(g_mutex);
   if (g_doc) g_doc->Stop();
+  // The film's vehicles on a drive stand where the stopped film has them while the person plays: the
+  // flight's ticks that anchor their clock stop with the flight.
+  if (g_doc) vehicles::SetClock(g_doc->time(), 0.0);
   // Whose take it is, and where on the timeline it begins.
   const bool asked = g_take_asked != 0 && std::chrono::steady_clock::now() - g_take_asked_at < kTakeAskedFor;
   g_take_actor = asked && ActorItem(g_take_asked) ? g_take_asked : 0;
@@ -5880,6 +6106,340 @@ std::vector<VehicleState> FilmVehicles() {
   }
   return out;
 }
+
+namespace {
+
+// The film's vehicle `item`, whose drives are read (`editing` false) or changed; null with the reason.
+// A gun has none: it stays where it is put.
+const Item* DrivenItem(int item, bool editing, std::string* error) {
+  const Item* found = nullptr;
+  for (const Item& one : g_doc->shot().items) {
+    if (one.id == item) found = &one;
+  }
+  if (!found) {
+    *error = "no vehicle " + std::to_string(item) + " in the film";
+    return nullptr;
+  }
+  if (found->kind != ItemKind::Vehicle) {
+    *error = "item " + std::to_string(item) + " is not a vehicle";
+    return nullptr;
+  }
+  if (editing && MoverOf(found->kit) == VehicleMover::Fixed) {
+    *error = "a gun stays where it is put: it has no drives";
+    return nullptr;
+  }
+  return found;
+}
+
+bool FinitePoints(const std::vector<WalkPoint>& points) {
+  for (const WalkPoint& point : points) {
+    if (!std::isfinite(point[0]) || !std::isfinite(point[1]) || !std::isfinite(point[2])) return false;
+  }
+  return true;
+}
+
+std::string Metres(float value) {
+  char text[32];
+  std::snprintf(text, sizeof(text), "%g", static_cast<double>(value));
+  return text;
+}
+
+// Whether a drive's own speed (0: its kind's) and curve are ones it may have; false with the reason.
+bool DriveFits(const Item& vehicle, const Drive& drive, std::string* error) {
+  if (drive.take.empty() && (drive.points.empty() || drive.points.size() > kMostMovePoints)) {
+    *error = "a drive has 1 to " + std::to_string(kMostMovePoints) + " points";
+    return false;
+  }
+  if (!FinitePoints(drive.points)) {
+    *error = "a point is no number";
+    return false;
+  }
+  if (!(drive.curve >= 0.0f && drive.curve <= 1.0f)) {
+    *error = "a curve is 0 (straight) to 1";
+    return false;
+  }
+  const DriveTiming timing = DriveTimingOf(vehicle.kit);
+  if (drive.speed != 0.0f && !(drive.speed >= timing.slowest && drive.speed <= timing.fastest)) {
+    *error = vehicle.name + " goes " + Metres(timing.slowest) + " to " + Metres(timing.fastest) + " m/s; 0 for its own " +
+             Metres(timing.cruise);
+    return false;
+  }
+  return true;
+}
+
+// A vehicle's drives put in order and apart (core/drive_plan.h SettleDrives), and the shot made long
+// enough for the last, in one undo step labelled `label`. False when it has none to change.
+bool StoreDrives(int item, std::vector<Drive> drives, const char* label, std::string* error) {
+  const Item* vehicle = DrivenItem(item, true, error);
+  if (!vehicle) return false;
+  const int fps = std::max(1, g_doc->film().fps);
+  Item copy = *vehicle;
+  copy.drives = std::move(drives);
+  SettleDrives(&copy, fps);
+  const int end = DrivesEnd(DriveBlocks(copy, fps));
+  g_doc->EditItem(item, label, "director-drive")->drives = std::move(copy.drives);
+  if (end > g_doc->shot().length) g_doc->EditShot(label, "director-drive")->length = end;
+  g_doc->EndGesture();
+  return true;
+}
+
+// "Drive take N", N one more than the highest of the shot's drive takes.
+std::string NextDriveTakeName() {
+  int highest = 0;
+  for (const Item& item : g_doc->shot().items) {
+    for (const Drive& drive : item.drives) {
+      static const std::string kPrefix = "Drive take ";
+      if (drive.name.compare(0, kPrefix.size(), kPrefix) != 0) continue;
+      const long n = std::strtol(drive.name.c_str() + kPrefix.size(), nullptr, 10);
+      if (n > 0 && n < 1000000) highest = std::max(highest, static_cast<int>(n));
+    }
+  }
+  return "Drive take " + std::to_string(highest + 1);
+}
+
+}  // namespace
+
+bool DriveListingOf(int item, DriveListing* out, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* vehicle = DrivenItem(item, false, error);
+  if (!vehicle) return false;
+  const int fps = std::max(1, g_doc->film().fps);
+  out->item = item;
+  out->name = vehicle->name;
+  out->kit = vehicle->kit;
+  out->mover = MoverOf(vehicle->kit);
+  out->size = VehicleSizeOf(vehicle->kit);
+  out->fps = fps;
+  out->timing = DriveTimingOf(vehicle->kit);
+  out->drives = vehicle->drives;
+  out->blocks = DriveBlocks(*vehicle, fps);
+  const std::shared_ptr<const DriveTracks> tracks = DriveTracksLocked();
+  const std::shared_ptr<const DriveTrack> track = tracks ? TrackOf(*tracks, item) : nullptr;
+  out->track = track != nullptr;
+  out->profiled = track ? track->profiled : true;
+  out->clash = DriveClash{};
+  if (tracks) {
+    for (const DriveClash& clash : tracks->clashes) {
+      if (clash.item == item) out->clash = clash;
+    }
+  }
+  return true;
+}
+
+int AddDrive(int item, int start, const std::vector<WalkPoint>& points, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* vehicle = DrivenItem(item, true, error);
+  if (!vehicle) return -1;
+  Drive drive = NewDrive(DriveTimingOf(vehicle->kit));
+  drive.start = std::max(0, start);
+  drive.points = points;
+  if (!DriveFits(*vehicle, drive, error)) return -1;
+  Item copy = *vehicle;
+  const int index = PlaceDrive(&copy, drive, std::max(1, g_doc->film().fps));
+  if (!StoreDrives(item, std::move(copy.drives), "Add drive", error)) return -1;
+  return index;
+}
+
+bool EditDrive(int item, int index, const Drive& drive, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* vehicle = DrivenItem(item, true, error);
+  if (!vehicle) return false;
+  if (index < 0 || index >= static_cast<int>(vehicle->drives.size())) {
+    *error = "no such drive";
+    return false;
+  }
+  if (!DriveFits(*vehicle, drive, error)) return false;
+  std::vector<Drive> drives = vehicle->drives;
+  drives[static_cast<size_t>(index)] = drive;
+  drives[static_cast<size_t>(index)].start = std::max(0, drive.start);
+  return StoreDrives(item, std::move(drives), "Edit drive", error);
+}
+
+bool SetDriveSeconds(int item, int index, double seconds, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* vehicle = DrivenItem(item, true, error);
+  if (!vehicle) return false;
+  if (index < 0 || index >= static_cast<int>(vehicle->drives.size())) {
+    *error = "no such drive";
+    return false;
+  }
+  if (!std::isfinite(seconds) || seconds <= 0) {
+    *error = "a drive lasts more than no time";
+    return false;
+  }
+  Drive drive = vehicle->drives[static_cast<size_t>(index)];
+  if (!drive.take.empty()) {
+    *error = "a drive taken by hand goes at the pace it was taken";
+    return false;
+  }
+  const std::vector<DriveBlock> blocks = DriveBlocks(*vehicle, std::max(1, g_doc->film().fps));
+  if (index >= static_cast<int>(blocks.size())) {
+    *error = "no such drive";
+    return false;
+  }
+  drive.speed = SpeedForSeconds(blocks[static_cast<size_t>(index)].metres, seconds, drive, DriveTimingOf(vehicle->kit));
+  std::vector<Drive> drives = vehicle->drives;
+  drives[static_cast<size_t>(index)] = drive;
+  return StoreDrives(item, std::move(drives), "Change drive's length", error);
+}
+
+bool LiftDrive(int item, int index, float metres, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* vehicle = DrivenItem(item, true, error);
+  if (!vehicle) return false;
+  if (MoverOf(vehicle->kit) != VehicleMover::Air) {
+    *error = "only a flight's points are lifted: " + vehicle->name + " keeps to the ground or the water";
+    return false;
+  }
+  if (index < 0 || index >= static_cast<int>(vehicle->drives.size())) {
+    *error = "no such drive";
+    return false;
+  }
+  if (!std::isfinite(metres)) {
+    *error = "a height is a number of metres";
+    return false;
+  }
+  std::vector<Drive> drives = vehicle->drives;
+  for (WalkPoint& point : drives[static_cast<size_t>(index)].points) point[1] += metres;
+  return StoreDrives(item, std::move(drives), "Lift drive", error);
+}
+
+bool RemoveDrive(int item, int index, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* vehicle = DrivenItem(item, false, error);
+  if (!vehicle) return false;
+  if (index < 0 || index >= static_cast<int>(vehicle->drives.size())) {
+    *error = "no such drive";
+    return false;
+  }
+  Item* edit = g_doc->EditItem(item, "Remove drive");
+  edit->drives.erase(edit->drives.begin() + index);
+  return true;
+}
+
+int AddDriveTake(int item, int start, const std::vector<BodyKey>& keys, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* vehicle = DrivenItem(item, true, error);
+  if (!vehicle) return -1;
+  if (keys.size() < 2) {
+    *error = "the take has nothing of the vehicle's way: fewer than two keys";
+    return -1;
+  }
+  Drive drive = NewDrive(DriveTimingOf(vehicle->kit));
+  drive.start = std::max(0, start);
+  drive.name = NextDriveTakeName();
+  drive.take = keys;
+  Item copy = *vehicle;
+  const int index = PlaceDrive(&copy, drive, std::max(1, g_doc->film().fps));
+  if (!StoreDrives(item, std::move(copy.drives), "Record a drive", error)) return -1;
+  log::Line("drive: vehicle %d has a take from frame %d, %zu keys, %.1f s", item, std::max(0, start), keys.size(),
+            static_cast<double>(keys.back().seconds));
+  return index;
+}
+
+bool DrivePoseAt(int item, double frame, DrivePose* out, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* vehicle = DrivenItem(item, false, error);
+  if (!vehicle) return false;
+  if (!std::isfinite(frame)) {
+    *error = "a frame is a number";
+    return false;
+  }
+  const int fps = std::max(1, g_doc->film().fps);
+  const std::shared_ptr<const DriveTracks> tracks = DriveTracksLocked();
+  const std::shared_ptr<const DriveTrack> track = tracks ? TrackOf(*tracks, item) : nullptr;
+  *out = DrivePose{};
+  if (track) {
+    out->track = true;
+    out->pose = TrackAt(*track, frame);
+    out->profiled = track->profiled;
+    out->held = track->clash.frame >= 0 && frame >= track->clash.frame;
+  } else {
+    // On its mark: its rest over the ground, upright.
+    for (int i = 0; i < 3; ++i) out->pose.position[i] = vehicle->position[i];
+    out->pose.position[1] += kVehicleRest;
+    out->pose.heading = vehicle->heading * 3.14159265f / 180.0f;
+    VehicleAttitude(out->pose.heading, 0, 0, out->pose.rotation);
+    if (tracks) {
+      for (const DriveClash& clash : tracks->clashes) {
+        if (clash.item == item && clash.still) out->held = true;
+      }
+    }
+  }
+  out->drive = DriveAt(DriveBlocks(*vehicle, fps), frame);
+  return true;
+}
+
+DriveClashes DriveClashesNow() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  DriveClashes out;
+  const std::shared_ptr<const DriveTracks> tracks = DriveTracksLocked();
+  if (!tracks) return out;
+  out.profiled = tracks->profiled;
+  out.clashes = tracks->clashes;
+  out.warnings = tracks->warnings;
+  return out;
+}
+
+DriveGround DriveGroundState() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  DriveGround out;
+  out.reading = g_drive_reader != nullptr;
+  out.profiles = g_drive_world.profiles.size();
+  out.wanted = g_drive_wants.size();
+  out.casts = g_drive_casts;
+  const std::shared_ptr<const DriveTracks> tracks = DriveTracksLocked();
+  out.profiled = !tracks || tracks->profiled;
+  out.has_own = g_drive_world.has_own;
+  for (int i = 0; i < 3; ++i) out.own[i] = g_drive_world.own[i];
+  out.tilt = g_drive_world.tilt;
+  out.world_serial = g_drive_world.serial;
+  out.bakes = g_drive_bakery.bakes();
+  return out;
+}
+
+void SetDriveTilt(bool on) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (g_drive_world.tilt == on) return;
+  g_drive_world.tilt = on;
+  ++g_drive_world.serial;
+  log::Line("drive: vehicles %s on their drives", on ? "lean" : "are kept upright");
+}
+
+void ReadDriveGroundAgain() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_drive_reader.reset();
+  g_drive_world.profiles.clear();
+  ++g_drive_world.serial;
+  log::Line("drive: the ground under every drive is read again");
+}
+
+int DriveToolItem() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (!g_ui) return 0;
+  return g_ui->DriveToolItem();
+}
+
+bool PickedDrive(int* item, int* index) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  *item = 0;
+  *index = -1;
+  if (!g_ui) return false;
+  return g_ui->PickedDrive(item, index);
+}
+
+uint64_t VideoVehicleLag() { return g_video_vehicle_lag.load(); }
+uint64_t VideoVehicleFrames() { return g_video_vehicle_frames.load(); }
 
 bool ExportVideo(const std::string& path, const ExportSettings& settings, std::string* error) {
   std::string to = path;

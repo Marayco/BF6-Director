@@ -29,6 +29,7 @@
 #include "plugin/ground.h"
 #include "plugin/stage.h"
 #include "plugin/director.h"
+#include "plugin/drive_commands.h"
 #include "plugin/log.h"
 #include "plugin/fly.h"
 #include "plugin/game_input.h"
@@ -1231,6 +1232,16 @@ std::string Ui(const Tokens& t) {
       .Str("pointer", state.pointer)
       .Raw("pointer_at", "[" + Number(state.pointer_at[0]) + "," + Number(state.pointer_at[1]) + "]")
       .Str("page", director::PageName())
+      // The editor's drive tool: the vehicle it draws a drive for (0: off), and the drive picked (-1: none).
+      .U64("drive_tool", static_cast<uint64_t>(director::DriveToolItem()))
+      .Raw("drive_picked", [] {
+        int item = 0, index = -1;
+        if (!director::PickedDrive(&item, &index)) {
+          item = 0;
+          index = -1;
+        }
+        return Reply().Raw("item", std::to_string(item)).Raw("index", std::to_string(index)).Done();
+      }())
       .Bool("browser", director::BrowserOpen())
       .Raw("popouts", [] {
         std::string json = "[";
@@ -1516,6 +1527,9 @@ std::string VideoCommand(const Tokens& t) {
       .Raw("ms_read", Number(static_cast<float>(video.ms_read)))
       .Raw("ms_resize", Number(static_cast<float>(video.ms_resize)))
       .Raw("ms_write", Number(static_cast<float>(video.ms_write)))
+      // Frames taken before every vehicle on a drive was in its place, of those that had any.
+      .U64("vehicle_lag", director::VideoVehicleLag())
+      .U64("vehicle_frames", director::VideoVehicleFrames())
       .Done();
 }
 
@@ -1702,6 +1716,7 @@ std::string FilmCommand(const Tokens& t) {
                             "film speed <0.05 to 4> | film view camera|free | film clip list|add|remove | "
                             "film walk ... | film light list|add|key|use|remove | "
                             "film vehicle list|add|move|turn|version|show|remove | "
+                            "film drive list|add|points|speed|seconds|start|curve|rolling|lift|remove|at|clashes|take ... | "
                             "film rig [state|at <frame> [video]|own|watch|follow|eyes [<actor item>]] | "
                             "film actor <x> <y> <z> [degrees]";
   if (t.size() < 2) return protocol::Error(usage);
@@ -1711,6 +1726,7 @@ std::string FilmCommand(const Tokens& t) {
   if (t[1] == "walk") return walk_commands::Film(t);
   if (t[1] == "light") return light_commands::Film(t);
   if (t[1] == "vehicle") return vehicle_commands::Film(t);
+  if (t[1] == "drive") return drive_commands::Film(t);
   std::string error;
   bool done = true;
   int a = 0;

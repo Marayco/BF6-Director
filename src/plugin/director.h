@@ -371,6 +371,83 @@ struct VehicleState {
 };
 std::vector<VehicleState> FilmVehicles();
 
+// A vehicle's drives (core/drive.h; how they go, core/drive_plan.h), for commands; the editor edits them
+// in the film itself. Each change settles the vehicle's drives (SettleDrives: in the order of their
+// starts, never overlapping), makes the shot long enough for the last, and is one undo step. Refused for
+// an item that is no vehicle, and for a gun (it stays where it is put).
+struct DriveListing {
+  int item = 0;
+  std::string name;
+  std::string kit;
+  VehicleMover mover = VehicleMover::Ground;
+  VehicleSize size;
+  int fps = 60;
+  DriveTiming timing;               // how its kind goes (DriveTimingOf)
+  std::vector<Drive> drives;
+  std::vector<DriveBlock> blocks;   // one for each drive: frames, metres, seconds
+  bool track = false;               // it has a track (it has drives and is no gun, and is not held on its mark)
+  bool profiled = true;             // its track was baked with the ground under every drive read
+  DriveClash clash;                 // clash.frame >= 0: it holds from there (or, `still`, stays on its mark)
+};
+bool DriveListingOf(int item, DriveListing* out, std::string* error);
+// A new drive from `start` through `points` (absolute; a flight's at the height it flies). Returns its
+// index, -1 with the reason.
+int AddDrive(int item, int start, const std::vector<WalkPoint>& points, std::string* error);
+// The drive `index` anew (`drive` whole: points, start, curve, speed, rolling ends). Its speed is 0 (its
+// kind's own) or inside its kind's range; its curve 0 to 1.
+bool EditDrive(int item, int index, const Drive& drive, std::string* error);
+// The speed that makes the drive `index` last `seconds` (core/drive_plan.h SpeedForSeconds).
+bool SetDriveSeconds(int item, int index, double seconds, std::string* error);
+// A flight's points `metres` higher (lower for less than 0); refused for a vehicle that does not fly.
+// The track keeps a flight kAirClearance over the ground it read whatever the points say.
+bool LiftDrive(int item, int index, float metres, std::string* error);
+bool RemoveDrive(int item, int index, std::string* error);
+// A drive recorded by hand (Drive::take; core/take.h KeysOfBody), put on the vehicle's track from
+// `start`. Returns its index, -1 with the reason.
+int AddDriveTake(int item, int start, const std::vector<BodyKey>& keys, std::string* error);
+// Where the film's tracks have the vehicle at `frame`: on its track (`track`), else on its mark.
+struct DrivePose {
+  bool track = false;
+  bool held = false;       // held where it was last clear (DriveTrack::clash) at that frame
+  bool profiled = true;
+  int drive = -1;          // the drive the frame is in (DriveAt); -1 for none
+  VehiclePose pose;
+};
+bool DrivePoseAt(int item, double frame, DrivePose* out, std::string* error);
+struct DriveClashes {
+  bool profiled = true;
+  std::vector<DriveClash> clashes;
+  std::vector<DriveWarning> warnings;
+};
+DriveClashes DriveClashesNow();
+// What the drives move through, as the director reads it (core/drive_plan.h DriveWorld): the ground
+// under their paths, read on the game's thread a few dozen casts a frame, and the person's own soldier.
+struct DriveGround {
+  bool reading = false;     // a path's ground is being read
+  size_t profiles = 0;      // paths whose ground is read
+  size_t wanted = 0;        // paths whose ground is still to be read
+  uint64_t casts = 0;       // casts made for them since the plugin came
+  bool profiled = true;     // the tracks were baked with every path's ground
+  bool has_own = false;
+  float own[3] = {};        // the person's soldier, to whole metres
+  bool tilt = true;
+  uint64_t world_serial = 0;
+  uint64_t bakes = 0;
+};
+DriveGround DriveGroundState();
+// Vehicles lean on their drives (pitch, bank) or are kept upright: the director's switch, not saved.
+void SetDriveTilt(bool on);
+// Every path's ground read again (after the level changed under it).
+void ReadDriveGroundAgain();
+// The editor's drive tool (DirectorUi::DriveToolItem, PickedDrive): the vehicle it draws for (0: off),
+// and the drive picked (false: none).
+int DriveToolItem();
+bool PickedDrive(int* item, int* index);
+// The video export's frames that went out before every vehicle on a drive was read back at its pose
+// (vehicles::WaitPosed timed out), and those that had any such vehicle, of the last or running export.
+uint64_t VideoVehicleLag();
+uint64_t VideoVehicleFrames();
+
 // A video of the film as `settings` say (ui::Host::ExportVideo; core/export_settings.h). With no path
 // it goes to Documents\BF6 Director\Videos under the time: an MP4, or a folder of PNG frames. False
 // when one is being written; why the plan cannot be made is the outcome (VideoState).
