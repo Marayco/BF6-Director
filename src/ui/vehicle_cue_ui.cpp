@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "core/timecode.h"
+#include "core/timeline_snap.h"
 #include "core/vehicle_cue.h"
 #include "ui/director_ui.h"
 #include "ui/ui_parts.h"
@@ -113,6 +114,68 @@ void DirectorUi::DrawCueSection(int item_id) {
   ImGui::Dummy(ImVec2(row_width_, px(6)));
 }
 
+bool DirectorUi::CueMarkInput(const Item& item, float lane_x, float lane_w, float span, bool hovered, bool activated, bool active,
+                              bool deactivated) {
+  if (item.cues.empty() && cue_drag_item_ != item.id) return false;
+  const ImVec2 mouse = ImGui::GetIO().MousePos;
+  const int fps = std::max(1, doc_->film().fps);
+  const auto x_of = [&](int frame) { return std::round(lane_x + lane_w * static_cast<float>(frame) / span); };
+  const auto frame_of = [&](float x) { return static_cast<int>(std::round((x - lane_x) / lane_w * span)); };
+  if (activated) {
+    for (const VehicleCue& cue : item.cues) {
+      if (std::fabs(mouse.x - x_of(cue.frame)) > px(8)) continue;
+      StopPlayback();
+      doc_->SetPlayhead(cue.frame);
+      cue_drag_item_ = item.id;
+      cue_drag_frame_ = cue.frame;
+      drive_focus_ = false;
+      walk_focus_ = false;
+      clip_focus_ = false;
+      actor_focus_ = false;
+      key_focus_ = false;
+      vehicle_ = item.id;
+      page_ = Page::Vehicle;
+      panels_.right = true;
+      break;
+    }
+  }
+  if (cue_drag_item_ == item.id && active && ImGui::IsMouseDragging(ImGuiMouseButton_Left, px(3))) {
+    const bool snap = !ImGui::GetIO().KeyAlt;
+    const double reach = static_cast<double>(px(8)) * span / std::max(1.0f, lane_w);
+    int wanted = frame_of(mouse.x);
+    if (snap) {
+      const std::vector<int> edges = SnapEdges(doc_->shot(), doc_->playhead(), fps, item.id, -1, -1, -1);
+      wanted = SnapFrame(wanted, edges, reach, &snap_line_);
+    }
+    wanted = std::clamp(wanted, 0, std::max(0, doc_->shot().length));
+    const bool taken = std::any_of(item.cues.begin(), item.cues.end(), [&](const VehicleCue& cue) {
+      return cue.frame == wanted && cue.frame != cue_drag_frame_;
+    });
+    if (wanted != cue_drag_frame_ && !taken) {
+      Item* edit = doc_->EditItem(item.id, "Move an explosion", "drag-cue");
+      for (VehicleCue& cue : edit->cues) {
+        if (cue.frame == cue_drag_frame_) cue.frame = wanted;
+      }
+      SettleVehicleCues(&edit->cues);
+      cue_drag_frame_ = wanted;
+    }
+  }
+  if (cue_drag_item_ == item.id && active) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+  if (cue_drag_item_ == item.id && (deactivated || !active)) {
+    if (deactivated) doc_->EndGesture();
+    cue_drag_item_ = 0;
+  }
+  if (hovered && cue_drag_item_ == 0) {
+    for (const VehicleCue& cue : item.cues) {
+      if (std::fabs(mouse.x - x_of(cue.frame)) <= px(8)) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+        break;
+      }
+    }
+  }
+  return cue_drag_item_ == item.id;
+}
+
 void DirectorUi::DrawCueMarks(ImDrawList* rows, const Item& item, float top, float row, float lane_x, float lane_w, float span,
                               bool hovered) {
   const ImVec2 mouse = ImGui::GetIO().MousePos;
@@ -134,7 +197,7 @@ void DirectorUi::DrawCueMarks(ImDrawList* rows, const Item& item, float top, flo
     rows->AddQuadFilled(ImVec2(x - q, middle - q), ImVec2(x + q, middle - q), ImVec2(x + q, middle + q), ImVec2(x - q, middle + q),
                         Hex(0xFFD08A));
     rows->AddCircleFilled(ImVec2(x, middle), r * 0.28f, Hex(0x3A1A00));
-    if (lit) Tooltip("Explodes here", {});
+    if (lit) Tooltip("Explodes here: drag it to move it", {});
   }
 }
 

@@ -319,8 +319,10 @@ bool DirectorUi::WalkInput(ImDrawList* list, const CameraView& view, float aspec
   if (drawing) {
     took = true;   // nobody is picked or dragged while a walk is drawn
     // A right click (not a drag of the camera) ends it, as in a strategy game.
+    // Not the button held to fly with the keys, the mouse still (2026-12-10, found on the drive tool).
     const bool right_click = hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right) &&
-                             io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Right] < px(4) * px(4);
+                             io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Right] < px(4) * px(4) &&
+                             io.MouseDownDurationPrev[ImGuiMouseButton_Right] < 0.30f;
     if (right_click) EndWalkTool();
   }
   return took;

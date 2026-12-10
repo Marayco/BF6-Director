@@ -923,22 +923,18 @@ void DirectorUi::DrawVehiclePage() {
     ImGui::Dummy(ImVec2(row_width_, 0));
   }
 
-  // Make it again (a wreck, or one a blast threw over, replaced by a new one) beside Remove.
+  // Refresh (a wreck, or one a blast threw over, replaced by a new one). There is no Remove button:
+  // the Delete key and the remove-vehicle action stay.
   const ImVec2 button_at = ImGui::GetCursorScreenPos();
-  const float half = std::floor((row_width_ - px(8)) * 0.5f);
-  if (TextButton("##remake-vehicle", "Make it again", ImVec2(button_at.x, button_at.y + px(10)),
-                 ImVec2(button_at.x + half, button_at.y + px(40)),
+  if (TextButton("##remake-vehicle", "Refresh", ImVec2(button_at.x, button_at.y + px(10)),
+                 ImVec2(button_at.x + row_width_, button_at.y + px(40)),
                  "A new one in its place: for one that was wrecked or knocked over")) {
     if (now.made && !item.hidden) {
       host_->RemakeVehicle(item.id);
-      Notify(item.name + " is made again.", 1);
+      Notify(item.name + " is refreshed.", 1);
     } else {
-      Notify(item.name + " is not made just now: nothing to make again.", 2);
+      Notify(item.name + " is not made just now: nothing to refresh.", 2);
     }
-  }
-  if (TextButton("##remove-vehicle", "Remove", ImVec2(button_at.x + half + px(8), button_at.y + px(10)),
-                 ImVec2(button_at.x + row_width_, button_at.y + px(40)), "The game takes it away; Ctrl+Z brings it back")) {
-    RemoveVehicle(item.id);
   }
   ImGui::SetCursorScreenPos(ImVec2(button_at.x, button_at.y + px(48)));
   ImGui::Dummy(ImVec2(row_width_, 0));

@@ -1169,6 +1169,14 @@ def test_drawing_a_drive() -> None:
           flown.get("drive_tool") == tank.get("id") and len(drives_of(tank_of(flown))) == 1
           and drives_of(tank_of(flown))[0].get("points") == 2)
 
+    # The right button held still while the camera is flown with the keys is no click either: the
+    # mouse does not move, but the button was down half a second.
+    held = lab("run draw-drive; wait; move " + a + "; down; up; wait; rdown; " + "wait; " * 10 + "rup; wait; move " + b +
+               "; down; up; wait", state="vehicles-apart")
+    check("nor is the right button held still to fly with the keys: the next click is the drive's next point",
+          held.get("drive_tool") == tank.get("id") and len(drives_of(tank_of(held))) == 1
+          and drives_of(tank_of(held))[0].get("points") == 2)
+
     given_up = lab(f"{draw_two}; esc; esc up; wait", state="vehicles-apart")
     check("Esc gives the drive being drawn up whole", drives_of(tank_of(given_up)) == [] and given_up.get("drive_tool") == 0)
     check("with nothing of it to undo or redo",
@@ -1368,6 +1376,16 @@ def test_a_vehicles_explosions() -> None:
     check("the x takes a cue away", tank_of(removed).get("cues") == [420])
     back = lab(f"move {middle_of(gone)}; down; up; wait; run undo; wait", state="vehicle-cue")
     check("and one undo brings it back", tank_of(back).get("cues") == [260, 420])
+    # Dragged along the lane (Alt held: where the pointer says): the first burst 60 points on, one step of undo.
+    burst = named(start, f"cue:{tank.get('id')}:0")
+    bx, by = (burst[0] + burst[2]) / 2, (burst[1] + burst[3]) / 2
+    dragged = lab(f"alt on; move {bx:.0f},{by:.0f}; down; move {bx + 30:.0f},{by:.0f}; move {bx + 60:.0f},{by:.0f}; up; wait; alt off",
+                  state="vehicle-cue")
+    moved_cues = tank_of(dragged).get("cues") or []
+    check("a burst dragged along its lane moves its cue", len(moved_cues) == 2 and 260 < moved_cues[0] < 420)
+    undragged = lab(f"alt on; move {bx:.0f},{by:.0f}; down; move {bx + 30:.0f},{by:.0f}; move {bx + 60:.0f},{by:.0f}; up; wait; alt off; "
+                    f"run undo; wait", state="vehicle-cue")
+    check("and one undo puts it back", tank_of(undragged).get("cues") == [260, 420])
 
 
 def test_drive_lanes() -> None:

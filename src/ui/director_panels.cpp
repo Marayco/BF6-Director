@@ -2551,8 +2551,10 @@ void DirectorUi::DrawTimeline() {
     const bool active = ImGui::IsItemActive();
     const bool deactivated = ImGui::IsItemDeactivated();
     ImGui::PopID();
-    const bool on_bar = DriveBarInput(item, lane_x, lane_w, length, lane_hovered, activated, active, deactivated);
-    if (activated && !on_bar) {
+    // An explosion's burst sits over the bars and has the drag first.
+    const bool on_cue = CueMarkInput(item, lane_x, lane_w, length, lane_hovered, activated, active, deactivated);
+    const bool on_bar = !on_cue && DriveBarInput(item, lane_x, lane_w, length, lane_hovered, activated, active, deactivated);
+    if (activated && !on_bar && !on_cue) {
       // An empty place of the lane: the playhead goes there, as on the ruler, and no drive is picked.
       if (drive_item_ == item.id) {
         drive_index_ = -1;
@@ -2560,7 +2562,7 @@ void DirectorUi::DrawTimeline() {
         drive_focus_ = false;
       }
     }
-    if (active && !on_bar) {
+    if (active && !on_bar && !on_cue) {
       StopPlayback();
       doc_->SetPlayhead(x_frame(mouse.x));
     }

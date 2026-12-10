@@ -665,9 +665,11 @@ bool DirectorUi::DriveInput(ImDrawList* list, const CameraView& view, float aspe
 
   if (drawing) {
     took = true;   // nothing is picked or dragged while a drive is drawn
-    // A right click (not a drag of the camera) ends it, as for a walk.
+    // A right click (not a drag of the camera, and not the button held to fly with the keys) ends
+    // it, as for a walk.
     const bool right_click = hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right) &&
-                             io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Right] < px(4) * px(4);
+                             io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Right] < px(4) * px(4) &&
+                             io.MouseDownDurationPrev[ImGuiMouseButton_Right] < 0.30f;
     if (right_click) EndDriveTool(true);
   }
   return took;

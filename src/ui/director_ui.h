@@ -919,6 +919,12 @@ class DirectorUi {
   // A vehicle's Explode cues (vehicle_cue_ui.cpp): the page's section, and a burst on its lane at each.
   void DrawCueSection(int item_id);
   void DrawCueMarks(ImDrawList* rows, const Item& item, float top, float row, float lane_x, float lane_w, float span, bool hovered);
+  // A cue's burst on the lane dragged to move it (snapping as drives and clips do, Alt held: where the pointer
+  // says). True while one of this vehicle's has the lane's drag.
+  bool CueMarkInput(const Item& item, float lane_x, float lane_w, float span, bool hovered, bool activated, bool active,
+                    bool deactivated);
+  int cue_drag_item_ = 0;              // the vehicle whose explosion is dragged on the timeline
+  int cue_drag_frame_ = 0;             // and the frame it is at now
   // The timeline: the drives of `item` as bars in its lane (x of a frame: lane_x + lane_w * frame /
   // span). True while a bar has the lane's drag.
   bool DriveBarInput(const Item& item, float lane_x, float lane_w, float span, bool hovered, bool activated, bool active,
