@@ -68,6 +68,16 @@ Value ViewValue(const CameraView& view) {
   return out;
 }
 
+// A take's keys, [seconds, x, y, z, heading] each.
+Value BodyKeysValue(const std::vector<BodyKey>& take) {
+  Value keys = Value::Array();
+  for (const BodyKey& key : take) {
+    const float numbers[5] = {key.seconds, key.place[0], key.place[1], key.place[2], key.heading};
+    keys.Push(Numbers(numbers, 5));
+  }
+  return keys;
+}
+
 // An actor's walks: [{"start": frame, "gait": "walk" | "run" | "crouch", "points": [[x, y, z], ...]}, ...], with
 // "curve" (0 to 1) and "pace" (a share of the gait's speed) where they are not a straight walk at the
 // gait's own pace.
@@ -79,12 +89,7 @@ Value WalksValue(const std::vector<Walk>& walks) {
     // A take: its name and its keys, [seconds, x, y, z, heading] each.
     if (!walk.take.empty()) {
       entry.Set("name", Value::String(walk.name));
-      Value keys = Value::Array();
-      for (const BodyKey& key : walk.take) {
-        const float numbers[5] = {key.seconds, key.place[0], key.place[1], key.place[2], key.heading};
-        keys.Push(Numbers(numbers, 5));
-      }
-      entry.Set("take", std::move(keys));
+      entry.Set("take", BodyKeysValue(walk.take));
       list.Push(std::move(entry));
       continue;
     }
@@ -94,6 +99,32 @@ Value WalksValue(const std::vector<Walk>& walks) {
     Value points = Value::Array();
     for (const WalkPoint& point : walk.points) points.Push(Numbers(point.data(), point.size()));
     entry.Set("points", std::move(points));
+    list.Push(std::move(entry));
+  }
+  return list;
+}
+
+// A vehicle's drives: [{"start": frame, "points": [[x, y, z], ...], "curve": 0 to 1, "speed": m/s (0: its
+// kind's own), "rolling_start": bool, "rolling_end": bool}, ...]; one recorded by hand as its name and
+// keys only, as a walk's take is.
+Value DrivesValue(const std::vector<Drive>& drives) {
+  Value list = Value::Array();
+  for (const Drive& drive : drives) {
+    Value entry = Value::Object();
+    entry.Set("start", Value::Number(drive.start));
+    if (!drive.take.empty()) {
+      entry.Set("name", Value::String(drive.name));
+      entry.Set("take", BodyKeysValue(drive.take));
+      list.Push(std::move(entry));
+      continue;
+    }
+    Value points = Value::Array();
+    for (const WalkPoint& point : drive.points) points.Push(Numbers(point.data(), point.size()));
+    entry.Set("points", std::move(points));
+    entry.Set("curve", Value::Number(drive.curve));
+    entry.Set("speed", Value::Number(drive.speed));
+    entry.Set("rolling_start", Value::Bool(drive.rolling_start));
+    entry.Set("rolling_end", Value::Bool(drive.rolling_end));
     list.Push(std::move(entry));
   }
   return list;
@@ -151,6 +182,8 @@ Value ItemValue(const Item& item) {
   out.Set("kit", Value::String(item.kit));
   // Only an item that has walks writes them: a film without any is written as before walks were.
   if (!item.walks.empty()) out.Set("walks", WalksValue(item.walks));
+  // The same for drives: a film without any is written as before drives were.
+  if (!item.drives.empty()) out.Set("drives", DrivesValue(item.drives));
   out.Set("animation", Value::String(item.animation));
   out.Set("speed", Value::Number(item.speed));
   out.Set("focal_mm", Value::Number(item.focal_mm));
@@ -258,6 +291,39 @@ Clip ReadClip(const Value& object) {
   return clip;
 }
 
+// The points of a walk or a drive: what is not a list is left out; a point short of three numbers is
+// made up with 0.
+std::vector<WalkPoint> ReadPoints(const Value& entry) {
+  std::vector<WalkPoint> points;
+  for (const Value& point : ListField(entry, "points")) {
+    if (!point.is_array()) continue;
+    const std::vector<Value>& parts = point.items();
+    WalkPoint xyz{};
+    for (size_t i = 0; i < xyz.size(); ++i) xyz[i] = i < parts.size() ? ToFloat(&parts[i], 0.0f) : 0.0f;
+    points.push_back(xyz);
+  }
+  return points;
+}
+
+// A take of a walk or a drive: keys of five numbers, each after the one before. False when it has fewer
+// than two: then it is no take, and no walk or drive at all.
+bool ReadTake(const Value& entry, std::vector<BodyKey>* take, std::string* name) {
+  for (const Value& key : ListField(entry, "take")) {
+    if (!key.is_array() || key.items().size() != 5) continue;
+    const std::vector<Value>& parts = key.items();
+    if (!std::all_of(parts.begin(), parts.end(), [](const Value& v) { return v.is_number(); })) continue;
+    BodyKey body;
+    body.seconds = ToFloat(&parts[0], 0.0f);
+    for (int i = 0; i < 3; ++i) body.place[i] = ToFloat(&parts[1 + i], 0.0f);
+    body.heading = ToFloat(&parts[4], 0.0f);
+    if (!take->empty() && !(body.seconds > take->back().seconds)) continue;
+    take->push_back(body);
+  }
+  if (take->size() < 2) return false;
+  if (const Value* text = entry.Find("name"); text && text->is_string()) *name = text->as_string();
+  return true;
+}
+
 // An actor's walks, by their starts (none before frame 0), each walking unless it says it runs. What
 // is not a walk is left out, and of a walk's points what is not a list; a point short of three numbers
 // is made up with 0. Walks that overlap are kept as they are: the editor settles them (walk_plan.h).
@@ -269,32 +335,36 @@ void ReadWalks(const Value& object, Item* item) {
     if (const Value* gait = entry.Find("gait"); gait && gait->is_string()) GaitFromName(gait->as_string(), &walk.gait);
     walk.curve = std::clamp(ToFloat(entry.Find("curve"), 0.0f), 0.0f, 1.0f);
     walk.pace = std::clamp(ToFloat(entry.Find("pace"), 1.0f), 0.4f, 1.0f);   // walk_plan.h kSlowestPace, kFastestPace
-    for (const Value& point : ListField(entry, "points")) {
-      if (!point.is_array()) continue;
-      const std::vector<Value>& parts = point.items();
-      WalkPoint xyz{};
-      for (size_t i = 0; i < xyz.size(); ++i) xyz[i] = i < parts.size() ? ToFloat(&parts[i], 0.0f) : 0.0f;
-      walk.points.push_back(xyz);
-    }
-    // A take: keys of five numbers, each after the one before; with fewer than two it is no walk.
-    if (entry.Find("take")) {
-      for (const Value& key : ListField(entry, "take")) {
-        if (!key.is_array() || key.items().size() != 5) continue;
-        const std::vector<Value>& parts = key.items();
-        if (!std::all_of(parts.begin(), parts.end(), [](const Value& v) { return v.is_number(); })) continue;
-        BodyKey body;
-        body.seconds = ToFloat(&parts[0], 0.0f);
-        for (int i = 0; i < 3; ++i) body.place[i] = ToFloat(&parts[1 + i], 0.0f);
-        body.heading = ToFloat(&parts[4], 0.0f);
-        if (!walk.take.empty() && !(body.seconds > walk.take.back().seconds)) continue;
-        walk.take.push_back(body);
-      }
-      if (walk.take.size() < 2) continue;
-      if (const Value* name = entry.Find("name"); name && name->is_string()) walk.name = name->as_string();
-    }
+    walk.points = ReadPoints(entry);
+    if (entry.Find("take") && !ReadTake(entry, &walk.take, &walk.name)) continue;
     item->walks.push_back(std::move(walk));
   }
   std::stable_sort(item->walks.begin(), item->walks.end(), [](const Walk& a, const Walk& b) { return a.start < b.start; });
+}
+
+// The fastest a drive may say it goes, in metres a second: past the fastest kind's (a jet's 300), so that
+// a file never asks the impossible of a kind that may come later (core/drive_plan.h DriveSpeed holds each
+// kind to its own range).
+constexpr float kMostDriveSpeed = 400.0f;
+
+// A vehicle's drives, as an actor's walks are read: by their starts (none before frame 0), what is not a
+// drive left out, the curve inside 0..1 (a new drive's when it is no number), the speed inside 0..
+// kMostDriveSpeed (0, its kind's own, when it is no number). Drives that overlap are kept as they are:
+// the editor settles them (core/drive_plan.h SettleDrives).
+void ReadDrives(const Value& object, Item* item) {
+  for (const Value& entry : ListField(object, "drives")) {
+    if (!entry.is_object()) continue;
+    Drive drive;
+    drive.start = std::max(0, IntField(entry, "start", 0));
+    drive.points = ReadPoints(entry);
+    drive.curve = std::clamp(ToFloat(entry.Find("curve"), kDriveCurve), 0.0f, 1.0f);
+    drive.speed = std::clamp(ToFloat(entry.Find("speed"), 0.0f), 0.0f, kMostDriveSpeed);
+    drive.rolling_start = BoolField(entry, "rolling_start", false);
+    drive.rolling_end = BoolField(entry, "rolling_end", false);
+    if (entry.Find("take") && !ReadTake(entry, &drive.take, &drive.name)) continue;
+    item->drives.push_back(std::move(drive));
+  }
+  std::stable_sort(item->drives.begin(), item->drives.end(), [](const Drive& a, const Drive& b) { return a.start < b.start; });
 }
 
 // An item's keys: in order of frame, one a frame, none before frame 0. A camera's keys keep the
@@ -374,6 +444,8 @@ void ReadItem(const Value& object, Item* item) {
   item->faced = BoolField(object, "faced", defaults.faced);
   item->kit = TextField(object, "kit");
   ReadWalks(object, item);
+  // Only a vehicle drives: drives on any other item are left out.
+  if (item->kind == ItemKind::Vehicle) ReadDrives(object, item);
   item->animation = TextField(object, "animation");
   item->speed = FloatField(object, "speed", defaults.speed);
   item->focal_mm = FloatField(object, "focal_mm", defaults.focal_mm);

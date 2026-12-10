@@ -874,6 +874,23 @@ void ATakeIsABlockAsLongAsItWasRecorded() {
 
 // He plays it from where he stands when it begins, turned as he faces then: on his mark, the take
 // is where it was recorded only when the mark is the take's first place. Heights follow it too.
+// A take's own clock, as a vehicle's drive recorded by hand uses it too (core/drive_plan.h): how long it
+// lasts, how far it has gone, and where it is and faces a moment into it, played from elsewhere. Fails if
+// TakeSeconds, TakeMetres or TakeAt stop being what a walk's take is played by.
+void ATakesClockIsOpenToADrive() {
+  const std::vector<BodyKey> take = {Key(0, 0, 0, 0, 0), Key(2.0f, 3, 0, 4, kPi / 2)};
+  CHECK_NEAR(TakeSeconds(take), 2.0, 1e-9);
+  CHECK_NEAR(TakeMetres(take, 1.0), 2.5, 1e-6);
+  CHECK_NEAR(TakeMetres(take, 5.0), 5.0, 1e-6);
+  const OnPath half = TakeAt(take, {10, 0, 0}, 0, 1.0);
+  CHECK_NEAR(half.position[0], 11.5, 1e-5);
+  CHECK_NEAR(half.position[1], 0, 1e-6);
+  CHECK_NEAR(half.position[2], 2, 1e-5);
+  CHECK_NEAR(half.heading, kPi / 4, 1e-5);
+  CHECK_NEAR(TakeSeconds({}), 0.0, 1e-9);
+  CHECK_NEAR(TakeMetres({Key(0, 0, 0, 0, 0)}, 1.0), 0.0, 1e-9);
+}
+
 void ATakeIsPlayedWhereHeStandsWhenItBegins() {
   const GaitTable table = Table();
   // Recorded from the origin facing heading 0 (along -z), 3 m ahead in 2 s, climbing a metre.
@@ -954,6 +971,7 @@ int main() {
   ATakeIsThinnedToTheKeysItNeeds();
   ATakeIsABlockAsLongAsItWasRecorded();
   ATakeIsPlayedWhereHeStandsWhenItBegins();
+  ATakesClockIsOpenToADrive();
   ATakesLegsWalkAndRunAsHeDid();
   AStraightWalkKeepsItsCorners();
   ACurvedWalkRoundsItsCorners();

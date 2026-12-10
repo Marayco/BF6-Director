@@ -9,10 +9,13 @@
 // when it has gone far enough from its place to be put back.
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace bf6d {
+
+struct DriveTrack;   // core/drive_plan.h
 
 enum class VehicleGroup { Tanks, Helicopters, Jets, Cars, Guns, Other };
 inline constexpr int kVehicleGroups = 6;
@@ -43,6 +46,17 @@ struct VehicleModel {
 };
 // The models of `group` among `kinds`, by title. A kind listed twice (one key) is shown once.
 std::vector<VehicleModel> ModelsOf(const std::vector<VehicleKind>& kinds, VehicleGroup group);
+
+// How a kind goes on a drive (core/drive_plan.h): on the ground (it rides the ground's profile and
+// pitches with it), on the water (it keeps to its points' height), in the air (it flies at its points'
+// heights and leans and banks), or not at all (a gun stays where it is put). By its group (tanks and cars
+// on the ground, helicopters and jets in the air, guns fixed, the rest on the water), but for the models
+// the director knows to go otherwise (the RHIB on the water and the drone in the air, both "Other"). A
+// path that does not parse is driven on the ground.
+enum class VehicleMover { Ground, Water, Air, Fixed };
+const char* VehicleMoverName(VehicleMover mover);   // "ground", "water", "air", "fixed"
+VehicleMover MoverOf(const VehicleKind& kind);
+VehicleMover MoverOf(const std::string& path);
 
 // The kind `words` names, for a command: its path, its key ("0x5A1B2C3D"), or words of its model,
 // title and version, apart at ':' ("abrams", "abrams:team", "black hawk:enemy"), each found in it
@@ -81,11 +95,17 @@ bool OnVehicleFootprint(const float point[3], const float position[3], float hea
 // pass (it stands there until the keeper moves it), so one that already waits never takes the place
 // of one that was dragged. `waiting` gets each that is not where the film has it, with the item it
 // would meet.
+//
+// A vehicle on a drive (`moving`, at its track's pose for this moment) is always given its place and
+// counts as standing there for the others: the bake of the drives (core/drive_plan.h BakeDrives) keeps a
+// mover clear of every still vehicle's place and of the other movers, so a still one in its way can only
+// be one dragged there, and that one waits.
 struct VehicleSpot {
   int item = 0;
   float position[3] = {0, 0, 0};
   float heading = 0;   // radians
   VehicleSize size;
+  bool moving = false;
 };
 struct VehicleWait {
   int item = 0;
@@ -110,13 +130,22 @@ inline constexpr float kVehicleRest = 0.08f;
 void VehiclePlace(const float position[3], float heading, float out[16]);
 // The turn its motion machine keeps (x y z w), as an actor's (core/cast HeadingRotation).
 void VehicleTurn(float heading, float out[4]);
+// The same turn leaning on a drive (x y z w): `heading` as VehicleTurn's, then its nose up by `pitch` and
+// its right side down by `bank` (radians). Its local axes are left, up and forward (+Z): it looks along
+// (-sin h cos p, sin p, -cos h cos p). Exactly VehicleTurn's at no pitch and no bank.
+void VehicleAttitude(float heading, float pitch, float bank, float out[4]);
+// The heading of a turn, upright or leaning (q and -q alike): the way its nose points along the ground,
+// whatever it pitches and banks; straight up or down, the way its left side gives. For an upright turn,
+// core/cast HeadingOfRotation's.
+float HeadingOfAttitude(const float q[4]);
 
 // Whether a vehicle that stands at `place` turned by `turn` (x y z w) must be put back where the film
 // has it (`wanted`, `heading`). Its height is the ground's: physics settles it on what is under its
 // wheels or tracks, which over uneven ground lifts it (an Abrams rested 0.34 m over its wish, live
 // 2026-12-09), so it is put back only when it is more than kVehicleHeight below the wish (it sank or
 // fell) or more than kVehicleThrown above it; along the ground kVehicleAlong, and kVehicleTurned of a
-// turn.
+// turn. The heading is read through any tilt (HeadingOfAttitude): one the ground or a drive leans is not
+// put back for it.
 inline constexpr float kVehicleAlong = 0.02f;
 inline constexpr float kVehicleHeight = 0.3f;
 inline constexpr float kVehicleThrown = 2.0f;
@@ -196,9 +225,13 @@ struct VehicleWish {
   float position[3] = {0, 0, 0};   // where its origin goes: the ground under it + kVehicleRest
   float heading = 0;               // radians, as an actor's (forward is (-sin h, 0, -cos h))
   uint32_t take = 0;               // a new number: the one made is taken away and another made (a wreck replaced)
+  // Its drives' track (core/drive_plan.h), none for one that stands on its mark: the keeper moves it along
+  // the track on the film's clock. `position` and `heading` stay its mark.
+  std::shared_ptr<const DriveTrack> track;
 };
 // Whether two lists of wishes ask the same of the keeper, item by item: anything that differs, the take
-// included, is a new wish for it to act on.
+// and the track (the same object, not the same poses: the bake hands out a new one only when they
+// changed) included, is a new wish for it to act on.
 bool SameVehicleWishes(const std::vector<VehicleWish>& a, const std::vector<VehicleWish>& b);
 
 }  // namespace bf6d

@@ -8,6 +8,7 @@
 #include <string_view>
 #include <vector>
 
+#include "core/drive.h"
 #include "core/key_ease.h"
 #include "core/walk.h"
 
@@ -106,6 +107,10 @@ struct Item {
   // An actor's walks, in the order of their starts and never overlapping (core/walk_plan.h
   // SettleWalks). Where he stands at any time follows from them and his mark (StandAt).
   std::vector<Walk> walks;
+  // A vehicle's drives, in the order of their starts and never overlapping (core/drive_plan.h
+  // SettleDrives). Where it is at any time follows from them and its mark (core/drive_plan.h
+  // DriveTrack). Only a vehicle has any.
+  std::vector<Drive> drives;
   std::string animation;
   float speed = 1.0f;
 

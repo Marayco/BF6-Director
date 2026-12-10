@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -32,6 +33,7 @@
 #include "core/anim_names.h"
 #include "core/camera_rig.h"
 #include "core/clip_fit.h"
+#include "core/drive_plan.h"
 #include "core/film.h"
 #include "core/key_picks.h"
 #include "core/keymap.h"
@@ -167,6 +169,8 @@ struct FilmVehicleNow {
   uint32_t crew = 0;          // soldiers of the level's taken out of it
   int waiting = 0;            // the film's vehicle it would stand inside: it is not put there (`note`)
   bool stuck = false;         // the game threw it off its place again and again: taken away until moved (`note`)
+  bool moving = false;        // it goes along one of its drives now (core/vehicle_keeper.h HoldWay::Moving)
+  float lag_ms = 0;           // how far behind its track it was when last read back, in milliseconds
 };
 
 // An animation clip of the level, as the animation browser lists it.
@@ -409,6 +413,16 @@ class Host {
   virtual FilmVehicleNow FilmVehicle(int item) const { return {}; }
   // A new one of the same in the vehicle's place (a wreck replaced): the film does not change.
   virtual void RemakeVehicle(int item) {}
+  // The film's drives baked into tracks (core/drive_plan.h): where each vehicle with drives is at each
+  // frame, what held it up and which actors it passes through. The game's host bakes them with the
+  // level's ground under each path and the person's soldier in the way; this one bakes them on flat
+  // ground with nobody in the way, which is all the lab and the tests need. A bake that nothing changed
+  // is not done again (DriveBakery), so asking every frame costs little.
+  virtual std::shared_ptr<const DriveTracks> DriveTracksNow(const Document& doc) const {
+    static DriveBakery bakery;
+    static const DriveWorld world;
+    return bakery.Get(doc, world);
+  }
   // The stage (plugin/stage.h): an actor's soldier moved and cued through the game's own code.
   // All of it are requests: the host does them away from the drawing, and StageNow says how the
   // last one went. The cues are the level's ready-made performances (MotionMachine states).
@@ -606,6 +620,10 @@ class DirectorUi {
   bool vehicle_following() const { return vehicle_following_; }
   // Where on the ground the last press on a vehicle in the picture took it, a turn's too (three floats).
   const float* vehicle_grab() const { return vehicle_drag_origin_; }
+  // drive_tool.cpp: the vehicle the drive tool draws a drive for (0: the tool is off), and the drive
+  // picked on the timeline or in the picture, with its vehicle (false and nothing written: none).
+  int DriveToolItem() const;
+  bool PickedDrive(int* item, int* index) const;
   // A vehicle's row in the outliner as it was laid out in the last frame; empty when it was not.
   Rect vehicle_row(int item_id) const;
   // The Settings window, a window of its own: the keys, each one changeable, and the editor.

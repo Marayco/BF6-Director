@@ -68,6 +68,8 @@ struct Held {
   uint32_t crew = 0;            // soldiers of the level's taken out of it
   bool failed = false;          // the last try to make it failed; `note` says why
   bool stuck = false;           // taken away, the level in its way (core VehicleStuck), until the film moves it
+  bool moving = false;          // it goes along its drives now (core/vehicle_keeper.h HoldWay::Moving)
+  float lag_ms = 0;             // how far behind its track it was when last read back while the film played
   std::string note;
 };
 struct State {
@@ -116,6 +118,60 @@ bool TellFollower(uintptr_t follower, const std::string& what, std::string* erro
 // (0x...). For research by hand (the Explode cue); refused when the keeper holds no vehicle of it, or its
 // handle no longer leads to that vehicle. `sent` is the event's hash.
 bool TellVehicle(int item, const std::string& what, uint32_t* sent, std::string* error);
+
+// --- vehicles on a drive (core/drive_plan.h) ---
+//
+// A wish with a track (VehicleWish::track) is held at its track's pose at the film's clock: the director
+// anchors the clock at each of its ticks (SetClock), and the keeper's thread reads it between them
+// (core/vehicle_keeper.h ClockFrame). While the clock runs, or the pose it is held at changed in the last
+// 300 ms (a scrub), the vehicle is Moving: its motion machine's slot is written with the pose every 4 ms
+// (the glide), and none of the rules of a vehicle at rest applies. Else it is held as one on its mark is,
+// at its track's pose. A vehicle on a drive is made at its pose at the clock; one in the air on the ground
+// under it, lifted once it settled, and glided only from then on.
+//
+// The film's clock: at `frame`, going on at `rate` frames a second (0 while the film stands). A jump (a
+// scrub) or a new rate wakes the keeper at once.
+void SetClock(double frame, double rate);
+// A frame set by hand, the film standing (a video export's): returns a new epoch, for WaitPosed.
+uint64_t SetClockFrame(double frame);
+// Waits up to `ms` for every vehicle on a drive that the keeper can hold to have been read back where its
+// track has it at the epoch's frame (core/vehicle_keeper.h VehiclePosedWithin: 5 cm, half a degree).
+// True at once when there is none. One the keeper cannot make (failed) or gave up (stuck) is not waited for.
+bool WaitPosed(uint64_t epoch, int ms);
+// The kill switch of the glide (not saved): off, the keeper's passes alone put a moving vehicle at its
+// pose, every 50 ms.
+void SetGlide(bool on);
+
+// How each vehicle on a drive is held, for `vehicle drive state`.
+struct Mover {
+  int item = 0;
+  bool made = false;
+  bool moving = false;           // HoldWay::Moving now
+  bool lifting = false;          // made on the ground under its place in the air, lifted in a moment
+  uint64_t writes = 0;           // slot writes of the glide (and of the passes, with the glide off)
+  uint64_t stalls = 0;           // glides more than 20 ms apart while it was moving (a make holds the thread)
+  float lag_ms = 0;              // how far behind its track it was last read back, while the film played
+  double clock_frame = 0;        // the film's frame it was last held for
+  uint64_t posed_epoch = 0;      // the last epoch it was read back at its pose for
+  bool posed = false;            // read back at its pose, the last time it was looked at
+  bool waited = true;            // WaitPosed waits for it: not given up (stuck), its last make did not fail
+  float wanted[3] = {0, 0, 0};   // the track's pose: its origin
+  float wanted_turn[4] = {0, 0, 0, 1};
+  float at[3] = {0, 0, 0};       // where the game has it (the server's)
+  float turn[4] = {0, 0, 0, 1};  // and its motion machine's turn
+  std::string error;             // why the last write did not happen
+};
+struct DriveState {
+  bool supported = false;
+  bool glide = true;
+  double clock_frame = 0;        // the clock as the director anchored it last
+  double clock_rate = 0;
+  uint64_t epoch = 0;
+  uint64_t glides = 0;           // rounds of the glide since the plugin came
+  uint64_t writes = 0;           // slot writes for vehicles on a drive
+  std::vector<Mover> movers;
+};
+DriveState GetDrives();
 
 // A quiet make (the default) cuts the spawner's links to the level for the call to Spawn: its list
 // of vehicles, the values it pushes, the AI activity it links to the vehicle (core/vehicle_spawner.h, QuietSpawner).

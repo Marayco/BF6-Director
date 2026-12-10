@@ -824,6 +824,41 @@ void TestAGestureGivenUpAfterItsCutStartsAfresh() {
   CHECK(doc.RedoLabel() != "Move vehicle");
 }
 
+// A vehicle's drives (core/drive.h) are part of the film: a drive drawn, its points dragged in one
+// gesture and the vehicle removed each undo and redo as one step, and the drives come back as they were.
+void TestDrivesUndoAndRedo() {
+  Document doc(TwoShots());
+  const int tank = doc.AddItem(ItemKind::Vehicle, "M1 Abrams");
+  CHECK(doc.shot().items.size() == 3);
+  const auto drives = [&]() -> const std::vector<Drive>* {
+    for (const Item& item : doc.shot().items) {
+      if (item.id == tank) return &item.drives;
+    }
+    return nullptr;
+  };
+  Drive drive;
+  drive.start = 12;
+  drive.points = {{10.0f, 0.0f, 0.0f}, {20.0f, 0.0f, 5.0f}};
+  doc.EditItem(tank, "Draw a drive", "draw-drive")->drives.push_back(drive);
+  doc.EditItem(tank, "Draw a drive", "draw-drive")->drives[0].points.push_back({30.0f, 0.0f, 5.0f});
+  doc.EndGesture();
+  CHECK(drives() && drives()->size() == 1 && (*drives())[0].points.size() == 3);
+  // A drag of a point, every frame of it: one step.
+  for (int i = 0; i < 10; ++i) {
+    doc.EditItem(tank, "Move a drive's point", "drag-drive-point")->drives[0].points[1][0] = 20.0f + static_cast<float>(i);
+  }
+  doc.EndGesture();
+  CHECK(drives() && (*drives())[0].points[1][0] == 29.0f);
+  CHECK(doc.Undo() && drives() && (*drives())[0].points[1][0] == 20.0f && (*drives())[0].points.size() == 3);
+  CHECK(doc.Undo() && drives() && drives()->empty());
+  CHECK(doc.Redo() && drives() && drives()->size() == 1 && (*drives())[0].start == 12);
+  CHECK(doc.Redo() && drives() && (*drives())[0].points[1][0] == 29.0f);
+  // The vehicle removed with its drives, and back with them.
+  doc.Select(tank);
+  CHECK(doc.RemoveSelected() && !drives());
+  CHECK(doc.Undo() && drives() && drives()->size() == 1 && (*drives())[0].points[1][0] == 29.0f);
+}
+
 // An item added beside the selection (a new actor carried by the pointer: the camera in use stays
 // the one selected) leaves its gesture under way, so the steps that place it are one with the add.
 void TestAnItemAddedBesideTheSelection() {
@@ -880,5 +915,6 @@ int main() {
   TestAStepGivenUpKeepsTheRedo();
   TestAGestureCutByAnUndoGivesNoneOfItBack();
   TestAGestureGivenUpAfterItsCutStartsAfresh();
+  TestDrivesUndoAndRedo();
   return test::Finish("film_tests");
 }

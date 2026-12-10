@@ -9,6 +9,7 @@
 #include "core/protocol.h"
 #include "core/vehicle_kinds.h"
 #include "plugin/director.h"
+#include "plugin/drive_commands.h"
 #include "plugin/fly.h"
 #include "plugin/ground.h"
 #include "plugin/vehicles.h"
@@ -88,6 +89,8 @@ std::string FilmVehiclesReply() {
                 .Raw("at", Floats(one.now.position, 3))
                 .U64("crew", one.now.crew)
                 .Raw("distance", Number(one.now.distance))
+                .Bool("moving", one.now.moving)   // along one of its drives now
+                .Raw("lag_ms", Number(one.now.lag_ms))
                 .Done();
   }
   list.push_back(']');
@@ -124,8 +127,9 @@ std::string Vehicle(const Tokens& t) {
   const std::string usage =
       "usage: vehicle kinds [words] | vehicle state | vehicle followers | vehicle follower <address> "
       "pause|resume|start|stop | vehicle event <item> destroy|selfdestruct|enable|disable|0x<hash> | "
-      "vehicle quiet on|off|state";
+      "vehicle quiet on|off|state | vehicle drive state|tilt|glide|reread";
   if (t.size() < 2) return protocol::Error(usage);
+  if (t[1] == "drive") return drive_commands::Vehicle(t);
   if (t[1] == "quiet" && t.size() == 3 && (t[2] == "on" || t[2] == "off" || t[2] == "state")) {
     if (t[2] != "state") vehicles::SetQuiet(t[2] == "on");
     const vehicles::State state = vehicles::Get();
@@ -209,6 +213,8 @@ std::string Vehicle(const Tokens& t) {
                   .U64("crew", one.crew)
                   .Bool("failed", one.failed)
                   .Bool("stuck", one.stuck)
+                  .Bool("moving", one.moving)
+                  .Raw("lag_ms", Number(one.lag_ms))
                   .Str("note", one.note)
                   .Done();
     }

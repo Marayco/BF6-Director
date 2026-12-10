@@ -18,6 +18,7 @@
 #include <thread>
 #include <utility>
 
+#include "core/drive_plan.h"
 #include "core/vehicle_keeper.h"
 #include "core/vehicle_spawner.h"
 #include "plugin/ground.h"
@@ -88,6 +89,8 @@ bool IsA(uintptr_t object, uintptr_t table) { return Plausible(object) && vtable
 using Clock = std::chrono::steady_clock;
 const Clock::time_point g_epoch = Clock::now();
 double Now() { return std::chrono::duration<double>(Clock::now() - g_epoch).count(); }
+// The same clock in nanoseconds, as core/vehicle_keeper.h VehicleClock::wall_ns counts it.
+int64_t NowNs() { return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(); }
 
 // --- the catalog ---------------------------------------------------------------------------------
 
@@ -380,6 +383,37 @@ struct Record : VehicleFight {
   bool failed = false;
   std::string note;        // of making it or taking it away
   std::string hold_note;   // of how it holds, afresh at each pass (core VehicleHoldNote); shown when `note` is empty
+  float ground_at[3] = {NAN, NAN, NAN};   // the place `ground` was read under
+
+  // On a drive (Wish::track): the pose it is held at now (HeldPose), when that last changed, and how the
+  // glide and the read-back went.
+  bool wished = false;                    // the film wishes it at the last pass (else it is being taken away)
+  std::shared_ptr<const DriveTrack> track;
+  bool has_held = false;
+  float held_at[3] = {0, 0, 0};
+  float held_turn[4] = {0, 0, 0, 1};
+  float held_heading = 0;
+  int64_t held_changed_ns = 0;
+  bool moving = false;                    // HoldWay::Moving, as of the last HeldPose
+  double clock_frame = 0;                 // the film's frame it was last held for
+  uint64_t writes = 0;
+  uint64_t stalls = 0;
+  int64_t last_glide_ns = 0;              // 0 while it does not glide
+  int64_t next_lag_ns = 0;
+  float lag_ms = 0;
+  uint64_t posed_epoch = 0;
+  bool posed = false;
+  bool read = false;                      // read_at and read_turn hold what the game had
+  float read_at[3] = {0, 0, 0};
+  float read_turn[4] = {0, 0, 0, 1};
+  std::string write_error;
+};
+
+// The pose the keeper holds a vehicle at: its origin, its turn (x y z w) and its heading (radians).
+struct Pose {
+  float position[3] = {0, 0, 0};
+  float turn[4] = {0, 0, 0, 1};
+  float heading = 0;
 };
 
 std::mutex g_mutex;   // the wishes handed over, and what Get shows
@@ -393,6 +427,23 @@ bool g_busy = false;          // after the last pass: something is made, or a fo
 std::vector<Held> g_shown;
 std::thread g_thread;
 bool g_running = false;
+// The film's clock (SetClock, SetClockFrame), what the keeper did with it, and the vehicles on a drive as
+// the keeper last held them.
+VehicleClock g_clock;
+uint64_t g_epoch_serial = 0;  // the wishes' serial when the epoch was set: WaitPosed waits for that pass
+bool g_kicked = false;        // the clock jumped: the keeper's thread holds the new pose at once
+bool g_gliding = false;       // after the keeper's last round: a vehicle is moving along its drive
+std::vector<Mover> g_movers;
+std::atomic<bool> g_glide{true};
+std::atomic<uint64_t> g_glides{0}, g_drive_writes{0};
+
+// How often the keeper's thread looks while a vehicle moves along its drive (the glide), and how often its
+// passes run (makes, removals, the rules of a vehicle at rest).
+constexpr std::chrono::milliseconds kGlideEvery{4};
+constexpr int64_t kPassEveryNs = 50'000'000;
+constexpr int64_t kStallNs = 20'000'000;     // a glide later than this after the one before is a stall
+constexpr int64_t kLagEveryNs = 50'000'000;  // how often the lag behind the track is read
+constexpr int64_t kBreathEveryNs = 100'000'000;
 
 // The keeper's own: touched by its thread alone (and by Shutdown once that has stopped).
 std::map<int, Record> g_records;
@@ -458,18 +509,88 @@ void ResumeFollowers() {
   }
 }
 
-// The ground's height under the record's place, asked of the game once per place (the next frame
-// casts it for this thread, ground.h). False while it cannot be known: no frame drawn within 0.3 s,
-// or nothing under it.
-bool GroundUnder(Record* record) {
-  if (std::isfinite(record->ground)) return true;
-  const float from[3] = {record->position[0], record->position[1] + 0.5f, record->position[2]};
-  const float to[3] = {record->position[0], record->position[1] - 100.0f, record->position[2]};
+// The ground's height under `place` (the record's mark, or the pose on its drive it is held at), asked
+// of the game once per place: again only once the place is more than a metre away along the ground from
+// where it was last asked (the next frame casts it for this thread, ground.h). False while it cannot be
+// known: no frame drawn within 0.3 s, or nothing under it.
+bool GroundUnder(Record* record, const float place[3]) {
+  if (std::isfinite(record->ground) && std::isfinite(record->ground_at[0])) {
+    const float dx = place[0] - record->ground_at[0], dz = place[2] - record->ground_at[2];
+    if (dx * dx + dz * dz <= 1.0f) return true;
+  }
+  const float from[3] = {place[0], place[1] + 0.5f, place[2]};
+  const float to[3] = {place[0], place[1] - 100.0f, place[2]};
   float hit[3];
   std::string error;
   if (!ground::CastNextFrame(from, to, hit, 300, &error)) return false;
   record->ground = hit[1];
+  for (int i = 0; i < 3; ++i) record->ground_at[i] = place[i];
   return true;
+}
+
+// Whether two turns (x y z w) are the same, to a millionth.
+bool SameTurn(const float a[4], const float b[4]) {
+  for (int i = 0; i < 4; ++i) {
+    if (std::fabs(a[i] - b[i]) > 1e-6f) return false;
+  }
+  return true;
+}
+
+// The pose the film has the record's vehicle at now: on its drive, its track's at the film's clock
+// (core/vehicle_keeper.h ClockFrame); else its mark, upright. A pose that changed is held from now: the
+// fight of the pose before is forgotten (but for a lift: one made on the ground under its place in the
+// air still settles there first), and the vehicle is Moving for the next kSettlesAfterNs.
+Pose HeldPose(Record* record, const VehicleClock& clock, int64_t now_ns) {
+  Pose pose;
+  if (record->track) {
+    const double frame = ClockFrame(clock, now_ns);
+    const VehiclePose at = TrackAt(*record->track, frame);
+    for (int i = 0; i < 3; ++i) pose.position[i] = at.position[i];
+    for (int i = 0; i < 4; ++i) pose.turn[i] = at.rotation[i];
+    pose.heading = at.heading;
+    record->clock_frame = frame;
+  } else {
+    for (int i = 0; i < 3; ++i) pose.position[i] = record->position[i];
+    VehicleTurn(record->heading, pose.turn);
+    pose.heading = record->heading;
+  }
+  bool changed = !record->has_held || !SameTurn(pose.turn, record->held_turn);
+  for (int i = 0; i < 3 && !changed; ++i) changed = std::fabs(pose.position[i] - record->held_at[i]) > 1e-4f;
+  if (changed) {
+    // (A mark that moved is reset by the pass too; a drive taken away puts it back on its mark at once.)
+    if (record->has_held) {
+      record->unsettled = 0;
+      record->next_put = 0;
+      record->settles = 0;
+      record->up = false;
+    }
+    for (int i = 0; i < 3; ++i) record->held_at[i] = pose.position[i];
+    for (int i = 0; i < 4; ++i) record->held_turn[i] = pose.turn[i];
+    record->held_heading = pose.heading;
+    record->held_changed_ns = now_ns;
+    record->has_held = true;
+  }
+  // A clock the director stopped anchoring (record mode) runs no more: ClockFrame holds it there.
+  const double rate = now_ns - clock.wall_ns <= kClockReachNs ? clock.rate : 0.0;
+  record->moving = HoldWayOf(record->track != nullptr, rate, now_ns - record->held_changed_ns) == HoldWay::Moving;
+  return pose;
+}
+
+// One made on the ground under its place in the air (VehicleAirborne) is left there until it settled:
+// true while it is. Once it has, it is lifted (by the next put, or by the glide) and its fight begins
+// at its place up there.
+bool StillSettling(Record* record, double now, float lifted_to) {
+  if (record->lift_at <= 0) return false;
+  if (now < record->lift_at) return true;
+  record->lift_at = 0;
+  record->unsettled = 0;
+  record->next_put = 0;
+  record->up = false;
+  float at[3] = {NAN, NAN, NAN};
+  const uintptr_t vehicle = VehicleOf(record->handle);
+  if (vehicle) PositionOf(vehicle, at);
+  log::Line("vehicles: item %d: settled at %.2f, lifted to %.2f", record->item, at[1], lifted_to);
+  return false;
 }
 
 // Runs a call on a spawner (RunMake, RunRemove) with its order on the server's thread, and says how it
@@ -537,8 +658,9 @@ void PutBackAfterFault(uintptr_t spawner, SpawnerLoan* loan, int item) {
             back.written ? "written back" : "could not be written back");
 }
 
-// Makes the record's vehicle. Returns after one try, whatever came of it.
-void Make(Record* record, double now) {
+// Makes the record's vehicle at `pose` (its mark, or its pose on its drive at the film's clock). Returns
+// after one try, whatever came of it.
+void Make(Record* record, double now, const Pose& pose) {
   record->failed = false;
   const stage::Status status = stage::Get();
   if (!status.ready || (LiveSpawners().empty() && now - g_scan_asked >= kRescanSeconds)) {
@@ -567,10 +689,10 @@ void Make(Record* record, double now) {
   order.key = record->kind;
   order.quiet = g_quiet;
   // One wished in the air is made on the ground under it and lifted once it settled (VehicleAirborne).
-  float made_at[3] = {record->position[0], record->position[1], record->position[2]};
-  const bool airborne = GroundUnder(record) && VehicleAirborne(record->position[1], record->ground);
+  float made_at[3] = {pose.position[0], pose.position[1], pose.position[2]};
+  const bool airborne = GroundUnder(record, pose.position) && VehicleAirborne(pose.position[1], record->ground);
   if (airborne) made_at[1] = record->ground + kVehicleRest;
-  VehiclePlace(made_at, record->heading, order.place);
+  VehiclePlace(made_at, pose.heading, order.place);
   // The call, and after a fault the vehicle Spawn had made read off the spawner before the level's own
   // goes back over it (core MakeOnLentSpawner; found in review, 2026-12-09: it would have been left in the
   // level, and another made 60 s later).
@@ -701,8 +823,10 @@ bool StoreSlot(uintptr_t slot, const float place[4], const float turn[4]) {
   }
 }
 
-// The vehicle where the film has it: its motion machine's slot written when it strayed.
-void Hold(Record* record, double now) {
+// The vehicle where the film has it at rest (`pose`: its mark, or where its drive has it at the film's
+// clock while that stands): its motion machine's slot written when it strayed. Its heading is read through
+// any tilt (VehicleStrayed); a tilt alone is not put back at rest.
+void Hold(Record* record, double now, const Pose& pose) {
   const uintptr_t vehicle = VehicleOf(record->handle);
   if (!vehicle) return;
   float at[3];
@@ -716,35 +840,30 @@ void Hold(Record* record, double now) {
   }
   float turn[4];
   if (!xhook::memory::ReadSafe(slot + 16, turn, sizeof(turn))) return;
-  float wanted[4];
-  VehicleTurn(record->heading, wanted);
+  const float* wanted = pose.turn;
+  float upright[4];
+  VehicleTurn(pose.heading, upright);
   // Settling on the ground under its place in the air (VehicleAirborne): left alone until it is lifted.
-  if (record->lift_at > 0) {
-    if (now < record->lift_at) {
-      record->placed = false;
-      record->hold_note = "settling on the ground under its place; lifted in a moment";
-      return;
-    }
-    record->lift_at = 0;
-    record->unsettled = 0;
-    record->next_put = 0;
-    record->up = false;
-    log::Line("vehicles: item %d: settled at %.2f, lifted to %.2f", record->item, at[1], record->position[1]);
+  if (StillSettling(record, now, pose.position[1])) {
+    record->placed = false;
+    record->hold_note = "settling on the ground under its place; lifted in a moment";
+    return;
   }
-  const bool strayed = VehicleStrayed(record->position, record->heading, at, turn);
+  const bool strayed = VehicleStrayed(pose.position, pose.heading, at, turn);
   if (!strayed) record->up = true;
   // Fallen from its place in the air, where it was seen (made in a frozen world, or woken by
   // something): set on the ground under it to settle and lifted again, at most kSettlesMost times;
   // after that its fight goes on. Not before it was seen up there: a put shows a tick or two late.
-  if (record->up && strayed && at[1] < record->position[1] - kVehicleHeight && record->settles < kSettlesMost &&
-      !world_time::Get().frozen && GroundUnder(record) && VehicleAirborne(record->position[1], record->ground)) {
+  if (record->up && strayed && at[1] < pose.position[1] - kVehicleHeight && record->settles < kSettlesMost &&
+      !world_time::Get().frozen && GroundUnder(record, pose.position) &&
+      VehicleAirborne(pose.position[1], record->ground)) {
     record->up = false;
     float place[4];
     if (!xhook::memory::ReadSafe(slot, place, sizeof(place))) return;
-    place[0] = record->position[0];
+    place[0] = pose.position[0];
     place[1] = record->ground + kVehicleRest;
-    place[2] = record->position[2];
-    if (!StoreSlot(slot, place, wanted)) return;
+    place[2] = pose.position[2];
+    if (!StoreSlot(slot, place, upright)) return;
     ++record->settles;
     ++record->puts;
     ++g_puts;
@@ -758,8 +877,8 @@ void Hold(Record* record, double now) {
   }
   // A fight lost near the place: it stands where the game holds it, still.
   const bool gave_way = strayed && record->unsettled >= kVehicleUnsettledPuts &&
-                        VehicleWithinGiveWay(record->position, record->heading, at, turn);
-  const float dx = at[0] - record->position[0], dz = at[2] - record->position[2];
+                        VehicleWithinGiveWay(pose.position, pose.heading, at, turn);
+  const float dx = at[0] - pose.position[0], dz = at[2] - pose.position[2];
   const float along = std::sqrt(dx * dx + dz * dz);
   const std::string note = VehicleHoldNote(strayed, gave_way, record->unsettled, along);
   if (gave_way && note != record->hold_note) {
@@ -782,7 +901,7 @@ void Hold(Record* record, double now) {
     // too young to go, Remove waits (and says so, once) and this rule comes back at every pass. One whose
     // removal faulted or found no spawner is given up all the same, and told as such: it may still stand
     // in the level (core VehicleStuckNote).
-    const float dy = at[1] - record->position[1];
+    const float dy = at[1] - pose.position[1];
     const int off = static_cast<int>(std::lround(std::sqrt(along * along + dy * dy)));
     std::string why;
     const VehicleRemoval how = Remove(record, &why);
@@ -807,20 +926,125 @@ void Hold(Record* record, double now) {
   record->next_put = now + VehiclePutPause(record->unsettled);
   if (record->unsettled == kVehicleUnsettledPuts) {
     log::Line("vehicles: item %d: %u puts without settling at (%.2f, %.2f, %.2f), now (%.2f, %.2f, %.2f); "
-              "put back once a second", record->item, record->unsettled, record->position[0], record->position[1],
-              record->position[2], at[0], at[1], at[2]);
+              "put back once a second", record->item, record->unsettled, pose.position[0], pose.position[1],
+              pose.position[2], at[0], at[1], at[2]);
   }
   ++record->unsettled;
   // Its motion machine works only while the world's clock moves (world_time.h).
   if (world_time::Get().frozen) world_time::Breathe(400);
   float place[4];
   if (!xhook::memory::ReadSafe(slot, place, sizeof(place))) return;
-  place[0] = record->position[0];
-  place[1] = record->position[1];
-  place[2] = record->position[2];
+  place[0] = pose.position[0];
+  place[1] = pose.position[1];
+  place[2] = pose.position[2];
   if (!StoreSlot(slot, place, wanted)) return;
   ++record->puts;
   ++g_puts;
+}
+
+// The glide: the record's vehicle put at `pose` at once, its motion machine's slot found again for each
+// write (the game may move it): the place (its fourth float kept), then the turn. False, with why in
+// write_error, when it could not be.
+bool GlideWrite(Record* record, const Pose& pose) {
+  const uintptr_t vehicle = VehicleOf(record->handle);
+  if (!vehicle) {
+    record->write_error = "it is not made";
+    return false;
+  }
+  std::string error;
+  const uintptr_t slot = stage::MachineSlot(vehicle, true, &error);
+  if (!slot || slot % 16 != 0) {
+    record->write_error = "it cannot be held: " + (error.empty() ? std::string("its slot is not aligned") : error);
+    return false;
+  }
+  float place[4];
+  if (!xhook::memory::ReadSafe(slot, place, sizeof(place))) {
+    record->write_error = "its slot cannot be read";
+    return false;
+  }
+  for (int i = 0; i < 3; ++i) place[i] = pose.position[i];
+  if (!StoreSlot(slot, place, pose.turn)) {
+    record->write_error = "its slot cannot be written";
+    return false;
+  }
+  ++record->writes;
+  ++g_drive_writes;
+  record->write_error.clear();
+  return true;
+}
+
+// How far behind its track a vehicle read back at `at` is, in milliseconds of the wall clock while the
+// film's clock runs at `rate` frames a second from `frame`: the moment of the track nearest to where it
+// stands, looked for back from `frame` over two seconds of film (the latest of those as near, to a
+// millimetre: one standing before its drive is not behind), then between that frame and its neighbours.
+float LagBehind(const DriveTrack& track, double frame, double rate, const float at[3]) {
+  if (rate <= 0 || track.poses.empty()) return 0;
+  auto distance = [at](const float p[3]) {
+    const float dx = p[0] - at[0], dy = p[1] - at[1], dz = p[2] - at[2];
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+  };
+  double best = frame;
+  float nearest = distance(TrackAt(track, frame).position);
+  const int top = static_cast<int>(std::floor(frame));
+  const int bottom = std::max(0, static_cast<int>(std::floor(frame - 2.0 * std::max(1, track.fps))));
+  for (int f = top; f >= bottom; --f) {
+    const float d = distance(TrackAt(track, f).position);
+    if (d < nearest - 0.001f) {
+      nearest = d;
+      best = f;
+    }
+  }
+  // Between the frame found and each of its neighbours: the nearest point of the straight line.
+  const double whole = std::floor(best);
+  for (double from : {whole - 1, whole}) {
+    if (from < 0 || from + 1 > frame) continue;
+    const VehiclePose a = TrackAt(track, from), b = TrackAt(track, from + 1);
+    float ab[3], aa[3];
+    float length2 = 0, along = 0;
+    for (int i = 0; i < 3; ++i) {
+      ab[i] = b.position[i] - a.position[i];
+      aa[i] = at[i] - a.position[i];
+      length2 += ab[i] * ab[i];
+      along += aa[i] * ab[i];
+    }
+    if (length2 < 1e-8f) continue;
+    const double t = std::clamp(static_cast<double>(along / length2), 0.0, 1.0);
+    const float d = distance(TrackAt(track, from + t).position);
+    if (d < nearest) {
+      nearest = d;
+      best = from + t;
+    }
+  }
+  return static_cast<float>(std::max(0.0, frame - best) / rate * 1000.0);
+}
+
+// What the game has of a vehicle on a drive, read back against the pose it is held at (`pose`, at the
+// clock `clock`): where it stands, its motion machine's turn, whether that is the pose (posed_epoch then
+// the clock's epoch at least), and while the film plays, how far behind its track it is (every 50 ms).
+void Look(Record* record, const Pose& pose, const VehicleClock& clock, int64_t now_ns) {
+  record->read = false;
+  record->posed = false;
+  const uintptr_t vehicle = VehicleOf(record->handle);
+  if (!vehicle) return;
+  float at[3];
+  if (!PositionOf(vehicle, at)) return;
+  std::string error;
+  const uintptr_t slot = stage::MachineSlot(vehicle, true, &error);   // as Hold finds it
+  float turn[4];
+  if (!slot || !xhook::memory::ReadSafe(slot + 16, turn, sizeof(turn))) return;
+  record->read = true;
+  for (int i = 0; i < 3; ++i) record->read_at[i] = at[i];
+  for (int i = 0; i < 4; ++i) record->read_turn[i] = turn[i];
+  record->posed = VehiclePosedWithin(pose.position, pose.turn, at, turn);
+  if (record->posed) record->posed_epoch = std::max(record->posed_epoch, clock.epoch);
+  const double rate = now_ns - clock.wall_ns <= kClockReachNs ? clock.rate : 0.0;
+  if (!record->moving || rate <= 0 || !record->track) {
+    if (rate <= 0) record->lag_ms = 0;
+    return;
+  }
+  if (now_ns < record->next_lag_ns) return;
+  record->next_lag_ns = now_ns + kLagEveryNs;
+  record->lag_ms = LagBehind(*record->track, ClockFrame(clock, now_ns), rate, at);
 }
 
 // The level's crew out of a vehicle the film made: their spawners take them away (stage.h). A
@@ -867,8 +1091,9 @@ void HoldFollowers() {
   }
 }
 
-void Pass(const std::vector<Wish>& wishes) {
+void Pass(const std::vector<Wish>& wishes, const VehicleClock& clock) {
   const double now = Now();
+  const int64_t now_ns = NowNs();
   std::set<int> wished;
   for (const Wish& wish : wishes) wished.insert(wish.item);
   // Those the film let go of, or that are to be another kind now, are taken away.
@@ -878,6 +1103,7 @@ void Pass(const std::vector<Wish>& wishes) {
     for (const Wish& wish : wishes) {
       if (wish.item == it->first && (wish.kind != record.kind || wish.take != record.take)) keep = false;
     }
+    record.wished = keep;
     // A note of taking it away (it waits, it failed) tells of nothing once the film wishes it again (found
     // in review, 2026-12-09: "taken away in a moment" would have stayed, over every note of how it held).
     if (VehicleNoteOutlived(keep, VehicleOf(record.handle) != 0)) record.note.clear();
@@ -900,12 +1126,18 @@ void Pass(const std::vector<Wish>& wishes) {
       record.take = wish.take;
     }
     if (record.kind != wish.kind || record.take != wish.take) continue;   // the old one is still being taken away
+    record.wished = true;   // a record made for this wish is the film's from its first pass
     bool moved = record.heading != wish.heading;
     for (int i = 0; i < 3; ++i) {
       moved = moved || record.position[i] != wish.position[i];
       record.position[i] = wish.position[i];
     }
     record.heading = wish.heading;
+    // Its drives' track (the same object while its poses are the same, core DriveBakery). A wish whose
+    // track alone changed keeps its record as it is: the pose it is held at says what changed (HeldPose).
+    // A new track is a move all the same for one given up as stuck: it is made again.
+    const bool new_track = record.track != wish.track;
+    record.track = wish.track;
     if (moved) {
       // A new wish: put at once, and a fight lost at the old place is forgotten.
       record.unsettled = 0;
@@ -913,11 +1145,11 @@ void Pass(const std::vector<Wish>& wishes) {
       record.ground = NAN;   // asked again for the new place when it is needed
       record.settles = 0;
       record.up = false;     // to be seen at the new place before a drop from it counts as a fall
-      if (record.stuck) {
-        record.stuck = false;
-        record.note.clear();
-        record.next_try = 0;
-      }
+    }
+    if ((moved || new_track) && record.stuck) {
+      record.stuck = false;
+      record.note.clear();
+      record.next_try = 0;
     }
     if (record.stuck) continue;   // nothing made until the film moves it
     if (record.handle && !VehicleOf(record.handle)) {
@@ -925,15 +1157,37 @@ void Pass(const std::vector<Wish>& wishes) {
       log::Line("vehicles: item %d: its vehicle is gone; made again", record.item);
       record.handle = 0;
     }
+    const Pose pose = HeldPose(&record, clock, now_ns);
     if (!record.handle) {
       record.hold_note.clear();   // nothing held to tell of
+      record.read = false;
+      record.posed = false;
       if (!made_one && now >= record.next_try) {
         made_one = true;   // one at a time: each waits on the game's server thread
-        Make(&record, now);
+        Make(&record, now, pose);
       }
       continue;
     }
-    Hold(&record, now);
+    if (record.track && record.moving) {
+      // On its way along its drive (or scrubbed): put at its pose by the glide every few milliseconds,
+      // or by this pass when the glide is off; none of the rules of a vehicle at rest. One settling on
+      // the ground under its place in the air waits there first.
+      record.placed_since = -1;
+      if (StillSettling(&record, now, pose.position[1])) {
+        record.hold_note = "settling on the ground under its place; lifted in a moment";
+      } else {
+        if (!g_glide) {
+          if (world_time::Get().frozen) world_time::Breathe(400);   // as the glide does
+          GlideWrite(&record, pose);
+        }
+        record.hold_note = record.write_error;
+      }
+      Look(&record, pose, clock, now_ns);
+      record.placed = record.posed;
+    } else {
+      Hold(&record, now, pose);
+      if (record.track) Look(&record, pose, clock, now_ns);
+    }
     Uncrew(&record, now);
   }
   HoldFollowers();
@@ -950,12 +1204,14 @@ void Pass(const std::vector<Wish>& wishes) {
     if (!held.vehicle || !PositionOf(held.vehicle, held.position)) {
       for (int i = 0; i < 3; ++i) held.position[i] = record.position[i];
     }
-    held.heading = record.heading;
+    held.heading = record.track && record.has_held ? record.held_heading : record.heading;
     held.placed = record.placed;
     held.puts = record.puts;
     held.crew = record.crew;
     held.failed = record.failed;
     held.stuck = record.stuck;
+    held.moving = record.track && record.moving;
+    held.lag_ms = record.lag_ms;
     held.note = record.note.empty() ? record.hold_note : record.note;
     shown.push_back(held);
   }
@@ -964,26 +1220,130 @@ void Pass(const std::vector<Wish>& wishes) {
   g_busy = !g_records.empty() || !g_held_followers.empty();
 }
 
+// A frozen world as the glide last read it (every 50 ms), and when it last took a breath for it.
+int64_t g_frozen_read_ns = 0;
+bool g_frozen = false;
+int64_t g_breathed_ns = 0;
+
+// The glide's round, every few milliseconds while a vehicle moves along its drive: each one Moving put at
+// its pose at the film's clock now (with the glide on), and every vehicle on a drive read back. A frozen
+// world breathes meanwhile, since a motion machine works only while the world's clock moves (world_time.h).
+// True while any is Moving.
+bool GlideRound(const VehicleClock& clock) {
+  const double now = Now();
+  const int64_t now_ns = NowNs();
+  const bool glide = g_glide;
+  bool any = false;
+  for (auto& [item, record] : g_records) {
+    if (!record.track || !record.wished || record.stuck || !VehicleOf(record.handle)) {
+      record.last_glide_ns = 0;
+      continue;
+    }
+    const Pose pose = HeldPose(&record, clock, now_ns);
+    if (record.moving && !StillSettling(&record, now, pose.position[1])) {
+      any = true;
+      if (glide) {
+        if (record.last_glide_ns && now_ns - record.last_glide_ns > kStallNs) ++record.stalls;
+        record.last_glide_ns = now_ns;
+        if (now_ns - g_frozen_read_ns >= kLagEveryNs) {
+          g_frozen = world_time::Get().frozen;
+          g_frozen_read_ns = now_ns;
+        }
+        if (g_frozen && now_ns - g_breathed_ns >= kBreathEveryNs) {
+          world_time::Breathe(400);
+          g_breathed_ns = now_ns;
+        }
+        GlideWrite(&record, pose);
+      }
+    } else {
+      record.last_glide_ns = 0;
+    }
+    Look(&record, pose, clock, now_ns);
+  }
+  if (any && glide) ++g_glides;
+  return any;
+}
+
+// How each vehicle on a drive is held now, for GetDrives and WaitPosed.
+std::vector<Mover> MoversNow() {
+  std::vector<Mover> movers;
+  for (const auto& [item, record] : g_records) {
+    if (!record.track || !record.wished) continue;
+    Mover mover;
+    mover.item = item;
+    mover.made = VehicleOf(record.handle) != 0;
+    mover.moving = record.moving;
+    mover.lifting = mover.made && record.lift_at > 0;
+    mover.writes = record.writes;
+    mover.stalls = record.stalls;
+    mover.lag_ms = record.lag_ms;
+    mover.clock_frame = record.clock_frame;
+    mover.posed_epoch = record.posed_epoch;
+    mover.posed = record.posed;
+    mover.waited = !record.stuck && !record.failed;
+    for (int i = 0; i < 3; ++i) mover.wanted[i] = record.held_at[i];
+    for (int i = 0; i < 4; ++i) mover.wanted_turn[i] = record.held_turn[i];
+    if (record.read) {
+      for (int i = 0; i < 3; ++i) mover.at[i] = record.read_at[i];
+      for (int i = 0; i < 4; ++i) mover.turn[i] = record.read_turn[i];
+    }
+    mover.error = !record.write_error.empty() ? record.write_error
+                                              : (!record.note.empty() ? record.note : record.hold_note);
+    movers.push_back(std::move(mover));
+  }
+  return movers;
+}
+
 void KeeperThread() {
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+  bool raised = false;
+  int64_t last_pass_ns = 0;
   std::unique_lock<std::mutex> lock(g_mutex);
   uint64_t seen = ~0ull;
   while (!g_stop) {
-    // Twenty looks a second while anything is made or asked (the level or physics may move a vehicle),
-    // else only when wishes come.
-    if (g_busy || !g_wishes.empty()) {
-      g_wake.wait_for(lock, std::chrono::milliseconds(50), [&] { return g_stop || g_serial != seen; });
+    // Every few milliseconds while a vehicle moves along its drive (the glide); twenty looks a second
+    // while anything is made or asked (the level or physics may move a vehicle); else only when wishes
+    // come or the film's clock jumps.
+    const auto woken = [&] { return g_stop || g_serial != seen || g_kicked; };
+    if (g_gliding && g_glide) {
+      g_wake.wait_for(lock, kGlideEvery, woken);
+    } else if (g_busy || !g_wishes.empty()) {
+      g_wake.wait_for(lock, std::chrono::milliseconds(50), woken);
     } else {
-      g_wake.wait(lock, [&] { return g_stop || g_serial != seen; });
+      g_wake.wait(lock, woken);
     }
     if (g_stop) break;
-    const std::vector<Wish> wishes = g_wishes;
+    g_kicked = false;
     const uint64_t serial = g_serial;
+    const bool pass_due = serial != seen || NowNs() - last_pass_ns >= kPassEveryNs;
+    std::vector<Wish> wishes;
+    if (pass_due) wishes = g_wishes;
+    const VehicleClock pass_clock = g_clock;
     lock.unlock();
-    Pass(wishes);
+    if (pass_due) {
+      Pass(wishes, pass_clock);
+      last_pass_ns = NowNs();
+    }
+    // The clock as it is now: a pass that made a vehicle may have taken a while.
     lock.lock();
-    seen = serial;
-    g_kept = serial;
+    const VehicleClock clock = g_clock;
+    lock.unlock();
+    const bool moving = GlideRound(clock);
+    std::vector<Mover> movers = MoversNow();
+    if (moving && g_glide && !raised) {
+      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);   // a glide late by a slice shows
+      raised = true;
+    } else if ((!moving || !g_glide) && raised) {
+      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+      raised = false;
+    }
+    lock.lock();
+    if (pass_due) {
+      seen = serial;
+      g_kept = serial;
+    }
+    g_gliding = moving;
+    g_movers = std::move(movers);
     g_done.notify_all();
   }
 }
@@ -1173,6 +1533,68 @@ bool TellVehicle(int item, const std::string& what, uint32_t* sent, std::string*
   return true;
 }
 
+void SetClock(double frame, double rate) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  const int64_t now = NowNs();
+  // A jump (a scrub, a frame stepped) or a new rate is held at once; a clock that goes on as it went is
+  // read by the keeper's thread on its own.
+  const bool jumped = std::fabs(frame - ClockFrame(g_clock, now)) > 0.5 || rate != g_clock.rate;
+  g_clock.frame = frame;
+  g_clock.rate = rate;
+  g_clock.wall_ns = now;
+  if (jumped && g_running) {
+    g_kicked = true;
+    g_wake.notify_all();
+  }
+}
+
+uint64_t SetClockFrame(double frame) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_clock.frame = frame;
+  g_clock.rate = 0;
+  g_clock.wall_ns = NowNs();
+  ++g_clock.epoch;
+  g_epoch_serial = g_serial;
+  g_kicked = true;
+  g_wake.notify_all();
+  return g_clock.epoch;
+}
+
+bool WaitPosed(uint64_t epoch, int ms) {
+  std::unique_lock<std::mutex> lock(g_mutex);
+  if (!g_running) return true;
+  return g_done.wait_for(lock, std::chrono::milliseconds(std::max(0, ms)), [&] {
+    if (g_stop) return true;
+    if (g_kept < g_epoch_serial) return false;   // the wishes of that moment not acted on yet
+    for (const Mover& mover : g_movers) {
+      if (mover.waited && mover.posed_epoch < epoch) return false;
+    }
+    return true;
+  });
+}
+
+void SetGlide(bool on) {
+  g_glide = on;
+  log::Line("vehicles: the glide of vehicles on a drive %s", on ? "on" : "off (the keeper's passes put them)");
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_kicked = true;
+  g_wake.notify_all();
+}
+
+DriveState GetDrives() {
+  DriveState state;
+  state.supported = g_supported;
+  state.glide = g_glide;
+  state.glides = g_glides;
+  state.writes = g_drive_writes;
+  std::lock_guard<std::mutex> lock(g_mutex);
+  state.clock_frame = g_clock.frame;
+  state.clock_rate = g_clock.rate;
+  state.epoch = g_clock.epoch;
+  state.movers = g_movers;
+  return state;
+}
+
 void SetQuiet(bool on) {
   g_quiet = on;
   log::Line("vehicles: quiet make %s", on ? "on" : "off");
@@ -1210,6 +1632,9 @@ void Shutdown() {
   g_wishes.clear();
   g_shown.clear();
   g_busy = false;
+  g_movers.clear();
+  g_gliding = false;
+  g_kicked = false;
 }
 
 }  // namespace bf6d::vehicles

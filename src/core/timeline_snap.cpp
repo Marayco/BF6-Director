@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <cmath>
 
+#include "core/drive_plan.h"
 #include "core/walk_plan.h"
 
 namespace bf6d {
 
-std::vector<int> SnapEdges(const Shot& shot, int playhead, int fps, int skip_item, int skip_clip, int skip_walk) {
+std::vector<int> SnapEdges(const Shot& shot, int playhead, int fps, int skip_item, int skip_clip, int skip_walk,
+                          int skip_drive) {
   std::vector<int> edges = {0, std::max(0, shot.length), std::max(0, playhead)};
   const GaitTable gaits = MeasuredGaits();
   for (const Item& item : shot.items) {
@@ -22,6 +24,14 @@ std::vector<int> SnapEdges(const Shot& shot, int playhead, int fps, int skip_ite
         if (item.id == skip_item && static_cast<int>(w) == skip_walk) continue;
         edges.push_back(blocks[w].start);
         edges.push_back(blocks[w].start + blocks[w].frames);
+      }
+    }
+    if (item.kind == ItemKind::Vehicle && !item.drives.empty()) {
+      const std::vector<DriveBlock> blocks = DriveBlocks(item, std::max(1, fps));
+      for (size_t d = 0; d < blocks.size(); ++d) {
+        if (item.id == skip_item && static_cast<int>(d) == skip_drive) continue;
+        edges.push_back(blocks[d].start);
+        edges.push_back(blocks[d].start + blocks[d].frames);
       }
     }
     if (item.kind == ItemKind::Camera) {

@@ -31,6 +31,30 @@ void AFilmWithAnythingInItIsCarried() {
   CHECK(!FilmWorthCarrying(Film{}));
 }
 
+// Regression (2026-12-09, found while planning drives): a film of vehicles alone, with no key, clip,
+// walk or actor, was not carried across a swap, and its vehicles and their drives were lost with it.
+// A film vehicle is something to keep, as an actor is, and so is a drive.
+void AFilmOfVehiclesAloneIsCarried() {
+  Film film;
+  film.shots.emplace_back();
+  Item tank;
+  tank.id = 1;
+  tank.kind = ItemKind::Vehicle;
+  tank.kit = "Game/GlacierSP/Gameplay/Hardware/Vehicles/CustomazationAssets/CombatGround/Vehicle_Abrams_SP";
+  film.shots[0].items.push_back(tank);
+  CHECK(FilmWorthCarrying(film));
+  Drive drive;
+  drive.points = {{10.0f, 0.0f, 0.0f}};
+  film.shots[0].items[0].drives = {drive};
+  CHECK(FilmWorthCarrying(film));
+  // A drive alone carries the film whatever the item (none but a vehicle has one, but a film is kept
+  // rather than lost on a doubt).
+  film.shots[0].items[0].kind = ItemKind::World;
+  CHECK(FilmWorthCarrying(film));
+  film.shots[0].items[0].drives.clear();
+  CHECK(!FilmWorthCarrying(film));   // the world alone, without keys: nothing to keep
+}
+
 void ItIsTheGamesOwnAndOnlyWhileFresh() {
   CHECK(CarriedFilmName(1234) == "carried-film-1234.json");
   CHECK(CarriedFilmName(1234) != CarriedFilmName(4321));
@@ -227,6 +251,7 @@ int main() {
   AFilmKeptOnDiskComesBackAfterACrash();
   AFilmIsKeptAMomentAfterAChange();
   AFilmWithAnythingInItIsCarried();
+  AFilmOfVehiclesAloneIsCarried();
   ItIsTheGamesOwnAndOnlyWhileFresh();
   WhoPlayedWhomGoesAlong();
   TheLatestKeptFilmWins();

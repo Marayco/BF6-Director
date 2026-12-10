@@ -14,12 +14,16 @@ namespace {
 // The campaign's vehicle records sit under this folder, in folders by use (CombatGround, Planes...).
 constexpr const char* kCampaignFolder = "/Vehicles/CustomazationAssets/";
 
+// How a model goes on a drive when not as its group does (MoverOf).
+enum class Goes { ByGroup, Water, Air };
+
 struct Model {
   const char* token;   // as the record's name has it, after "Vehicle_"
   const char* title;
   VehicleGroup group;
   float length;        // metres, published figures of the real vehicle (VehicleSize)
   float width;
+  Goes goes = Goes::ByGroup;
 };
 // The campaign's models (the Prologue's catalog, read live 2026-12-09), by what they are rather than
 // the folder the game keeps them in: The Beast is among its "Exotics" with the boat. Lengths with the
@@ -48,8 +52,8 @@ constexpr Model kModels[] = {
     {"BGM-71TOW", "TOW launcher", VehicleGroup::Guns, 2.0f, 1.5f},
     {"GDF009", "GDF-009", VehicleGroup::Guns, 7.8f, 4.0f},
     {"M2MG", "M2 machine gun", VehicleGroup::Guns, 1.7f, 1.0f},
-    {"RHIB", "RHIB boat", VehicleGroup::Other, 11.0f, 3.4f},
-    {"Drone", "Drone", VehicleGroup::Other, 1.0f, 1.0f},
+    {"RHIB", "RHIB boat", VehicleGroup::Other, 11.0f, 3.4f, Goes::Water},
+    {"Drone", "Drone", VehicleGroup::Other, 1.0f, 1.0f, Goes::Air},
 };
 
 // A model's size when it is not in kModels: its group's typical one.
@@ -307,6 +311,76 @@ void VehiclePlace(const float position[3], float heading, float out[16]) {
 
 void VehicleTurn(float heading, float out[4]) { HeadingRotation(heading, out); }
 
+const char* VehicleMoverName(VehicleMover mover) {
+  switch (mover) {
+    case VehicleMover::Ground: return "ground";
+    case VehicleMover::Water: return "water";
+    case VehicleMover::Air: return "air";
+    case VehicleMover::Fixed: return "fixed";
+  }
+  return "ground";
+}
+
+VehicleMover MoverOf(const VehicleKind& kind) {
+  for (const Model& model : kModels) {
+    if (kind.model != model.token) continue;
+    if (model.goes == Goes::Water) return VehicleMover::Water;
+    if (model.goes == Goes::Air) return VehicleMover::Air;
+  }
+  switch (kind.group) {
+    case VehicleGroup::Tanks:
+    case VehicleGroup::Cars: return VehicleMover::Ground;
+    case VehicleGroup::Helicopters:
+    case VehicleGroup::Jets: return VehicleMover::Air;
+    case VehicleGroup::Guns: return VehicleMover::Fixed;
+    case VehicleGroup::Other: return VehicleMover::Water;
+  }
+  return VehicleMover::Ground;
+}
+
+VehicleMover MoverOf(const std::string& path) {
+  VehicleKind kind;
+  if (!ParseVehicleKind(path, &kind)) return VehicleMover::Ground;
+  return MoverOf(kind);
+}
+
+void VehicleAttitude(float heading, float pitch, float bank, float out[4]) {
+  if (pitch == 0 && bank == 0) {
+    HeadingRotation(heading, out);   // exactly the upright turn
+    return;
+  }
+  // The turn about the vertical (HeadingRotation's: heading + pi), then the nose up about its left axis
+  // (a turn of -pitch: its forward (0, 0, 1) goes to (0, sin p, cos p)), then the right side down about
+  // its forward axis (its left (1, 0, 0) goes to (cos b, sin b, 0)).
+  const double yaw = (static_cast<double>(heading) + 3.14159265358979323846) / 2, up = -static_cast<double>(pitch) / 2,
+               roll = static_cast<double>(bank) / 2;
+  const double y[4] = {0, std::sin(yaw), 0, std::cos(yaw)};
+  const double x[4] = {std::sin(up), 0, 0, std::cos(up)};
+  const double z[4] = {0, 0, std::sin(roll), std::cos(roll)};
+  // Hamilton products (x y z w): a then b.
+  const auto times = [](const double a[4], const double b[4], double r[4]) {
+    r[0] = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
+    r[1] = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
+    r[2] = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
+    r[3] = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
+  };
+  double yx[4], q[4];
+  times(y, x, yx);
+  times(yx, z, q);
+  for (int i = 0; i < 4; ++i) out[i] = static_cast<float>(q[i]);
+}
+
+float HeadingOfAttitude(const float q[4]) {
+  // Its forward and left axes, in a form that does not need q to be of length 1.
+  const double x = q[0], y = q[1], z = q[2], w = q[3];
+  const double fx = 2 * (x * z + w * y), fz = w * w - x * x - y * y + z * z;
+  const double scale = x * x + y * y + z * z + w * w;
+  if (fx * fx + fz * fz > 1e-8 * scale * scale) return static_cast<float>(std::atan2(-fx, -fz));
+  // Straight up or down: the way its left side gives (left is (-cos h, 0, sin h) for an upright turn).
+  const double lx = w * w + x * x - y * y - z * z, lz = 2 * (x * z - w * y);
+  return static_cast<float>(std::atan2(lz, -lx));
+}
+
 bool VehicleStrayed(const float wanted[3], float heading, const float place[3], const float turn[4]) {
   for (int i = 0; i < 3; ++i) {
     if (!std::isfinite(place[i])) return true;
@@ -317,7 +391,7 @@ bool VehicleStrayed(const float wanted[3], float heading, const float place[3], 
   if (up < -kVehicleHeight || up > kVehicleThrown) return true;
   const float length = turn[0] * turn[0] + turn[1] * turn[1] + turn[2] * turn[2] + turn[3] * turn[3];
   if (!std::isfinite(length) || std::fabs(length - 1) > 0.05f) return true;
-  return HeadingApart(HeadingOfRotation(turn), heading) > kVehicleTurned;
+  return HeadingApart(HeadingOfAttitude(turn), heading) > kVehicleTurned;
 }
 
 VehicleSize VehicleSizeOf(const std::string& path) {
@@ -401,10 +475,16 @@ std::vector<VehicleSpot> ClearVehicleSpots(const std::vector<VehicleSpot>& wante
     }
     return 0;
   };
-  // Those that stand where they were given first, as they are (two given overlapping, as a film opened
+  // Those on a drive first, where their tracks have them: the bake keeps them clear of each other and of
+  // every still vehicle's place, so what stands in their way was dragged there and waits.
+  for (const VehicleSpot& spot : wanted) {
+    if (spot.moving) out.push_back(spot);
+  }
+  // Then those that stand where they were given, as they are (two given overlapping, as a film opened
   // that way, are sorted out in the second round like the rest).
   std::vector<const VehicleSpot*> moved;
   for (const VehicleSpot& spot : wanted) {
+    if (spot.moving) continue;
     const VehicleSpot* last = given_of(spot.item);
     if (last && same(*last, spot) && meets(spot) == 0) {
       out.push_back(spot);
@@ -492,7 +572,8 @@ double VehiclePutPause(unsigned unsettled) {
 bool SameVehicleWishes(const std::vector<VehicleWish>& a, const std::vector<VehicleWish>& b) {
   if (a.size() != b.size()) return false;
   for (size_t i = 0; i < a.size(); ++i) {
-    if (a[i].item != b[i].item || a[i].kind != b[i].kind || a[i].heading != b[i].heading || a[i].take != b[i].take) {
+    if (a[i].item != b[i].item || a[i].kind != b[i].kind || a[i].heading != b[i].heading || a[i].take != b[i].take ||
+        a[i].track.get() != b[i].track.get()) {
       return false;
     }
     for (int k = 0; k < 3; ++k) {
