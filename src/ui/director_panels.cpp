@@ -568,7 +568,7 @@ float DirectorUi::PageStrip(ImVec2 pos, float width) {
     const char* label;
   };
   static const Tab tabs[] = {{Page::Camera, "Camera"}, {Page::Look, "Look"},   {Page::World, "World"},
-                             {Page::Actor, "Actor"},   {Page::Light, "Light"}, {Page::Vehicle, "Vehicle"}};
+                             {Page::Light, "Light"},   {Page::Actor, "Actor"}, {Page::Vehicle, "Vehicle"}};
   constexpr int kTabs = static_cast<int>(sizeof(tabs) / sizeof(tabs[0]));
   const float height = px(32);
   // Words only, the page shown in amber. Each tab is as wide as its word needs with room either
@@ -1394,10 +1394,11 @@ bool DirectorUi::CaptionButton(const char* id, const char* label, ImVec2 right_t
 void DirectorUi::InfoRow(const char* label, const std::string& text) {
   const ImVec2 at = ImGui::GetCursorScreenPos();
   RowLabel(label);
+  // The value where a field's text starts in the rows around it (8 points into the well).
   const ImVec2 value_at = ImGui::GetCursorScreenPos();
   DrawTextFit(ImGui::GetWindowDrawList(), fonts_.body,
-              ImVec2(value_at.x, value_at.y + std::round((px(28) - fonts_.body->FontSize) * 0.5f)),
-              row_width_ - (value_at.x - at.x), color::kText, text);
+              ImVec2(value_at.x + px(8), value_at.y + std::round((px(28) - fonts_.body->FontSize) * 0.5f)),
+              row_width_ - (value_at.x - at.x) - px(8), color::kText, text);
   ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(30)));
   ImGui::Dummy(ImVec2(row_width_, 0));
 }
@@ -1650,25 +1651,27 @@ void DirectorUi::DrawMark(int item_id, const std::string& name, const ActorInfo*
     ImGui::Dummy(ImVec2(row_width_, px(6)));
   }
   if (marked || here) {
-    // X, Y and Z, each a field dragged sideways to change it, or double-clicked to type.
+    // X, Y and Z, each a field dragged sideways to change it, or double-clicked to type. They are
+    // wells like the page's other fields, the axis a small letter at the left in its own colour.
     const ImVec2 at = ImGui::GetCursorScreenPos();
     const float gap = px(6);
     const float width = std::floor((row_width_ - gap * 2) / 3);
-    const char* axes[3] = {"X %.2f", "Y %.2f", "Z %.2f"};
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, px(5));
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(px(8), std::round((px(28) - fonts_.body->FontSize) * 0.5f)));
-    ImGui::PushStyleColor(ImGuiCol_FrameBg, color::kInset);
-    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, color::kInsetHover);
-    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, color::kInsetHover);
-    ImGui::PushFont(fonts_.body);
+    const float height = px(28);
+    static const char* const kAxes[3] = {"X", "Y", "Z"};
+    static const ImU32 kAxisColours[3] = {Hex(0xD9665B), Hex(0x86BF5A), Hex(0x5E9AE0)};
+    ImDrawList* list = ImGui::GetWindowDrawList();
+    PushWellField();
     bool changed = false;
     bool done = false;
     bool height_changed = false;
     for (int i = 0; i < 3; ++i) {
-      ImGui::SetCursorScreenPos(ImVec2(at.x + (width + gap) * static_cast<float>(i), at.y));
+      const ImVec2 min(at.x + (width + gap) * static_cast<float>(i), at.y);
+      const ImVec2 max(min.x + width, min.y + height);
+      Recessed(list, min, max, px(5), color::kInset);
+      ImGui::SetCursorScreenPos(min);
       ImGui::SetNextItemWidth(width);
       ImGui::PushID(i);
-      const bool one = ImGui::DragFloat("##axis", &position[i], 0.02f, 0.0f, 0.0f, axes[i]);
+      const bool one = ImGui::DragFloat("##axis", &position[i], 0.02f, 0.0f, 0.0f, "%.2f");
       changed = one || changed;
       height_changed = (one && i == 1) || height_changed;
       done = ImGui::IsItemDeactivatedAfterEdit() || done;
@@ -1677,11 +1680,14 @@ void DirectorUi::DrawMark(int item_id, const std::string& name, const ActorInfo*
                        : "Drag sideways, or double-click to type",
                 {});
       }
+      if (!ImGui::IsItemActive() || !ImGui::GetIO().WantTextInput) {
+        list->AddText(fonts_.caption, fonts_.caption->FontSize,
+                      ImVec2(min.x + px(8), min.y + std::round((height - fonts_.caption->FontSize) * 0.5f)), kAxisColours[i],
+                      kAxes[i]);
+      }
       ImGui::PopID();
     }
-    ImGui::PopFont();
-    ImGui::PopStyleColor(3);
-    ImGui::PopStyleVar(2);
+    PopWellField();
     char gesture[32];
     std::snprintf(gesture, sizeof(gesture), "mark-%d", item_id);
     // Moved along the ground, it stands on the floor under where it goes; a height given by hand
@@ -1702,28 +1708,54 @@ void DirectorUi::DrawMark(int item_id, const std::string& name, const ActorInfo*
   }
   if (here) InfoRow("Distance", here->distance < 0 ? std::string("-") : Distance(here->distance));
 }
+// An ImGui drag field drawn over a well (Recessed) the caller has drawn: its own face clear, a faint
+// light over it when hovered, the text in the body font.
+void DirectorUi::PushWellField() {
+  ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, px(5));
+  ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(px(8), std::round((px(28) - fonts_.body->FontSize) * 0.5f)));
+  ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
+  ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, IM_COL32(255, 255, 255, 10));
+  ImGui::PushStyleColor(ImGuiCol_FrameBgActive, IM_COL32(255, 255, 255, 14));
+  ImGui::PushFont(fonts_.body);
+}
+
+void DirectorUi::PopWellField() {
+  ImGui::PopFont();
+  ImGui::PopStyleColor(3);
+  ImGui::PopStyleVar(2);
+}
+
 // The actor's facing: a field of degrees dragged sideways, or typed. R turns actors in the picture.
 void DirectorUi::DrawFacing(const Item& item, const std::string& name) {
   float radians = 0;
   if (!ActorHeading(item, &radians)) return;
   float degrees = std::fmod(radians * 180.0f / 3.14159265f, 360.0f);
   if (degrees < 0) degrees += 360.0f;
+  // A row of the page's grid, as Curve and Pace are: the label at the left, the degrees in a well.
   const ImVec2 at = ImGui::GetCursorScreenPos();
-  const float field = row_width_;
-  ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, px(5));
-  ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(px(8), std::round((px(28) - fonts_.body->FontSize) * 0.5f)));
-  ImGui::PushStyleColor(ImGuiCol_FrameBg, color::kInset);
-  ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, color::kInsetHover);
-  ImGui::PushStyleColor(ImGuiCol_FrameBgActive, color::kInsetHover);
-  ImGui::PushFont(fonts_.body);
-  ImGui::SetCursorScreenPos(at);
-  ImGui::SetNextItemWidth(field);
-  const bool changed = ImGui::DragFloat("##facing", &degrees, 0.5f, 0.0f, 0.0f, "Facing %.0f\xC2\xB0");
+  RowLabel("Facing");
+  const ImVec2 min = ImGui::GetCursorScreenPos();
+  const float width = row_width_ - (min.x - at.x);
+  Recessed(ImGui::GetWindowDrawList(), min, ImVec2(min.x + width, min.y + px(28)), px(5), color::kInset);
+  PushWellField();
+  ImGui::SetCursorScreenPos(min);
+  ImGui::SetNextItemWidth(width);
+  // Its value at the left of the well, as Curve's, Pace's and Distance's are: ImGui centres a drag
+  // field's text, so the field's own is clear and the value is drawn here (while typed, ImGui's shows).
+  const bool typing = ImGui::GetActiveID() == ImGui::GetID("##facing") && ImGui::GetIO().WantTextInput;
+  if (!typing) ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(0, 0, 0, 0));
+  const bool changed = ImGui::DragFloat("##facing", &degrees, 0.5f, 0.0f, 0.0f, "%.0f\xC2\xB0");
+  if (!typing) ImGui::PopStyleColor();
   const bool done = ImGui::IsItemDeactivatedAfterEdit();
   if (ImGui::IsItemHovered() && !ImGui::IsItemActive()) Tooltip("Drag sideways to turn " + name + ", or double-click to type", {});
-  ImGui::PopFont();
-  ImGui::PopStyleColor(3);
-  ImGui::PopStyleVar(2);
+  if (!typing) {
+    char shown[32];
+    std::snprintf(shown, sizeof(shown), "%.0f\xC2\xB0", degrees);
+    ImGui::GetWindowDrawList()->AddText(fonts_.body, fonts_.body->FontSize,
+                                        ImVec2(min.x + px(8), min.y + std::round((px(28) - fonts_.body->FontSize) * 0.5f)),
+                                        color::kText, shown);
+  }
+  PopWellField();
   char gesture[32];
   std::snprintf(gesture, sizeof(gesture), "face-%d", item.id);
   if (changed) FaceActor(item.id, degrees, "Turn actor", gesture);

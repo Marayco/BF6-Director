@@ -26,7 +26,7 @@
 // window open), look-settings (two effects' windows), look-grain (film grain's window, set by
 // hand), world, world-level (the stand-in can take the level's twelve soldiers away),
 // world-level-stay (three of them stay), world-level-refused (it takes no request now), actor,
-// browser (the animation
+// actor-mark (Actor 1 on a mark), actor-walk (and a walk of his), browser (the animation
 // browser in a folder with a clip chosen), browser-all, browser-actor (and an actor it offers clips
 // for), frozen, playing, palette, shortcuts,
 // clean, collapsed, empty, toast, settings, settings-editor (Settings on its Editor page),
@@ -1353,8 +1353,9 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     doc->Select(selected);
     doc->EndGesture();
   }
-  if (state == "actor-mark") {
+  if (state == "actor-mark" || state == "actor-walk") {
     // Actor 1 placed on a mark in front of the camera, Actor 2 in the level's hands beside him.
+    // "actor-walk": and a walk of his from frame 110, the Actor page's Walk section with a row.
     const int selected = doc->selected_id();
     const int first = doc->AddItem(ItemKind::Actor, "Actor 1");
     host->GiveSoldier(first, 0x1001);
@@ -1365,6 +1366,12 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     placed->position[1] = 199.1f;
     placed->position[2] = 171.0f;
     placed->marked = true;
+    if (state == "actor-walk") {
+      Walk walk;
+      walk.start = 110;
+      walk.points = {{-960.0f, 199.1f, 168.0f}, {-952.0f, 199.1f, 166.0f}};
+      placed->walks.push_back(walk);
+    }
     doc->Select(selected);
     doc->EndGesture();
     host->MarksChanged();
@@ -1375,7 +1382,7 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     host->view_.pitch = -0.12f;
     host->view_.roll = 0.0f;
   }
-  if (state == "actor" || state == "actor-empty" || state == "actor-mark") editor->ShowPage(ui::DirectorUi::Page::Actor);
+  if (state == "actor" || state == "actor-empty" || state == "actor-mark" || state == "actor-walk") editor->ShowPage(ui::DirectorUi::Page::Actor);
   // Cameras that work with an actor (core/camera_rig.h), on the Camera page: Actor 1 on a mark ahead of
   // Camera 1's keys, Actor 2 without one. "camera-watch", "camera-follow", "camera-eyes": Camera 1 works
   // with Actor 1 so. "camera-rig-own": the actors are there, the camera is its own. "camera-rig-empty":

@@ -522,7 +522,8 @@ struct ClipTimingBoxes {
 
 class DirectorUi {
  public:
-  enum class Page { Camera, Look, World, Actor, Light, Vehicle };
+  // In the order of the page tabs. Actor and Vehicle sit together at the right.
+  enum class Page { Camera, Look, World, Light, Actor, Vehicle };
 
   DirectorUi(Document* document, Host* host);
 
@@ -1162,6 +1163,8 @@ class DirectorUi {
   // A row of buttons, one lit: the choice whose value `value` is. The choice clicked, or -1.
   // `well`, when given, is where its buttons were drawn.
   int ChoiceField(const char* label, const Choice* choices, int count, float value, Rect* well = nullptr);
+  void PushWellField();   // a drag field over a well drawn first (Mark, Facing)
+  void PopWellField();
   // settings_window.cpp: the accent (core/accent.h). A swatch for each colour offered, set in one
   // well with the chosen one raised, as a row of choices is, and a field for a colour of one's
   // own as #RRGGBB, taken as soon as its six digits are there. True when the person chose a

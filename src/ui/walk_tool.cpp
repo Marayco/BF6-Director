@@ -22,14 +22,6 @@ constexpr const char* kBarGesture = "drag-walk";
 
 const char* GaitTitle(Gait gait) { return gait == Gait::Run ? "Run" : gait == Gait::Crouch ? "Crouch" : "Walk"; }
 
-// What a click on a walk's gait says it does: walk, run, crouch, walk again.
-std::string GaitTip(Gait gait) {
-  const char* now = gait == Gait::Run ? "Runs" : gait == Gait::Crouch ? "Crouches" : "Walks";
-  const Gait next = NextGait(gait);
-  const char* then = next == Gait::Run ? "run" : next == Gait::Crouch ? "crouch" : "walk";
-  return std::string(now) + ": click to " + then + " it";
-}
-
 // "Walk 12.0 m, 7.1 s"; a take by its name: "Take 3 12.0 m, 7.1 s".
 std::string WalkText(const Walk& walk, const WalkBlock& block) {
   char text[96];
@@ -418,25 +410,32 @@ void DirectorUi::DrawWalkSection(int item_id, const std::string& name) {
     const Walk& walk = actor->walks[i];
     ImGui::PushID(static_cast<int>(i));
     const bool picked = walk_item_ == item_id && walk_index_ == static_cast<int>(i);
+    const bool open = picked || actor->walks.size() == 1;
     const float button = px(24);
     const float right = at.x + row_width_;
-    // A take: its name where a walk says walk or run; it goes as the person went, so no gait, curve or
-    // pace of its own.
-    if (IsTake(walk)) {
-      DrawTextFit(list, fonts_.caption, ImVec2(at.x + px(4), at.y + std::round((row - px(2) - fonts_.caption->FontSize) * 0.5f)),
-                  px(52), picked ? color::Accent() : color::kText, walk.name);
-    } else if (TextButton("##gait", GaitTitle(walk.gait), ImVec2(at.x, at.y), ImVec2(at.x + px(52), at.y + row - px(2)),
-                   GaitTip(walk.gait))) {
-      std::vector<Walk> walks = actor->walks;
-      walks[i].gait = NextGait(walk.gait);
-      // The walk being drawn: the tool's choice follows (it would put the old gait back).
-      if (walk_actor_ == item_id && walk_drawn_ == static_cast<int>(i)) walk_gait_ = walks[i].gait;
-      StoreWalks(item_id, std::move(walks), "Change walk", "");
+    // Each walk a row of its own as wide as the page, its name and what it covers, the X at its
+    // end. A click on the row picks the walk.
+    const ImVec2 row_min(at.x, at.y), row_max(right, at.y + row - px(2));
+    ImGui::SetCursorScreenPos(row_min);
+    const bool row_clicked = ImGui::InvisibleButton("##walk-row", ImVec2(std::max(1.0f, row_width_ - button - px(4)), row - px(2)));
+    const bool row_hovered = ImGui::IsItemHovered();
+    if (row_hovered) Tooltip(IsTake(walk) ? "Pick this take" : "Pick this walk: its gait, curve and pace show under it", {});
+    if (row_clicked) {
+      walk_item_ = item_id;
+      walk_index_ = static_cast<int>(i);
+      walk_point_ = -1;
+      walk_focus_ = true;
     }
+    RowPlate(list, row_min, row_max, picked && actor->walks.size() > 1, row_hovered);
+    const std::string title = IsTake(walk) ? walk.name : "Walk " + std::to_string(i + 1);
+    const float text_y = at.y + std::round((row - px(2) - fonts_.body->FontSize) * 0.5f);
+    const float title_w = std::min(TextWidth(fonts_.body, title), row_width_ * 0.4f);
+    DrawTextFit(list, fonts_.body, ImVec2(at.x + px(8), text_y), title_w, open ? color::kText : color::kTextDim, title);
     char text[96];
     std::snprintf(text, sizeof(text), "%.1f m, %.1f s, from %d", blocks[i].metres, blocks[i].seconds, walk.start);
-    DrawTextFit(list, fonts_.caption, ImVec2(at.x + px(60), at.y + std::round((row - px(2) - fonts_.caption->FontSize) * 0.5f)),
-                right - button - at.x - px(66), picked ? color::kText : color::kTextFaint, text);
+    DrawTextFit(list, fonts_.caption,
+                ImVec2(at.x + px(8) + title_w + px(10), at.y + std::round((row - px(2) - fonts_.caption->FontSize) * 0.5f)),
+                right - button - (at.x + px(8) + title_w + px(10)) - px(6), color::kTextFaint, text);
     if (IconButton("##remove-walk", Icon::Close, ImVec2(right - button, at.y + std::round((row - px(2) - button) * 0.5f)), button,
                    IsTake(walk) ? "Remove this take" : "Remove this walk", {})) {
       walk_item_ = item_id;
@@ -446,9 +445,26 @@ void DirectorUi::DrawWalkSection(int item_id, const std::string& name) {
       ImGui::PopID();
       break;
     }
-    at.y += row;
+    at.y += row + px(2);
+    // Walk, run or crouch: one lit, as the rest of the editor's rows of choices.
+    if (open && !IsTake(walk)) {
+      ImGui::SetCursorScreenPos(at);
+      static const Choice kGaits[] = {{0.0f, "Walk", "He walks"}, {1.0f, "Run", "He runs"}, {2.0f, "Crouch", "He moves crouched"}};
+      const int gait = ChoiceField("Gait", kGaits, 3, static_cast<float>(static_cast<int>(walk.gait)));
+      const Gait chosen = gait == 1 ? Gait::Run : gait == 2 ? Gait::Crouch : Gait::Walk;
+      if (gait >= 0 && chosen != walk.gait) {
+        std::vector<Walk> walks = actor->walks;
+        walks[i].gait = chosen;
+        // The walk being drawn: the tool's choice follows (it would put the old gait back).
+        if (walk_actor_ == item_id && walk_drawn_ == static_cast<int>(i)) walk_gait_ = chosen;
+        StoreWalks(item_id, std::move(walks), "Change walk", "");
+        ImGui::PopID();
+        break;
+      }
+      at = ImGui::GetCursorScreenPos();
+    }
     // How round its corners are and how fast he goes: for the walk picked, or the only one.
-    if ((picked || actor->walks.size() == 1) && !IsTake(walk)) {
+    if (open && !IsTake(walk)) {
       ImGui::SetCursorScreenPos(at);
       float curve = walk.curve;
       char shown[48];

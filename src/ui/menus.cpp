@@ -170,8 +170,8 @@ void DirectorUi::DrawMenu(int menu) {
       MenuAction("page-camera", "Camera page", panels_.right && page_ == Page::Camera);
       MenuAction("page-look", "Look page", panels_.right && page_ == Page::Look);
       MenuAction("page-world", "World page", panels_.right && page_ == Page::World);
-      MenuAction("page-actor", "Actor page", panels_.right && page_ == Page::Actor);
       MenuAction("page-light", "Light page", panels_.right && page_ == Page::Light);
+      MenuAction("page-actor", "Actor page", panels_.right && page_ == Page::Actor);
       MenuAction("page-vehicle", "Vehicle page", panels_.right && page_ == Page::Vehicle);
       if (host_->HasWindow()) {
         ImGui::Separator();
