@@ -1100,10 +1100,6 @@ void DirectorUi::DrawDriveBars(ImDrawList* rows, const Item& item, float top, fl
     rows->AddRect(min, max, picked ? color::Accent() : Blend(Hex(0x080808), tape, 0.55f), px(4), 0,
                   picked ? std::max(1.0f, px(1.5f)) : Pixel());
     const float mid = std::round((min.y + max.y) * 0.5f);
-    if (max.x - min.x > px(8)) {
-      rows->AddLine(ImVec2(min.x + px(4), mid + px(5)), ImVec2(max.x - px(4), mid + px(5)), WithAlpha(tape, lit ? 230u : 170u),
-                    px(air ? 1.5f : 2.0f));
-    }
     // The grip at its end, where its speed is dragged.
     if (max.x - min.x >= px(12)) {
       rows->AddLine(ImVec2(max.x - px(4), min.y + px(5)), ImVec2(max.x - px(4), max.y - px(5)), Hex(0xFFFFFF, lit ? 120u : 60u),

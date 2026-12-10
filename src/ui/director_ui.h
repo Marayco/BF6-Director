@@ -887,6 +887,17 @@ class DirectorUi {
   int walk_index_ = -1;
   int walk_point_ = -1;
   bool walk_focus_ = false;            // the last click picked a walk or a point of one: Delete removes it
+  // The actors' tracks opened by the arrow on their name: a row under each for its walks' gait keys
+  // (walk_tool.cpp).
+  std::set<int> open_tracks_;
+  int gait_key_item_ = 0;              // the gait key picked on such a row: its actor, walk and frame in it
+  int gait_key_walk_ = -1;
+  int gait_key_at_ = 0;
+  bool gait_key_focus_ = false;        // the last click picked it: Delete removes it
+  bool gait_key_dragging_ = false;
+  void GaitKeyRow(ImDrawList* rows, const Item& item, float left, float header, float width, float row, float lane_x,
+                  float lane_w, float span);
+  void RemovePickedGaitKey();
   bool walk_dragging_ = false;         // a point of the picked walk follows the pointer
   bool walk_shaping_ = false;          // a walk's Curve or Pace slider is held: one undo step for the drag
   int walk_bar_item_ = 0;              // the actor whose walk bar is dragged on the timeline

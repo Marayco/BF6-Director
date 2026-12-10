@@ -49,18 +49,6 @@ void TapeStrip(ImDrawList* list, ImVec2 min, ImVec2 max, ImU32 tape, float round
   FillV(list, min, max, Shade(tape, 1.12f), Shade(tape, 0.82f), rounding);
 }
 
-// A key: a small lit diamond with a dark rim, so it reads on any lane.
-void KeyDiamond(ImDrawList* list, ImVec2 c, float r, ImU32 fill) {
-  // The rim is drawn in device pixels, as the seams are, so it stays crisp at every scale.
-  const float rim = Pixel();
-  list->AddQuadFilled(ImVec2(c.x, c.y - r - rim), ImVec2(c.x + r + rim, c.y), ImVec2(c.x, c.y + r + rim),
-                      ImVec2(c.x - r - rim, c.y), Hex(0x080808));
-  list->AddQuadFilled(ImVec2(c.x, c.y - r + rim), ImVec2(c.x + r - rim, c.y), ImVec2(c.x, c.y + r - rim),
-                      ImVec2(c.x - r + rim, c.y), fill);
-  list->AddTriangleFilled(ImVec2(c.x, c.y - r + rim), ImVec2(c.x + r - rim, c.y), ImVec2(c.x - r + rim, c.y),
-                          Hex(0xFFFFFF, 46));
-}
-
 // A panel body: shaded from the top, with a seam along the side that faces the picture.
 void PanelBody(ImDrawList* list, const Rect& panel, bool seam_right) {
   FillV(list, Min(panel), Max(panel), color::kPanelTop, color::kPanelBottom);
@@ -2346,9 +2334,25 @@ void DirectorUi::DrawTimeline() {
     const ImVec2 at = ImGui::GetCursorScreenPos();
     const bool current = picks_.count(item.id) > 0;
     ImGui::PushID(item.id);
-    if (ImGui::InvisibleButton("##head", ImVec2(header, row))) PickActor(item.id, ImGui::GetIO().KeyCtrl);
+    // The arrow at the right of his name opens a row under it for his walks' gait keys.
+    const bool has_walks = std::any_of(item.walks.begin(), item.walks.end(), [](const Walk& w) { return !IsTake(w); });
+    const bool open = has_walks && open_tracks_.count(item.id) > 0;
+    const ImVec2 arrow_min(at.x + header - px(26), at.y), arrow_max(at.x + header - px(6), at.y + row);
+    if (ImGui::InvisibleButton("##head", ImVec2(header, row))) {
+      const ImVec2 m = ImGui::GetIO().MousePos;
+      if (has_walks && m.x >= arrow_min.x && m.x <= arrow_max.x) {
+        if (open) {
+          open_tracks_.erase(item.id);
+        } else {
+          open_tracks_.insert(item.id);
+        }
+      } else {
+        PickActor(item.id, ImGui::GetIO().KeyCtrl);
+      }
+    }
     const bool head_hovered = ImGui::IsItemHovered();
     NoteBox("track:" + std::to_string(item.id));
+    if (has_walks) boxes_["track-open:" + std::to_string(item.id)] = Rect{arrow_min.x, arrow_min.y, arrow_max.x - arrow_min.x, row};
     // A right click on his row opens his menu (actor_menu.cpp), as on him in the picture.
     const bool head_menu = ImGui::IsItemClicked(ImGuiMouseButton_Right);
     ImGui::SameLine(0, 0);
@@ -2478,7 +2482,20 @@ void DirectorUi::DrawTimeline() {
     TapeStrip(rows, ImVec2(at.x + px(14), at.y + px(8)), ImVec2(at.x + px(19), at.y + row - px(8)), Tape(item.tape), px(1.5f));
     DrawIcon(rows, Icon::Actor, ImVec2(at.x + px(34), at.y + row * 0.5f), px(15), current ? color::kText : color::kTextDim);
     DrawTextFit(rows, fonts_.body, ImVec2(at.x + px(50), at.y + std::round((row - fonts_.body->FontSize) * 0.5f)),
-                header - px(62), current ? color::kText : Hex(0xC8C8C8), item.name);
+                header - px(62) - (has_walks ? px(22) : 0.0f), current ? color::kText : Hex(0xC8C8C8), item.name);
+    if (has_walks) {
+      // A small triangle: pointing right when the row is shut, down when it is open.
+      const ImVec2 c((arrow_min.x + arrow_max.x) * 0.5f, at.y + row * 0.5f);
+      const float r = px(4.0f);
+      const bool over = head_hovered && ImGui::GetIO().MousePos.x >= arrow_min.x;
+      const ImU32 tint = over ? color::kText : color::kTextDim;
+      if (open) {
+        rows->AddTriangleFilled(ImVec2(c.x - r, c.y - r * 0.6f), ImVec2(c.x + r, c.y - r * 0.6f), ImVec2(c.x, c.y + r * 0.7f), tint);
+      } else {
+        rows->AddTriangleFilled(ImVec2(c.x - r * 0.6f, c.y - r), ImVec2(c.x - r * 0.6f, c.y + r), ImVec2(c.x + r * 0.7f, c.y), tint);
+      }
+      if (over) Tooltip(open ? "Close his gait keys" : "Open his gait keys: walk, run or crouch along his walks", {});
+    }
 
     // The lane, in the well.
     const ImVec2 lane_min(area.x + header + Pixel(), at.y);
@@ -2527,6 +2544,8 @@ void DirectorUi::DrawTimeline() {
       }
     }
     rows->PopClipRect();
+    // His gait keys, on a row of their own under his track when it is open (walk_tool.cpp).
+    if (open) GaitKeyRow(rows, item, area.x, header, area.w, row, lane_x, lane_w, length);
   }
   // The vehicles' lanes, after the actors' (drive_tool.cpp): a bar for each drive, dragged to move it, its
   // end dragged for how fast it goes. A click on the name shows the vehicle on its page.

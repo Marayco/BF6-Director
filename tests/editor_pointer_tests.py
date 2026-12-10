@@ -731,6 +731,35 @@ def test_gait_keys() -> None:
     check("and shows its key as a diamond on its bar", bar_key[2] > bar_key[0])
 
 
+def test_gait_keys_on_the_timeline() -> None:
+    # "actor-walk-keys": Actor 1's walk from frame 110 with a run keyed 90 frames in. The arrow on
+    # his track's name opens a row of gait keys under it: a key there is dragged along the walk,
+    # given another gait by a right click, taken away by Delete.
+    start = lab("wait", state="actor-walk-keys")
+    actor = actors(start)[0]
+    arrow = named(start, "track-open:" + str(actor.get("id")))
+    check("his track's name has the arrow", arrow[2] > arrow[0])
+    key_box = "gait-key:" + str(actor.get("id")) + ":0:0"
+    check("the row is shut to begin with", named(start, key_box)[2] == 0)
+    opened = lab(f"move {middle_of(arrow)}; down; up; wait", state="actor-walk-keys")
+    key = named(opened, key_box)
+    check("the arrow opens it, with the key on it", key[2] > key[0])
+    shut = lab(f"move {middle_of(arrow)}; down; up; wait; move {middle_of(arrow)}; down; up; wait", state="actor-walk-keys")
+    check("and shuts it again", named(shut, key_box)[2] == 0)
+    open_ = f"move {middle_of(arrow)}; down; up; wait"
+    kx, ky = (key[0] + key[2]) / 2, (key[1] + key[3]) / 2
+    picked = lab(f"{open_}; move {kx:.0f},{ky:.0f}; down; up; wait", state="actor-walk-keys")
+    check("a click on the key takes the playhead to it", picked.get("playhead") == 200)
+    dragged = lab(f"{open_}; move {kx:.0f},{ky:.0f}; down; move {kx + 20:.0f},{ky:.0f}; move {kx + 40:.0f},{ky:.0f}; up; wait",
+                  state="actor-walk-keys")
+    moved = walks(dragged)[0].get("gait_keys") or [{}]
+    check("dragged, it moves along the walk", moved[0].get("at", 0) > 90 and moved[0].get("gait") == "run")
+    undone = lab(f"{open_}; move {kx:.0f},{ky:.0f}; down; move {kx + 40:.0f},{ky:.0f}; up; wait; run undo; wait", state="actor-walk-keys")
+    check("one undo puts it back", walks(undone)[0].get("gait_keys") == [{"at": 90, "gait": "run"}])
+    deleted = lab(f"{open_}; move {kx:.0f},{ky:.0f}; down; up; wait; key delete; key delete up; wait", state="actor-walk-keys")
+    check("Delete takes the picked key away", walks(deleted)[0].get("gait_keys") == [])
+
+
 def test_the_walk_tool() -> None:
     # "actor-mark": Actor 1 stands on a mark a few metres in front of the camera; the Actor page shows him.
     start = lab("wait", state="actor-mark")
@@ -2010,7 +2039,7 @@ def main() -> int:
              test_placing_a_new_actor, test_giving_a_new_actor_up, test_the_catalogs_eye,
              test_selecting_while_the_game_is_busy, test_the_catalogs_cards, test_removing_the_levels_soldiers,
              test_the_animation_browser, test_a_performances_timing, test_removing_an_actor_by_its_action,
-             test_the_walk_tool, test_gait_keys, test_recording_an_actors_take, test_folding_perform, test_the_panels_edges,
+             test_the_walk_tool, test_gait_keys, test_gait_keys_on_the_timeline, test_recording_an_actors_take, test_folding_perform, test_the_panels_edges,
              test_a_camera_that_works_with_an_actor, test_an_actors_menu, test_duplicating_an_actor,
              test_copying_performances, test_moving_an_actor_in_time, test_recasting_an_actor, test_poses,
              test_favourite_and_recent_clips, test_vehicles_and_walks, test_turning_a_vehicle,

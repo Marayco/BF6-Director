@@ -34,4 +34,7 @@ void Note(ImFont* font, float x, float y, float width, const char* text, ImU32 c
 // An actor's walks and a vehicle's drives are drawn with it, so they look alike.
 void GlowPath(ImDrawList* list, const std::vector<std::vector<ImVec2>>& runs, ImU32 line, float width, bool lit, float scale);
 
+// A key on the timeline: a small lit diamond of radius `r` in `fill`, with a dark rim, so it reads on any lane.
+void KeyDiamond(ImDrawList* list, ImVec2 c, float r, ImU32 fill);
+
 }  // namespace bf6d::ui

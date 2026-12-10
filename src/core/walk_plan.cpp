@@ -907,6 +907,9 @@ Shot WithStrides(const Shot& shot, int fps, const GaitTable& gaits, const Stride
           if (at > edges.back() + 1e-9 && at < block.seconds - 1e-9) edges.push_back(at);
         }
         edges.push_back(block.seconds);
+        // The share of a step he has reached when a stretch begins, carried into the next cycle so that a
+        // change of gait keeps his feet where they were in their stride (both cycles' lengths known).
+        double carried = 0.0;
         for (size_t s = 0; s + 1 < edges.size(); ++s) {
           const Gait gait = GaitAtSeconds(walk, edges[s], fps);
           const std::string& cycle = strides[gait];
@@ -922,7 +925,13 @@ Shot WithStrides(const Shot& shot, int fps, const GaitTable& gaits, const Stride
           stride.rate = ClampedPace(walk.pace);
           const double before = DistanceAtOf(walk, edges[s], block.metres, gaits, fps);
           const double covered = DistanceAtOf(walk, std::clamp(now, edges[s], edges[s + 1]), block.metres, gaits, fps) - before;
-          stride.moment = std::max(0.0, covered) / speed * 60.0;
+          const int length = strides.LengthOf(gait);
+          const double offset = length > 0 ? carried * length : 0.0;
+          stride.moment = offset + std::max(0.0, covered) / speed * 60.0;
+          // Where this stretch leaves his step, for the next.
+          const double whole = DistanceAtOf(walk, edges[s + 1], block.metres, gaits, fps) - before;
+          const double end_moment = offset + std::max(0.0, whole) / speed * 60.0;
+          carried = length > 0 ? std::fmod(end_moment, static_cast<double>(length)) / length : 0.0;
           item.clips.push_back(std::move(stride));
         }
         continue;

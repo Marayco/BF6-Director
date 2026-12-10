@@ -147,7 +147,9 @@ void DirectorUi::BuildActions() {
   // last click picked one of them, else the camera's key at the playhead.
   add("unkey", "Remove the picked keys, performance or actors, or the key at the playhead", "Camera", ImGuiKey_Delete, 0,
       false, [this] {
-    if (walk_focus_ && walk_item_ != 0) {
+    if (gait_key_focus_ && gait_key_item_ != 0) {
+      RemovePickedGaitKey();   // walk_tool.cpp: the picked gait key of a walk
+    } else if (walk_focus_ && walk_item_ != 0) {
       RemovePickedWalk();   // walk_tool.cpp: the picked point, else the picked walk
     } else if (drive_focus_ && drive_item_ != 0) {
       RemovePickedDrive();   // drive_tool.cpp: the picked point, else the picked drive

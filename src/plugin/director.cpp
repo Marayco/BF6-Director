@@ -2155,6 +2155,14 @@ Strides StridesNow(const Shot& shot) {
         return anim_library::Lookup(path, &clip) && clip.loaded && clip.animation;
       },
       chosen);   // kept while it is in memory (a new one mid-walk is a blend mid-step)
+  // Each cycle's own length: a gait key carries his step from one into the next (WithStrides).
+  const auto length_of = [](const std::string& path) {
+    anim_library::Clip clip;
+    return !path.empty() && anim_library::Lookup(path, &clip) ? std::max(0, clip.sixtieths) : 0;
+  };
+  chosen.walk_length = length_of(chosen.walk);
+  chosen.run_length = length_of(chosen.run);
+  chosen.crouch_length = length_of(chosen.crouch);
   const bool crouched = std::any_of(shot.items.begin(), shot.items.end(), [](const Item& item) {
     return std::any_of(item.walks.begin(), item.walks.end(), [](const Walk& walk) {
       return walk.gait == Gait::Crouch ||

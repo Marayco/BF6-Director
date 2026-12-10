@@ -197,7 +197,13 @@ struct Strides {
   std::string walk;
   std::string run;
   std::string crouch;
+  // Each cycle's own length in 60ths, 0 when not known: a gait key carries his step from one cycle into the
+  // next by it (WithStrides).
+  int walk_length = 0;
+  int run_length = 0;
+  int crouch_length = 0;
   const std::string& operator[](Gait gait) const { return gait == Gait::Run ? run : gait == Gait::Crouch ? crouch : walk; }
+  int LengthOf(Gait gait) const { return gait == Gait::Run ? run_length : gait == Gait::Crouch ? crouch_length : walk_length; }
 };
 // The game's cycles a gait may take, best first: the rifle's, which every kind of the director's
 // carries, then the sniper's and the unarmed body's, forward, then a little aside. Which are in memory

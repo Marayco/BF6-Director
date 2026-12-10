@@ -538,11 +538,16 @@ void DirectorUi::DrawWalkSection(int item_id, const std::string& name) {
       }
       const bool curved = SliderField("Curve", &curve, 0.0f, 1.0f, shown);
       float pace = walk.pace;
+      // Of the gait he is in at the playhead: the pace is a share of each gait's own speed, so it
+      // reads in m/s of the gait there.
+      const int rate = std::max(1, doc_->film().fps);
+      const int into_walk = std::clamp(doc_->playhead() - walk.start, 0, std::max(0, blocks[i].frames - 1));
+      const Gait here = GaitAtSeconds(walk, static_cast<double>(into_walk) / rate, rate);
+      const double speed = static_cast<double>(MeasuredGaits()[here].speed) * ClampedPace(pace);
       if (pace > kFastestPace - 0.005f) {
-        std::snprintf(shown, sizeof(shown), "%s's own", GaitTitle(walk.gait));
+        std::snprintf(shown, sizeof(shown), "%s's own, %.1f m/s", GaitTitle(here), speed);
       } else {
-        std::snprintf(shown, sizeof(shown), "%d%%%s", static_cast<int>(std::lround(pace * 100.0f)),
-                      pace < 0.6f ? ", slow" : "");
+        std::snprintf(shown, sizeof(shown), "%d%%, %s %.1f m/s", static_cast<int>(std::lround(pace * 100.0f)), GaitTitle(here), speed);
       }
       const bool paced = SliderField("Pace", &pace, kSlowestPace, kFastestPace, shown);
       if (curved || paced) {
@@ -660,10 +665,6 @@ void DirectorUi::DrawWalkBars(ImDrawList* rows, const Item& item, float top, flo
     rows->AddRect(min, max, picked ? color::Accent() : Blend(Hex(0x080808), tape, 0.55f), px(4), 0,
                   picked ? std::max(1.0f, px(1.5f)) : Pixel());
     const float mid = std::round((min.y + max.y) * 0.5f);
-    if (max.x - min.x > px(8)) {
-      const float thickness = px(item.walks[i].gait == Gait::Run ? 2.5f : 1.5f);
-      rows->AddLine(ImVec2(min.x + px(4), mid + px(5)), ImVec2(max.x - px(4), mid + px(5)), WithAlpha(tape, lit ? 230u : 170u), thickness);
-    }
     // Where its gait changes (core/walk.h GaitKey): a small diamond on the bar at each key.
     for (size_t k = 0; k < item.walks[i].gait_keys.size(); ++k) {
       const float x = x_of(blocks[i].start + item.walks[i].gait_keys[k].at);
@@ -682,6 +683,176 @@ void DirectorUi::DrawWalkBars(ImDrawList* rows, const Item& item, float top, flo
       rows->PopClipRect();
     }
   }
+}
+
+// The row under an actor's track for his walks' gait keys (core/walk.h GaitKey): a diamond at each key, its gait
+// written beside it, and the gait each walk sets off in at its start. A click picks a key and takes the
+// playhead there, a drag moves it along its walk, a right click chooses its gait, Delete takes it away.
+void DirectorUi::GaitKeyRow(ImDrawList* rows, const Item& item, float left, float header, float width, float row,
+                            float lane_x, float lane_w, float span) {
+  const int fps = std::max(1, doc_->film().fps);
+  const ImGuiIO& io = ImGui::GetIO();
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  const float height = std::round(row * 0.8f);
+  ImGui::PushID("gait-keys");
+  ImGui::InvisibleButton("##head", ImVec2(header, height));
+  ImGui::SameLine(0, 0);
+  ImGui::InvisibleButton("##lane", ImVec2(std::max(1.0f, width - header), height));
+  const bool hovered = ImGui::IsItemHovered();
+  const bool activated = ImGui::IsItemActivated();
+  const bool active = ImGui::IsItemActive();
+  const bool deactivated = ImGui::IsItemDeactivated();
+  const bool right_clicked = ImGui::IsItemClicked(ImGuiMouseButton_Right);
+  const auto x_of = [&](double frame) { return std::round(lane_x + lane_w * static_cast<float>(frame) / span); };
+  const auto frame_of = [&](float x) { return static_cast<int>(std::round((x - lane_x) / lane_w * span)); };
+  const std::vector<WalkBlock> blocks = WalkBlocksOf(item, fps, MeasuredGaits());
+  const float cy = std::round(at.y + height * 0.5f);
+  const ImU32 tape = Tape(item.tape);
+
+  // The name plate: indented under his, "Gait".
+  const ImVec2 lane_min(left + header + Pixel(), at.y), lane_max(left + width, at.y + height);
+  rows->AddRectFilled(lane_min, lane_max, Hex(0x141414));
+  HLine(rows, lane_min.x, lane_max.x, at.y + height - Pixel(), Hex(0x0B0B0B));
+  DrawTextFit(rows, fonts_.caption, ImVec2(left + px(50), std::round(cy - fonts_.caption->FontSize * 0.5f)), header - px(60),
+              color::kTextDim, "Gait keys");
+
+  // What is under the pointer: a key (its walk and frame in it).
+  int under_walk = -1, under_at = 0;
+  const ImVec2 m = io.MousePos;
+  for (size_t w = 0; w < item.walks.size() && w < blocks.size(); ++w) {
+    for (const GaitKey& key : item.walks[w].gait_keys) {
+      const float x = x_of(blocks[w].start + key.at);
+      if (std::fabs(m.x - x) <= px(7) && std::fabs(m.y - cy) <= px(9)) {
+        under_walk = static_cast<int>(w);
+        under_at = key.at;
+      }
+    }
+  }
+  if (activated) {
+    StopPlayback();
+    if (under_walk >= 0) {
+      gait_key_item_ = item.id;
+      gait_key_walk_ = under_walk;
+      gait_key_at_ = under_at;
+      gait_key_focus_ = true;
+      gait_key_dragging_ = false;
+      walk_focus_ = drive_focus_ = clip_focus_ = actor_focus_ = key_focus_ = false;
+      doc_->SetPlayhead(item.walks[static_cast<size_t>(under_walk)].start + under_at);
+    } else {
+      gait_key_item_ = 0;
+      gait_key_focus_ = false;
+      doc_->SetPlayhead(std::max(0, frame_of(m.x)));
+    }
+  }
+  const bool mine = gait_key_item_ == item.id && gait_key_walk_ >= 0 && gait_key_walk_ < static_cast<int>(item.walks.size());
+  if (active && mine && ImGui::IsMouseDragging(ImGuiMouseButton_Left, px(3))) {
+    // Moved along its walk: never onto its first frame or past its end, never onto another key.
+    const Walk& walk = item.walks[static_cast<size_t>(gait_key_walk_)];
+    const int frames = blocks[static_cast<size_t>(gait_key_walk_)].frames;
+    const int wanted = std::clamp(frame_of(m.x) - walk.start, 1, std::max(1, frames - 1));
+    const bool taken = std::any_of(walk.gait_keys.begin(), walk.gait_keys.end(), [&](const GaitKey& k) { return k.at == wanted; });
+    if (wanted != gait_key_at_ && !taken) {
+      std::vector<Walk> walks = item.walks;
+      for (GaitKey& key : walks[static_cast<size_t>(gait_key_walk_)].gait_keys) {
+        if (key.at == gait_key_at_) key.at = wanted;
+      }
+      SettleGaitKeys(&walks[static_cast<size_t>(gait_key_walk_)].gait_keys);
+      gait_key_at_ = wanted;
+      gait_key_dragging_ = true;
+      doc_->SetPlayhead(walk.start + wanted);
+      StoreWalks(item.id, std::move(walks), "Move gait key", "drag-gait-key");
+    }
+    ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+  } else if (active && !mine) {
+    doc_->SetPlayhead(std::max(0, frame_of(m.x)));
+  }
+  if (deactivated && gait_key_dragging_) {
+    doc_->EndGesture();
+    gait_key_dragging_ = false;
+  }
+  if (right_clicked && under_walk >= 0) {
+    gait_key_item_ = item.id;
+    gait_key_walk_ = under_walk;
+    gait_key_at_ = under_at;
+    gait_key_focus_ = true;
+    ImGui::OpenPopup("##gait-key-menu");
+  }
+  if (ImGui::BeginPopup("##gait-key-menu")) {
+    const int walk_index = gait_key_walk_;
+    if (gait_key_item_ == item.id && walk_index >= 0 && walk_index < static_cast<int>(item.walks.size())) {
+      const Walk& walk = item.walks[static_cast<size_t>(walk_index)];
+      Gait now = walk.gait;
+      for (const GaitKey& key : walk.gait_keys) {
+        if (key.at == gait_key_at_) now = key.gait;
+      }
+      for (const Gait gait : {Gait::Walk, Gait::Run, Gait::Crouch}) {
+        if (ImGui::MenuItem(gait == Gait::Run ? "Run" : gait == Gait::Crouch ? "Crouch" : "Walk", nullptr, now == gait) && now != gait) {
+          std::vector<Walk> walks = item.walks;
+          for (GaitKey& key : walks[static_cast<size_t>(walk_index)].gait_keys) {
+            if (key.at == gait_key_at_) key.gait = gait;
+          }
+          StoreWalks(item.id, std::move(walks), "Change gait key", "");
+        }
+      }
+      ImGui::Separator();
+      if (ImGui::MenuItem("Remove", "Del")) RemovePickedGaitKey();
+    }
+    ImGui::EndPopup();
+  }
+  if (hovered && under_walk >= 0 && !active) {
+    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    Tooltip("Gait key: drag it along the walk, right-click for walk, run or crouch, Delete removes it", {});
+  }
+
+  // The walks' stretches and their keys.
+  rows->PushClipRect(lane_min, lane_max, true);
+  for (size_t w = 0; w < item.walks.size() && w < blocks.size(); ++w) {
+    const Walk& walk = item.walks[w];
+    if (IsTake(walk)) continue;
+    const float x0 = x_of(blocks[w].start), x1 = std::max(x0 + px(3), x_of(blocks[w].start + blocks[w].frames));
+    rows->AddRectFilled(ImVec2(x0, at.y + px(2)), ImVec2(x1, at.y + height - px(3)), Blend(Hex(0x1A1A1A), tape, 0.14f), px(3));
+    // How he sets off: the walk's own gait, written at its start.
+    DrawTextFit(rows, fonts_.caption, ImVec2(x0 + px(4), std::round(at.y + px(1))), px(60), color::kTextFaint,
+                walk.gait == Gait::Run ? "Run" : walk.gait == Gait::Crouch ? "Crouch" : "Walk");
+    for (size_t k = 0; k < walk.gait_keys.size(); ++k) {
+      const GaitKey& key = walk.gait_keys[k];
+      const float x = x_of(blocks[w].start + key.at);
+      const bool picked = gait_key_item_ == item.id && gait_key_walk_ == static_cast<int>(w) && gait_key_at_ == key.at;
+      const bool lit = picked || (hovered && under_walk == static_cast<int>(w) && under_at == key.at);
+      const float r = lit ? px(6.0f) : px(5.0f);
+      if (picked) {
+        const float rim = r + px(2.5f);
+        rows->AddQuadFilled(ImVec2(x, cy - rim), ImVec2(x + rim, cy), ImVec2(x, cy + rim), ImVec2(x - rim, cy), color::Accent());
+      }
+      KeyDiamond(rows, ImVec2(x, cy), r, key.gait == Gait::Run ? Hex(0xE8E8E8) : key.gait == Gait::Crouch ? Hex(0x8A8A8A) : tape);
+      DrawTextFit(rows, fonts_.caption, ImVec2(x + px(8), std::round(at.y + px(1))), px(60), lit ? color::kText : color::kTextDim,
+                  key.gait == Gait::Run ? "Run" : key.gait == Gait::Crouch ? "Crouch" : "Walk");
+      boxes_["gait-key:" + std::to_string(item.id) + ":" + std::to_string(w) + ":" + std::to_string(k)] =
+          Rect{x - r, cy - r, r * 2, r * 2};
+    }
+  }
+  rows->PopClipRect();
+  ImGui::PopID();
+}
+
+void DirectorUi::RemovePickedGaitKey() {
+  const Item* actor = nullptr;
+  for (const Item& item : doc_->shot().items) {
+    if (item.id == gait_key_item_ && item.kind == ItemKind::Actor) actor = &item;
+  }
+  if (!actor || gait_key_walk_ < 0 || gait_key_walk_ >= static_cast<int>(actor->walks.size())) {
+    gait_key_item_ = 0;
+    gait_key_focus_ = false;
+    return;
+  }
+  std::vector<Walk> walks = actor->walks;
+  auto& keys = walks[static_cast<size_t>(gait_key_walk_)].gait_keys;
+  const int at = gait_key_at_;
+  keys.erase(std::remove_if(keys.begin(), keys.end(), [&](const GaitKey& k) { return k.at == at; }), keys.end());
+  const int id = actor->id;
+  gait_key_item_ = 0;
+  gait_key_focus_ = false;
+  StoreWalks(id, std::move(walks), "Remove gait key", "");
 }
 
 }  // namespace bf6d::ui

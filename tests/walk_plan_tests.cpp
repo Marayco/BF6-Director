@@ -1072,7 +1072,36 @@ void AKeyedWalkHasAStrideForEachGait() {
   CHECK_NEAR(clips[2].moment, 0.0, 1e-6);
 }
 
+// A change of gait keeps his step: with the cycles' lengths known, each stretch's cycle starts at
+// the share of a step the one before had reached, not at its first frame. Fails if the phase is
+// dropped at a key.
+void AGaitChangeKeepsHisStep() {
+  const GaitTable table = Table();
+  Walk walk = MakeWalk(0, Gait::Walk, {{40, 0, 0}});
+  walk.gait_keys = {{300, Gait::Run}};
+  Shot shot = ShotWith({walk});
+  Strides strides;
+  strides.walk = "C_Walk";
+  strides.run = "C_Run";
+  strides.walk_length = 168;
+  strides.run_length = 120;
+  // Just before and just after the key: the walk's phase there, and the run's at its start.
+  const Shot before = WithStrides(shot, 60, table, strides, [](int, int) { return true; }, 299.0);
+  const Shot after = WithStrides(shot, 60, table, strides, [](int, int) { return true; }, 300.0);
+  const double walk_moment = before.items[0].clips[0].moment;
+  const double walk_phase = std::fmod(walk_moment, 168.0) / 168.0;
+  const double run_moment = after.items[0].clips[1].moment;
+  const double run_phase = std::fmod(run_moment, 120.0) / 120.0;
+  CHECK(walk_moment > 168.0);   // more than a cycle walked: the phase is not trivially 0
+  CHECK_NEAR(run_phase, walk_phase, 0.03);
+  // Without the lengths (a cycle not read yet) the run starts at its first frame, as before.
+  Strides bare = strides;
+  bare.walk_length = bare.run_length = 0;
+  CHECK_NEAR(WithStrides(shot, 60, table, bare, [](int, int) { return true; }, 300.0).items[0].clips[1].moment, 0.0, 1e-6);
+}
+
 int main() {
+  AGaitChangeKeepsHisStep();
   AWalkChangesGaitWhereItIsKeyed();
   AKeyedWalkHasAStrideForEachGait();
   ATakeIsThinnedToTheKeysItNeeds();

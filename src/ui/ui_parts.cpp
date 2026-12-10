@@ -72,4 +72,16 @@ void Note(ImFont* font, float x, float y, float width, const char* text, ImU32 c
   ImGui::PopFont();
 }
 
+// A key: a small lit diamond with a dark rim, so it reads on any lane.
+void KeyDiamond(ImDrawList* list, ImVec2 c, float r, ImU32 fill) {
+  // The rim is drawn in device pixels, as the seams are, so it stays crisp at every scale.
+  const float rim = Pixel();
+  list->AddQuadFilled(ImVec2(c.x, c.y - r - rim), ImVec2(c.x + r + rim, c.y), ImVec2(c.x, c.y + r + rim),
+                      ImVec2(c.x - r - rim, c.y), Hex(0x080808));
+  list->AddQuadFilled(ImVec2(c.x, c.y - r + rim), ImVec2(c.x + r - rim, c.y), ImVec2(c.x, c.y + r - rim),
+                      ImVec2(c.x - r + rim, c.y), fill);
+  list->AddTriangleFilled(ImVec2(c.x, c.y - r + rim), ImVec2(c.x + r - rim, c.y), ImVec2(c.x - r + rim, c.y),
+                          Hex(0xFFFFFF, 46));
+}
+
 }  // namespace bf6d::ui

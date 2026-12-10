@@ -1362,7 +1362,7 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     doc->Select(selected);
     doc->EndGesture();
   }
-  if (state == "actor-mark" || state == "actor-walk") {
+  if (state == "actor-mark" || state == "actor-walk" || state == "actor-walk-keys") {
     // Actor 1 placed on a mark in front of the camera, Actor 2 in the level's hands beside him.
     // "actor-walk": and a walk of his from frame 110, the Actor page's Walk section with a row.
     const int selected = doc->selected_id();
@@ -1375,10 +1375,12 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     placed->position[1] = 199.1f;
     placed->position[2] = 171.0f;
     placed->marked = true;
-    if (state == "actor-walk") {
+    if (state == "actor-walk" || state == "actor-walk-keys") {
       Walk walk;
       walk.start = 110;
       walk.points = {{-960.0f, 199.1f, 168.0f}, {-952.0f, 199.1f, 166.0f}};
+      // "actor-walk-keys": and a run keyed 90 frames into it.
+      if (state == "actor-walk-keys") walk.gait_keys = {{90, Gait::Run}};
       placed->walks.push_back(walk);
       doc->SetPlayhead(200);   // 90 frames into it
     }
@@ -1392,7 +1394,7 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     host->view_.pitch = -0.12f;
     host->view_.roll = 0.0f;
   }
-  if (state == "actor" || state == "actor-empty" || state == "actor-mark" || state == "actor-walk") editor->ShowPage(ui::DirectorUi::Page::Actor);
+  if (state == "actor" || state == "actor-empty" || state == "actor-mark" || state == "actor-walk" || state == "actor-walk-keys") editor->ShowPage(ui::DirectorUi::Page::Actor);
   // Cameras that work with an actor (core/camera_rig.h), on the Camera page: Actor 1 on a mark ahead of
   // Camera 1's keys, Actor 2 without one. "camera-watch", "camera-follow", "camera-eyes": Camera 1 works
   // with Actor 1 so. "camera-rig-own": the actors are there, the camera is its own. "camera-rig-empty":
