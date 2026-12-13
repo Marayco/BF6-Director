@@ -19,6 +19,7 @@ namespace bf6d {
 struct VehicleClock {
   double frame = 0;
   double rate = 0;
+  bool exporting = false;   // frame-by-frame video export: clock stands at `frame`, world_time scaled to match
   int64_t wall_ns = 0;
   uint64_t epoch = 0;
 };
@@ -26,24 +27,80 @@ struct VehicleClock {
 // it (a director that stops ticking, as in record mode, leaves its movers at rest rather than running
 // off), and never before it.
 inline constexpr int64_t kClockReachNs = 250'000'000;
+// Stop following the route once the explosion frame is reached, including on direct seeks.
+inline double VehiclePathFrame(double frame, int burst) { return burst >= 0 && frame > burst ? burst : frame; }
 double ClockFrame(const VehicleClock& clock, int64_t now_ns);
+// The film frames per simulation second to pass to TrackMotion for wheel/track physics: `track_fps` while
+// playing (the game's own world_time already scales simulation speed for slow-mo/fast-mo) or while exporting
+// frames (the exporter slows world_time so one frame's wait equals one exported frame of simulation time);
+// 0 while standing, paused, or scrubbed.
+double VehicleMotionRate(const VehicleClock& clock, int track_fps, int64_t now_ns);
+// Tracks playhead motion while the user scrubs or steps the timeline (clock.rate == 0 && !clock.exporting)
+// so vehicle wheels and tracks roll forward/backward with the scrub and come cleanly to rest once the
+// playhead stops moving.
+struct ScrubMotion {
+  double frame = 0.0;
+  int64_t at_ns = 0;
+  double rate = 0.0;
+  bool has = false;
+};
+inline constexpr int64_t kScrubStopNs = 120'000'000;   // playhead still for 120 ms -> wheels stop
+void ResetScrubMotion(ScrubMotion* state);
+double VehicleScrubRate(ScrubMotion* state, double frame, int track_fps, int64_t now_ns);
+// Frostbite's vehicle wheel/track solver stops updating AngularVelocity_Wheel/Track when
+// SimulationTime.TimeScale <= 0.25 (verified live 2026-12-10: 0.26..1.00 rolls all four wheels at +7.13 rad/s
+// and tank tracks at +15.43 rad/s; <= 0.25 freezes them at 0.0). Held strides can also stop updating.
+// Apply the floor to the combined world and film speed, including frame-stepped exports.
+inline constexpr float kMotionWorldScale = 0.28f;
+float MotionWorldScale(float world, float speed, bool needs_motion);
+// Keep distance rolled per frame unchanged when the solver runs faster than the film.
+double WheelRateFactor(float requested, float actual);
 
 // How the keeper holds a vehicle that has a track: Moving, placed at its track's pose every few
 // milliseconds and spared the rules of a vehicle at rest; Still, held as one on its mark is, at its
-// track's pose. Moving while the film's clock runs, or the pose it is held at changed less than
-// kSettlesAfterNs ago (a scrub, a frame stepped). A flight's track (DriveTrack::flies) is Moving all
-// along: a helicopter or jet that was moved sinks as soon as the writes stop, so standing is no rest for it.
+// track's pose. Moving while the film's clock runs, while exporting frames (even when a supersampled frame
+// takes longer than kSettlesAfterNs), or while the pose it is held at changed less than kSettlesAfterNs ago
+// (a scrub, a frame stepped). A flight's track (DriveTrack::flies) is Moving all along: a helicopter or jet
+// that was moved sinks as soon as the writes stop, so standing is no rest for it.
 enum class HoldWay { Still, Moving };
 inline constexpr int64_t kSettlesAfterNs = 300'000'000;
-HoldWay HoldWayOf(bool has_track, double rate, int64_t ns_since_pose_change, bool flies = false);
+// An absent or unresponsive aircraft must never keep the whole level
+// running fast. Only a pose we actually sent can need interpolation time.
+inline float FlightSeekScale(bool written, int64_t still_ns, int64_t seek_left_ns) {
+  if (!written) return 0.0f;
+  if (seek_left_ns > 350'000'000) return 2.0f;
+  // Finish at normal speed, including after a series of rapid drag events.
+  return seek_left_ns > 0 || (still_ns >= 0 && still_ns < kSettlesAfterNs) ? 1.0f : 0.0f;
+}
+// Only a settled flight in a stopped editor can pin the world. In particular
+// an export also sets rate zero but needs to step the simulation itself.
+inline bool HoldFlightFrame(const VehicleClock& clock, bool editor, bool playing, bool ready,
+                            int64_t still_ns) {
+  return editor && ready && !playing && !clock.exporting && clock.rate == 0.0 && still_ns >= kSettlesAfterNs;
+}
+HoldWay HoldWayOf(bool has_track, double rate, int64_t ns_since_pose_change, bool flies = false, bool exporting = false);
 
 // Whether a vehicle the game holds at `place` turned by `turn` (x y z w) stands where it was put
 // (`wanted`, `wanted_turn`): within `metres` and `radians` of a turn (q and -q alike). What a video export
 // waits for before it takes a frame.
 inline constexpr float kPosedMetres = 0.05f;
 inline constexpr float kPosedRadians = 0.0087266f;   // half a degree
+// Only for frame-stepped export. The authored position is always the
+// reference for the pose check, separate from any correction sent.
+struct ExportPositionCorrection {
+  float offset[3] = {};
+  uint64_t epoch = 0;
+  int64_t next_sample = 0;
+  void Begin(uint64_t frame_epoch, int64_t now_ns);
+  void Observe(const float wanted[3], const float actual[3], int64_t now_ns, bool flies = true);
+};
 bool VehiclePosedWithin(const float wanted[3], const float wanted_turn[4], const float place[3], const float turn[4],
                         float metres = kPosedMetres, float radians = kPosedRadians);
+
+// Whether removing a flight track should cleanly respawn the aircraft on its mark instead of slamming
+// the live airborne body directly onto the ground via MotionMachine StoreSlot (which caused the F-16
+// to bounce and explode on ground contact, reported 2026-12-10).
+bool ShouldRespawnOnTrackDrop(bool was_flying, bool has_track, bool flies);
 
 // A vehicle's fight to stay where the film has it (vehicles.cpp Hold; core/vehicle_kinds.h
 // VehiclePutPause, VehicleUnsettledAfter, VehicleStuck, VehicleAirborne).

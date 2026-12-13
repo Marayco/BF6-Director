@@ -57,6 +57,12 @@ std::string FilterWithChips(const std::string& filter, const std::vector<std::st
 // (the game's own name for a cycle: a walk, a run, a crawl).
 bool ClipLoops(const std::string& name);
 
+// Whether a clip is a full, usable third-person animation for the browser's default "Curated" view:
+// hides engine micro-transitions (T_), static single-frame poses (P_, HPoses_), additives (Adtv_),
+// deprecated/placeholder/face/vehicle-seat fragments, and clips shorter than 0.4 s (24 sixtieths).
+// Clips whose length is not yet known (sixtieths <= 0) are checked by name alone.
+bool ClipCurated(const std::string& name, int sixtieths);
+
 // A clip's title, as a person would say it: what the body does and how ("Stumble from front",
 // "Prone reload tactical", "Sharp turn back to forward running right foot"), from the words of its
 // name. A name with none of the words it knows keeps its own, cleaned ("Patrol check watch"). No

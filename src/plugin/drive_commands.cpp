@@ -276,12 +276,18 @@ std::string Film(const Tokens& t) {
       "film drive points <item> <n> <x> <y> <z> [...] | film drive speed <item> <n> <m/s|0> | "
       "film drive seconds <item> <n> <s> | film drive start <item> <n> <frame> | film drive curve <item> <n> <0 to 1> | "
       "film drive rolling <item> <n> start|end on|off | film drive lift <item> <n> <metres> | "
-      "film drive remove <item> <n> | film drive at <item> <frame> | film drive clashes | "
+      "film drive spin <item> <frame|off> | film drive remove <item> <n> | film drive at <item> <frame> | film drive clashes | "
       "film drive take <item> <frame> <file of [[seconds, x, y, z, heading], ...]>";
   std::string error;
   if (t.size() == 3 && t[2] == "clashes") return Clashes();
   int item = 0;
   if (t.size() < 4 || !ParseInt(t[3], &item)) return protocol::Error(usage);
+  if (t[2] == "spin" && t.size() == 5) {
+    int frame = -1;
+    if (t[4] != "off" && (!ParseInt(t[4], &frame) || frame < 0)) return protocol::Error(usage);
+    if (!director::SetSpinOut(item, frame, &error)) return protocol::Error(error);
+    return Listing(item);
+  }
   if (t[2] == "list" && t.size() == 4) return Listing(item);
   if (t[2] == "at" && t.size() == 5) {
     float frame = 0;

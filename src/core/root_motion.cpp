@@ -289,6 +289,55 @@ bool DecodeRawTrajectory(const RawClip& clip, float rate, Trajectory* out, std::
   return true;
 }
 
+// Retain only the roll's elevation. Its rotation must not tilt the character controller.
+bool KeepFallHeight(Trajectory* t) {
+  if (t->keys.empty() || !std::isfinite(t->rate) || t->rate <= 0) return false;
+  const float floor = t->keys.front().position[1];
+  for (auto& k : t->keys) {
+    const float delta = k.position[1] - floor;
+    if (!std::isfinite(delta) || !std::isfinite(k.frame) || std::fabs(delta) > 2.0f) return false;
+    const float frame = k.frame;
+    k = TrajectoryKey{};
+    k.frame = frame;
+    // This is a grounded reaction to nearby debris. The clip's full
+    // trajectory launches him 1.61 m. Keep the shape and timing, with
+    // just enough clearance for the head and shoulders during the roll.
+    k.position[1] = std::clamp(0.30f * delta, 0.0f, 0.48f);
+  }
+  return t->keys.back().position[1] < 0.03f;
+}
+
+float FallHeight(const CueTravel* cue, const Clip& clip, double time, int fps) {
+  if (time < clip.start) return 0;
+  const double end = static_cast<double>(clip.start) + std::max(0, clip.length - 1);
+  const double seconds = ClipMoment(clip, std::min(time, end), fps) / 60.0;
+  if (clip.label.find("Stand_Death_Right_Explosion_02") != std::string::npos) {
+    // The pose folds from standing to horizontal during the first 16
+    // frames. Gravity acts on the body's centre, not the animation origin.
+    // Compensate for that drop until the shoulder hits, then let the
+    // remaining clearance run out as the torso rolls flat on the road.
+    constexpr double contact = 27.0 / 60, flat = 38.0 / 60;
+    constexpr double drop = 0.65, clearance = 0.23, gravity = 9.81;
+    // At inversion the head extends below the shoulder pivot. Supply
+    // clearance through the roll, tapering to zero before the final pose.
+    const double u = std::clamp((seconds * 60 - 19) / 26, 0.0, 1.0);
+    const double roll = 0.28 * 16 * u * u * (1 - u) * (1 - u);
+    if (seconds >= contact) {
+      const double left = std::clamp((flat - seconds) / (flat - contact), 0.0, 1.0);
+      return static_cast<float>(roll + clearance * left * left);
+    }
+    const double t = std::max(seconds, 0.0);
+    const double fold = std::clamp((t * 60 - 2) / 14, 0.0, 1.0);
+    constexpr double lift = (clearance - drop) / contact + 0.5 * gravity * contact;
+    return static_cast<float>(roll + drop * fold * fold * (3 - 2 * fold) + t * (lift - 0.5 * gravity * t));
+  }
+  if (!cue || cue->trajectory.keys.empty()) return 0;
+  const auto& t = cue->trajectory;
+  float q[4], p[3];
+  Sample(t, t.keys.front().frame + seconds * t.rate, q, p);
+  return std::max(0.0f, p[1] - t.keys.front().position[1]);
+}
+
 bool Grounded(const Trajectory& t) {
   if (t.keys.empty()) return false;
   const float y0 = t.keys.front().position[1];

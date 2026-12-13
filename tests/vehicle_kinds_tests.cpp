@@ -457,6 +457,24 @@ void ARemakeIsANewWish() {
   CHECK(!SameVehicleWishes(before, {wreck}));
   CHECK(!SameVehicleWishes({wreck}, before));
   CHECK(SameVehicleWishes({wreck}, {wreck}));
+  VehicleWish older = wreck;
+  older.wreck_age = 1.0;
+  CHECK(!SameVehicleWishes({wreck}, {older}));
+  VehicleWish paused = wreck;
+  paused.hold_live = true;
+  CHECK(!SameVehicleWishes({wreck}, {paused}));
+  VehicleWish catching_up = paused;
+  catching_up.settling_walk = true;
+  CHECK(!SameVehicleWishes({paused}, {catching_up}));
+  older.playing = true;
+  CHECK(!SameVehicleWishes({wreck}, {older}));
+  wreck.playing = true;
+  CHECK(SameVehicleWishes({wreck}, {older}));
+  // An engine switched off (its rotors run down) is a new wish too.
+  VehicleWish quiet = one;
+  quiet.engine = false;
+  CHECK(!SameVehicleWishes(before, {quiet}));
+  CHECK(SameVehicleWishes({quiet}, {quiet}));
   CHECK(!SameVehicleWishes(before, {}));
   CHECK(!SameVehicleWishes(before, {one, again}));
 }

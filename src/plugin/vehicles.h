@@ -47,7 +47,11 @@ uint32_t KindOf(const std::string& path);
 // A vehicle of the film's (core/vehicle_kinds.h).
 using Wish = VehicleWish;
 // The film's wishes (cheap; the keeper's thread acts on them). Returns a serial for WaitKept.
-uint64_t Keep(std::vector<Wish> wishes);
+uint64_t Keep(std::vector<Wish> wishes, double frame = -1, double rate = 0, bool editor = false);
+// Temporary simulation speed while the stopped editor catches up, zero when idle.
+float SeekScale();
+bool ClearingEffects();
+bool SeekingExplosion();
 // Waits up to `ms` for the keeper to have acted on the wishes of `serial`.
 bool WaitKept(uint64_t serial, int ms);
 // Every vehicle made taken away, the spawners and followers as the level had them, waiting up to
@@ -70,6 +74,9 @@ struct Held {
   bool stuck = false;           // taken away, the level in its way (core VehicleStuck), until the film moves it
   bool moving = false;          // it goes along its drives now (core/vehicle_keeper.h HoldWay::Moving)
   bool wrecked = false;         // the game's Destroy was sent to it (an Explode cue): a wreck, no longer held
+  bool rotors = false;          // it has rotors to turn (core/vehicle_engine.h TurnsRotors)
+  bool engine = true;           // its engine is switched on (Wish::engine)
+  float rpm = 0;                // its rotors' speed now (motion machine "RPM")
   float lag_ms = 0;             // how far behind its track it was when last read back while the film played
   std::string note;
 };
@@ -134,7 +141,9 @@ bool TellVehicle(int item, const std::string& what, uint32_t* sent, std::string*
 // scrub) or a new rate wakes the keeper at once.
 void SetClock(double frame, double rate);
 // A frame set by hand, the film standing (a video export's): returns a new epoch, for WaitPosed.
-uint64_t SetClockFrame(double frame);
+// With `exporting` true, movers stay in glide and roll their wheels/tracks at the track's simulation speed
+// across slow supersampled frames (export parity).
+uint64_t SetClockFrame(double frame, bool exporting = false);
 // Waits up to `ms` for every vehicle on a drive that the keeper can hold to have been read back where its
 // track has it at the epoch's frame (core/vehicle_keeper.h VehiclePosedWithin: 5 cm, half a degree).
 // True at once when there is none. One the keeper cannot make (failed) or gave up (stuck) is not waited for.
@@ -181,6 +190,6 @@ void SetQuiet(bool on);
 // Names of what a quiet make's `cut` kept from the level, for `vehicle state`.
 std::string CutNames(uint32_t cut);
 
-void Shutdown();
+bool Shutdown();
 
 }  // namespace bf6d::vehicles

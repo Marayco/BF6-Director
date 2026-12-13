@@ -72,10 +72,13 @@ void ApplyStyle(float scale);
 
 enum class Icon {
   Play, Pause, StepBack, StepForward, ToStart, ToEnd, Record, Stop, Key, Plus, Search, Undo, Redo,
-  Eye, EyeOff, Lock, Unlock, PanelLeft, PanelRight, PanelBottom, PanelNone, Expand, Actor, Vehicle, Camera,
+  Eye, EyeOff, Lock, Unlock, PanelLeft, PanelRight, PanelBottom, PanelNone, Expand, Actor, Camera,
+  Vehicle, Tank, Helicopter, Jet, Car, Boat, Drone, Stationary,
   World, Close, Shot, Look, Minimise, Sliders, FullScreen, LeaveFullScreen, Light,
   Star, StarOutline,   // a starred clip of the animation browser, and one that is not
 };
+
+Icon VehicleIcon(const std::string& kit);
 
 // Draws an icon centred on `center` inside a square of `size` pixels.
 void DrawIcon(ImDrawList* list, Icon icon, ImVec2 center, float size, ImU32 colour);

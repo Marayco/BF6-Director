@@ -69,6 +69,7 @@ struct PlanSource {
   GaitTable gaits = MeasuredGaits();
   // A cue's travel by its label (core/root_motion.h TravelOf); empty: clips carry him nowhere.
   TravelOf travel_of;
+  std::function<void(const Clip&, double, float*)> blast;
   // What the film does not say, from elsewhere (in the game: his soldier as the game has him). Each
   // returns false when it does not know either. `unmarked`: where an actor without a mark stands.
   // `facing`: the way an actor without a facing of his own (Item::faced) faces at his mark.

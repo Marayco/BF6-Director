@@ -56,6 +56,10 @@ std::string SettingsToText(const Settings& settings) {
   root.Set("version", json::Value::Number(kVersion));
   root.Set("interface_size", json::Value::Number(settings.interface_size));
   root.Set("camera_label", json::Value::Bool(settings.camera_label));
+  const char* paths = "selected";
+  if (settings.path_overlays == PathOverlayMode::Always) paths = "always";
+  if (settings.path_overlays == PathOverlayMode::Transparent) paths = "always-transparent";
+  root.Set("path_overlays", json::Value::String(paths));
   root.Set("animations", json::Value::Bool(settings.motion));
   root.Set("accent", json::Value::String(AccentText(settings.accent)));
   root.Set("turn_follows_mouse", json::Value::Bool(settings.turn_follows_mouse));
@@ -102,6 +106,12 @@ bool SettingsFromText(std::string_view text, Settings* settings, std::string* er
     read.interface_size = std::clamp(static_cast<float>(size->as_number()), kInterfaceSizeLeast, kInterfaceSizeMost);
   }
   if (const json::Value* label = root.Find("camera_label"); label && label->is_bool()) read.camera_label = label->as_bool();
+  if (const json::Value* paths = root.Find("path_overlays"); paths && paths->is_string()) {
+    const auto mode = paths->as_string();
+    if (mode == "selected") read.path_overlays = PathOverlayMode::Selected;
+    if (mode == "always") read.path_overlays = PathOverlayMode::Always;
+    if (mode == "always-transparent") read.path_overlays = PathOverlayMode::Transparent;
+  }
   if (const json::Value* motion = root.Find("animations"); motion && motion->is_bool()) read.motion = motion->as_bool();
   if (const json::Value* turn = root.Find("turn_follows_mouse"); turn && turn->is_bool()) {
     read.turn_follows_mouse = turn->as_bool();

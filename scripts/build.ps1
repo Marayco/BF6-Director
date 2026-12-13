@@ -207,10 +207,30 @@ if ($wantPlugin -or $wantUi) {
     Write-Host "  would pack the portraits: $packWhy"
     $written[$pack.ToLowerInvariant()] = $true
   }
+  $vehiclePreviews = Join-Path $root 'assets\vehicle_previews'
+  $vehiclePack = Join-Path $gen 'vehicle_previews.bin'
+  $vehiclePictures = @()
+  if (Test-Path $vehiclePreviews) { $vehiclePictures = @(Get-ChildItem -LiteralPath $vehiclePreviews -Filter *.png -File | Sort-Object Name | ForEach-Object { $_.FullName }) }
+  $vPackInputs = @($packer) + $vehiclePictures
+  $vPackKey = Get-StepKey "pack-portraits $vehiclePreviews 240x135" $vPackInputs
+  $vPackWhy = Get-MadeProblem $vehiclePack $vPackKey $vPackInputs -All:$Clean
+  if ($null -ne $vPackWhy -and -not $DryRun) {
+    $vPackWatch = [Diagnostics.Stopwatch]::StartNew()
+    $vPackStarted = [DateTime]::UtcNow.Ticks
+    $vFresh = Join-Path $gen 'vehicle_previews.new.bin'
+    & $packer -Source $vehiclePreviews -Out $vFresh -Width 240 -Height 135
+    $vSame = (Test-Path $vehiclePack) -and ((Get-FileHash $vehiclePack).Hash -eq (Get-FileHash $vFresh).Hash)
+    if ($vSame) { Remove-Item -LiteralPath $vFresh } else { Move-Item -LiteralPath $vFresh -Destination $vehiclePack -Force }
+    Write-MadeRecord $vehiclePack $vPackKey $vPackInputs $vPackStarted
+    Add-Time 'pack the vehicle previews' $vPackWatch.Elapsed.TotalSeconds
+  } elseif ($null -ne $vPackWhy) {
+    Write-Host "  would pack the vehicle previews: $vPackWhy"
+    $written[$vehiclePack.ToLowerInvariant()] = $true
+  }
   Reset-Stamps
   $assetsRes = Join-Path $gen 'assets.res'
   $rc = Join-Path $root 'src\ui\assets.rc'
-  Add-Made 'rc assets' $assetsRes "rc /nologo /i `"$gen`" /fo `"$assetsRes`" `"$rc`"" @($rc, $pack)
+  Add-Made 'rc assets' $assetsRes "rc /nologo /i `"$gen`" /fo `"$assetsRes`" `"$rc`"" @($rc, $pack, $vehiclePack)
 }
 
 # Dear ImGui is third-party code, built with its own warning level. The plugin draws with the
@@ -350,7 +370,9 @@ if ($steps.Count -eq 0) {
 }
 # What was built, and when the build started: tests\build_plan_tests.py checks that a dry run of
 # the same target then finds nothing to do, unless a source was written after that.
-Set-Content -Path (Join-Path $objRoot 'last-build.txt') -Value "$Target $Config $buildStarted" -Encoding ASCII
+# Keep the actual include and library root for both dry runs, even when -XHookRoot
+# overrides local.json. A separate line preserves spaces in a checkout path.
+Set-Content -Path (Join-Path $objRoot 'last-build.txt') -Value @("$Target $Config $buildStarted", "$XHookRoot") -Encoding UTF8
 
 function Write-Times {
   Add-Time 'in all' $wholeBuild.Elapsed.TotalSeconds

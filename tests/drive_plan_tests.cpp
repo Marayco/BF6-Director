@@ -94,6 +94,116 @@ const VehiclePose& PoseAt(const DriveTrack& track, size_t frame) {
 // Each kind goes at its own speeds (the plan's table, metres a second); a drive asks one inside its
 // kind's range, its kind's own when it asks none. Fails if a row of DriveTimingOf changes or DriveSpeed
 // stops holding a drive to its range.
+void SpinAndBlastFollowTheFilm() {
+  Item heli = Vehicle(6, kHeli, 0, 0, 0, 0);
+  heli.drives.push_back(Through(0, {{0, 30, 100}, {0, 30, 220}}));
+  const auto original = TrackOf(BakeDrives({heli},60,DriveWorld{}),6);
+  heli.spin_out = 390;
+  const auto spin = TrackOf(BakeDrives({heli},60,DriveWorld{}),6);
+  CHECK(original && spin);
+  const VehiclePose start = TrackAt(*spin,390);
+  CHECK_NEAR(start.position[1],TrackAt(*original,390).position[1],1e-5);
+  for (double frame = 0; frame < 690; frame += 0.5) {
+    const auto sample = TrackAt(*spin, frame);
+    CHECK(std::fabs(sample.bank) < 1.2f);
+    CHECK(std::fabs(sample.pitch) < 1.2f);
+    if (frame <= 390) CHECK_NEAR(sample.bank, TrackAt(*original,frame).bank, 1e-5);
+  }
+  const VehiclePose midway = TrackAt(*spin,450);
+  CHECK(midway.position[1] < start.position[1]);
+  CHECK(std::fabs(midway.heading - start.heading) > 0.3f);
+  CHECK(TrackAt(*spin,690).position[1] < 3);
+  CHECK(spin->touchdown > 390 && original->touchdown < 0);
+  CHECK(original->RotorDrive(1452) == 1);
+  const auto rest = TrackAt(*spin,1452);
+  CHECK(std::fabs(rest.pitch) + std::fabs(rest.bank) > 0.1f);
+  const auto& impactCues = PlaybackCues(heli, spin.get());
+  const int hit = spin->touchdown;
+  CHECK(impactCues.size() == 1 && FirstExplodeFrame(impactCues) == hit);
+  CHECK(heli.cues.empty() && PlaybackCues(heli, original.get()).empty());
+  CHECK(!WreckedAt(impactCues, hit - 0.01) && WreckedAt(impactCues, hit));
+  CHECK(WreckWanted(impactCues, 1452, false, false, kCueRestNs));
+  CHECK(!WreckWanted(impactCues, hit - 1, false, true, kCueRestNs));
+  CHECK_NEAR(ExplosionAgeSeconds(impactCues, hit + 60, 60), 1, 1e-6);
+  CHECK_NEAR(TrackAt(*spin, hit).position[1], kVehicleRest, 1e-4);
+  CHECK(TrackAt(*spin, hit - 1).position[1] > rest.position[1]);
+  Item manual = heli;
+  manual.cues = {{hit - 8, VehicleCueKind::Explode}};
+  CHECK(FirstExplodeFrame(PlaybackCues(manual, spin.get())) == hit - 8);
+  manual.cues.front().frame = hit + 5;
+  CHECK(FirstExplodeFrame(PlaybackCues(manual, spin.get())) == hit);
+  CHECK(manual.cues.front().frame == hit + 5);
+  CHECK_NEAR(rest.position[1], kVehicleRest, 1e-4);
+  CHECK(spin->RotorDrive(hit) == 0);
+  for (int f = 1452; f >= 0; --f) {
+    const auto sample = TrackAt(*spin,f);
+    if (f < spin->touchdown) CHECK(spin->RotorDrive(f) == 1);
+    if (f < spin->touchdown) continue;
+    CHECK(spin->RotorDrive(f) == 0);
+    CHECK_NEAR(sample.heading,rest.heading,1e-6);
+    CHECK_NEAR(sample.position[1],rest.position[1],1e-6);
+  }
+  CHECK_NEAR(TrackAt(*spin,450).heading,midway.heading,1e-6);
+  Item car = Vehicle(5,kCar,3,0,2,0);
+  car.cues.push_back({589,VehicleCueKind::Explode});
+  Clip death;
+  death.label = "A_3P_Stand_Death_Right_Explosion_02";
+  death.start = 591;
+  death.length = 100;
+  float feet[3]{};
+  BlastReaction({car},nullptr,death,591,60,feet);
+  CHECK(feet[0] == 0 && feet[2] == 0);
+  BlastReaction({car},nullptr,death,604,60,feet);
+  CHECK(feet[0] < 0 && feet[2] < 0);
+  auto displacement = [&](double f) {
+    float at[3]{};
+    BlastReaction({car},nullptr,death,591+f,60,at);
+    return std::hypot(at[0],at[2]);
+  };
+  const float impact = displacement(38);
+  CHECK(displacement(2) < displacement(4) * 0.5);
+  CHECK(displacement(38) - displacement(35) < displacement(32) - displacement(29));
+  car.hidden = true;
+  CHECK_NEAR(displacement(38), impact, 1e-6);
+  for (int f = 1; f <= 100; ++f) CHECK(displacement(f) >= displacement(f - 1));
+  car.hidden = false;
+  death.in = 19;
+  const auto trimmed = displacement(0);
+  death.in = 0;
+  CHECK_NEAR(trimmed, displacement(19), 1e-6);
+  CHECK(displacement(54) > impact && displacement(54) < 1.2 * impact);
+  CHECK_NEAR(displacement(60), displacement(1000), 1e-6);
+  death.speed = 2;
+  CHECK_NEAR(displacement(19), impact, 1e-6);
+  death.speed = 1;
+  death.length = 20;
+  CHECK_NEAR(displacement(99), displacement(19), 1e-6);
+  car.cues.front().frame = 557;
+  float far[3]{};
+  BlastReaction({car},nullptr,death,604,60,far);
+  CHECK(far[0] == 0 && far[2] == 0);
+}
+
+void OnlyVisibleWalksAndSurfaceDrivesNeedMotion() {
+  Item actor;
+  actor.walks.emplace_back();
+  CHECK(NeedsMotionClock({actor}, nullptr));
+  actor.hidden = true;
+  CHECK(!NeedsMotionClock({actor}, nullptr));
+  Item car = Vehicle(1, kCar, 0, 0, 0, 0);
+  CHECK(!NeedsMotionClock({car}, nullptr));
+  car.drives.push_back(Through(0, {{0, 0, 30}}));
+  const auto road = BakeDrives({car}, 60, DriveWorld{});
+  CHECK(NeedsMotionClock({car}, &road));
+  car.hidden = true;
+  CHECK(!NeedsMotionClock({car}, &road));
+  Item heli = Vehicle(2, kHeli, 0, 20, 0, 0);
+  heli.drives.push_back(Through(0, {{0, 20, 60}}));
+  const auto flight = BakeDrives({heli}, 60, DriveWorld{});
+  CHECK(TrackOf(flight, 2));
+  CHECK(!NeedsMotionClock({heli}, &flight));
+}
+
 void EachKindHasItsTiming() {
   const DriveTiming tank = DriveTimingOf(kTank);
   CHECK(tank.mover == VehicleMover::Ground && tank.cruise == 8.0f && tank.slowest == 1.0f && tank.fastest == 19.0f);
@@ -104,7 +214,7 @@ void EachKindHasItsTiming() {
   const DriveTiming heli = DriveTimingOf(kHeli);
   CHECK(heli.mover == VehicleMover::Air && heli.cruise == 20.0f && heli.slowest == 0.5f && heli.fastest == 80.0f);
   CHECK_NEAR(heli.bank_cap, 30 * kDegree, 1e-5);
-  CHECK_NEAR(heli.cruise_lean, 8 * kDegree, 1e-5);
+  CHECK_NEAR(heli.cruise_lean, 14 * kDegree, 1e-5);
   CHECK(!heli.climbs && !heli.rolling);
   const DriveTiming jet = DriveTimingOf(kJet);
   CHECK(jet.mover == VehicleMover::Air && jet.cruise == 120.0f && jet.slowest == 60.0f && jet.fastest == 300.0f);
@@ -587,6 +697,63 @@ void ItBanksIntoATurn() {
   }
 }
 
+void AHelicopterLeansWithHorizontalTravel() {
+  const auto pitch = [](float speed, const WalkPoint& end) {
+    Item item = Vehicle(2, kHeli, 0, 50, 0, 0);
+    item.drives = {Through(0, {end})};
+    auto& flight = item.drives.front();
+    flight.rolling_start = flight.rolling_end = true;
+    flight.speed = speed;
+    const auto track = TrackOf(BakeDrives({item}, 60, DriveWorld{}), item.id);
+    CHECK(track && !track->poses.empty());
+    return track && !track->poses.empty() ? track->poses[track->poses.size() / 2].pitch : 0.0f;
+  };
+  const float level = pitch(20.0f, {0, 50, -120});
+  const float slow = pitch(10.0f, {0, 50, -120});
+  const float steep = pitch(20.0f, {0, 210, -120});
+  CHECK_NEAR(level, -14 * kDegree, 1e-4);
+  CHECK(slow < 0 && slow > level / 2);
+  CHECK(steep > level / 2 && steep < slow);
+  CHECK_NEAR(pitch(20.0f, {0, 170, 0}), 0, 1e-6);
+}
+
+void AHelicopterDoesNotStartByFlyingAwayFromItsRoute() {
+  Item item = Vehicle(2, kHeli, 0, 50, 0, 180);   // placed pointing away from the first waypoint
+  item.drives = {Through(0, {{0, 60, -120}, {40, 60, -160}})};
+  item.drives[0].rolling_start = true;
+  const auto track = TrackOf(BakeDrives({item}, 60, DriveWorld{}), item.id);
+  CHECK(track && track->poses.size() > 30);
+  if (!track || track->poses.size() <= 30) return;
+  CHECK_NEAR(TrackAt(*track, 0).heading, 0, 1e-4);
+  CHECK(TrackAt(*track, 0).pitch < -5 * kDegree);
+  for (int f = 1; f <= 30; ++f) {
+    const auto pose = TrackAt(*track, f);
+    CHECK(pose.position[2] < 0 && std::fabs(pose.heading) < 0.05);
+    CHECK(std::fabs(pose.bank) < 0.05);
+  }
+}
+
+// A rolling jet held below the surface was repeatedly destroyed during the pre-roll.
+void BuriedFlightStart() {
+  const GroundFn field = [](float, float) { return 198.9584f; };
+  Item jet = Vehicle(8, kJet, 0, 197.66325f, 0, 0);
+  jet.drives = {Through(419, {{0, 314, -60}, {0, 320, -240}})};
+  jet.drives[0].rolling_start = jet.drives[0].rolling_end = true;
+  const auto raw = TrackOf(BakeDrives({jet}, 60, DriveWorld{}), 8);
+  const auto track = TrackOf(BakeDrives({jet}, 60, WorldOver({jet}, 60, field)), 8);
+  CHECK(track && raw);
+  if (!track || !raw) return;
+  const float start = TrackAt(*track, 419).position[1];
+  CHECK(start >= field(0, 0) + kAirClearance);
+  for (int f = 0; f < 419; ++f) CHECK_NEAR(TrackAt(*track, f).position[1], start, 1e-5);
+  CHECK(TrackAt(*track, 420).position[1] >= start - 0.01f);
+  CHECK_NEAR(TrackAt(*raw, 0).position[1], jet.position[1] + kVehicleRest, 1e-4);
+  CHECK_NEAR(TrackAt(*track, 450).position[1], TrackAt(*raw, 450).position[1], 1e-4);
+  jet.position[1] = field(0, 0);
+  const auto valid = TrackOf(BakeDrives({jet}, 60, WorldOver({jet}, 60, field)), 8);
+  CHECK(valid && std::fabs(TrackAt(*valid, 0).position[1] - field(0, 0) - kVehicleRest) < 1e-4);
+}
+
 // A jet climbs nose up and dives nose down along its path; a boat keeps level on its points. Fails if a
 // jet pitches with its speed (as a helicopter leans) or a boat pitches at all.
 void AJetPitchesWithItsClimb() {
@@ -1017,7 +1184,149 @@ void AFlightsPointIsOverTheGroundUnderThePointer() {
 
 }  // namespace
 
+// How fast a vehicle goes along its track, and turns, at the film's rate: what the game's physics is given
+// while it glides so that it rolls its wheels and tracks (live 2026-12-10: a Marauder given 5 m/s turned its
+// wheels at 7 rad/s). Fails if the rate is not applied, the span of the difference is wrong, the turn's sign
+// is the other way, or q and -q (one turn) read as a turn half round.
+void TheTrackSaysHowFastItGoes() {
+  auto near = [](float a, float b) { return std::fabs(a - b) < 1e-3f; };
+  DriveTrack track;
+  for (int f = 0; f <= 100; ++f) {
+    VehiclePose p;
+    p.position[0] = 0.1f * f;
+    p.position[1] = 5;
+    p.position[2] = -0.05f * f;
+    const float a = 0.01f * f;
+    p.rotation[1] = std::sin(a / 2);
+    p.rotation[3] = std::cos(a / 2);
+    track.poses.push_back(p);
+  }
+  float v[3], w[3];
+  TrackMotion(track, 50, 60, v, w);
+  CHECK(near(v[0], 6) && near(v[1], 0) && near(v[2], -3));
+  CHECK(near(w[0], 0) && near(w[1], 0.6f) && near(w[2], 0));
+  TrackMotion(track, 50.25, 30, v, w);   // between frames, the film at half the rate
+  CHECK(near(v[0], 3) && near(w[1], 0.3f));
+  TrackMotion(track, 50, -60, v, w);     // scrubbing backwards: reversed linear & angular velocity
+  CHECK(near(v[0], -6) && near(v[1], 0) && near(v[2], 3));
+  CHECK(near(w[0], 0) && near(w[1], -0.6f) && near(w[2], 0));
+  TrackMotion(track, 50, 0, v, w);       // the film stands: it goes nowhere
+  CHECK(v[0] == 0 && v[2] == 0 && w[1] == 0);
+  TrackMotion(track, 100, 60, v, w);     // at the end of its track it stands
+  CHECK(v[0] == 0 && w[1] == 0);
+  TrackMotion(track, 99.75, 60, v, w);   // near the end: over what is left of the track
+  CHECK(near(v[0], 6) && near(w[1], 0.6f));
+  TrackMotion(track, 0.25, 60, v, w);    // near the start: the same
+  CHECK(near(v[0], 6));
+  TrackMotion(track, -3, 60, v, w);
+  CHECK(v[0] == 0 && w[1] == 0);
+  for (size_t i = 0; i < track.poses.size(); i += 2) {
+    for (float& q : track.poses[i].rotation) q = -q;   // the same turns, every other one written as -q
+  }
+  TrackMotion(track, 50.5, 60, v, w);
+  CHECK(near(w[1], 0.6f) && near(w[0], 0) && near(w[2], 0));
+  TrackMotion(DriveTrack{}, 3, 60, v, w);
+  CHECK(v[0] == 0 && w[1] == 0);
+}
+
+// Front-wheel steering along a curve: positive turning left, negative turning right, zero on a straight line
+// or when stopped, clamped to [-1, 1], independent of playback speed.
+void TheTrackSteersIntoCorners() {
+  // Straight drive north (-z): zero steering everywhere.
+  Item straight = Vehicle(2, kCar, 0, 0, 0, 0);
+  straight.drives = {Through(0, {{0, 0, -40}})};
+  const std::shared_ptr<const DriveTrack> st = TrackOf(BakeDrives({straight}, 60, DriveWorld{}), 2);
+  CHECK(st && !st->poses.empty());
+  if (st) {
+    for (size_t f = 0; f < st->poses.size(); f += 10) {
+      CHECK(std::fabs(TrackSteering(*st, static_cast<double>(f), 3.5f)) < 1e-4f);
+    }
+  }
+  // Circular arc of radius R = 10 m turning left (counter-clockwise, heading increasing).
+  DriveTrack left_arc;
+  left_arc.fps = 60;
+  const double R = 10.0, speed = 6.0;
+  for (int f = 0; f <= 120; ++f) {
+    const double s = speed * f / 60.0;
+    const double theta = s / R;
+    VehiclePose p;
+    p.position[0] = static_cast<float>(R * (std::cos(theta) - 1.0));
+    p.position[2] = static_cast<float>(-R * std::sin(theta));
+    p.heading = static_cast<float>(theta);
+    left_arc.poses.push_back(p);
+  }
+  const float expected_left = static_cast<float>(std::atan(3.5 / R) / kMaxSteerRadians);
+  CHECK(std::fabs(TrackSteering(left_arc, 60.0, 3.5f) - expected_left) < 0.02f);
+  CHECK(TrackSteering(left_arc, -1.0, 3.5f) == 0.0f);
+  CHECK(TrackSteering(left_arc, 120.0, 3.5f) == 0.0f);
+  // Mirror to a right turn (clockwise, heading decreasing): negative steering of equal magnitude.
+  DriveTrack right_arc = left_arc;
+  for (VehiclePose& p : right_arc.poses) {
+    p.position[0] = -p.position[0];
+    p.heading = -p.heading;
+  }
+  CHECK(std::fabs(TrackSteering(right_arc, 60.0, 3.5f) + expected_left) < 0.02f);
+  // Tight turn (radius 2 m): clamped to +1.0.
+  DriveTrack tight;
+  tight.fps = 60;
+  for (int f = 0; f <= 60; ++f) {
+    const double theta = (4.0 * f / 60.0) / 2.0;
+    VehiclePose p;
+    p.position[0] = static_cast<float>(2.0 * (std::cos(theta) - 1.0));
+    p.position[2] = static_cast<float>(-2.0 * std::sin(theta));
+    p.heading = static_cast<float>(theta);
+    tight.poses.push_back(p);
+  }
+  CHECK(TrackSteering(tight, 30.0, 3.5f) == 1.0f);
+  CHECK(TrackSteering(DriveTrack{}, 0.0, 3.5f) == 0.0f);
+  // Frostbite MotionMachine "SteeringAngle" uses the opposite sign (-1 left, +1 right).
+  CHECK(MachineSteeringAngle(1.0f) == -1.0f);
+  CHECK(MachineSteeringAngle(-0.75f) == 0.75f);
+  CHECK(MachineSteeringAngle(0.0f) == 0.0f);
+  CHECK(MachineSteeringAngle(2.0f) == -1.0f);
+  CHECK(MachineSteeringAngle(-2.0f) == 1.0f);
+}
+
+// World-space velocity converts to vehicle-local (+Z forward, +X left, +Y up) across all four headings,
+// pitched slopes, and negated quaternions (-q).
+void WorldVelocityTurnsIntoVehicleLocal() {
+  const auto near = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+  constexpr float kHalfPi = 1.57079632679f;
+  constexpr float kFullPi = 3.14159265359f;
+  struct Case {
+    float heading;
+    float world[3];
+    float want[3];
+  };
+  const Case cases[] = {
+      {0.0f, {0, 0, -5}, {0, 0, 5}},          // facing -Z, driving forward -> local +Z
+      {kHalfPi, {-5, 0, 0}, {0, 0, 5}},       // facing -X, driving forward -> local +Z
+      {kFullPi, {0, 0, 5}, {0, 0, 5}},        // facing +Z, driving forward -> local +Z
+      {-kHalfPi, {5, 0, 0}, {0, 0, 5}},       // facing +X, driving forward -> local +Z
+      {kHalfPi, {5, 0, 0}, {0, 0, -5}},       // facing -X, reversing -> local -Z
+      {0.0f, {-2, 3, -5}, {2, 3, 5}},         // facing -Z, drifting left (-X) and climbing (+Y)
+  };
+  for (const Case& c : cases) {
+    float q[4], local[3];
+    VehicleAttitude(c.heading, 0.0f, 0.0f, q);
+    WorldToVehicleLocal(q, c.world, local);
+    CHECK(near(local[0], c.want[0]) && near(local[1], c.want[1]) && near(local[2], c.want[2]));
+    const float mq[4] = {-q[0], -q[1], -q[2], -q[3]};
+    WorldToVehicleLocal(mq, c.world, local);
+    CHECK(near(local[0], c.want[0]) && near(local[1], c.want[1]) && near(local[2], c.want[2]));
+  }
+  // Climbing a slope pitched nose-up: forward velocity along the slope maps purely to local +Z.
+  float q[4], local[3];
+  const float pitch = 0.25f;
+  VehicleAttitude(kHalfPi, pitch, 0.0f, q);
+  const float slope_vel[3] = {-5.0f * std::cos(pitch), 5.0f * std::sin(pitch), 0.0f};
+  WorldToVehicleLocal(q, slope_vel, local);
+  CHECK(near(local[0], 0.0f) && near(local[1], 0.0f) && near(local[2], 5.0f));
+}
+
 int main() {
+  SpinAndBlastFollowTheFilm();
+  OnlyVisibleWalksAndSurfaceDrivesNeedMotion();
   EachKindHasItsTiming();
   ItsTimeIsTheTrapezoids();
   ItGathersSpeedInAnS();
@@ -1031,8 +1340,14 @@ int main() {
   ATankRidesTheHill();
   AFlightKeepsOffTheGround();
   ItBanksIntoATurn();
+  AHelicopterLeansWithHorizontalTravel();
+  AHelicopterDoesNotStartByFlyingAwayFromItsRoute();
   AJetPitchesWithItsClimb();
+  BuriedFlightStart();
   TheTrackBetweenFrames();
+  TheTrackSaysHowFastItGoes();
+  TheTrackSteersIntoCorners();
+  WorldVelocityTurnsIntoVehicleLocal();
   BeforeItsDriveItStandsOnItsMark();
   ATakeDrivesTheTrack();
   TwoMoversNeverMeet();

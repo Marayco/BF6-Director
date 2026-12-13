@@ -16,6 +16,7 @@
 // Every function here may be called from any thread.
 
 #include <cstdint>
+#include "plugin/sl_tap.h"
 #include <functional>
 #include <map>
 #include <string>
@@ -39,13 +40,18 @@ void FlightStarted();
 
 // One frame of the editor, inside a Dear ImGui frame on the presenting thread.
 struct FrameArgs {
+  bool* retain_picture = nullptr;  // keep the prior monitor image through a paused effect seek
+  PathPreview* path_frames = nullptr;
+  ImTextureID path_sheet = nullptr;
+  sl_tap::Camera drawn;
   float width = 0;
   float height = 0;
   float scale = 1.0f;
   float dt = 0;
   ImTextureID picture = nullptr;
   float picture_aspect = 16.0f / 9.0f;
-  ImTextureID portraits = nullptr;   // the sheet of the soldiers' portraits (overlay::SetPortrait)
+  ImTextureID portraits = nullptr;          // the sheet of the soldiers' portraits (overlay::SetPortrait)
+  ImTextureID vehicle_previews = nullptr;   // the sheet of the vehicles' studio previews (overlay::SetVehiclePreview)
 };
 // A fault inside the editor (an access violation: a bug of its own) is caught below the
 // director's lock, so the lock is let go (2026-12-08: one held after the walk tool faulted on
@@ -353,6 +359,7 @@ int AddVehicle(const std::string& kind, const float ground[3], float degrees, st
 bool MoveVehicle(int item, const float ground[3], float degrees, std::string* error);
 bool RemoveVehicle(int item, std::string* error);
 bool ShowVehicle(int item, bool shown, std::string* error);
+bool SetVehicleEngine(int item, bool on, std::string* error);
 // Another version (or kind) of it: the game makes that one in its place.
 bool RecastVehicle(int item, const std::string& kind, std::string* error);
 // A new one of the same in its place (a wreck replaced); the film does not change.
@@ -372,6 +379,7 @@ struct VehicleState {
   float position[3] = {};       // the ground under its middle, as the film has it
   float heading = 0;            // degrees
   bool hidden = false;
+  bool engine = true;
   ui::FilmVehicleNow now;       // as the keeper has it
 };
 std::vector<VehicleState> FilmVehicles();
@@ -406,6 +414,7 @@ bool SetDriveSeconds(int item, int index, double seconds, std::string* error);
 // A flight's points `metres` higher (lower for less than 0); refused for a vehicle that does not fly.
 // The track keeps a flight kAirClearance over the ground it read whatever the points say.
 bool LiftDrive(int item, int index, float metres, std::string* error);
+bool SetSpinOut(int item, int frame, std::string* error);
 bool RemoveDrive(int item, int index, std::string* error);
 // A drive recorded by hand (Drive::take; core/take.h KeysOfBody), put on the vehicle's track from
 // `start`. Returns its index, -1 with the reason.

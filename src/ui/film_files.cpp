@@ -43,7 +43,6 @@ void DirectorUi::Then(AfterSave then) {
     case AfterSave::NewFilm:
       StopPlayback();
       *doc_ = Document(GameFilm());
-      film_path_.clear();
       Notify("A new film.", 1);
       return;
     case AfterSave::OpenChosen: {
@@ -61,17 +60,17 @@ void DirectorUi::OpenFilm() {
   saved_films_ = SavedFilms();
   saved_chosen_ = saved_films_.empty() ? -1 : 0;
   // The film open now is not offered again at the top: the next one down is chosen instead.
-  if (saved_films_.size() > 1 && saved_films_[0].path == film_path_) saved_chosen_ = 1;
+  if (saved_films_.size() > 1 && saved_films_[0].path == doc_->file_path()) saved_chosen_ = 1;
   film_dialog_ = FilmDialog::Open;
   film_dialog_focus_ = true;
 }
 
 void DirectorUi::SaveFilm() {
-  if (film_path_.empty()) {
+  if (doc_->file_path().empty()) {
     SaveFilmAs(AfterSave::Nothing);
     return;
   }
-  WriteFilm(film_path_);
+  WriteFilm(doc_->file_path());
 }
 
 void DirectorUi::SaveFilmAs(AfterSave then) {
@@ -94,7 +93,7 @@ bool DirectorUi::WriteFilm(const std::string& path) {
     return false;
   }
   doc_->MarkSaved();
-  film_path_ = path;
+  doc_->SetFilePath(path);
   Notify("Saved " + FilmName() + ".", 1);
   return true;
 }
@@ -109,7 +108,7 @@ bool DirectorUi::ReadFilm(const std::string& path) {
   }
   StopPlayback();
   *doc_ = Document(std::move(film));
-  film_path_ = path;
+  doc_->SetFilePath(path);
   Notify("Opened " + FilmName() + ".", 1);
   return true;
 }
@@ -230,7 +229,7 @@ void DirectorUi::DrawFilmDialog() {
           accept = true;
         }
         RowPlate(rows, row_min, row_max, saved_chosen_ == i, hovered);
-        const std::string when = WhenText(film.modified) + (film.path == film_path_ ? ", open now" : "");
+        const std::string when = WhenText(film.modified) + (film.path == doc_->file_path() ? ", open now" : "");
         const float when_w = TextWidth(fonts_.caption, when);
         DrawTextFit(rows, fonts_.body, ImVec2(row_min.x + px(12), row_min.y + std::round((row_h - fonts_.body->FontSize) * 0.5f)),
                     row_w - when_w - px(36), color::kText, film.name);
@@ -276,7 +275,7 @@ void DirectorUi::DrawFilmDialog() {
     const std::string file = SafeFileName(save_name_) + kFilmExtension;
     const std::string folder = FilmsFolder();
     const std::string path = folder.empty() ? std::string() : folder + "\\" + file;
-    const bool exists = !path.empty() && path != film_path_ && FileExists(path);
+    const bool exists = !path.empty() && path != doc_->file_path() && FileExists(path);
     const std::string note = exists ? "A film named " + SafeFileName(save_name_) + " is there already." : "Saved as " + file;
     DrawTextFit(list, fonts_.caption, ImVec2(panel.x + pad, y), inner_w, exists ? color::Accent() : color::kTextFaint, note);
     const char* save_label = exists && replace_armed_ ? "Replace it" : "Save";
@@ -344,9 +343,9 @@ void DirectorUi::DrawUnsavedQuestion() {
   const AfterSave then = unsaved_then_;
   if (save) {
     unsaved_question_ = false;
-    if (film_path_.empty()) {
+    if (doc_->file_path().empty()) {
       SaveFilmAs(then);   // the rest follows once it is saved
-    } else if (WriteFilm(film_path_)) {
+    } else if (WriteFilm(doc_->file_path())) {
       Then(then);
     }
   } else if (drop) {

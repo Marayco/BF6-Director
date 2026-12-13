@@ -37,6 +37,20 @@ void TestTheDefaultsComeBack() {
   CHECK(back.interface_size == 1.0f);
 }
 
+void TestPathOverlayModesComeBack() {
+  CHECK(Read(R"({"format":"bf6-director-settings","version":2})").path_overlays == PathOverlayMode::Selected);
+  for (const auto mode : {PathOverlayMode::Selected, PathOverlayMode::Always, PathOverlayMode::Transparent}) {
+    Settings settings;
+    settings.path_overlays = mode;
+    bool ok = false;
+    const Settings back = Read(SettingsToText(settings), &ok);
+    CHECK(ok);
+    CHECK(back.path_overlays == mode);
+  }
+  CHECK(Read(R"({"format":"bf6-director-settings","path_overlays":"unknown"})").path_overlays ==
+        PathOverlayMode::Selected);
+}
+
 void TestChangedKeysComeBack() {
   Settings settings;
   CHECK(settings.keys.Set("pause", 0, Chord{'P', false, false, false}));
@@ -425,6 +439,7 @@ void TestWhatIsNotSettingsIsRefused() {
 
 int main() {
   TestTheDefaultsComeBack();
+  TestPathOverlayModesComeBack();
   TestChangedKeysComeBack();
   TestTheFileNamesTheKeys();
   TestWhatTheFileDoesNotSayStaysAsItWas();

@@ -357,13 +357,11 @@ bool DirectorUi::FoldHeader(const char* title, bool* open, const std::string& fo
   return clicked;
 }
 
-// The keys of the camera in use. A press on one picks it and leaves the playhead where it is;
-// Ctrl adds it to the picked ones or lets it go, Shift picks the run from the last one clicked,
-// and a press dragged over the list picks every key it passes. A double click goes to the key.
+// Plain clicks seek on release. Sweeps and modified clicks only change the selection.
 void DirectorUi::DrawKeyList(ImDrawList* list, float width, int fps, const Item& camera) {
   const std::string heading = "Keys of " + camera.name;
   FoldHeader(heading.c_str(), &keys_open_, KeyCount(camera.keys.size()), false, nullptr);
-  if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) key_sweep_ = -1;
+  if (!ImGui::IsMouseDown(ImGuiMouseButton_Left) && !ImGui::IsMouseReleased(ImGuiMouseButton_Left)) key_sweep_ = -1;
   if (!keys_open_) return;
   const ImGuiIO& io = ImGui::GetIO();
   int remove_key = -1;
@@ -385,9 +383,11 @@ void DirectorUi::DrawKeyList(ImDrawList* list, float width, int fps, const Item&
       PickKey(camera.id, camera.keys, frame, io.KeyCtrl, io.KeyShift);
       // A sweep starts here, unless the press let a key go or picked a run already.
       key_sweep_ = (io.KeyCtrl && was_picked) || io.KeyShift ? -1 : frame;
+      key_seek_ = !io.KeyCtrl && !io.KeyShift;
       key_sweep_left_ = false;
     }
-    if (hovered && !on_remove && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) go_to = frame;
+    if (ImGui::IsItemDeactivated() && hovered && key_sweep_ == frame && !key_sweep_left_ &&
+        key_seek_ && !io.KeyCtrl && !io.KeyShift && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) go_to = frame;
     if (key_sweep_ >= 0 && hovered && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
       if (frame != key_sweep_) key_sweep_left_ = true;
       if (key_sweep_left_) {
@@ -417,7 +417,7 @@ void DirectorUi::DrawKeyList(ImDrawList* list, float width, int fps, const Item&
         remove_key = frame;
       }
       if (!ImGui::IsItemHovered()) {
-        Tooltip("Click to pick this key, Ctrl or Shift for more, or drag over the list. Double-click to go to it.", {});
+        Tooltip("Click to go to this key. Ctrl or Shift picks more, or drag over the list.", {});
       }
     } else if (i < camera.views.size()) {
       // How it is come to and left when that is not at speed, else its lens.
@@ -440,6 +440,7 @@ void DirectorUi::DrawKeyList(ImDrawList* list, float width, int fps, const Item&
     ImGui::SetCursorScreenPos(ImVec2(at.x, ImGui::GetCursorScreenPos().y));
   }
   // Last: `camera` lies in the document, which removing a key changes.
+  if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) key_sweep_ = -1;
   if (go_to >= 0) {
     StopPlayback();
     doc_->SetPlayhead(go_to);
@@ -2109,6 +2110,7 @@ void DirectorUi::DrawTimeline() {
     ImGui::SetCursorScreenPos(ImVec2(area.x + header, body_top));
     ImGui::InvisibleButton("##ruler", ImVec2(area.w - header, ruler));
     if (ImGui::IsItemActive()) {
+      scrubbing_ = true;
       StopPlayback();
       doc_->SetPlayhead(x_frame(ImGui::GetIO().MousePos.x));
     }
@@ -2125,6 +2127,28 @@ void DirectorUi::DrawTimeline() {
   const float row = px(30);
   const ImVec2 mouse = ImGui::GetIO().MousePos;
   const Item* in_use = Camera();
+
+  const auto over_eye = [&](ImVec2 at) {
+    return mouse.x >= at.x + header - px(28) && mouse.x < at.x + header - px(6);
+  };
+  const auto toggle_eye = [&](const Item& item) {
+    if (Item* edit = doc_->EditItem(item.id, item.hidden ? "Show track" : "Hide track")) {
+      edit->hidden = !edit->hidden;
+      if (item.kind == ItemKind::Actor) host_->Recast();
+    }
+  };
+  const auto draw_eye = [&](const Item& item, ImVec2 at, bool hovered) {
+    const bool over = hovered && over_eye(at);
+    boxes_["track-visible:" + std::to_string(item.id)] = Rect{at.x + header - px(28), at.y, px(22), row};
+    DrawIcon(rows, item.hidden ? Icon::EyeOff : Icon::Eye, ImVec2(at.x + header - px(17), at.y + row * 0.5f),
+             px(15), over ? color::kText : item.hidden ? Hex(0xE39065) : color::kTextDim);
+    if (over) {
+      if (item.kind == ItemKind::Light) Tooltip(item.hidden ? "Enable light keys" : "Return light to level control", {});
+      else if (item.kind == ItemKind::Vehicle) Tooltip(item.hidden ? "Show vehicle and its explosions" : "Hide vehicle and its explosions", {});
+      else Tooltip(item.hidden ? "Show track" : "Hide track", {});
+    }
+  };
+
   // The cameras' tracks here, the lights' (lights_ui.cpp) after the actors', in the outliner's order:
   // their keys are picked, dragged and swept alike. A light is never selected, as the picture is seen
   // through the selected camera: a click on its track shows it on the Light page instead.
@@ -2134,7 +2158,8 @@ void DirectorUi::DrawTimeline() {
     const bool current = light ? item.id == light_ : in_use && item.id == in_use->id;
     ImGui::PushID(item.id);
     if (ImGui::InvisibleButton("##head", ImVec2(header, row))) {
-      if (light) {
+      if (over_eye(at)) toggle_eye(item);
+      else if (light) {
         light_ = item.id;
         page_ = Page::Light;
         panels_.right = true;
@@ -2158,10 +2183,7 @@ void DirectorUi::DrawTimeline() {
         }
       }
     }
-    // A press on a key picks it and leaves the playhead where it is; dragged, the picked keys move
-    // in time together. A press on an empty place of the track sweeps over the keys it is dragged
-    // past ("pick mulitple campaths via drag lef clicking"); let go where it began, it is a click
-    // that brings the playhead there.
+    // Wait for release before seeking. Drags and sweeps leave the playhead alone.
     const ImGuiIO& io = ImGui::GetIO();
     if (ImGui::IsItemActivated()) {
       if (light) {
@@ -2174,6 +2196,7 @@ void DirectorUi::DrawTimeline() {
       if (under >= 0) {
         // One of the picked keys keeps the others picked, so that they can be moved together.
         key_press_picked_ = Picked(key_picks_, item.id, under);
+        key_seek_ = !io.KeyCtrl && !io.KeyShift;
         key_press_moved_ = false;
         if (!key_press_picked_ || io.KeyCtrl || io.KeyShift) {
           PickKey(item.id, item.keys, under, io.KeyCtrl, io.KeyShift);
@@ -2222,8 +2245,13 @@ void DirectorUi::DrawTimeline() {
       if (drag_item_ == item.id) {
         doc_->EndGesture();
         // A click on one of several picked keys, not a drag: that one alone stays picked.
-        if (!key_press_moved_ && key_press_picked_ && !io.KeyCtrl && !io.KeyShift) {
-          PickKey(item.id, item.keys, drag_key_, false, false);
+        if (!key_press_moved_ && key_seek_ && !io.KeyCtrl && !io.KeyShift) {
+          if (key_press_picked_) PickKey(item.id, item.keys, drag_key_, false, false);
+          if (!light && ImGui::IsMouseReleased(ImGuiMouseButton_Left) &&
+              !ImGui::IsMouseDragPastThreshold(ImGuiMouseButton_Left, px(3))) {
+            StopPlayback();
+            doc_->SetPlayhead(drag_key_);
+          }
         }
         drag_item_ = 0;
       } else if (lane_sweep_item_ == item.id) {
@@ -2243,7 +2271,8 @@ void DirectorUi::DrawTimeline() {
       if (!dragging) {
         Tooltip(Picked(key_picks_, item.id, under) && key_picks_.frames.size() > 1
                     ? "Drag to move the picked keys in time"
-                    : "Click to pick this key, drag to move it in time",
+                    : light ? "Click to pick this key, drag to move it in time"
+                            : "Click to go to this key, drag to move it in time",
                 {});
       }
     }
@@ -2256,7 +2285,8 @@ void DirectorUi::DrawTimeline() {
     DrawIcon(rows, light ? Icon::Light : Icon::Camera, ImVec2(at.x + px(34), at.y + row * 0.5f), px(15),
              current ? color::kText : color::kTextDim);
     DrawTextFit(rows, fonts_.body, ImVec2(at.x + px(50), at.y + std::round((row - fonts_.body->FontSize) * 0.5f)),
-                header - px(62), current ? color::kText : Hex(0xC8C8C8), item.name);
+                header - px(84), item.hidden ? color::kTextFaint : current ? color::kText : Hex(0xC8C8C8), item.name);
+    draw_eye(item, at, head_hovered);
 
     // The lane, in the well.
     const ImVec2 lane_min(area.x + header + Pixel(), at.y);
@@ -2331,221 +2361,239 @@ void DirectorUi::DrawTimeline() {
   int dropped_at = 0;      // the frame under the pointer
   for (const Item& item : shot.items) {
     if (item.kind != ItemKind::Actor) continue;
-    const ImVec2 at = ImGui::GetCursorScreenPos();
-    const bool current = picks_.count(item.id) > 0;
-    ImGui::PushID(item.id);
-    // The arrow at the right of his name opens a row under it for his walks' gait keys.
-    const bool has_walks = std::any_of(item.walks.begin(), item.walks.end(), [](const Walk& w) { return !IsTake(w); });
-    const bool open = has_walks && open_tracks_.count(item.id) > 0;
-    const ImVec2 arrow_min(at.x + header - px(26), at.y), arrow_max(at.x + header - px(6), at.y + row);
-    if (ImGui::InvisibleButton("##head", ImVec2(header, row))) {
-      const ImVec2 m = ImGui::GetIO().MousePos;
-      if (has_walks && m.x >= arrow_min.x && m.x <= arrow_max.x) {
-        if (open) {
-          open_tracks_.erase(item.id);
+    const bool has_death = std::any_of(item.clips.begin(), item.clips.end(), DeathClip);
+    const bool gait = std::any_of(item.walks.begin(), item.walks.end(), [](const Walk& w) { return !IsTake(w); });
+    const bool open = open_tracks_.count(item.id) > 0;
+    const auto actor_row = [&](bool death_row) {
+      const ImVec2 at = ImGui::GetCursorScreenPos();
+      const bool current = picks_.count(item.id) > 0;
+      ImGui::PushID(item.id);
+      ImGui::PushID(death_row ? "death" : "body");
+      const bool expandable = !death_row && (gait || has_death);
+      // A folded actor owns all clips. Expansion moves deaths to their
+      // own lane, using the same rule for drawing and pointer input.
+      const auto on_row = [&](const Clip& clip) { return (open && DeathClip(clip)) == death_row; };
+      const ImVec2 arrow_min(at.x + header - px(48), at.y), arrow_max(at.x + header - px(28), at.y + row);
+      if (ImGui::InvisibleButton("##head", ImVec2(header, row))) {
+        const ImVec2 m = ImGui::GetIO().MousePos;
+        if (!death_row && over_eye(at)) toggle_eye(item);
+        else if (expandable && m.x >= arrow_min.x && m.x < arrow_max.x) {
+          if (open) {
+            open_tracks_.erase(item.id);
+          } else {
+            open_tracks_.insert(item.id);
+          }
         } else {
-          open_tracks_.insert(item.id);
-        }
-      } else {
-        PickActor(item.id, ImGui::GetIO().KeyCtrl);
-      }
-    }
-    const bool head_hovered = ImGui::IsItemHovered();
-    NoteBox("track:" + std::to_string(item.id));
-    if (has_walks) boxes_["track-open:" + std::to_string(item.id)] = Rect{arrow_min.x, arrow_min.y, arrow_max.x - arrow_min.x, row};
-    // A right click on his row opens his menu (actor_menu.cpp), as on him in the picture.
-    const bool head_menu = ImGui::IsItemClicked(ImGuiMouseButton_Right);
-    ImGui::SameLine(0, 0);
-    ImGui::InvisibleButton("##lane", ImVec2(area.w - header, row));
-    const bool lane_hovered = ImGui::IsItemHovered();
-    if (head_menu || ImGui::IsItemClicked(ImGuiMouseButton_Right)) OpenActorMenu(item.id, ImGui::GetIO().MousePos);
-    const bool activated = ImGui::IsItemActivated();
-    const bool active = ImGui::IsItemActive();
-    const bool deactivated = ImGui::IsItemDeactivated();
-    // A clip dragged out of the animation browser goes onto this row where it is let go: after the
-    // rows are drawn, as it changes them.
-    if (ImGui::BeginDragDropTarget()) {
-      if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(kClipPayload);
-          payload && payload->DataSize == static_cast<int>(sizeof(size_t))) {
-        size_t index = 0;
-        std::memcpy(&index, payload->Data, sizeof(index));
-        if (index < anims_.shown.size()) {
-          dropped_clip = static_cast<int>(index);
-          dropped_on = item.id;
-          dropped_at = std::max(0, x_frame(mouse.x));
+          PickActor(item.id, ImGui::GetIO().KeyCtrl);
         }
       }
-      ImGui::EndDragDropTarget();
-    }
-    ImGui::PopID();
-
-    // The clip under the pointer, and whether the pointer is on its end (which makes it longer or
-    // shorter).
-    const auto clip_x0 = [&](const Clip& clip) { return frame_x(clip.start); };
-    const auto clip_x1 = [&](const Clip& clip) { return time_x(static_cast<double>(clip.start + clip.length)); };
-    int under = -1;
-    bool on_end = false;
-    if (lane_hovered || activated) {
-      for (size_t i = 0; i < item.clips.size(); ++i) {
-        const float x0 = clip_x0(item.clips[i]), x1 = clip_x1(item.clips[i]);
-        if (mouse.x < x0 - Pixel() || mouse.x > x1 + px(3)) continue;
-        under = static_cast<int>(i);
-        on_end = mouse.x >= x1 - px(6) && x1 - x0 >= px(12);
-      }
-    }
-    // walk_tool.cpp: his walks' bars, picked and moved; a clip over one is the clip's.
-    const bool walk_bar = WalkBarInput(item, under >= 0, lane_x, lane_w, length, lane_hovered, activated, active, deactivated);
-    if (activated && !walk_bar) {
-      StopPlayback();
-      if (under >= 0 && ImGui::GetIO().KeyShift && clip_item_ == item.id && clip_index_ >= 0 &&
-          clip_index_ < static_cast<int>(item.clips.size())) {
-        // Shift+click: the run of his performances from the one picked to this one, to copy
-        // (Ctrl+C) or remove (Delete) together. Nothing is dragged.
-        clip_last_ = under;
-        clip_focus_ = true;
-        clip_drag_ = 3;
-        PickActor(item.id, false);
-        actor_focus_ = false;
-      } else if (under >= 0) {
-        clip_item_ = item.id;
-        clip_index_ = under;
-        clip_last_ = -1;
-        clip_focus_ = true;
-        clip_drag_ = on_end ? 2 : 1;
-        clip_grab_ = x_frame(mouse.x) - item.clips[static_cast<size_t>(under)].start;
-        PickActor(item.id, false);
-        actor_focus_ = false;   // Delete is the clip's now, not the actor's
-      } else {
-        clip_item_ = 0;
-        clip_index_ = -1;
-        clip_last_ = -1;
-      }
-    }
-    const bool mine = clip_item_ == item.id && clip_index_ >= 0 && clip_index_ < static_cast<int>(item.clips.size());
-    if (active && !walk_bar) {
-      StopPlayback();
-      if ((clip_drag_ == 1 || clip_drag_ == 2) && mine) {
-        // Tried on a copy first: an undo step is made only for a change.
-        std::vector<Clip> clips = item.clips;
-        const int target = x_frame(mouse.x);
-        int index = clip_index_;
-        // Near another clip's or walk's edge, a camera key, the playhead or an end of the film, it
-        // lands on it (core/timeline_snap.h). Alt held: where the pointer says.
-        const bool snap = !ImGui::GetIO().KeyAlt;
-        const double reach = static_cast<double>(px(8)) * length / std::max(1.0f, lane_w);
-        const Clip& dragged = clips[static_cast<size_t>(clip_index_)];
-        const std::vector<int> edges =
-            snap ? SnapEdges(shot, doc_->playhead(), fps, item.id, clip_index_, -1) : std::vector<int>();
-        if (clip_drag_ == 1) {
-          const int start = SnapBlock(target - clip_grab_, dragged.length, edges, reach, &snap_line_);
-          index = MoveClip(&clips, clip_index_, start, shot.length);
-        } else {
-          const int start = dragged.start;
-          const int end = SnapFrame(target + 1, edges, reach, &snap_line_);   // the frame after its last
-          ResizeClip(&clips, clip_index_, end - start, shot.length);
-        }
-        if (index >= 0 && !SameClips(clips, item.clips)) {
-          if (Item* edit = doc_->EditItem(item.id, clip_drag_ == 1 ? "Move performance" : "Change performance's length",
-                                          "drag-clip")) {
-            edit->clips = std::move(clips);
-            clip_index_ = index;
-            clip_last_ = -1;   // one block moved: the run is that block alone
+      const bool head_hovered = ImGui::IsItemHovered();
+      NoteBox(std::string(death_row ? "death-row:" : "track:") + std::to_string(item.id));
+      if (expandable) boxes_["track-open:" + std::to_string(item.id)] = Rect{arrow_min.x, arrow_min.y, arrow_max.x - arrow_min.x, row};
+      // A right click on his row opens his menu (actor_menu.cpp), as on him in the picture.
+      const bool head_menu = ImGui::IsItemClicked(ImGuiMouseButton_Right);
+      ImGui::SameLine(0, 0);
+      ImGui::InvisibleButton("##lane", ImVec2(area.w - header, row));
+      const bool lane_hovered = ImGui::IsItemHovered();
+      if (head_menu || ImGui::IsItemClicked(ImGuiMouseButton_Right)) OpenActorMenu(item.id, ImGui::GetIO().MousePos);
+      const bool activated = ImGui::IsItemActivated();
+      const bool active = ImGui::IsItemActive();
+      const bool deactivated = ImGui::IsItemDeactivated();
+      // A clip dragged out of the animation browser goes onto this row where it is let go: after the
+      // rows are drawn, as it changes them.
+      if (!death_row && ImGui::BeginDragDropTarget()) {
+        if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(kClipPayload);
+            payload && payload->DataSize == static_cast<int>(sizeof(size_t))) {
+          size_t index = 0;
+          std::memcpy(&index, payload->Data, sizeof(index));
+          if (index < anims_.shown.size()) {
+            dropped_clip = static_cast<int>(index);
+            dropped_on = item.id;
+            dropped_at = std::max(0, x_frame(mouse.x));
           }
         }
-      } else if (clip_drag_ == 0) {
-        doc_->SetPlayhead(x_frame(mouse.x));
+        ImGui::EndDragDropTarget();
       }
-    }
-    if (deactivated && clip_drag_ != 0 && clip_item_ == item.id) {
-      doc_->EndGesture();
-      clip_drag_ = 0;
-    }
-    const bool dragging_clip = (clip_drag_ == 1 || clip_drag_ == 2) && clip_item_ == item.id;
-    if (dragging_clip ? clip_drag_ == 2 : (under >= 0 && lane_hovered && on_end)) {
-      ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-    } else if (dragging_clip || (under >= 0 && lane_hovered)) {
-      ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-    }
-    if (under >= 0 && lane_hovered && !dragging_clip) {
-      const Clip& clip = item.clips[static_cast<size_t>(under)];
-      const std::string timing = ClipTimingText(clip);
-      Tooltip(TitleOf(clip.label) + ", " + Format("%.1f s", static_cast<double>(clip.length) / fps) +
-                  (timing.empty() ? std::string() : ", " + timing) +
-                  ". Drag to move it, drag its end for how long it plays, Delete removes it, Shift+click picks a run "
-                  "of them to copy with Ctrl+C. Its speed, direction and freeze frame are on the Actor page.",
-              {});
-    }
+      ImGui::PopID();
+      ImGui::PopID();
 
-    // The name plate, on the panel.
-    RowPlate(rows, ImVec2(at.x + px(6), at.y + px(1)), ImVec2(at.x + header - px(6), at.y + row - px(1)), current,
-             head_hovered || lane_hovered);
-    TapeStrip(rows, ImVec2(at.x + px(14), at.y + px(8)), ImVec2(at.x + px(19), at.y + row - px(8)), Tape(item.tape), px(1.5f));
-    DrawIcon(rows, Icon::Actor, ImVec2(at.x + px(34), at.y + row * 0.5f), px(15), current ? color::kText : color::kTextDim);
-    DrawTextFit(rows, fonts_.body, ImVec2(at.x + px(50), at.y + std::round((row - fonts_.body->FontSize) * 0.5f)),
-                header - px(62) - (has_walks ? px(22) : 0.0f), current ? color::kText : Hex(0xC8C8C8), item.name);
-    if (has_walks) {
-      // A small triangle: pointing right when the row is shut, down when it is open.
-      const ImVec2 c((arrow_min.x + arrow_max.x) * 0.5f, at.y + row * 0.5f);
-      const float r = px(4.0f);
-      const bool over = head_hovered && ImGui::GetIO().MousePos.x >= arrow_min.x;
-      const ImU32 tint = over ? color::kText : color::kTextDim;
-      if (open) {
-        rows->AddTriangleFilled(ImVec2(c.x - r, c.y - r * 0.6f), ImVec2(c.x + r, c.y - r * 0.6f), ImVec2(c.x, c.y + r * 0.7f), tint);
-      } else {
-        rows->AddTriangleFilled(ImVec2(c.x - r * 0.6f, c.y - r), ImVec2(c.x - r * 0.6f, c.y + r), ImVec2(c.x + r * 0.7f, c.y), tint);
+      // The clip under the pointer, and whether the pointer is on its end (which makes it longer or
+      // shorter).
+      const auto clip_x0 = [&](const Clip& clip) { return frame_x(clip.start); };
+      const auto clip_x1 = [&](const Clip& clip) { return time_x(static_cast<double>(clip.start + clip.length)); };
+      int under = -1;
+      bool on_end = false;
+      if (lane_hovered || activated) {
+        for (size_t i = 0; i < item.clips.size(); ++i) {
+          if (!on_row(item.clips[i])) continue;
+          const float x0 = clip_x0(item.clips[i]), x1 = clip_x1(item.clips[i]);
+          if (mouse.x < x0 - Pixel() || mouse.x > x1 + px(3)) continue;
+          under = static_cast<int>(i);
+          on_end = mouse.x >= x1 - px(6) && x1 - x0 >= px(12);
+        }
       }
-      if (over) Tooltip(open ? "Close his gait keys" : "Open his gait keys: walk, run or crouch along his walks", {});
-    }
-
-    // The lane, in the well.
-    const ImVec2 lane_min(area.x + header + Pixel(), at.y);
-    const ImVec2 lane_max(area.right(), at.y + row);
-    if (current) {
-      rows->AddRectFilled(lane_min, lane_max, Hex(0x1D1D1D));
-    } else if (head_hovered || lane_hovered) {
-      rows->AddRectFilled(lane_min, lane_max, Hex(0x181818));
-    }
-    HLine(rows, lane_min.x, lane_max.x, at.y + row - Pixel(), Hex(0x0B0B0B));
-    if (item.clips.empty() && item.walks.empty() && (current || lane_hovered)) {
-      rows->AddText(fonts_.caption, fonts_.caption->FontSize,
-                    ImVec2(lane_x + px(4), at.y + std::round((row - fonts_.caption->FontSize) * 0.5f)), color::kTextFaint,
-                    "No performance yet: + on a cue of the Actor page, or a clip dragged from the animation browser");
-    }
-
-    // The clips: blocks in the actor's tape colour, each with its cue's name, over his walks' bars.
-    rows->PushClipRect(lane_min, lane_max, true);
-    DrawWalkBars(rows, item, at.y, row, lane_x, lane_w, length, lane_hovered && under < 0);
-    const int run_first = mine ? picked_clip_first() : -1;   // the picked block, or the picked run of them
-    const int run_last = mine ? picked_clip_last() : -1;
-    for (size_t i = 0; i < item.clips.size(); ++i) {
-      const Clip& clip = item.clips[i];
-      const bool picked = mine && static_cast<int>(i) >= run_first && static_cast<int>(i) <= run_last;
-      const bool lit = picked || (static_cast<int>(i) == under && lane_hovered);
-      const ImVec2 min(clip_x0(clip), at.y + px(4));
-      const ImVec2 max(std::max(min.x + px(3), clip_x1(clip)), at.y + row - px(5));
-      const ImU32 tape = Tape(item.tape);
-      SoftShadow(rows, min, max, px(4), px(3), 90);
-      FillV(rows, min, max, Blend(Hex(0x262626), tape, lit ? 0.62f : 0.46f), Blend(Hex(0x1C1C1C), tape, lit ? 0.46f : 0.32f), px(4));
-      rows->AddRect(min, max, picked ? color::Accent() : Hex(0x080808), px(4), 0, picked ? std::max(1.0f, px(1.5f)) : Pixel());
-      HLine(rows, min.x + px(3), max.x - px(3), min.y + Pixel(), Hex(0xFFFFFF, 34));
-      // The grip at its end, where it is made longer or shorter.
-      if (max.x - min.x >= px(12)) {
-        VLine(rows, max.x - px(4), min.y + px(5), max.y - px(5), Hex(0xFFFFFF, lit ? 120u : 60u));
+      // walk_tool.cpp: his walks' bars, picked and moved; a clip over one is the clip's.
+      const bool walk_bar = !death_row && WalkBarInput(item, under >= 0, lane_x, lane_w, length, lane_hovered, activated, active, deactivated);
+      if (activated && !walk_bar) {
+        StopPlayback();
+        if (under >= 0 && ImGui::GetIO().KeyShift && clip_item_ == item.id && clip_index_ >= 0 &&
+            clip_index_ < static_cast<int>(item.clips.size())) {
+          // Shift+click: the run of his performances from the one picked to this one, to copy
+          // (Ctrl+C) or remove (Delete) together. Nothing is dragged.
+          clip_last_ = under;
+          clip_focus_ = true;
+          clip_drag_ = 3;
+          PickActor(item.id, false);
+          actor_focus_ = false;
+        } else if (under >= 0) {
+          clip_item_ = item.id;
+          clip_index_ = under;
+          clip_last_ = -1;
+          clip_focus_ = true;
+          clip_drag_ = on_end ? 2 : 1;
+          clip_grab_ = x_frame(mouse.x) - item.clips[static_cast<size_t>(under)].start;
+          PickActor(item.id, false);
+          actor_focus_ = false;   // Delete is the clip's now, not the actor's
+        } else {
+          clip_item_ = 0;
+          clip_index_ = -1;
+          clip_last_ = -1;
+        }
       }
-      if (max.x - min.x > px(26)) {
-        rows->PushClipRect(ImVec2(min.x + px(2), min.y), ImVec2(max.x - px(7), max.y), true);
-        // Its cue, and how it is performed when not as the game plays it ("0.5x, reversed").
+      const bool mine = clip_item_ == item.id && clip_index_ >= 0 && clip_index_ < static_cast<int>(item.clips.size());
+      if (active && !walk_bar) {
+        StopPlayback();
+        if ((clip_drag_ == 1 || clip_drag_ == 2) && mine) {
+          // Tried on a copy first: an undo step is made only for a change.
+          std::vector<Clip> clips = item.clips;
+          const int target = x_frame(mouse.x);
+          int index = clip_index_;
+          // Near another clip's or walk's edge, a camera key, the playhead or an end of the film,
+          // it lands on it (core/timeline_snap.h). Alt held: where the pointer says.
+          const bool snap = !ImGui::GetIO().KeyAlt;
+          const double reach = static_cast<double>(px(8)) * length / std::max(1.0f, lane_w);
+          const Clip& dragged = clips[static_cast<size_t>(clip_index_)];
+          const std::vector<int> edges =
+              snap ? SnapEdges(shot, doc_->playhead(), fps, item.id, clip_index_, -1) : std::vector<int>();
+          if (clip_drag_ == 1) {
+            const int start = SnapBlock(target - clip_grab_, dragged.length, edges, reach, &snap_line_);
+            index = MoveClip(&clips, clip_index_, start, shot.length);
+          } else {
+            const int start = dragged.start;
+            const int end = SnapFrame(target + 1, edges, reach, &snap_line_);   // the frame after its last
+            ResizeClip(&clips, clip_index_, end - start, shot.length);
+          }
+          if (index >= 0 && !SameClips(clips, item.clips)) {
+            if (Item* edit = doc_->EditItem(item.id, clip_drag_ == 1 ? "Move performance" : "Change performance's length",
+                                            "drag-clip")) {
+              edit->clips = std::move(clips);
+              clip_index_ = index;
+              clip_last_ = -1;   // one block moved: the run is that block alone
+            }
+          }
+        } else if (clip_drag_ == 0) {
+          doc_->SetPlayhead(x_frame(mouse.x));
+        }
+      }
+      if (deactivated && clip_drag_ != 0 && clip_item_ == item.id) {
+        doc_->EndGesture();
+        clip_drag_ = 0;
+      }
+      const bool dragging_clip = active && (clip_drag_ == 1 || clip_drag_ == 2) && clip_item_ == item.id;
+      if (dragging_clip ? clip_drag_ == 2 : (under >= 0 && lane_hovered && on_end)) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+      } else if (dragging_clip || (under >= 0 && lane_hovered)) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+      }
+      if (under >= 0 && lane_hovered && !dragging_clip) {
+        const Clip& clip = item.clips[static_cast<size_t>(under)];
         const std::string timing = ClipTimingText(clip);
-        const std::string shown_text = timing.empty() ? TitleOf(clip.label) : TitleOf(clip.label) + "  " + timing;
-        rows->AddText(fonts_.caption, fonts_.caption->FontSize,
-                      ImVec2(min.x + px(7), std::round((min.y + max.y - fonts_.caption->FontSize) * 0.5f)),
-                      lit ? color::kText : Hex(0xDADADA), shown_text.c_str());
-        rows->PopClipRect();
+        Tooltip(TitleOf(clip.label) + ", " + Format("%.1f s", static_cast<double>(clip.length) / fps) +
+                    (timing.empty() ? std::string() : ", " + timing) +
+                    ". Drag to move it, drag its end for how long it plays, Delete removes it, Shift+click picks a run "
+                    "of them to copy with Ctrl+C. Its speed, direction and freeze frame are on the Actor page.",
+                {});
       }
-    }
-    rows->PopClipRect();
-    // His gait keys, on a row of their own under his track when it is open (walk_tool.cpp).
-    if (open) GaitKeyRow(rows, item, area.x, header, area.w, row, lane_x, lane_w, length);
+
+      // The name plate, on the panel.
+      RowPlate(rows, ImVec2(at.x + px(6), at.y + px(1)), ImVec2(at.x + header - px(6), at.y + row - px(1)), current,
+               head_hovered || lane_hovered);
+      TapeStrip(rows, ImVec2(at.x + px(14), at.y + px(8)), ImVec2(at.x + px(19), at.y + row - px(8)), Tape(item.tape), px(1.5f));
+      DrawIcon(rows, death_row ? Icon::Star : Icon::Actor, ImVec2(at.x + px(34), at.y + row * 0.5f), px(15), current ? color::kText : color::kTextDim);
+      DrawTextFit(rows, fonts_.body, ImVec2(at.x + px(50), at.y + std::round((row - fonts_.body->FontSize) * 0.5f)),
+                  header - px(death_row ? 62.f : 84.f) - (expandable ? px(22) : 0.0f),
+                  item.hidden ? color::kTextFaint : current ? color::kText : Hex(0xC8C8C8), death_row ? "Deaths" : item.name);
+      if (!death_row) draw_eye(item, at, head_hovered);
+      if (expandable) {
+        // A small triangle: pointing right when the row is shut, down when it is open.
+        const ImVec2 c((arrow_min.x + arrow_max.x) * 0.5f, at.y + row * 0.5f);
+        const float r = px(4.0f);
+        const bool over = head_hovered && mouse.x >= arrow_min.x && mouse.x < arrow_max.x;
+        const ImU32 tint = over ? color::kText : color::kTextDim;
+        if (open) {
+          rows->AddTriangleFilled(ImVec2(c.x - r, c.y - r * 0.6f), ImVec2(c.x + r, c.y - r * 0.6f), ImVec2(c.x, c.y + r * 0.7f), tint);
+        } else {
+          rows->AddTriangleFilled(ImVec2(c.x - r * 0.6f, c.y - r), ImVec2(c.x - r * 0.6f, c.y + r), ImVec2(c.x + r * 0.7f, c.y), tint);
+        }
+        if (over) Tooltip(open ? "Collapse actor tracks" : "Expand actor tracks", {});
+      }
+
+      // The lane, in the well.
+      const ImVec2 lane_min(area.x + header + Pixel(), at.y);
+      const ImVec2 lane_max(area.right(), at.y + row);
+      if (current) {
+        rows->AddRectFilled(lane_min, lane_max, Hex(0x1D1D1D));
+      } else if (head_hovered || lane_hovered) {
+        rows->AddRectFilled(lane_min, lane_max, Hex(0x181818));
+      }
+      HLine(rows, lane_min.x, lane_max.x, at.y + row - Pixel(), Hex(0x0B0B0B));
+      if (item.clips.empty() && item.walks.empty() && (current || lane_hovered)) {
+        rows->AddText(fonts_.caption, fonts_.caption->FontSize,
+                      ImVec2(lane_x + px(4), at.y + std::round((row - fonts_.caption->FontSize) * 0.5f)), color::kTextFaint,
+                      "No performance yet: + on a cue of the Actor page, or a clip dragged from the animation browser");
+      }
+
+      // The clips: blocks in the actor's tape colour, each with its cue's name, over his walks' bars.
+      rows->PushClipRect(lane_min, lane_max, true);
+      if (!death_row) DrawWalkBars(rows, item, at.y, row, lane_x, lane_w, length, lane_hovered && under < 0, open);
+      const int run_first = mine ? picked_clip_first() : -1;   // the picked block, or the picked run of them
+      const int run_last = mine ? picked_clip_last() : -1;
+      for (size_t i = 0; i < item.clips.size(); ++i) {
+        const Clip& clip = item.clips[i];
+        if (!on_row(clip)) continue;
+        const bool picked = mine && static_cast<int>(i) >= run_first && static_cast<int>(i) <= run_last;
+        const bool lit = picked || (static_cast<int>(i) == under && lane_hovered);
+        const ImVec2 min(clip_x0(clip), at.y + px(4));
+        const ImVec2 max(std::max(min.x + px(3), clip_x1(clip)), at.y + row - px(5));
+        if (DeathClip(clip)) {
+          boxes_["death-clip:" + std::to_string(item.id) + ":" + std::to_string(i)] =
+              Rect{min.x, min.y, max.x - min.x, max.y - min.y};
+        }
+        const ImU32 tape = Tape(item.tape);
+        SoftShadow(rows, min, max, px(4), px(3), 90);
+        FillV(rows, min, max, Blend(Hex(0x262626), tape, lit ? 0.62f : 0.46f), Blend(Hex(0x1C1C1C), tape, lit ? 0.46f : 0.32f), px(4));
+        rows->AddRect(min, max, picked ? color::Accent() : Hex(0x080808), px(4), 0, picked ? std::max(1.0f, px(1.5f)) : Pixel());
+        HLine(rows, min.x + px(3), max.x - px(3), min.y + Pixel(), Hex(0xFFFFFF, 34));
+        // The grip at its end, where it is made longer or shorter.
+        if (max.x - min.x >= px(12)) {
+          VLine(rows, max.x - px(4), min.y + px(5), max.y - px(5), Hex(0xFFFFFF, lit ? 120u : 60u));
+        }
+        if (max.x - min.x > px(26)) {
+          rows->PushClipRect(ImVec2(min.x + px(2), min.y), ImVec2(max.x - px(7), max.y), true);
+          // Its cue, and how it is performed when not as the game plays it ("0.5x, reversed").
+          const std::string timing = ClipTimingText(clip);
+          const std::string shown_text = timing.empty() ? TitleOf(clip.label) : TitleOf(clip.label) + "  " + timing;
+          rows->AddText(fonts_.caption, fonts_.caption->FontSize,
+                        ImVec2(min.x + px(7), std::round((min.y + max.y - fonts_.caption->FontSize) * 0.5f)),
+                        lit ? color::kText : Hex(0xDADADA), shown_text.c_str());
+          rows->PopClipRect();
+        }
+      }
+      rows->PopClipRect();
+      if (!death_row && gait && open) GaitKeyRow(rows, item, area.x, header, area.w, row, lane_x, lane_w, length);
+    };
+    actor_row(false);
+    if (has_death && open) actor_row(true);
   }
   // The vehicles' lanes, after the actors' (drive_tool.cpp): a bar for each drive, dragged to move it, its
   // end dragged for how fast it goes. A click on the name shows the vehicle on its page.
@@ -2555,12 +2603,15 @@ void DirectorUi::DrawTimeline() {
     const bool current = page_ == Page::Vehicle && panels_.right && ShownVehicle() == item.id;
     ImGui::PushID(item.id);
     if (ImGui::InvisibleButton("##head", ImVec2(header, row))) {
-      vehicle_ = item.id;
-      vehicle_focus_ = true;
-      walk_focus_ = false;
-      drive_focus_ = false;
-      page_ = Page::Vehicle;
-      panels_.right = true;
+      if (over_eye(at)) toggle_eye(item);
+      else {
+        vehicle_ = item.id;
+        vehicle_focus_ = true;
+        walk_focus_ = false;
+        drive_focus_ = false;
+        page_ = Page::Vehicle;
+        panels_.right = true;
+      }
     }
     const bool head_hovered = ImGui::IsItemHovered();
     NoteBox("track:" + std::to_string(item.id));
@@ -2586,15 +2637,17 @@ void DirectorUi::DrawTimeline() {
       StopPlayback();
       doc_->SetPlayhead(x_frame(mouse.x));
     }
-    if (head_hovered) Tooltip(item.name + ": click to show it on its page", {});
+    if (head_hovered && !over_eye(at)) Tooltip(item.name + ": click to show it on its page", {});
 
     // The name plate, on the panel.
     RowPlate(rows, ImVec2(at.x + px(6), at.y + px(1)), ImVec2(at.x + header - px(6), at.y + row - px(1)), current,
              head_hovered || lane_hovered);
     TapeStrip(rows, ImVec2(at.x + px(14), at.y + px(8)), ImVec2(at.x + px(19), at.y + row - px(8)), Tape(item.tape), px(1.5f));
-    DrawIcon(rows, Icon::Vehicle, ImVec2(at.x + px(34), at.y + row * 0.5f), px(15), current ? color::kText : color::kTextDim);
+    DrawIcon(rows, VehicleIcon(item.kit), ImVec2(at.x + px(34), at.y + row * 0.5f), px(15),
+             current ? color::kText : color::kTextDim);
     DrawTextFit(rows, fonts_.body, ImVec2(at.x + px(50), at.y + std::round((row - fonts_.body->FontSize) * 0.5f)),
-                header - px(62), item.hidden ? color::kTextFaint : current ? color::kText : Hex(0xC8C8C8), item.name);
+                header - px(84), item.hidden ? color::kTextFaint : current ? color::kText : Hex(0xC8C8C8), item.name);
+    draw_eye(item, at, head_hovered);
 
     // The lane, in the well.
     const ImVec2 lane_min(area.x + header + Pixel(), at.y);
@@ -2605,7 +2658,7 @@ void DirectorUi::DrawTimeline() {
       rows->AddRectFilled(lane_min, lane_max, Hex(0x181818));
     }
     HLine(rows, lane_min.x, lane_max.x, at.y + row - Pixel(), Hex(0x0B0B0B));
-    if (item.drives.empty() && (current || lane_hovered)) {
+    if (item.drives.empty() && item.cues.empty() && (current || lane_hovered)) {
       const bool fixed = DriveTimingOf(item.kit).mover == VehicleMover::Fixed;
       rows->AddText(fonts_.caption, fonts_.caption->FontSize,
                     ImVec2(lane_x + px(4), at.y + std::round((row - fonts_.caption->FontSize) * 0.5f)), color::kTextFaint,
@@ -2633,8 +2686,8 @@ void DirectorUi::DrawTimeline() {
   const ImVec2 clip_min = ImGui::GetWindowPos();
   const float head_w = std::max(1.0f, std::round(s_));
   rows->PushClipRect(ImVec2(area.x + header, clip_min.y), ImVec2(area.right(), clip_min.y + rows_height), true);
-  // The edge a dragged clip, walk or drive has snapped to, as a thin guide through every row.
-  if (snap_line_ >= 0 && (clip_drag_ != 0 || walk_bar_item_ != 0 || drive_bar_item_ != 0)) {
+  // The edge a dragged clip, walk, drive or explosion has snapped to, as a thin guide through every row.
+  if (snap_line_ >= 0 && (clip_drag_ != 0 || walk_bar_item_ != 0 || drive_bar_item_ != 0 || cue_drag_item_ != 0)) {
     const float guide_x = frame_x(snap_line_);
     rows->AddLine(ImVec2(guide_x, clip_min.y), ImVec2(guide_x, clip_min.y + rows_height), WithAlpha(color::Accent(), 170),
                   std::max(1.0f, Pixel()));

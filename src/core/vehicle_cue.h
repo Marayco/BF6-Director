@@ -30,11 +30,85 @@ bool WreckedAt(const std::vector<VehicleCue>& cues, double frame);
 
 // How long the playhead has to rest on one side of a cue before a film that stands acts on it: not
 // while it is dragged across the cue, where the vehicle would be wrecked and made again at every pixel.
-inline constexpr int64_t kCueRestNs = 150'000'000;
+inline constexpr int64_t kCueRestNs = 85'000'000;
 
 // Whether the vehicle is to be a wreck now, given whether it was wished one. A film that plays (or a
 // video being made, which steps it) wrecks it at the cue's frame and not before; one that stands, or is
-// scrubbed, changes it only once the playhead rested kCueRestNs on the cue's other side.
-bool WreckWanted(const std::vector<VehicleCue>& cues, double frame, bool playing, bool was_wrecked, int64_t rested_ns);
+// scrubbed, holds the current state until the playhead settles on either side.
+bool WreckWanted(const std::vector<VehicleCue>& cues, double frame, bool playing, bool was_wrecked,
+                 int64_t rested_ns, bool dragging = false);
+
+// Minimum detonation age before freezing a paused explosion (seconds) so the initial fireball spawns.
+inline constexpr double kMinExplosionFreezeSeconds = 0.05;
+// Maximum detonation age sought when scrubbing past an explosion while paused (seconds).
+inline constexpr double kMaxExplosionSeekSeconds = 8.0;
+
+// The frame of the first Explode cue in `cues`, or -1 when there is none.
+int FirstExplodeFrame(const std::vector<VehicleCue>& cues);
+
+// Native effects fall behind when the world runs faster than real time.
+// The film continues at its chosen speed throughout this simulation window.
+bool ExplosionPlaybackWindow(const std::vector<VehicleCue>& cues, double frame, int fps, float speed);
+
+// Seconds elapsed since the first Explode cue at `frame` (`fps` frames per second), or -1.0 when `frame`
+// is before the first Explode cue (or there is none).
+double ExplosionAgeSeconds(const std::vector<VehicleCue>& cues, double frame, int fps);
+
+// What the vehicle keeper should do for a wrecked vehicle's detonation timing:
+//   None         — playing or exporting: let the explosion run freely.
+//   Hold         — paused at the requested age: freeze simulation and emitters dead still.
+//   Forward      — paused further into the blast than `current_age`: run simulation until it catches up.
+//   ResetAndSeek — paused earlier in the blast than `current_age`: respawn intact, re-detonate, and seek.
+enum class ExplosionSeek { None, Hold, Forward, ResetAndSeek };
+
+ExplosionSeek PlanExplosionSeek(bool wrecked, double target_age, double current_age, bool playing,
+                                double tolerance = 0.04);
+
+// A shared simulation clock can advance an earlier blast while a second catches up.
+// Only a backwards timeline request can authorize recreating a wreck.
+struct ExplosionCursor {
+  double last_target = -1.0;
+  // Native playback and the editor need not advance at the same rate.
+  // After a pause, use the visible effect as the origin for further steps.
+  bool rolling = false;
+  double offset = 0;
+  double Elapsed(double native_age) const { return native_age + offset; }
+  ExplosionSeek Follow(double target_age, double current_age, bool playing, bool hold_live = false);
+};
+
+// All the explosions share one simulation clock. On a paused seek, age the
+// earliest burst first, then start each following one at its own offset.
+struct ExplosionPreroll {
+  double remaining = 0;
+  void Include(double target_age, double elapsed);
+  bool Due(double target_age) const;
+  float SeekScale() const;
+
+ private:
+  double next_burst = -1;
+  bool igniting = false;
+};
+
+struct ExplosionProgress {
+  double last = 0;
+  uint64_t presented = 0;
+  double Step(double now, uint64_t frames, bool seeking);
+};
+
+// Ground fire outlives its wreck. Count simulation time, with a real-time
+// ceiling for a level that stops ticking or a deliberately frozen world.
+struct ExplosionTail {
+  static constexpr double kSettle = 0.60;
+  double remaining = 0;
+  double deadline = 0;
+  double last = 0;
+  float fast = 4.0f;
+  void Begin(double now, bool airborne);
+  bool Advance(double now, float scale);
+  float SeekScale() const { return remaining > kSettle ? fast : 1.0f; }
+  bool ReadyToRestore(float applied_scale) const {
+    return remaining <= kSettle && applied_scale > 0 && applied_scale <= 1.0f;
+  }
+};
 
 }  // namespace bf6d

@@ -140,7 +140,7 @@ def test_the_key_list() -> None:
 
     one = lab(f"move {row(2)}; down; up")
     check("a click on a key of the list picks it", one.get("picked") == [330])
-    check("and leaves the playhead where it was", one.get("playhead") == 240)
+    check("and goes to the listed key", one.get("playhead") == 330)
     check("and changes nothing in the film", one.get("keys") == [0, 150, 330, 540])
 
     twice = lab(f"move {row(2)}; down; up; down; up")
@@ -148,6 +148,7 @@ def test_the_key_list() -> None:
 
     more = lab(f"move {row(1)}; down; up; ctrl on; move {row(3)}; down; up; ctrl off")
     check("Ctrl+click adds a key to the picked ones", more.get("picked") == [150, 540])
+    check("adding to a selection does not seek", more.get("playhead") == 150)
 
     fewer = lab(f"move {row(1)}; down; up; ctrl on; move {row(3)}; down; up; move {row(1)}; down; up; ctrl off")
     check("Ctrl+click on a picked key lets it go", fewer.get("picked") == [540])
@@ -180,13 +181,22 @@ def test_the_key_list() -> None:
 
 
 def test_the_timeline() -> None:
+    # Drag from the current marker on the ruler. Reverse direction twice,
+    # crossing keys on the lane below without picking or moving any of them.
+    drag = "move 756,648; down; move 1050,648; move 442,648"
+    for script, target in [(drag, 96), (drag + "; move 1104,648", 400)]:
+        result = lab(script + "; up; wait")
+        check("the ruler follows the last drag position", near(result.get("playhead"), target))
+        check("scrubbing leaves all camera keys in place", result.get("keys") == [0, 150, 330, 540])
+
     one = lab(f"move {at(330)}; down; up")
     check("a click on a key of the track picks it", one.get("picked") == [330])
-    check("and leaves the playhead where it was", one.get("playhead") == 240)
+    check("and seeks to the exact camera frame", one.get("playhead") == 330)
 
     # A key is caught a few pixels to either side of it, which is a frame or two away.
     beside = lab(f"move {at(152)}; down; up")
     check("a click beside a key picks it", beside.get("picked") == [150])
+    check("the playhead snaps to the key, not the mouse", beside.get("playhead") == 150)
     check("and does not move it", beside.get("keys") == [0, 150, 330, 540])
 
     nudged = lab(f"move {at(152)}; down; move {at(162)}; up")
@@ -273,6 +283,26 @@ def test_the_editor_size() -> None:
     check("the choices still choose", choice.get("interface_size") == 1.3)
 
 
+def test_path_overlay_settings() -> None:
+    settings = "run settings; wait; wait"
+    for state, prefix, item_of in [("actor-walk-keys", "walk-point", actors), ("vehicle-flight", "drive-point", vehicles)]:
+        initial = lab(settings, state=state)
+        field = named(initial, "settings:path-overlays")
+        point = f"{prefix}:{item_of(initial)[0]['id']}:0:0"
+        check(f"{prefix} starts hidden with On selected", named(initial, point)[2] == 0)
+        left, top, right, bottom = field
+
+        def choose(share: float) -> str:
+            return f"move {left + (right - left) * share:.0f},{(top + bottom) / 2:.0f}; down; up; wait"
+
+        always = lab(f"{settings}; {choose(0.42)}", state=state)
+        transparent = lab(f"{settings}; {choose(0.84)}", state=state)
+        selected = lab(f"{settings}; {choose(0.84)}; {choose(0.10)}", state=state)
+        check(f"On always reveals {prefix}", named(always, point)[2] > 0)
+        check(f"On always transparent also reveals {prefix}", named(transparent, point)[2] > 0)
+        check(f"switching back to On selected hides {prefix}", named(selected, point)[2] == 0)
+
+
 def test_pause() -> None:
     # Regression (2026-12-08): N froze the world and held the film with it.
     going = lab("run pause")
@@ -281,6 +311,11 @@ def test_pause() -> None:
     check("N again pauses it, the world still running", paused.get("playing") is False and paused.get("frozen") is False)
     again = lab("run pause; run pause; run pause")
     check("and a third time plays it on", again.get("playing") is True and again.get("frozen") is False)
+    check("resuming normal playback leaves Play Cine available", again.get("cinematic") is False)
+    cine = lab("run play; run cinematic")
+    check("Play Cine starts the camera path during ordinary playback", cine.get("playing") and cine.get("cinematic"))
+    stopped = lab("run cinematic; run cinematic")
+    check("Stop Cine exits the cinematic", not stopped.get("playing") and not stopped.get("cinematic"))
     button = lab("run play", state="playing")
     check("the play button pauses a playing film as N does", button.get("playing") is False and button.get("frozen") is False)
     # Freezing the world is a binding of its own, and a film plays through a frozen world.
@@ -731,12 +766,61 @@ def test_gait_keys() -> None:
     check("and shows its key as a diamond on its bar", bar_key[2] > bar_key[0])
 
 
+def test_track_visibility() -> None:
+    for state, get_item in (("vehicle-cue", tank_of), ("actor-walk-death", lambda r: actors(r)[0])):
+        start = lab("wait", state=state)
+        item = get_item(start)
+        eye = named(start, f"track-visible:{item['id']}")
+        check(f"{state} has a visibility button", eye[2] > eye[0])
+        click = f"move {middle_of(eye)}; down; up; wait; wait"
+        hidden = lab(click, state=state)
+        check(f"{state} hides without seeking or changing keys",
+              get_item(hidden) == dict(item, hidden=True) and hidden["playhead"] == start["playhead"])
+        if state == "actor-walk-death":
+            check("the eye leaves the actor disclosure closed", named(hidden, f"death-row:{item['id']}")[2] == 0)
+        check(f"{state} can be shown again", get_item(lab(f"{click}; {click}", state=state)) == item)
+        check(f"{state} visibility is undoable", get_item(lab(f"{click}; run undo; wait", state=state)) == item)
+
+
+def test_shared_actor_dropdown() -> None:
+    state = "actor-walk-death"
+    start = lab("wait", state=state)
+    actor = actors(start)[0]["id"]
+    arrow = named(start, f"track-open:{actor}")
+    clip = f"death-clip:{actor}:0"
+    gait = f"gait-key:{actor}:0:0"
+    track = named(start, f"track:{actor}")
+    folded = named(start, clip)
+    check("one actor arrow controls gait and death rows",
+          arrow[2] > arrow[0] and named(start, f"effect-open:{actor}")[2] == 0)
+    check("the collapsed actor shows the death clip on the parent track",
+          track[1] <= folded[1] < folded[3] <= track[3] and folded[2] > folded[0])
+    toggle = f"move {middle_of(arrow)}; down; up; wait; wait"
+    opened = lab(toggle, state=state)
+    death_row = named(opened, f"death-row:{actor}")
+    expanded = named(opened, clip)
+    check("the arrow opens both rows and keeps the death timing",
+          named(opened, gait)[2] > 0 and death_row[1] <= expanded[1] < expanded[3] <= death_row[3]
+          and expanded[::2] == folded[::2])
+    closed = lab(f"{toggle}; {toggle}", state=state)
+    check("closing both rows returns the clip to the parent",
+          named(closed, gait)[2] == named(closed, f"death-row:{actor}")[2] == 0 and named(closed, clip) == folded)
+    deleted = lab(f"move {middle_of(folded)}; down; up; wait; key delete; key delete up; wait", state=state)
+    check("a folded death clip can be picked independently of the walk",
+          not actors(deleted)[0]["clips"] and len(walks(deleted)) == 1)
+
+
 def test_gait_keys_on_the_timeline() -> None:
     # "actor-walk-keys": Actor 1's walk from frame 110 with a run keyed 90 frames in. The arrow on
     # his track's name opens a row of gait keys under it: a key there is dragged along the walk,
     # given another gait by a right click, taken away by Delete.
     start = lab("wait", state="actor-walk-keys")
     actor = actors(start)[0]
+    point = f"walk-point:{actor.get('id')}:0:0"
+    check("an unselected actor's path is hidden", named(start, point)[2] == 0)
+    track = named(start, f"track:{actor.get('id')}")
+    selected = lab(f"move {track[0] + 8:.0f},{(track[1] + track[3]) / 2:.0f}; down; up; wait", state="actor-walk-keys")
+    check("selecting the actor reveals the path", named(selected, point)[2] > 0)
     arrow = named(start, "track-open:" + str(actor.get("id")))
     check("his track's name has the arrow", arrow[2] > arrow[0])
     key_box = "gait-key:" + str(actor.get("id")) + ":0:0"
@@ -744,16 +828,22 @@ def test_gait_keys_on_the_timeline() -> None:
     opened = lab(f"move {middle_of(arrow)}; down; up; wait", state="actor-walk-keys")
     key = named(opened, key_box)
     check("the arrow opens it, with the key on it", key[2] > key[0])
+    bar_box = "walk-gait-key:" + str(actor.get("id")) + ":0:0"
+    closed_marker, open_marker = named(start, bar_box), named(opened, bar_box)
+    check("the duplicated marker is smaller with the gait row open",
+          0 < open_marker[2] - open_marker[0] < closed_marker[2] - closed_marker[0])
     shut = lab(f"move {middle_of(arrow)}; down; up; wait; move {middle_of(arrow)}; down; up; wait", state="actor-walk-keys")
     check("and shuts it again", named(shut, key_box)[2] == 0)
     open_ = f"move {middle_of(arrow)}; down; up; wait"
     kx, ky = (key[0] + key[2]) / 2, (key[1] + key[3]) / 2
-    picked = lab(f"{open_}; move {kx:.0f},{ky:.0f}; down; up; wait", state="actor-walk-keys")
-    check("a click on the key takes the playhead to it", picked.get("playhead") == 200)
+    picked = lab(f"{open_}; move {kx + 3:.0f},{ky:.0f}; down; up; wait", state="actor-walk-keys")
+    check("clicking on a gait key takes the playhead to its exact frame",
+          picked.get("playhead") == walks(start)[0]["start"] + 90)
     dragged = lab(f"{open_}; move {kx:.0f},{ky:.0f}; down; move {kx + 20:.0f},{ky:.0f}; move {kx + 40:.0f},{ky:.0f}; up; wait",
                   state="actor-walk-keys")
     moved = walks(dragged)[0].get("gait_keys") or [{}]
     check("dragged, it moves along the walk", moved[0].get("at", 0) > 90 and moved[0].get("gait") == "run")
+    check("dragging a gait key leaves the playhead where it is", dragged.get("playhead") == start.get("playhead"))
     undone = lab(f"{open_}; move {kx:.0f},{ky:.0f}; down; move {kx + 40:.0f},{ky:.0f}; up; wait; run undo; wait", state="actor-walk-keys")
     check("one undo puts it back", walks(undone)[0].get("gait_keys") == [{"at": 90, "gait": "run"}])
     deleted = lab(f"{open_}; move {kx:.0f},{ky:.0f}; down; up; wait; key delete; key delete up; wait", state="actor-walk-keys")
@@ -845,6 +935,18 @@ def test_the_walk_tool() -> None:
           len(walks(dragged)) == 1 and walks(dragged)[0].get("points") == 2 and bool(drawn) and
           walks(dragged)[0].get("frames") != drawn[0].get("frames"))
     check("in one undo step", dragged.get("undo") == "Move walk point")
+
+    # Extend adds new points onto the end of a finished walk (tall window so the Walk list is visible).
+    tall_start = lab("wait", state="actor-mark", size="1551x1300")
+    ta, tb, tc = in_picture(tall_start, 0.55, 0.80), in_picture(tall_start, 0.72, 0.76), in_picture(tall_start, 0.85, 0.88)
+    tall_draw_two = f"run draw-walk; wait; move {ta}; down; up; wait; move {tb}; down; up; wait"
+    finished_walk = lab(f"{tall_draw_two}; esc; esc up; wait", state="actor-mark", size="1551x1300")
+    ext_walk_btn = named(finished_walk, "walk:extend:0")
+    check("a walk row has an Extend button", ext_walk_btn[2] > ext_walk_btn[0])
+    extended_walk = lab(f"{tall_draw_two}; esc; esc up; wait; move {middle_of(ext_walk_btn)}; down; up; wait; "
+                        f"move {tc}; down; up; wait; esc; esc up; wait", state="actor-mark", size="1551x1300")
+    check("Extend appends new points to the same walk",
+          len(walks(extended_walk)) == 1 and walks(extended_walk)[0].get("points") == 3)
 
     # From the end of the film the walk makes the film longer: the timeline grows with the path.
     late = lab(f"run to-end; wait; {draw_two}", state="actor-mark")
@@ -1262,6 +1364,19 @@ def test_drawing_a_drive() -> None:
     check("Delete while drawing takes the last point back too",
           len(drives_of(tank_of(deleted))) == 1 and drives_of(tank_of(deleted))[0].get("points") == 1)
 
+    # Extend appends points onto the end of a finished drive; Esc while extending keeps the original drive.
+    finished_drive = lab(f"{draw_two}; enter; enter up; wait", state="vehicles-apart")
+    ext_drive_btn = named(finished_drive, "drive:extend:0")
+    check("a drive row has an Extend button", ext_drive_btn[2] > ext_drive_btn[0])
+    extended_drive = lab(f"{draw_two}; enter; enter up; wait; move {middle_of(ext_drive_btn)}; down; up; wait; "
+                         f"move {c}; down; up; wait; enter; enter up; wait", state="vehicles-apart")
+    check("Extend appends new points to the same drive",
+          len(drives_of(tank_of(extended_drive))) == 1 and drives_of(tank_of(extended_drive))[0].get("points") == 3)
+    cancelled_ext = lab(f"{draw_two}; enter; enter up; wait; move {middle_of(ext_drive_btn)}; down; up; wait; "
+                        f"move {c}; down; up; wait; esc; esc up; wait", state="vehicles-apart")
+    check("Esc while extending rolls back only the added points and keeps the drive",
+          len(drives_of(tank_of(cancelled_ext))) == 1 and drives_of(tank_of(cancelled_ext))[0].get("points") == 2)
+
     # The user's Ctrl+Z of 2026-12-08 with the walk tool (it read past the end of his walks): the same for drives.
     mid = lab(f"{draw_two}; run undo; wait; wait", state="vehicles-apart")
     check("undo while drawing takes the drive away and the editor goes on", bool(mid) and drives_of(tank_of(mid)) == [])
@@ -1332,10 +1447,18 @@ def test_drawing_a_flight() -> None:
 
     # Each point of a flight is drawn up in the air with a stalk down to its shadow on the ground.
     heli_id = heli.get("id")
-    lifted, shadow = named(start, f"drive-point:{heli_id}:0:0"), named(start, f"drive-shadow:{heli_id}:0:0")
+    point = f"drive-point:{heli_id}:0:0"
+    check("opening the vehicle page leaves an unselected flight hidden", named(start, point)[2] == 0)
+    track = named(start, f"track:{heli_id}")
+    select = f"move {track[0] + 8:.0f},{(track[1] + track[3]) / 2:.0f}; down; up; wait"
+    selected = lab(select, state="vehicle-flight")
+    lifted, shadow = named(selected, point), named(selected, f"drive-shadow:{heli_id}:0:0")
     check("a flight's point is drawn where it flies", lifted[2] > lifted[0] and
           screen_apart(centre(lifted), flight.get("at", [[0, 0]])[0]) < 2)
     check("with its shadow below it on the ground", shadow[2] > shadow[0] and centre(shadow)[1] > centre(lifted)[1] + 10)
+    empty = in_picture(start, 0.18, 0.60)
+    deselected = lab(f"{select}; move {empty}; down; up; wait", state="vehicle-flight")
+    check("clicking empty ground hides the flight again", named(deselected, point)[2] == 0)
 
     raise_button, lower_button = named(start, "drive:raise"), named(start, "drive:lower")
     check("the page raises and lowers a flight", within(raise_button, box(start, "properties_at"))
@@ -1418,12 +1541,44 @@ def test_a_vehicle_on_its_drive() -> None:
 
 
 def test_a_vehicles_explosions() -> None:
+    near = lab("wait", state="vehicle-reaction")
+    x, y, _, _ = named(near, "cue-explode")
+    burst = f"move {x+35:.0f},{y+10:.0f}; down; up; wait; wait"
+    asked = lab(burst, state="vehicle-reaction")
+    check("a nearby soldier gets a choice before any animation is added",
+          named(asked, "reaction-add")[2] > 0 and not asked["actors"][0]["clips"])
+    accept = burst + f"; move {middle_of(named(asked, 'reaction-add'))}; down; up; wait; wait"
+    accepted = lab(accept, state="vehicle-reaction")
+    reactions = accepted["actors"][0]["clips"]
+    check("the reaction faces the source and begins on the burst", len(reactions) == 1 and
+          reactions[0]["label"].endswith("React_Explosion_From_Back_01") and
+          reactions[0]["start"] == tank_of(accepted)["cues"][0] == accepted["playhead"])
+    undone = lab(accept + "; run undo; wait; wait", state="vehicle-reaction")
+    check("undo keeps the explosion without offering the animation again", tank_of(undone)["cues"] == [0]
+          and not undone["actors"][0]["clips"] and not named(undone, "reaction-add")[2])
+    declined = lab(burst + f"; move {middle_of(named(asked, 'reaction-skip'))}; down; up; wait; wait",
+                   state="vehicle-reaction")
+    check("declining preserves both tracks", tank_of(declined)["cues"] == [0] and
+          not declined["actors"][0]["clips"] and not named(declined, "reaction-add")[2])
     # "vehicle-cue": the tank with two Explode cues (frames 260 and 420), its page and its lane. Explode here
     # puts one at the playhead; a row's Here moves it; its x takes it away; every one is a step of undo.
     start = lab("wait", state="vehicle-cue")
     tank = tank_of(start)
     check("the lab has the tank with its two cues", tank.get("cues") == [260, 420])
     check("a burst on its lane for each", all(named(start, f"cue:{tank.get('id')}:{i}")[2] > 0 for i in range(2)))
+    lane = named(start, f"track:{tank.get('id')}")
+    check("vehicles have no separate explosion row toggle", named(start, f"effect-open:{tank.get('id')}")[2] == 0)
+    for i, frame in enumerate((260, 420)):
+        marker = named(start, f"cue:{tank.get('id')}:{i}")
+        check("the explosion is a point on the vehicle row",
+              lane[1] <= marker[1] < marker[3] <= lane[3] and 0 < marker[2] - marker[0] <= lane[3] - lane[1])
+        picked = lab(f"move {middle_of(marker)}; down; up; wait", state="vehicle-cue")
+        check("clicking an explosion seeks to its frame", picked.get("playhead") == frame and
+              tank_of(picked).get("cues") == [260, 420])
+    monitor = lab("run camera-monitor; wait", state="vehicle-cue")
+    check("the camera framing monitor opens independently", named(monitor, "camera-monitor")[2] > 0)
+    closed = lab("run camera-monitor; wait; run camera-monitor; wait", state="vehicle-cue")
+    check("the camera monitor can be closed", named(closed, "camera-monitor")[2] == 0)
     explode = named(start, "cue-explode")
     check("the page has Explode here", explode[2] > explode[0])
     added = lab(f"move {middle_of(explode)}; down; up; wait", state="vehicle-cue")
@@ -1447,9 +1602,15 @@ def test_a_vehicles_explosions() -> None:
                   state="vehicle-cue")
     moved_cues = tank_of(dragged).get("cues") or []
     check("a burst dragged along its lane moves its cue", len(moved_cues) == 2 and 260 < moved_cues[0] < 420)
+    check("dragging a vehicle cue leaves the playhead where it is", dragged.get("playhead") == start.get("playhead"))
     undragged = lab(f"alt on; move {bx:.0f},{by:.0f}; down; move {bx + 30:.0f},{by:.0f}; move {bx + 60:.0f},{by:.0f}; up; wait; alt off; "
                     f"run undo; wait", state="vehicle-cue")
     check("and one undo puts it back", tank_of(undragged).get("cues") == [260, 420])
+    # Clicking a marker selects it for Delete. Undo restores it.
+    del_cue = lab(f"move {bx:.0f},{by:.0f}; down; up; wait; run unkey; wait", state="vehicle-cue")
+    check("Delete removes the picked explosion marker from the timeline", tank_of(del_cue).get("cues") == [420])
+    del_cue_undo = lab(f"move {bx:.0f},{by:.0f}; down; up; wait; run unkey; wait; run undo; wait", state="vehicle-cue")
+    check("and one undo restores the deleted explosion marker", tank_of(del_cue_undo).get("cues") == [260, 420])
 
 
 def test_drive_lanes() -> None:
@@ -1457,6 +1618,9 @@ def test_drive_lanes() -> None:
     # enough for it to reach its speed and more).
     start = lab("wait", state="vehicle-drive-lanes")
     tank, car = tank_of(start), vehicle(start, "Marauder")
+    heli = vehicles(lab("wait", state="vehicle-flight"))[0]
+    icons = {item.get("icon") for item in (tank, car, heli)}
+    check("the tank, car and helicopter have distinct icons", None not in icons and len(icons) == 3)
     t, c = tank.get("id"), car.get("id")
     bars = {name: named(start, name) for name in (f"drive-bar:{t}:0", f"drive-bar:{c}:0", f"drive-bar:{c}:1")}
     timeline = box(start, "timeline_at")
@@ -1562,7 +1726,9 @@ def test_a_drive_running_into_something() -> None:
     first_warned = min((one.get("frame", 0) for one in warned), default=-1)
     told = lab(f"move {middle_of(warning)}; down; up; wait", state="vehicle-drive-clash")
     check("a click on that goes to where it reaches him", told.get("playhead") == first_warned)
-    marker = named(start, f"clash:{tank.get('id')}")
+    track = named(start, f"track:{tank.get('id')}")
+    picked = lab(f"move {track[0] + 8:.0f},{(track[1] + track[3]) / 2:.0f}; down; up; wait", state="vehicle-drive-clash")
+    marker = named(picked, f"clash:{tank.get('id')}")
     check("the picture marks where it stops", within(marker, box(start, "monitor_at"), slack=20))
     lanes = named(start, f"track:{him.get('id')}"), named(start, f"track:{tank.get('id')}")
     check("the vehicles' lanes come after the actors'", lanes[0][3] > lanes[0][1] and lanes[1][1] >= lanes[0][3] - 1)
@@ -2035,11 +2201,12 @@ def main() -> int:
     if stale():
         print("SKIP editor_pointer_tests: the UI lab is older than its sources (scripts/build.ps1 -Target ui)")
         return 0
-    tests = [test_the_key_list, test_the_timeline, test_the_ease, test_the_editor_size, test_pause,
+    tests = [test_the_key_list, test_the_timeline, test_the_ease, test_the_editor_size, test_path_overlay_settings, test_pause,
              test_placing_a_new_actor, test_giving_a_new_actor_up, test_the_catalogs_eye,
              test_selecting_while_the_game_is_busy, test_the_catalogs_cards, test_removing_the_levels_soldiers,
              test_the_animation_browser, test_a_performances_timing, test_removing_an_actor_by_its_action,
-             test_the_walk_tool, test_gait_keys, test_gait_keys_on_the_timeline, test_recording_an_actors_take, test_folding_perform, test_the_panels_edges,
+             test_the_walk_tool, test_gait_keys, test_gait_keys_on_the_timeline, test_track_visibility, test_shared_actor_dropdown,
+             test_recording_an_actors_take, test_folding_perform, test_the_panels_edges,
              test_a_camera_that_works_with_an_actor, test_an_actors_menu, test_duplicating_an_actor,
              test_copying_performances, test_moving_an_actor_in_time, test_recasting_an_actor, test_poses,
              test_favourite_and_recent_clips, test_vehicles_and_walks, test_turning_a_vehicle,

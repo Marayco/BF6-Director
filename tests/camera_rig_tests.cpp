@@ -10,6 +10,7 @@
 #include "check.h"
 #include "core/camera_path.h"
 #include "core/camera_rig.h"
+#include "core/path_preview.h"
 #include "core/camera_track.h"
 #include "core/film.h"
 #include "core/root_motion.h"
@@ -620,6 +621,38 @@ void TestTheOutlinerSaysWhom() {
 }  // namespace
 
 int main() {
+  {
+    bf6d::PathPreview cache;
+    cache.Request({1,2,0,3,310}, 60, true);
+    CHECK(cache.Find({1,2,0,3,312}, 4) == 0);
+    CHECK(cache.Find({1,2,0,4,310}, 4) < 0);
+    CHECK(cache.Find({1,3,0,3,310}, 4) < 0);
+    CHECK(cache.Find({2,2,0,3,310}, 4) < 0);
+    CHECK(cache.Find({1,2,0,3,340}, 4) < 0);
+    cache.Request({1,2,0,3,311}, 60, true);
+    CHECK(cache.Find({1,2,0,3,311}, 0) < 0);
+    // Adjacent images at a cue are not interchangeable. Preserve both
+    // the intact car and the burst, including the frames between 15 Hz samples.
+    for (int frame = 588; frame <= 612; ++frame)
+      cache.Request({1,2,0,3,frame}, 60, true, true);
+    for (int frame = 588; frame <= 612; ++frame)
+      CHECK(cache.Find({1,2,0,3,frame}, 0) >= 0);
+    CHECK(cache.Find({1,2,0,3,587}, 0) < 0);
+    CHECK(cache.Find({1,2,0,3,613}, 0) < 0);
+    // A scrub can land between captures. Never borrow a picture across
+    // either side of a burst, even if the wrong side is closer.
+    bf6d::PathPreview sparse;
+    sparse.Request({1,2,0,3,588}, 60, false);
+    sparse.Request({1,2,0,3,592}, 60, false);
+    CHECK(sparse.Find({1,2,0,3,589}, 3, 589, 699) == 1);
+    CHECK(sparse.Find({1,2,0,3,589}, 2, 589, 699) < 0);
+    CHECK(sparse.Find({1,2,0,3,587}, 4, 557, 588) == 0);
+    CHECK(sparse.Find({1,2,0,3,587}, 4, 557, 587) < 0);
+    CHECK(sparse.Find({1,2,0,3,592}, 3, 589, 699) == 1);
+    CHECK(sparse.Find({1,3,0,3,589}, 3, 589, 699) < 0);
+    for (int n = 0; n < 330; ++n) cache.Request({1,2,0,3,400 + n*4}, 60, true);
+    CHECK(cache.Find({1,2,0,3,310}, 4) < 0);
+  }
   TestRigsAreNamed();
   TestACameraOfItsOwnFliesItsPathExactly();
   TestTheSubjectIsWhereTheFilmHasHim();

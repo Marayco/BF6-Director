@@ -91,6 +91,8 @@ std::string FilmVehiclesReply() {
                 .Raw("position", Floats(one.position, 3))
                 .Raw("heading", Number(one.heading))
                 .Bool("hidden", one.hidden)
+                .Bool("engine", one.engine)
+                .Raw("rpm", Number(one.now.rpm))
                 .Bool("looked", one.now.looked)
                 .Bool("made", one.now.made)
                 .Bool("placed", one.now.placed)
@@ -228,6 +230,9 @@ std::string Vehicle(const Tokens& t) {
                   .Bool("stuck", one.stuck)
                   .Bool("moving", one.moving)
                   .Bool("wrecked", one.wrecked)
+                  .Bool("rotors", one.rotors)
+                  .Bool("engine", one.engine)
+                  .Raw("rpm", Number(one.rpm))
                   .Raw("lag_ms", Number(one.lag_ms))
                   .Str("note", one.note)
                   .Done();
@@ -265,8 +270,8 @@ std::string Film(const Tokens& t) {
   const std::string usage =
       "usage: film vehicle list | film vehicle add <kind> x y z [deg] | film vehicle add <kind> here [metres] [deg] | "
       "film vehicle move <item> x y z [deg] | film vehicle turn <item> <deg> | film vehicle version <item> <kind> | "
-      "film vehicle show <item> on|off | film vehicle remove <item> | film vehicle remake <item> | "
-      "film vehicle cue <item> explode <frame> | film vehicle uncue <item> <frame>";
+      "film vehicle show <item> on|off | film vehicle engine <item> on|off | film vehicle remove <item> | "
+      "film vehicle remake <item> | film vehicle cue <item> explode <frame> | film vehicle uncue <item> <frame>";
   if (t.size() < 3) return protocol::Error(usage);
   std::string error;
   const std::string& verb = t[2];
@@ -316,6 +321,8 @@ std::string Film(const Tokens& t) {
     done = director::RecastVehicle(item, t[4], &error);
   } else if (verb == "show" && t.size() == 5 && (t[4] == "on" || t[4] == "off")) {
     done = director::ShowVehicle(item, t[4] == "on", &error);
+  } else if (verb == "engine" && t.size() == 5 && (t[4] == "on" || t[4] == "off")) {
+    done = director::SetVehicleEngine(item, t[4] == "on", &error);
   } else if (verb == "remove" && t.size() == 4) {
     done = director::RemoveVehicle(item, &error);
   } else if (verb == "cue" && t.size() == 6 && t[4] == "explode") {

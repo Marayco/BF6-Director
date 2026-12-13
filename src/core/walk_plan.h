@@ -193,6 +193,10 @@ WalkPick WalkPointAt(const std::vector<Walk>& walks, const CameraView& view, flo
 // The cycles of the game's (clip paths, core/anim_names ClipLoops: a C_ clip starts over) his legs
 // take along a walk the game does not walk him on: scrubbed, through a frozen or slowed world, or
 // off the navmesh. Empty: that gait has none.
+struct StanceTransition {
+  std::string path;
+  bool lowers = true;
+};
 struct Strides {
   std::string walk;
   std::string run;
@@ -202,6 +206,10 @@ struct Strides {
   int walk_length = 0;
   int run_length = 0;
   int crouch_length = 0;
+  StanceTransition stance;
+  int stance_length = 0;
+  std::string fast_walk;
+  int fast_walk_length = 0;
   const std::string& operator[](Gait gait) const { return gait == Gait::Run ? run : gait == Gait::Crouch ? crouch : walk; }
   int LengthOf(Gait gait) const { return gait == Gait::Run ? run_length : gait == Gait::Crouch ? crouch_length : walk_length; }
 };
@@ -213,6 +221,8 @@ struct StrideCycles {
   std::vector<std::string> walk;
   std::vector<std::string> run;
   std::vector<std::string> crouch;   // the crouched sneak (C_3P_<body>_Crouch_Sneak_...)
+  std::vector<StanceTransition> stance;
+  std::vector<std::string> fast_walk;
 };
 StrideCycles GameStrideCycles();
 // For each gait the first of its cycles `loaded` says can be played; empty where none can. The one

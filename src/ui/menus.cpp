@@ -163,6 +163,7 @@ void DirectorUi::DrawMenu(int menu) {
       MenuAction("toggle-timeline", "Timeline", panels_.timeline);
       MenuAction("toggle-right", "Properties", panels_.right);
       ImGui::Separator();
+      MenuAction("camera-monitor", "Camera monitor", camera_monitor_);
       MenuAction("guides", "Framing guides", guides_);
       MenuAction("camera-label", "Camera label", settings_.camera_label);
       MenuAction("aspect");
@@ -181,7 +182,7 @@ void DirectorUi::DrawMenu(int menu) {
     }
     case 3: {   // Timeline
       const bool cine = CinematicCamera(doc_->shot(), doc_->selected_id()) != nullptr;
-      MenuAction("cinematic", doc_->playing() ? "Stop playing" : "Play cinematic", false, cine || doc_->playing());
+      MenuAction("cinematic", doc_->cinematic() ? "Stop cinematic" : "Play cinematic", false, cine || doc_->cinematic());
       MenuAction("play", doc_->playing() ? "Pause" : "Play");
       MenuAction("record", "Record a take", false, host_->CanRecord());
       ImGui::Separator();

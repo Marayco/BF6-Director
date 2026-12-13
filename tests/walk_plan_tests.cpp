@@ -474,14 +474,17 @@ void AWalkTheGameGivesUpIsGlided() {
 // navmesh, his AI order's speed set to the gait, arrival radius 0.1 m): straight walks of 5, 10 and
 // 15 m took 2.6, 4.93 and 7.3 s walking (2.16 m/s), 2.2, 3.90 and 5.5 s running (3.06 m/s).
 void TheMeasuredGaitsTakeTheTimesMeasured() {
+  // Smooth cinematic stops (0.70 s walk/crouch, 0.90 s run) with the measured cruise speeds (2.16 / 3.06 m/s).
   const GaitTable gaits = MeasuredGaits();
-  CHECK_NEAR(WalkSeconds(10, gaits.walk), 4.93, 0.1);
-  CHECK_NEAR(WalkSeconds(5, gaits.walk), 2.6, 0.15);
-  CHECK_NEAR(WalkSeconds(15, gaits.walk), 7.3, 0.15);
-  CHECK_NEAR(WalkSeconds(10, gaits.run), 3.90, 0.1);
-  CHECK_NEAR(WalkSeconds(5, gaits.run), 2.2, 0.15);
-  CHECK_NEAR(WalkSeconds(15, gaits.run), 5.5, 0.15);
+  CHECK_NEAR(WalkSeconds(10, gaits.walk), 5.25, 0.1);
+  CHECK_NEAR(WalkSeconds(5, gaits.walk), 2.94, 0.15);
+  CHECK_NEAR(WalkSeconds(15, gaits.walk), 7.57, 0.15);
+  CHECK_NEAR(WalkSeconds(10, gaits.run), 4.16, 0.1);
+  CHECK_NEAR(WalkSeconds(5, gaits.run), 2.53, 0.15);
+  CHECK_NEAR(WalkSeconds(15, gaits.run), 5.80, 0.15);
   CHECK(gaits.run.speed > gaits.walk.speed);
+  CHECK(gaits.walk.slow_down >= 0.65f);
+  CHECK(gaits.run.slow_down >= 0.85f);
 }
 
 // Regression (2026-12-08): a walk he is glided along (scrubbed, frozen, slowed, off the navmesh)
@@ -1100,7 +1103,153 @@ void AGaitChangeKeepsHisStep() {
   CHECK_NEAR(WithStrides(shot, 60, table, bare, [](int, int) { return true; }, 300.0).items[0].clips[1].moment, 0.0, 1e-6);
 }
 
+void WalkAndRunOverlapInStep() {
+  const GaitTable table = MeasuredGaits();
+  Strides strides;
+  strides.walk = "C_Walk";
+  strides.run = "C_Run";
+  strides.walk_length = 168;
+  strides.run_length = 120;
+  for (const int fps : {24, 60}) {
+    for (bool into_run : {true, false}) {
+      const int second = 3;
+      Walk walk = MakeWalk(0, into_run ? Gait::Walk : Gait::Run, {{50, 0, 0}});
+      walk.gait_keys = {{second * fps, into_run ? Gait::Run : Gait::Walk}};
+      const Shot shot = ShotWith({walk});
+      const auto sample = [&](double time) {
+        return WithStrides(shot, fps, table, strides, [](int, int) { return true; }, time);
+      };
+      const auto velocity = [&](double seconds) {
+        return (DistanceAtOf(walk, seconds + 0.02, 50, table, fps) -
+                DistanceAtOf(walk, seconds - 0.02, 50, table, fps)) / 0.04;
+      };
+      const double from = into_run ? table.walk.speed : table.run.speed;
+      const double to = into_run ? table.run.speed : table.walk.speed;
+      CHECK_NEAR(velocity(second + 0.04), from, 0.045);
+      CHECK_NEAR(velocity(second + 0.25), (from + to) / 2, 0.035);
+      CHECK_NEAR(velocity(second + 0.46), to, 0.045);
+      ClipFollower follower;
+      const auto soldier = [](int) { return uint64_t{3}; };
+      const double start = second * fps;
+      const auto outgoing = into_run ? strides.walk : strides.run;
+      const auto incoming = into_run ? strides.run : strides.walk;
+      const double length = into_run ? strides.run_length : strides.walk_length;
+      double phase = -1;
+      for (double time : {start, start + 0.12 * fps, start + 0.24 * fps}) {
+        const Shot seen = sample(time);
+        const auto& clips = seen.items[0].clips;
+        const Clip& active = clips[1];
+        CHECK_EQ(active.label, incoming);
+        CHECK_EQ(active.fade.cue, outgoing);
+        CHECK_NEAR(active.fade.phase, std::fmod(active.moment, length) / length, 1e-8);
+        CHECK(phase != active.fade.phase);
+        phase = active.fade.phase;
+        const auto orders = follower.Tick(seen, time, fps, FilmPace::Running, soldier);
+        CHECK(orders.size() == 1 && orders[0].fade.cue == outgoing && orders[0].fade.phase == phase);
+        CHECK(follower.Tick(seen, time, fps, FilmPace::Standing, soldier).empty());
+      }
+      const Shot settled = sample(start + 0.55 * fps);
+      CHECK(settled.items[0].clips[1].fade.cue.empty());
+      const Shot scrubbed = sample(start + 0.24 * fps);
+      CHECK_NEAR(scrubbed.items[0].clips[1].fade.phase, phase, 1e-8);
+    }
+  }
+}
+
+void ExplicitWalkRunKeysBlendBetweenTheDiamonds() {
+  const auto gaits = MeasuredGaits();
+  for (const bool reverse : {false,true}) {
+    const Gait a = reverse ? Gait::Run : Gait::Walk, b = reverse ? Gait::Walk : Gait::Run;
+    Walk walk = MakeWalk(0,a,{{40,0,0}});
+    walk.gait_keys = {{286,a},{388,b}};
+    Strides strides;
+    strides.walk = "walk"; strides.walk_length = 168;
+    strides.fast_walk = "fast"; strides.fast_walk_length = 124;
+    strides.run = "run"; strides.run_length = 120;
+    const auto sample = [&](double frame) {
+      const auto shot = WithStrides(ShotWith({walk}),60,gaits,strides,[](int,int) { return true; },frame);
+      const auto& clips = shot.items.front().clips;
+      return clips.at(ClipAt(clips,frame));
+    };
+    CHECK_EQ(sample(286).label,strides[a]);
+    const auto mid = sample(337.25);
+    CHECK_EQ(mid.label,strides.fast_walk);
+    CHECK(mid.moment != sample(338).moment);
+    CHECK_EQ(sample(388).label,strides[b]);
+    CHECK_NEAR(sample(337.25).moment,mid.moment,1e-6);
+    // The previous clip stays live during the fade. Its feet must not
+    // change cadence on the exact sample where the new clip takes over.
+    const auto phase = [&](double frame) {
+      const Clip c = sample(frame);
+      return c.moment / (c.label == "walk" ? 168 : c.label == "fast" ? 124 : 120);
+    };
+    const auto step = [&](double frame) {
+      return std::remainder(phase(frame + 0.25) - phase(frame), 1.0);
+    };
+    for (double cut : {320.0,354.0}) {
+      CHECK(step(cut) > 0);
+      CHECK_NEAR(step(cut - 0.25), step(cut), 0.000025);
+    }
+    strides.fast_walk.clear();
+    CHECK_NEAR(step(336.75), step(337), 0.000025);
+    const auto at = [&](int frame) { return DistanceAtOf(walk,frame/60.0,40,gaits,60); };
+    CHECK_NEAR((at(338)-at(336))*30, (gaits.walk.speed+gaits.run.speed)/2,0.04);
+  }
+}
+
+void AWalkEasesIntoAndOutOfACrouch() {
+  const GaitTable table = Table();
+  Walk walk = MakeWalk(0, Gait::Walk, {{40, 0, 0}});
+  walk.gait_keys = {{180, Gait::Crouch}, {300, Gait::Walk}};
+  const Shot shot = ShotWith({walk});
+  Strides strides;
+  strides.walk = "C_Walk";
+  strides.crouch = "C_Crouch";
+  strides.stance = {"T_Stand_to_Crouch", true};
+  strides.stance_length = 80;
+  const auto leg = [&](const Shot& source, double frame, const Strides& loaded) {
+    const Shot seen = WithStrides(source, 60, table, loaded, {}, frame);
+    const std::vector<Clip>& clips = seen.items[0].clips;
+    const int index = ClipAt(clips, frame);
+    CHECK(index >= 0);
+    return index < 0 ? Clip{} : clips[static_cast<size_t>(index)];
+  };
+  CHECK_EQ(leg(shot, 179.0, strides).label, strides.walk);
+  CHECK_NEAR(leg(shot, 180.0, strides).moment, 0.0, 1e-6);
+  const Clip midway = leg(shot, 198.0, strides);
+  CHECK_EQ(midway.label, strides.stance.path);
+  CHECK_NEAR(midway.moment, 40.0, 1e-6);
+  CHECK_EQ(leg(shot, 216.0, strides).label, strides.crouch);
+  CHECK_NEAR(leg(shot, 300.0, strides).moment, 80.0, 1e-6);
+  CHECK_NEAR(leg(shot, 318.0, strides).moment, 40.0, 1e-6);
+  CHECK_EQ(leg(shot, 336.0, strides).label, strides.walk);
+
+  // Repeating the current gait is a useful mark for later edits, not a new stance.
+  Shot repeated = shot;
+  repeated.items[0].walks[0].gait_keys = {{180, Gait::Crouch}, {184, Gait::Crouch},
+                                         {300, Gait::Walk}, {304, Gait::Walk}};
+  for (double frame : {184.0, 198.0, 216.0, 304.0, 318.0, 336.0}) {
+    const Clip expected = leg(shot, frame, strides);
+    const Clip actual = leg(repeated, frame, strides);
+    CHECK_EQ(actual.label, expected.label);
+    CHECK_NEAR(actual.moment, expected.moment, 1e-6);
+  }
+
+  Shot close_keys = shot;
+  close_keys.items[0].walks[0].gait_keys[1].at = 186;
+  CHECK_EQ(leg(close_keys, 184.0, strides).label, strides.stance.path);
+  CHECK_EQ(leg(close_keys, 185.0, strides).label, strides.crouch);
+  strides.stance = {"T_CrouchToStand", false};
+  CHECK_NEAR(leg(shot, 180.0, strides).moment, 80.0, 1e-6);
+  CHECK_NEAR(leg(shot, 300.0, strides).moment, 0.0, 1e-6);
+  strides.stance_length = 0;
+  CHECK_EQ(leg(shot, 180.0, strides).label, strides.crouch);
+}
+
 int main() {
+  WalkAndRunOverlapInStep();
+  ExplicitWalkRunKeysBlendBetweenTheDiamonds();
+  AWalkEasesIntoAndOutOfACrouch();
   AGaitChangeKeepsHisStep();
   AWalkChangesGaitWhereItIsKeyed();
   AKeyedWalkHasAStrideForEachGait();

@@ -1,4 +1,5 @@
 #include "core/camera_rig.h"
+#include "core/performance.h"
 
 #include <algorithm>
 #include <cmath>
@@ -148,11 +149,15 @@ SubjectAt PlannedSubject(const Item& actor, double time, const PlanSource& sourc
     place.heading = source.facing && source.facing(actor.id, &heading) ? heading : 0.0f;
     out.planned = false;
   }
+  const Clip* death = DeathAt(actor, time);
   if (!actor.walks.empty()) {
-    const Stand stand = StandAt(actor.walks, MarkOf(actor), place.heading, time, fps, source.gaits);
+    const Stand stand = StandAt(actor.walks, MarkOf(actor), place.heading, death ? death->start : time, fps, source.gaits);
     for (int i = 0; i < 3; ++i) place.position[i] = stand.position[i];
     place.heading = stand.heading;
   }
+  if (death && source.blast) source.blast(*death, time, place.position);
+  if (death && source.travel_of && death->label.find("Explosion") != std::string::npos)
+    place.position[1] += FallHeight(source.travel_of(death->label), *death, time, fps);
   if (source.travel_of && !actor.clips.empty()) {
     place = Moved(place, TravelAlong(actor.clips, time, fps, source.travel_of));
   }

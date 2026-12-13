@@ -233,6 +233,27 @@ std::vector<ClipFolderNode> ClipFolders(const std::vector<std::string>& names) {
   return tree;
 }
 
+bool ClipCurated(const std::string& name, int sixtieths) {
+  if (sixtieths > 0 && sixtieths < 24) return false;
+  if (SectionOf(name) == ClipSection::FirstPerson) return false;
+  const std::string lower_name = LowerCopy(name);
+  const std::string lower_short = LowerCopy(ClipShortName(name));
+  const auto starts = [](const std::string& text, const char* prefix) {
+    const size_t n = std::strlen(prefix);
+    return text.size() >= n && text.compare(0, n, prefix) == 0;
+  };
+  for (const char* prefix : {"t_", "p_", "hposes_", "adtv_", "cadtv_", "tadtv_", "padtv_", "ladtv_", "padd_", "1p_", "test_"}) {
+    if (starts(lower_short, prefix)) return false;
+  }
+  for (const char* bad : {"_deprecated", "deprecated/", "placeholder", "tinysteps", "_face", "/face/", "vehicleanim",
+                          "condor", "hind", "mh47", "_1p_", "/1p/", "_pose_", "/poses/", "swim", "parachute",
+                          "ladder", "zipline", "openseat", "externalseat", "anyseat", "driver", "gunner", "steering",
+                          "proneonback", "additive", "_adtv", "/transitions/", "_trans_"}) {
+    if (lower_name.find(bad) != std::string::npos) return false;
+  }
+  return true;
+}
+
 namespace {
 
 // --- titles -------------------------------------------------------------------------------------

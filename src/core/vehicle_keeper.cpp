@@ -5,14 +5,90 @@
 
 namespace bf6d {
 
+void ExportPositionCorrection::Begin(uint64_t frame_epoch, int64_t now_ns) {
+  if (epoch == frame_epoch && next_sample) return;
+  epoch = frame_epoch;
+  next_sample = now_ns + 45'000'000;  // allow the previous frame's pose to propagate
+}
+
+void ExportPositionCorrection::Observe(const float wanted[3], const float actual[3], int64_t now_ns, bool flies) {
+  if (!next_sample || now_ns < next_sample) return;
+  const float dx = wanted[0] - actual[0], dy = wanted[1] - actual[1], dz = wanted[2] - actual[2];
+  const float miss = std::sqrt(dx * dx + dy * dy + dz * dz);
+  // Never chase a teleport, a missing read or a flight that is still lifting.
+  if (!std::isfinite(miss) || miss > (flies ? 2.0f : 0.30f) || miss < 0.02f) return;
+  next_sample = now_ns + 45'000'000;
+  const float gain = std::min(0.8f, 0.40f / miss);
+  float length2 = 0;
+  for (int i = 0; i < 3; ++i) {
+    if (i == 1 && !flies) continue;  // never change the road contact height
+    offset[i] += gain * (wanted[i] - actual[i]);
+    length2 += offset[i] * offset[i];
+  }
+  // A banking helicopter can have a persistent 1.8 m origin offset.
+  // Limit compensation to the same radius as a valid flight sample.
+  // This does not relax the 5 cm check against the authored position.
+  const float limit = flies ? 2.0f : 0.15f;
+  if (length2 > limit * limit) {
+    const float scale = limit / std::sqrt(length2);
+    for (float& value : offset) value *= scale;
+  }
+}
+
 double ClockFrame(const VehicleClock& clock, int64_t now_ns) {
   const int64_t since = std::clamp<int64_t>(now_ns - clock.wall_ns, 0, kClockReachNs);
   return clock.frame + clock.rate * static_cast<double>(since) / 1e9;
 }
 
-HoldWay HoldWayOf(bool has_track, double rate, int64_t ns_since_pose_change, bool flies) {
+double VehicleMotionRate(const VehicleClock& clock, int track_fps, int64_t now_ns) {
+  if (track_fps <= 0) return 0.0;
+  if (clock.exporting) return static_cast<double>(track_fps);
+  if (clock.rate > 0.0 && now_ns - clock.wall_ns <= kClockReachNs) return static_cast<double>(track_fps);
+  return 0.0;
+}
+
+void ResetScrubMotion(ScrubMotion* state) {
+  if (state) *state = ScrubMotion{};
+}
+
+double VehicleScrubRate(ScrubMotion* state, double frame, int track_fps, int64_t now_ns) {
+  if (!state || track_fps <= 0 || !std::isfinite(frame)) return 0.0;
+  if (!state->has) {
+    state->frame = frame;
+    state->at_ns = now_ns;
+    state->rate = 0.0;
+    state->has = true;
+    return 0.0;
+  }
+  const double df = frame - state->frame;
+  const int64_t dt_ns = now_ns - state->at_ns;
+  if (std::fabs(df) > 1e-4) {
+    const double dt = std::clamp(static_cast<double>(dt_ns) / 1e9, 1.0 / 240.0, 0.25);
+    const double limit = static_cast<double>(track_fps) * 4.0;
+    const double inst = std::clamp(df / dt, -limit, limit);
+    const bool same_dir = (state->rate > 0.0 && inst > 0.0) || (state->rate < 0.0 && inst < 0.0);
+    state->rate = (same_dir && dt_ns <= kScrubStopNs) ? 0.5 * state->rate + 0.5 * inst : inst;
+    state->frame = frame;
+    state->at_ns = now_ns;
+    return state->rate;
+  }
+  if (dt_ns > kScrubStopNs) state->rate = 0.0;
+  return state->rate;
+}
+
+float MotionWorldScale(float world, float speed, bool needs_motion) {
+  const float scale = world * speed;
+  if (!(scale > 0.0f) || !std::isfinite(scale)) return 0.0f;
+  return needs_motion && scale <= 0.25f ? kMotionWorldScale : scale;
+}
+
+double WheelRateFactor(float requested, float actual) {
+  return requested > 0 && actual > requested ? static_cast<double>(requested) / actual : 1.0;
+}
+
+HoldWay HoldWayOf(bool has_track, double rate, int64_t ns_since_pose_change, bool flies, bool exporting) {
   if (!has_track) return HoldWay::Still;
-  if (flies) return HoldWay::Moving;
+  if (flies || exporting) return HoldWay::Moving;
   return rate != 0 || ns_since_pose_change < kSettlesAfterNs ? HoldWay::Moving : HoldWay::Still;
 }
 
@@ -42,6 +118,10 @@ bool VehiclePosedWithin(const float wanted[3], const float wanted_turn[4], const
   const double z = a[3] * b[2] - a[0] * b[1] + a[1] * b[0] - a[2] * b[3];
   const double angle = 2 * std::atan2(std::sqrt(x * x + y * y + z * z), std::fabs(w));
   return angle <= radians;
+}
+
+bool ShouldRespawnOnTrackDrop(bool was_flying, bool has_track, bool flies) {
+  return was_flying && (!has_track || !flies);
 }
 
 void BeginVehicleFight(VehicleFight* fight, double lift_at) { *fight = VehicleFight{lift_at}; }

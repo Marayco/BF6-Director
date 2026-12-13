@@ -82,6 +82,20 @@ void TheRateAndTheSpeed() {
   plan = PlanExport(ExportSettings{}, slow);
   CHECK_NEAR(plan.step, 0.25, 1e-9);
   CHECK_EQ(plan.frames, 961);
+  // The editor supplies a float. At a tenth of the speed the last camera key
+  // lands on sample 2400 at 60 fps and 1200 at 30 fps, counting from zero.
+  slow.film_speed = 0.1f;
+  plan = PlanExport(ExportSettings{}, slow);
+  CHECK_EQ(plan.frames, 2401);
+  CHECK_NEAR(plan.first + (plan.frames - 1) * plan.step, plan.last, 1e-9);
+  CHECK_EQ(PlanExport(thirty, slow).frames, 1201);
+  slow.film_speed = 0.05f;
+  CHECK_EQ(PlanExport(thirty, slow).frames, 2401);
+  slow.film_speed = 0.10001f;   // a genuinely different speed still ends between samples
+  CHECK_EQ(PlanExport(thirty, slow).frames, 1200);
+  slow.camera_keys = {0, 1000000000};
+  slow.film_length = 1000000001;
+  CHECK(!PlanExport(thirty, slow).ok);   // too many output frames for the writer
   thirty.fps = 1000;   // brought into its range
   CHECK_EQ(PlanExport(thirty, Source()).fps, kExportFpsMost);
 }

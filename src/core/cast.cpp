@@ -159,6 +159,42 @@ bool Project(const CameraView& view, const Axes& axes, float aspect, const float
 
 }  // namespace
 
+bool PictureSegment(const CameraView& view, float aspect, const float a[3], const float b[3], float uv[4]) {
+  const Axes axes = AxesOf(view);
+  // Homogeneous coordinates with the origin at the centre of the image.
+  double p[2][3];
+  for (int i = 0; i < 2; ++i) {
+    const float* v = i ? b : a;
+    const float to[3] = {v[0] - view.position[0], v[1] - view.position[1], v[2] - view.position[2]};
+    p[i][0] = Dot(to, axes.right) / (axes.tall * Wide(aspect));
+    p[i][1] = -Dot(to, axes.up) / axes.tall;
+    p[i][2] = -Dot(to, axes.back);
+  }
+  double lo = 0, hi = 1;
+  const auto cut = [&](double x, double y) {
+    if (x < 0 && y < 0) return false;
+    if (x < 0) lo = std::max(lo, x / (x - y));
+    if (y < 0) hi = std::min(hi, x / (x - y));
+    return lo <= hi;
+  };
+  if (!cut(p[0][2] - kNearest, p[1][2] - kNearest)) return false;
+  for (int axis = 0; axis < 2; ++axis) {
+    for (int sign : {-1, 1}) {
+      if (!cut(p[0][2] + sign * p[0][axis], p[1][2] + sign * p[1][axis])) return false;
+    }
+  }
+  for (int i = 0; i < 2; ++i) {
+    const double f = i ? hi : lo;
+    const auto at = [&](int j) { return p[0][j] + (p[1][j] - p[0][j]) * f; };
+    for (int axis = 0; axis < 2; ++axis) {
+      const double n = 0.5 + 0.5 * at(axis) / at(2);
+      if (!std::isfinite(n)) return false;
+      uv[2 * i + axis] = static_cast<float>(n);
+    }
+  }
+  return true;
+}
+
 bool PictureOf(const CameraView& view, float aspect, const float world[3], float* u, float* v) {
   const Axes axes = AxesOf(view);
   float x = 0, y = 0, depth = 0;
@@ -493,14 +529,18 @@ WeaponLook WeaponSeen(bool in_hands, int as_it_is_ms, int quiet_ms) {
 
 namespace {
 
-// The best of `slots` for a soldier of `kit`, the spawner `skip` left out. `ordinary_kit` is the
-// level's ordinary soldier's (CommonestKit of all its spawners, `skip` among them).
+// The best of `slots` for a soldier of `kit`, the spawners in `skip` left out. `ordinary_kit` is the
+// level's ordinary soldier's (CommonestKit of all its spawners, `skip` among them). Spawners under
+// kSpawnerMaxAlive always beat full ones (ServerDiceAISpawnerEntity refuses spawns once it holds 4),
+// and among equally good spawners the one with fewer living soldiers wins to spread actors across spawners.
 bool ChooseAmong(const std::vector<SpawnerSlot>& slots, std::string_view kit, std::string_view ordinary_kit,
-                 uint64_t skip, SlotChoice* out) {
+                 const std::vector<uint64_t>& skip, SlotChoice* out) {
   if (kit.empty()) return false;
   int best = -1;
+  int best_alive = 1 << 20;
   for (const SpawnerSlot& slot : slots) {
-    if (!slot.ready || slot.id == 0 || (skip != 0 && slot.id == skip)) continue;
+    if (!slot.ready || slot.id == 0) continue;
+    if (std::find(skip.begin(), skip.end(), slot.id) != skip.end()) continue;
     SlotChoice choice;
     choice.spawner = slot.id;
     choice.swap_kit = slot.kit != kit;
@@ -512,12 +552,14 @@ bool ChooseAmong(const std::vector<SpawnerSlot>& slots, std::string_view kit, st
     choice.kits = slot.kits;
     const bool only_ours = slot.ours >= slot.alive;
     const bool proven = slot.kits == Kits::Given && slot.arms == Arms::Armed;
-    const int worth = (slot.kits != Kits::Ignored ? 512 : 0) + (choice.ordinary ? 256 : 0) + (slot.walks ? 0 : 128) +
-                      (slot.arms != Arms::Unarmed ? 64 : 0) + (choice.alone ? 32 : 0) + (proven ? 16 : 0) +
-                      (slot.arms == Arms::Armed ? 8 : 0) + (slot.kits == Kits::Given ? 4 : 0) + (only_ours ? 2 : 0) +
-                      (choice.swap_kit ? 0 : 1);
-    if (worth > best) {
+    const bool has_room = slot.alive < kSpawnerMaxAlive;
+    const int worth = (has_room ? 1024 : 0) + (slot.kits != Kits::Ignored ? 512 : 0) + (choice.ordinary ? 256 : 0) +
+                      (slot.walks ? 0 : 128) + (slot.arms != Arms::Unarmed ? 64 : 0) + (choice.alone ? 32 : 0) +
+                      (proven ? 16 : 0) + (slot.arms == Arms::Armed ? 8 : 0) + (slot.kits == Kits::Given ? 4 : 0) +
+                      (only_ours ? 2 : 0) + (choice.swap_kit ? 0 : 1);
+    if (worth > best || (worth == best && slot.alive < best_alive)) {
       best = worth;
+      best_alive = slot.alive;
       *out = choice;
     }
   }
@@ -527,7 +569,12 @@ bool ChooseAmong(const std::vector<SpawnerSlot>& slots, std::string_view kit, st
 }  // namespace
 
 bool ChooseSlot(const std::vector<SpawnerSlot>& slots, std::string_view kit, SlotChoice* out) {
-  return ChooseAmong(slots, kit, CommonestKit(slots), 0, out);
+  return ChooseAmong(slots, kit, CommonestKit(slots), {}, out);
+}
+
+bool ChooseSlot(const std::vector<SpawnerSlot>& slots, std::string_view kit, const std::vector<uint64_t>& skip,
+                SlotChoice* out) {
+  return ChooseAmong(slots, kit, CommonestKit(slots), skip, out);
 }
 
 Kits KitsSeen(Kits known, bool given, bool ours) {
@@ -554,7 +601,7 @@ bool WorthMakingAgain(const std::vector<SpawnerSlot>& slots, uint64_t spawner, s
   const std::string ordinary_kit = CommonestKit(slots);
   const bool ordinary = !his->kit.empty() && his->kit == ordinary_kit;
   SlotChoice next;
-  return ChooseAmong(slots, kit, ordinary_kit, spawner, &next) &&
+  return ChooseAmong(slots, kit, ordinary_kit, {spawner}, &next) &&
          Promise(next.kits, next.ordinary, next.arms) > Promise(his->kits, ordinary, his->arms);
 }
 
@@ -574,6 +621,25 @@ std::string CommonestKit(const std::vector<SpawnerSlot>& slots) {
 }
 
 bool MayUnspawn(const SpawnerSlot& slot) { return slot.alive > 0 && slot.ours >= slot.alive; }
+
+uint64_t ChooseReclaimSpawner(const std::vector<SpawnerSlot>& slots, const std::vector<uint64_t>& skip) {
+  const std::string ordinary_kit = CommonestKit(slots);
+  uint64_t best = 0;
+  int best_score = -1;
+  int best_alive = 1 << 20;
+  for (const SpawnerSlot& slot : slots) {
+    if (slot.id == 0 || slot.alive <= 0 || slot.ours > 0) continue;
+    if (std::find(skip.begin(), skip.end(), slot.id) != skip.end()) continue;
+    const bool ordinary = !ordinary_kit.empty() && slot.kit == ordinary_kit;
+    const int score = (ordinary ? 4 : 0) + (slot.ready ? 2 : 0) + (slot.walks ? 1 : 0);
+    if (score > best_score || (score == best_score && slot.alive < best_alive)) {
+      best = slot.id;
+      best_score = score;
+      best_alive = slot.alive;
+    }
+  }
+  return best;
+}
 
 CastPlan PlanCast(const std::vector<CastActor>& actors, const std::vector<CastSoldier>& made, uint64_t keep) {
   CastPlan plan;
@@ -733,9 +799,9 @@ uint64_t PairServer(uint64_t client, const float client_position[3], const std::
 }
 
 Carry CarryTravel(const TravelStep& step) {
-  if (step.moved > kGlideReach || step.off > kGlideReach) return Carry::Jump;
+  if (step.moved > kGlideReach || step.off > kGlideReach || step.below_floor > 0.15f) return Carry::Jump;
   if (step.moved > kGlideMoved || step.turned > kGlideTurned) return Carry::Glide;
-  if (step.off > kTravelOff || step.turned_off > kTravelTurnedOff) return Carry::Glide;
+  if (step.off > kTravelOff || step.turned_off > kTravelTurnedOff || step.height_off > kTravelOff) return Carry::Glide;
   return Carry::Nothing;
 }
 

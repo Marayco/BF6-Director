@@ -24,6 +24,23 @@ bool PortraitCell(int cell, float uv0[2], float uv1[2]) {
   return true;
 }
 
+bool VehiclePreviewCellOrigin(int cell, int* x, int* y) {
+  if (cell < 0 || cell >= kVehiclePreviewCells) return false;
+  *x = (cell % kVehiclePreviewColumns) * kVehiclePreviewWidth;
+  *y = (cell / kVehiclePreviewColumns) * kVehiclePreviewHeight;
+  return true;
+}
+
+bool VehiclePreviewCell(int cell, float uv0[2], float uv1[2]) {
+  int x = 0, y = 0;
+  if (!VehiclePreviewCellOrigin(cell, &x, &y)) return false;
+  uv0[0] = static_cast<float>(x) / kVehiclePreviewSheetWidth;
+  uv0[1] = static_cast<float>(y) / kVehiclePreviewSheetHeight;
+  uv1[0] = static_cast<float>(x + kVehiclePreviewWidth) / kVehiclePreviewSheetWidth;
+  uv1[1] = static_cast<float>(y + kVehiclePreviewHeight) / kVehiclePreviewSheetHeight;
+  return true;
+}
+
 bool MakePortrait(const uint8_t* rgb, uint32_t width, uint32_t height, float u0, float v0, float u1, float v1,
                   std::vector<uint8_t>* out) {
   if (!rgb || width == 0 || height == 0 || !out) return false;

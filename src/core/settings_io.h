@@ -24,10 +24,13 @@ namespace bf6d {
 constexpr float kInterfaceSizeLeast = 0.5f;
 constexpr float kInterfaceSizeMost = 1.5f;
 
+enum class PathOverlayMode { Selected, Always, Transparent };
+
 struct Settings {
   Keymap keys;
   float interface_size = 1.0f;
   bool camera_label = true;   // the camera's name and lens in the corner of the picture
+  PathOverlayMode path_overlays = PathOverlayMode::Selected;
   bool motion = true;         // the editor's small motions: pages, tabs, switches, menus, windows opening
   uint32_t accent = kDefaultAccent;   // 0xRRGGBB: the colour of where you are (core/accent.h)
   // R: the picked actors turn with the mouse at once until R again; false, R makes a drag turn them.

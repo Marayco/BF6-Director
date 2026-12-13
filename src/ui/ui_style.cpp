@@ -6,6 +6,7 @@
 #include <cmath>
 
 #include "core/accent.h"
+#include "core/vehicle_kinds.h"
 #include "imgui_internal.h"
 
 namespace bf6d::ui {
@@ -409,6 +410,22 @@ void DrawTextFit(ImDrawList* list, ImFont* font, ImVec2 pos, float max_width, Im
 // --- icons ---------------------------------------------------------------------------------
 // Drawn as vectors on a 16-unit grid, so they stay sharp at every scale and need no atlas.
 
+Icon VehicleIcon(const std::string& kit) {
+  VehicleKind kind;
+  if (!ParseVehicleKind(kit, &kind)) return Icon::Vehicle;
+  switch (kind.group) {
+    case VehicleGroup::Tanks: return Icon::Tank;
+    case VehicleGroup::Helicopters: return Icon::Helicopter;
+    case VehicleGroup::Jets: return Icon::Jet;
+    case VehicleGroup::Cars: return Icon::Car;
+    case VehicleGroup::Guns: return Icon::Stationary;
+    case VehicleGroup::Other:
+      if (kind.model == "Drone") return Icon::Drone;
+      return kind.model == "RHIB" ? Icon::Boat : Icon::Vehicle;
+  }
+  return Icon::Vehicle;
+}
+
 void DrawIcon(ImDrawList* list, Icon icon, ImVec2 center, float size, ImU32 colour) {
   const float u = size / 16.0f;
   const float stroke = std::max(1.0f, std::round(u * 1.5f));
@@ -548,6 +565,45 @@ void DrawIcon(ImDrawList* list, Icon icon, ImVec2 center, float size, ImU32 colo
       list->PathFillConvex(colour);
       break;
     case Icon::Vehicle:
+      list->AddCircle(p(8, 8), 5.5f * u, colour, 16, stroke);
+      list->AddCircleFilled(p(8, 8), 1.6f * u, colour, 8);
+      break;
+    case Icon::Tank:
+      list->AddRectFilled(p(2, 7.5f), p(14, 10), colour, u);
+      list->AddRectFilled(p(4, 4), p(10, 8), colour, u * 1.5f);
+      list->AddLine(p(9, 5.5f), p(15, 5.5f), colour, stroke);
+      list->AddRect(p(2.5f, 10), p(13.5f, 13), colour, 1.5f * u, 0, u * 1.4f);
+      break;
+    case Icon::Jet:
+      list->AddTriangleFilled(p(8, 0.5f), p(9.6f, 7), p(6.4f, 7), colour);
+      list->AddRectFilled(p(6.5f, 6), p(9.5f, 13), colour);
+      list->AddTriangleFilled(p(8, 4), p(15, 10), p(1, 10), colour);
+      list->AddTriangleFilled(p(8, 10), p(12, 14.5f), p(4, 14.5f), colour);
+      break;
+    case Icon::Car:
+      list->AddQuad(p(3, 8), p(5, 4), p(10, 4), p(13, 8), colour, 1.5f * u);
+      list->AddRectFilled(p(1, 7.5f), p(15, 11.5f), colour, 1.5f * u);
+      for (float x : {4.0f, 12.0f}) list->AddCircleFilled(p(x, 11.5f), 1.7f * u, colour, 10);
+      break;
+    case Icon::Boat:
+      list->AddQuadFilled(p(1, 8), p(15, 7), p(12, 12), p(4, 12), colour);
+      list->AddRectFilled(p(5, 4), p(10, 8), colour, u);
+      list->AddLine(p(2, 14), p(14, 14), colour, u);
+      break;
+    case Icon::Drone:
+      list->AddLine(p(4, 4), p(12, 12), colour, stroke);
+      list->AddLine(p(4, 12), p(12, 4), colour, stroke);
+      for (float x : {3.5f, 12.5f}) {
+        for (float y : {3.5f, 12.5f}) list->AddCircle(p(x, y), 2.0f * u, colour, 12, u * 1.4f);
+      }
+      break;
+    case Icon::Stationary:
+      list->AddRectFilled(p(2, 4), p(9, 8), colour, u);
+      list->AddLine(p(8, 5.5f), p(15, 5.5f), colour, stroke);
+      list->AddLine(p(7, 7), p(3, 13), colour, stroke);
+      list->AddLine(p(7, 7), p(11, 13), colour, stroke);
+      break;
+    case Icon::Helicopter:
       // A helicopter in profile: rotor, cabin, tail boom, skid.
       list->AddLine(p(2, 3.6f), p(13, 3.6f), colour, stroke);
       list->AddLine(p(7.5f, 3.6f), p(7.5f, 5.6f), colour, stroke);

@@ -813,6 +813,25 @@ void TestAVehiclesCuesAreWrittenAndRead() {
   CHECK(ItemOf(odd, 0, 1).cues.empty());
 }
 
+// A vehicle's engine is on unless the film says off: only an engine switched off is written, and a film
+// without the word reads every engine on. Fails if an older film's helicopters come back with still rotors.
+void TestAVehiclesEngineIsWrittenOnlyWhenOff() {
+  Film film = GameFilm();
+  Item heli = NewItem(3, ItemKind::Vehicle, "UH-60 Black Hawk");
+  CHECK(heli.engine);
+  film.shots[0].items.push_back(heli);
+  CHECK(!Has(FilmToText(film), "engine"));
+  CHECK(ItemOf(Opened(FilmToText(film)), 0, 1).engine);
+  CHECK(!Has(FilmToText(film), "spin_out"));
+  film.shots[0].items.back().spin_out = 415;
+  CHECK(ItemOf(Opened(FilmToText(film)), 0, 1).spin_out == 415);
+  film.shots[0].items.back().engine = false;
+  const std::string text = FilmToText(film);
+  CHECK(Has(text, "\"engine\": false"));
+  CHECK(!ItemOf(Opened(text), 0, 1).engine);
+  CHECK(ItemOf(Opened(OneShot("{\"id\": 2, \"kind\": \"vehicle\"}")), 0, 0).engine);
+}
+
 void TestAFilmWithoutDrivesWritesNone() {
   CHECK(!Has(FilmToText(GameFilm()), "drives"));
   CHECK(!Has(FilmToText(GameFilm()), "rolling"));
@@ -973,6 +992,23 @@ void TestARigWithoutItsActorIsItsOwn() {
 }  // namespace
 
 int main() {
+  {
+    bf6d::Document doc(bf6d::GameFilm());
+    doc.SetFilePath("scene.bf6film");
+    doc.MarkRecovered();
+    CHECK(doc.dirty());
+    doc.MarkSaved();
+    CHECK(!doc.dirty());
+    bf6d::Film film;
+    std::string name, error;
+    CHECK(bf6d::FilmFromText(bf6d::FilmToText(doc.film(), &doc.file_path()), &film, &error, &name));
+    CHECK(name == "scene.bf6film");
+    CHECK(bf6d::FilmToText(film).find("recovery_file") == std::string::npos);
+    doc = bf6d::Document(bf6d::GameFilm());
+    CHECK(doc.file_path().empty());
+    CHECK(bf6d::FilmFromText(bf6d::FilmToText(doc.film(), &doc.file_path()), &film, &error, &name));
+    CHECK(name.empty());
+  }
   TestAFilmComesBackAsItWas();
   TestTheGameFilmComesBack();
   TestTheFileAsWritten();
@@ -996,6 +1032,7 @@ int main() {
   TestWalksAreReadInOrderAndWhatIsNotAWalkIsLeftOut();
   TestAVehiclesDrivesAreWrittenAndRead();
   TestAVehiclesCuesAreWrittenAndRead();
+  TestAVehiclesEngineIsWrittenOnlyWhenOff();
   TestAFilmWithoutDrivesWritesNone();
   TestDrivesAreReadInOrderAndHeldInRange();
   TestDrivesOfAnythingButAVehicleAreLeftOut();

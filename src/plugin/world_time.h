@@ -22,8 +22,14 @@ struct State {
   float scale = 1.0f;       // what it is held at (0 when frozen)
   float resume = 1.0f;      // what a frozen world goes back to
   float game = 1.0f;        // the host's own value, for Restore
-  bool breathing = false;   // frozen, and let run a little for the stage's work (Breathe)
-  float timescale = 1.0f;   // what the scale is multiplied by when written (SetTimescale)
+  bool breathing = false;          // frozen, and let run a little for the stage's work (Breathe)
+  bool timeline_frozen = false;   // paused on a vehicle explosion or settled flight: simulation and emitters held still
+  bool effects_only = false;      // a replacement aircraft is still lifting under a paused effect
+  float timescale = 1.0f;          // what the scale is multiplied by when written (SetTimescale)
+  bool effect_window = false;     // normal simulation under a fast timeline around a burst
+  // The requested clock still drives film poses and wheel travel if the solver needs extra time.
+  float motion_scale() const { return held && !stopped() ? scale * timescale : value; }
+  bool stopped() const { return frozen || timeline_frozen; }
 };
 
 // Call once after the plugin has identified its host.
@@ -47,8 +53,8 @@ bool Step(int steps, std::string* error);
 // The film's playback speed (core/film.h Document::speed, host_timescale): what is written is the
 // scale times it, so a world at 1 runs at the film's speed. A frozen world stays frozen, a breath
 // keeps its own pace; the scale itself (and what the World page shows) does not change.
-bool SetTimescale(float timescale, std::string* error);
-float Timescale();
+bool SetTimescale(float timescale, bool needs_motion, std::string* error, bool effect_window = false,
+                  bool cleaning = false);
 // Back to the host's own value. True when there was nothing to put back, too.
 bool Restore(std::string* error);
 // A frozen world takes a breath: for milliseconds from now it runs at a 200th of its speed, and
@@ -67,6 +73,10 @@ void Breathe(int milliseconds);
 bool Pass(float seconds, float pace = 0.1f);
 // The breath ends at most milliseconds from now: the work it was taken for is done.
 void Settle(int milliseconds);
+// Holds both SimulationTime and EmitterSystem.TimeScale at 0 while the film stands paused on a
+// vehicle explosion or settled aircraft, without changing the user's World > Frozen setting. Off restores both cleanly.
+void SetTimelineFreeze(bool on, bool effects_only = false);
+bool TimelineFrozen();
 // How it stands. Cheap enough for every frame of the editor: the time scale is read where it
 // was found last, for up to a second and while it reads as one, rather than looked up again.
 State Get();

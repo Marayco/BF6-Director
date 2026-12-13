@@ -119,4 +119,120 @@ bool ReadUpdateGate(const uint8_t* code, size_t size, uint64_t* original, Update
   return false;
 }
 
+namespace {
+
+// MotionMachineBody::slot14 (IsActive, 0x143C2CC50) gate, 153 bytes:
+//    0  48 85 C9                         test rcx, rcx
+//    3  74 5A                            jz skip (95)
+//    5  83 B9 68 1E 00 00 00             cmp dword [rcx + 0x1E68], 0
+//   12  7C 16                            jl fallback (36)
+//   14  48 83 B9 B0 17 00 00 00          cmp qword [rcx + 0x17B0], 0
+//   22  74 47                            jz skip (95)
+//   24  48 83 B9 58 1E 00 00 00          cmp qword [rcx + 0x1E58], 0
+//   32  74 3D                            jz skip (95)
+//   34  EB 2F                            jmp pass (83)
+//   36  48 8B 91 C0 12 00 00  fallback:  mov rdx, [rcx + 0x12C0]
+//   43  48 85 D2                         test rdx, rdx
+//   46  74 2F                            jz skip (95)
+//   48  48 8B 42 30                      mov rax, [rdx + 0x30]
+//   52  48 85 C0                         test rax, rax
+//   55  74 26                            jz skip (95)
+//   57  48 8B 40 28                      mov rax, [rax + 0x28]
+//   61  48 85 C0                         test rax, rax
+//   64  74 1D                            jz skip (95)
+//   66  48 83 B8 68 0C 00 00 00          cmp qword [rax + 0x0C68], 0
+//   74  74 13                            jz skip (95)
+//   76  48 83 7A 38 00                   cmp qword ptr [rdx + 0x38], 0
+//   81  74 0C                            jz skip (95)
+//   83  48 B8 <original>          pass:  mov rax, original
+//   93  FF E0                            jmp rax
+//   95  0F 31                     skip:  rdtsc
+//   97  48 C1 E2 20                      shl rdx, 32
+//  101  48 09 C2                         or rdx, rax
+//  104  49 89 D0                         mov r8, rdx
+//  107  48 B8 <counters>                 mov rax, counters
+//  117  F0 48 FF 00                      lock inc qword [rax]
+//  121  48 89 48 08                      mov [rax + 8], rcx
+//  125  48 8B 14 24                      mov rdx, [rsp]
+//  129  48 89 50 10                      mov [rax + 16], rdx
+//  133  65 48 8B 14 25 48 00 00 00       mov rdx, gs:[0x48]
+//  142  48 89 50 18                      mov [rax + 24], rdx
+//  146  4C 89 40 20                      mov [rax + 32], r8
+//  150  31 C0                            xor eax, eax
+//  152  C3                               ret
+constexpr size_t kBodyGateLength = 153;
+constexpr size_t kBodyOriginalOffset = 85;
+constexpr size_t kBodyCountersOffset = 109;
+
+constexpr uint8_t kBodyHead[85] = {
+    0x48, 0x85, 0xC9,                                      // test rcx, rcx
+    0x74, 0x5A,                                            // jz skip
+    0x83, 0xB9, 0x68, 0x1E, 0x00, 0x00, 0x00,              // cmp dword [rcx+0x1E68], 0
+    0x7C, 0x16,                                            // jl fallback
+    0x48, 0x83, 0xB9, 0xB0, 0x17, 0x00, 0x00, 0x00,        // cmp qword [rcx+0x17B0], 0
+    0x74, 0x47,                                            // jz skip
+    0x48, 0x83, 0xB9, 0x58, 0x1E, 0x00, 0x00, 0x00,        // cmp qword [rcx+0x1E58], 0
+    0x74, 0x3D,                                            // jz skip
+    0xEB, 0x2F,                                            // jmp pass
+    0x48, 0x8B, 0x91, 0xC0, 0x12, 0x00, 0x00,              // fallback: mov rdx, [rcx+0x12C0]
+    0x48, 0x85, 0xD2,                                      // test rdx, rdx
+    0x74, 0x2F,                                            // jz skip
+    0x48, 0x8B, 0x42, 0x30,                                // mov rax, [rdx+0x30]
+    0x48, 0x85, 0xC0,                                      // test rax, rax
+    0x74, 0x26,                                            // jz skip
+    0x48, 0x8B, 0x40, 0x28,                                // mov rax, [rax+0x28]
+    0x48, 0x85, 0xC0,                                      // test rax, rax
+    0x74, 0x1D,                                            // jz skip
+    0x48, 0x83, 0xB8, 0x68, 0x0C, 0x00, 0x00, 0x00,        // cmp qword [rax+0x0C68], 0
+    0x74, 0x13,                                            // jz skip
+    0x48, 0x83, 0x7A, 0x38, 0x00,                          // cmp qword [rdx+0x38], 0
+    0x74, 0x0C,                                            // jz skip
+    0x48, 0xB8,                                            // pass: mov rax, <original>
+};
+
+constexpr uint8_t kBodyMiddle[16] = {
+    0xFF, 0xE0,                                            // jmp rax
+    0x0F, 0x31,                                            // skip: rdtsc
+    0x48, 0xC1, 0xE2, 0x20,                                // shl rdx, 32
+    0x48, 0x09, 0xC2,                                      // or rdx, rax
+    0x49, 0x89, 0xD0,                                      // mov r8, rdx
+    0x48, 0xB8,                                            // mov rax, <counters>
+};
+
+constexpr uint8_t kBodyTail[36] = {
+    0xF0, 0x48, 0xFF, 0x00,                                // lock inc qword [rax]
+    0x48, 0x89, 0x48, 0x08,                                // mov [rax+8], rcx
+    0x48, 0x8B, 0x14, 0x24,                                // mov rdx, [rsp]
+    0x48, 0x89, 0x50, 0x10,                                // mov [rax+16], rdx
+    0x65, 0x48, 0x8B, 0x14, 0x25, 0x48, 0x00, 0x00, 0x00,  // mov rdx, gs:[0x48]
+    0x48, 0x89, 0x50, 0x18,                                // mov [rax+24], rdx
+    0x4C, 0x89, 0x40, 0x20,                                // mov [rax+32], r8
+    0x31, 0xC0,                                            // xor eax, eax
+    0xC3,                                                  // ret
+};
+
+}  // namespace
+
+size_t WriteBodyActiveGate(uint8_t* out, uint64_t original, UpdateGateCounters* counters) {
+  static_assert(kBodyGateLength <= kBodyGateSize, "body active gate fits the room kept for it");
+  std::memcpy(out, kBodyHead, sizeof(kBodyHead));
+  Put64(out + kBodyOriginalOffset, original);
+  std::memcpy(out + 93, kBodyMiddle, sizeof(kBodyMiddle));
+  Put64(out + kBodyCountersOffset, reinterpret_cast<uint64_t>(counters));
+  std::memcpy(out + 117, kBodyTail, sizeof(kBodyTail));
+  return kBodyGateLength;
+}
+
+bool ReadBodyActiveGate(const uint8_t* code, size_t size, uint64_t* original, UpdateGateCounters** counters) {
+  if (!code || size < kBodyGateLength) return false;
+  if (std::memcmp(code, kBodyHead, sizeof(kBodyHead)) != 0) return false;
+  if (std::memcmp(code + 93, kBodyMiddle, sizeof(kBodyMiddle)) != 0) return false;
+  if (std::memcmp(code + 117, kBodyTail, sizeof(kBodyTail)) != 0) return false;
+  if (original) std::memcpy(original, code + kBodyOriginalOffset, sizeof(*original));
+  uint64_t counters_address = 0;
+  std::memcpy(&counters_address, code + kBodyCountersOffset, sizeof(counters_address));
+  if (counters) *counters = reinterpret_cast<UpdateGateCounters*>(counters_address);
+  return true;
+}
+
 }  // namespace bf6d

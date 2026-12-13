@@ -119,6 +119,8 @@ Travel TravelInto(const CueTravel& cue, double seconds);
 Travel TravelBetween(const CueTravel& cue, double from, double to);
 // Whether the cue takes him anywhere at all: a centimetre or half a degree, at any moment.
 bool Moves(const CueTravel& cue);
+bool KeepFallHeight(Trajectory* trajectory);
+float FallHeight(const CueTravel* cue, const Clip& clip, double time, int fps);
 
 // What the director keeps of each cue's travel, by the cue's name: one that moves, and one that goes
 // nowhere, for good; a reading that failed (a clip not among the level's clips at that reading, or not

@@ -300,11 +300,11 @@ GaitTable MeasuredGaits() {
   // 2026-12-08), its diagonal as far: 2.10 m/s.
   constexpr float kCrouchSpeed = 5.2484f / 2.5f;
   GaitTable table;
-  table.walk = GaitTiming{2.16f, 0.1f, 0.2f, 0.2f};
-  table.run = GaitTiming{3.06f, 0.17f, 0.5f, 0.42f};
-  // Crouched: the speed the sneak cycle's own travel gives (its feet stay put at it), the starts and
-  // stops of a walk.
-  table.crouch = GaitTiming{kCrouchSpeed, 0.1f, 0.2f, 0.2f};
+  // Smooth cinematic start/stop ramps (S-curve velocity profile, DistanceAt / RunOf): gentler stopping
+  // than the raw AI navmesh walker (0.2 s) so actors ease naturally to rest instead of stopping abruptly.
+  table.walk = GaitTiming{2.16f, 0.1f, 0.35f, 0.70f};
+  table.run = GaitTiming{3.06f, 0.17f, 0.55f, 0.90f};
+  table.crouch = GaitTiming{kCrouchSpeed, 0.1f, 0.35f, 0.70f};
   return table;
 }
 
@@ -322,8 +322,10 @@ GaitTiming PacedTiming(const GaitTiming& timing, float pace) {
 std::vector<WalkPoint> RoundedPath(const WalkPoint& from, const std::vector<WalkPoint>& points, float curve) {
   const float c = std::isfinite(curve) ? std::clamp(curve, 0.0f, 1.0f) : 0.0f;
   if (!(c > 0.0f) || points.size() < 2) return points;
-  // Each corner takes at most half of each of its legs, so two corners never reach into each other.
-  constexpr double kPiece = 15.0 * kRadiansPerDegree;   // the most a piece of a rounded corner turns
+  // Each corner takes up to half of each of its OWN legs independently (so a short leg never chokes a long
+  // neighbour into a sharp kink; at c == 1 adjacent legs meet at their midpoints with exact C1 tangent
+  // continuity, forming a smooth non-uniform quadratic B-spline). Sampled every 5 degrees for silky arcs.
+  constexpr double kPiece = 5.0 * kRadiansPerDegree;
   std::vector<WalkPoint> out;
   const auto push = [&](const WalkPoint& p) {
     if (!out.empty()) {
@@ -344,14 +346,15 @@ std::vector<WalkPoint> RoundedPath(const WalkPoint& from, const std::vector<Walk
       push(p);
       continue;
     }
-    const double cut = c * 0.5 * std::min(la, lb);
+    const double cut_a = c * 0.5 * la;
+    const double cut_b = c * 0.5 * lb;
     WalkPoint enter{}, leave{};
     for (int k = 0; k < 3; ++k) {
-      enter[k] = static_cast<float>(p[k] + (static_cast<double>(a[k]) - p[k]) * cut / la);
-      leave[k] = static_cast<float>(p[k] + (static_cast<double>(b[k]) - p[k]) * cut / lb);
+      enter[k] = static_cast<float>(p[k] + (static_cast<double>(a[k]) - p[k]) * cut_a / la);
+      leave[k] = static_cast<float>(p[k] + (static_cast<double>(b[k]) - p[k]) * cut_b / lb);
     }
     // A quadratic curve from where the corner is cut, drawn towards the point, to where it rejoins.
-    const int pieces = std::clamp(static_cast<int>(std::ceil(turn / kPiece)), 2, 12);
+    const int pieces = std::clamp(static_cast<int>(std::ceil(turn / kPiece)), 2, 32);
     for (int s = 0; s <= pieces; ++s) {
       const double t = static_cast<double>(s) / pieces;
       WalkPoint q{};
@@ -387,6 +390,11 @@ namespace {
 // A walk with gait keys, stepped: the metres gone at each step of kRunStep seconds, from his setting off
 // to his coming to rest on the end of the path.
 constexpr double kRunStep = 1.0 / 240.0;
+constexpr double kGaitChange = 0.50;   // seconds to settle into the new speed
+
+bool WalkRunChange(Gait from, Gait to) {
+  return (from == Gait::Walk && to == Gait::Run) || (from == Gait::Run && to == Gait::Walk);
+}
 struct KeyedRun {
   std::vector<float> metres;   // index n: after n * kRunStep seconds
   double seconds = 0;
@@ -415,29 +423,61 @@ std::shared_ptr<const KeyedRun> RunOf(const Walk& walk, double metres, const Gai
   run->metres.push_back(0.0f);
   const double delay = std::max(0.0, static_cast<double>(gaits[walk.gait].delay));
   double t = 0, d = 0, v = 0;
-  double brake = 0;   // once he must stop, the even slowing that ends on the path's end
+  size_t next_key = 0;
+  Gait previous = walk.gait;
+  double ramp_start = -kGaitChange, ramp_speed = 0;
+  // Smooth S-curve stop (3y^2 - 2y^3) once the remaining distance reaches the gait's stopping stretch.
+  double brake_v = 0, brake_t = 0, brake_elapsed = 0;
   for (int steps = 0; steps < 240 * 900; ++steps) {
     t += kRunStep;
     if (t <= delay) {
       run->metres.push_back(0.0f);
       continue;
     }
-    const GaitTiming timing = PacedTiming(gaits[GaitAtSeconds(walk, t, fps)], walk.pace);
-    const double speed = std::max(0.01, static_cast<double>(timing.speed));
+    while (next_key < walk.gait_keys.size() && walk.gait_keys[next_key].at <= t * fps + 1e-7) ++next_key;
+    const Gait gait = next_key ? walk.gait_keys[next_key - 1].gait : walk.gait;
+    const GaitTiming timing = PacedTiming(gaits[gait], walk.pace);
+    const double cruise = std::max(0.01, static_cast<double>(timing.speed));
+    if (gait != previous) {
+      // Retarget from the speed actually reached, including between close keys.
+      // A key in the initial delay starts from rest on the normal launch profile.
+      ramp_start = v > 0 && WalkRunChange(previous, gait) ? t : -kGaitChange;
+      ramp_speed = v;
+      previous = gait;
+    }
+    const double u = std::clamp((t - ramp_start) / kGaitChange, 0.0, 1.0);
+    double speed = u < 1 ? ramp_speed + (cruise - ramp_speed) * u * u * (3.0 - 2.0 * u) : cruise;
+    // Two explicit keys are the ends of the dissolve. A repeated key deliberately
+    // marks its start. A single change without a leading key keeps the short ease.
+    if (next_key && next_key < walk.gait_keys.size()) {
+      const GaitKey& a = walk.gait_keys[next_key - 1];
+      const GaitKey& b = walk.gait_keys[next_key];
+      if (WalkRunChange(a.gait, b.gait) && b.at > a.at) {
+        const double p = std::clamp((t * fps - a.at) / (b.at - a.at), 0.0, 1.0);
+        const double target = PacedTiming(gaits[b.gait], walk.pace).speed;
+        speed = cruise + (target - cruise) * p * p * (3.0 - 2.0 * p);
+      }
+    }
     const double up = timing.speed_up > 1e-6f ? speed / timing.speed_up : 1e9;
     const double down = timing.slow_down > 1e-6f ? speed / timing.slow_down : 1e9;
     const double stop = v * v / (2.0 * down);   // the way he needs to come to rest at this gait's rate
-    if (brake == 0.0 && metres - d <= stop) brake = std::max(1e-6, v * v / (2.0 * std::max(1e-9, metres - d)));
+    if (brake_t == 0.0 && metres - d <= stop && v > 1e-6) {
+      brake_v = v;
+      brake_t = std::max(kRunStep, 2.0 * std::max(1e-9, metres - d) / brake_v);
+      brake_elapsed = 0.0;
+    }
     const double before = v;
-    if (brake > 0.0) {
-      v = std::max(0.0, v - brake * kRunStep);
+    if (brake_t > 0.0) {
+      brake_elapsed += kRunStep;
+      const double y = std::clamp(1.0 - brake_elapsed / brake_t, 0.0, 1.0);
+      v = brake_v * y * y * (3.0 - 2.0 * y);
     } else if (v < speed) {
       v = std::min(speed, v + up * kRunStep);
     } else if (v > speed) {
       v = std::max(speed, v - down * kRunStep);
     }
     d += (before + v) * 0.5 * kRunStep;
-    if (d >= metres - 1e-9 || (brake > 0.0 && v <= 1e-6)) {
+    if (d >= metres - 1e-9 || (brake_t > 0.0 && brake_elapsed >= brake_t)) {
       d = metres;
       run->metres.push_back(static_cast<float>(d));
       break;
@@ -500,13 +540,19 @@ double DistanceAt(double seconds, double metres, const GaitTiming& timing) {
   double s = seconds - std::max(0.0, static_cast<double>(timing.delay));
   if (!(s > 0)) return 0;
   const Profile p = ProfileOf(metres, timing);
+  // Smooth S-curve velocity profile v(x) = peak * (3x^2 - 2x^3) -> d(x) = peak * T * (x^3 - 0.5 x^4).
+  // Covers the exact same 0.5 * peak * T distance as linear ramping (so WalkSeconds is unchanged) with
+  // zero jerk at start and stop.
   double d = 0;
   if (s < p.up) {
-    d = 0.5 * p.peak / p.up * s * s;
+    const double x = s / p.up;
+    d = p.peak * p.up * x * x * x * (1.0 - 0.5 * x);
   } else if ((s -= p.up) < p.cruise) {
     d = 0.5 * p.peak * p.up + p.peak * s;
   } else if ((s -= p.cruise) < p.down) {
-    d = 0.5 * p.peak * p.up + p.peak * p.cruise + p.peak * s - 0.5 * p.peak / p.down * s * s;
+    const double y = 1.0 - s / p.down;
+    const double rem = p.peak * p.down * y * y * y * (1.0 - 0.5 * y);
+    d = metres - rem;
   } else {
     d = metres;
   }
@@ -522,26 +568,44 @@ OnPath AlongPath(const WalkPoint& from, const std::vector<WalkPoint>& points, do
     return on;
   }
   const double total = legs.back().begins + legs.back().length;
-  const double m = std::clamp(metres, 0.0, total);
-  size_t i = 0;
-  while (i + 1 < legs.size() && m >= legs[i + 1].begins) ++i;
-  const Leg& leg = legs[i];
-  const double f = std::clamp((m - leg.begins) / leg.length, 0.0, 1.0);
-  for (int k = 0; k < 3; ++k) {
-    on.position[k] = static_cast<float>(leg.a[k] + (static_cast<double>(leg.b[k]) - leg.a[k]) * f);
-  }
-  if (metres >= total) on.position = EndOf(from, points);
-  // Round the corners: over a stretch of kCornerTurn (less where the legs are short) about each.
-  double heading = leg.heading;
-  const auto corner = [&](size_t k) {   // between legs k and k + 1
-    const double width = std::min({kCornerTurn, legs[k].length, legs[k + 1].length});
-    const double at = legs[k + 1].begins;
-    if (m <= at - width / 2 || m >= at + width / 2) return false;
-    const double turn = Wrapped(static_cast<double>(legs[k + 1].heading) - legs[k].heading);
-    heading = legs[k].heading + turn * (m - (at - width / 2)) / width;
-    return true;
+  const auto pos_at = [&](double s) -> WalkPoint {
+    if (s < 0.0) {
+      const double h = legs.front().heading;
+      return {static_cast<float>(legs.front().a[0] - std::sin(h) * s), legs.front().a[1],
+              static_cast<float>(legs.front().a[2] - std::cos(h) * s)};
+    }
+    if (s >= total) {
+      const WalkPoint end = EndOf(from, points);
+      if (s == total) return end;
+      const double h = legs.back().heading;
+      const double over = s - total;
+      return {static_cast<float>(end[0] - std::sin(h) * over), end[1],
+              static_cast<float>(end[2] - std::cos(h) * over)};
+    }
+    size_t idx = 0;
+    while (idx + 1 < legs.size() && s >= legs[idx + 1].begins) ++idx;
+    const Leg& lg = legs[idx];
+    const double frac = std::clamp((s - lg.begins) / lg.length, 0.0, 1.0);
+    return {static_cast<float>(lg.a[0] + (static_cast<double>(lg.b[0]) - lg.a[0]) * frac),
+            static_cast<float>(lg.a[1] + (static_cast<double>(lg.b[1]) - lg.a[1]) * frac),
+            static_cast<float>(lg.a[2] + (static_cast<double>(lg.b[2]) - lg.a[2]) * frac)};
   };
-  if (!(i + 1 < legs.size() && corner(i)) && i > 0) corner(i - 1);
+  const double m = std::clamp(metres, 0.0, total);
+  on.position = pos_at(m);
+  if (metres >= total) on.position = EndOf(from, points);
+  // Smooth chord-window heading across the path (matching drive_plan.cpp ChordHeading): eliminates sudden
+  // heading snaps when short curved segments or uneven legs meet.
+  constexpr double kWalkChordHalf = 0.6;
+  const WalkPoint back = pos_at(m - kWalkChordHalf);
+  const WalkPoint front = pos_at(m + kWalkChordHalf);
+  double heading = legs.back().heading;
+  if (Ground(back, front) > 1e-4) {
+    heading = HeadingAlong(back, front);
+  } else {
+    size_t idx = 0;
+    while (idx + 1 < legs.size() && m >= legs[idx + 1].begins) ++idx;
+    heading = legs[idx].heading;
+  }
   on.heading = static_cast<float>(Wrapped(heading));
   return on;
 }
@@ -628,8 +692,9 @@ Stand StandAt(const std::vector<Walk>& walks, const WalkPoint& mark, float headi
       stand.position = on.position;
       stand.heading = on.heading;
       if (block.metres > kSamePlace) {
-        // He turns into his way over the first steps, from the way he faced (no snap as he sets off).
-        const double f = std::min(1.0, stand.metres / kCornerTurn);
+        // He turns smoothly into his way over the first steps, from the way he faced (no snap as he sets off).
+        const double u = std::min(1.0, stand.metres / kCornerTurn);
+        const double f = u * u * (3.0 - 2.0 * u);
         const double turn = Wrapped(static_cast<double>(on.heading) - block.from_heading);
         stand.heading = static_cast<float>(Wrapped(block.from_heading + turn * f));
       } else {
@@ -840,6 +905,11 @@ StrideCycles GameStrideCycles() {
   // (1.05 m/s) would slide his feet at the gait's.
   cycles.crouch.push_back(loco + "Rifle/Loco/C_3P_Rifle_Crouch_Sneak_Fwd_01");
   cycles.crouch.push_back(loco + "Rifle/Loco/C_3P_Rifle_Crouch_Sneak_FwdRight_01");
+  cycles.fast_walk.push_back("Animations/Glacier/Assets/Campaign/AI/Loco/Sniper/AI_3P_SP_Alert_Sniper_Stand_FastWalk_Fwd");
+  cycles.stance.push_back({"Animations/Glacier/Assets/Campaign/AI/Loco/Rifle/AI_3P_SP_Alert_Rifle_Stand_to_Crouch_01", true});
+  for (const char* body : {"Rifle", "Sniper", "LMG", "Unarmed"}) {
+    cycles.stance.push_back({loco + body + "/Loco/T_3P_" + body + "_CrouchToStand_01", false});
+  }
   return cycles;
 }
 
@@ -857,7 +927,14 @@ Strides ChooseStrides(const StrideCycles& cycles, const std::function<bool(const
   Strides strides;
   strides.walk = choose(cycles.walk, before.walk);
   strides.run = choose(cycles.run, before.run);
+  strides.fast_walk = choose(cycles.fast_walk, before.fast_walk);
   strides.crouch = choose(cycles.crouch, before.crouch);
+  if (loaded) {
+    for (const StanceTransition& motion : cycles.stance) {
+      if (!loaded(motion.path)) continue;
+      if (strides.stance.path.empty() || motion.path == before.stance.path) strides.stance = motion;
+    }
+  }
   return strides;
 }
 
@@ -902,22 +979,66 @@ Shot WithStrides(const Shot& shot, int fps, const GaitTable& gaits, const Stride
         const WalkBlock& block = blocks[w];
         const double now = std::clamp((time - static_cast<double>(block.start)) / rate, 0.0, std::max(0.0, block.seconds));
         std::vector<double> edges = {0.0};
+        std::vector<Gait> gaits_at = {walk.gait};
+        std::vector<bool> bridge = {false};
+        Gait current = walk.gait;
+        int prior = -1;
         for (const GaitKey& key : walk.gait_keys) {
+          const int start = prior;
+          prior = key.at;
           const double at = static_cast<double>(key.at) / rate;
-          if (at > edges.back() + 1e-9 && at < block.seconds - 1e-9) edges.push_back(at);
+          // A repeated gait stays editable, but mustn't cut a stance change or restart a step.
+          if (key.gait == current || at <= edges.back() + 1e-9 || at >= block.seconds - 1e-9) continue;
+          // Use the intermediate moving pose *between* the keys. Sampling all
+          // three cycles by distance keeps foot phase continuous on reverse seeks.
+          double change = at;
+          if (start >= 0 && key.at - start >= 3 && WalkRunChange(current, key.gait)) {
+            const int span = key.at - start;
+            if (strides.fast_walk_length > 0 && !strides.fast_walk.empty()) {
+              edges.push_back((start + span / 3) / rate);
+              gaits_at.push_back(current);
+              bridge.push_back(true);
+              change = (key.at - span / 3) / rate;
+            } else {
+              change = (start + span / 2) / rate;
+            }
+          }
+          edges.push_back(change);
+          gaits_at.push_back(key.gait);
+          bridge.push_back(false);
+          current = key.gait;
         }
         edges.push_back(block.seconds);
         // The share of a step he has reached when a stretch begins, carried into the next cycle so that a
         // change of gait keeps his feet where they were in their stride (both cycles' lengths known).
         double carried = 0.0;
         for (size_t s = 0; s + 1 < edges.size(); ++s) {
-          const Gait gait = GaitAtSeconds(walk, edges[s], fps);
-          const std::string& cycle = strides[gait];
-          const double speed = static_cast<double>(gaits[gait].speed);
+          const Gait gait = gaits_at[s];
+          const std::string& cycle = bridge[s] ? strides.fast_walk : strides[gait];
+          const double speed = bridge[s] ? 0.5 * (gaits.walk.speed + gaits.run.speed) : gaits[gait].speed;
           if (cycle.empty() || !(speed > 0)) continue;
-          const int first = block.start + static_cast<int>(std::floor(edges[s] * rate + 1e-9));
+          int first = block.start + static_cast<int>(std::floor(edges[s] * rate + 1e-9));
           const int last = s + 2 == edges.size() ? block.start + block.frames
                                                   : block.start + static_cast<int>(std::floor(edges[s + 1] * rate + 1e-9));
+          const Gait previous = s > 0 ? gaits_at[s - 1] : gait;
+          const bool from_bridge = s > 0 && bridge[s - 1];
+          const bool lowers = previous == Gait::Walk && gait == Gait::Crouch;
+          const bool rises = previous == Gait::Crouch && gait == Gait::Walk;
+          if ((lowers || rises) && !strides[previous].empty() && !strides.stance.path.empty() &&
+              strides.stance_length > 0 && last - first > 1) {
+            // Pose the stance change by film time, with room for the new cycle before the next key.
+            // The route and the cycle phase continue to use the full distance covered by this stretch.
+            constexpr double kStanceSeconds = 0.60;
+            const int frames = std::clamp(static_cast<int>(std::lround(kStanceSeconds * rate)), 1, last - first - 1);
+            const double progress = std::clamp((time - first) / frames, 0.0, 1.0);
+            Clip transition;
+            transition.start = first;
+            transition.length = frames;
+            transition.label = strides.stance.path;
+            transition.moment = (strides.stance.lowers == lowers ? progress : 1.0 - progress) * strides.stance_length;
+            item.clips.push_back(std::move(transition));
+            first += frames;
+          }
           Clip stride;
           stride.start = first;
           stride.length = std::max(1, last - first);
@@ -925,12 +1046,39 @@ Shot WithStrides(const Shot& shot, int fps, const GaitTable& gaits, const Stride
           stride.rate = ClampedPace(walk.pace);
           const double before = DistanceAtOf(walk, edges[s], block.metres, gaits, fps);
           const double covered = DistanceAtOf(walk, std::clamp(now, edges[s], edges[s + 1]), block.metres, gaits, fps) - before;
-          const int length = strides.LengthOf(gait);
-          const double offset = length > 0 ? carried * length : 0.0;
-          stride.moment = offset + std::max(0.0, covered) / speed * 60.0;
-          // Where this stretch leaves his step, for the next.
           const double whole = DistanceAtOf(walk, edges[s + 1], block.metres, gaits, fps) - before;
-          const double end_moment = offset + std::max(0.0, whole) / speed * 60.0;
+          const int length = bridge[s] ? strides.fast_walk_length : strides.LengthOf(gait);
+          const double offset = length > 0 ? carried * length : 0.0;
+          // The intermediate clip is shorter than either neighbouring step.
+          // Its nominal speed made both the incoming and the fading feet
+          // lurch at the handoffs. Integrate a smooth change in cycles per
+          // metre, with the actual walk/run cadence at either end. Evaluate
+          // from distance so fractional seeks and reverse travel agree.
+          const auto moment_at = [&](double metres) {
+            const double d = std::max(0.0, metres);
+            if (bridge[s] && whole > 1e-6) {
+              const Gait next = gaits_at[s + 1];
+              const double a = static_cast<double>(gaits[previous].speed) * strides.LengthOf(previous);
+              const double b = static_cast<double>(gaits[next].speed) * strides.LengthOf(next);
+              if (a > 0 && b > 0) {
+                const double u = std::clamp(d / whole, 0.0, 1.0);
+                const double weight = u * u * (1.0 - 0.5 * u);
+                return offset + d * 60.0 * length * ((1.0 - weight) / a + weight / b);
+              }
+            }
+            return offset + d / speed * 60.0;
+          };
+          stride.moment = moment_at(covered);
+          if (bridge[s]) stride.moment = std::fmod(stride.moment, static_cast<double>(length));
+          // Keep the outgoing legs moving through the game's state blend. Sampling by
+          // distance also holds both legs still on pause and works at fractional frames.
+          if ((bridge[s] || WalkRunChange(previous, gait)) && length > 0 && strides.LengthOf(previous) > 0 &&
+              !strides[previous].empty() && now >= edges[s] && now < edges[s + 1] && now < edges[s] + kGaitChange) {
+            stride.fade.cue = from_bridge ? strides.fast_walk : strides[previous];
+            stride.fade.phase = std::fmod(stride.moment, static_cast<double>(length)) / length;
+          }
+          // Where this stretch leaves his step, for the next.
+          const double end_moment = moment_at(whole);
           carried = length > 0 ? std::fmod(end_moment, static_cast<double>(length)) / length : 0.0;
           item.clips.push_back(std::move(stride));
         }

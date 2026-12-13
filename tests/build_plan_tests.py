@@ -313,7 +313,7 @@ def test_the_rules() -> None:
 
 def tree_changed_since(moment: float) -> str | None:
     """A source of the tree written after `moment`, if any: a dry run would rightly find work then."""
-    for top in ("src", "tests", "tools/ui-lab", "third_party/imgui", "scripts", "assets/portraits"):
+    for top in ("src", "tests", "tools/ui-lab", "third_party/imgui", "scripts", "assets/portraits", "assets/vehicle_previews"):
         for folder, _, names in os.walk(os.path.join(ROOT, top)):
             for name in names:
                 path = os.path.join(folder, name)
@@ -327,25 +327,26 @@ def test_a_build_leaves_nothing_to_do(folder: str) -> None:
     if not os.path.exists(last):
         print("SKIP the dry run: no record of the last build's target")
         return
-    with open(last, "r", encoding="ascii") as f:
-        target, config, ticks = f.read().split()[:3]
+    with open(last, "r", encoding="utf-8-sig") as f:
+        target, config, ticks = f.readline().split()[:3]
+        xhook_root = f.readline().rstrip("\r\n")  # absent on older builds
     started = (int(ticks) - 621355968000000000) / 1e7   # .NET ticks (UTC) to seconds since 1970
     changed = tree_changed_since(started)
     if changed:
         print(f"SKIP the dry run: {os.path.relpath(changed, ROOT)} changed since the last build")
         return
-    done = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", BUILD,
-                           "-Target", target, "-Config", config, "-DryRun"],
-                          capture_output=True, text=True, timeout=300, cwd=ROOT)
+    dry_run = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", BUILD,
+               "-Target", target, "-Config", config, "-DryRun"]
+    if xhook_root:
+        dry_run.extend(["-XHookRoot", xhook_root])
+    done = subprocess.run(dry_run, capture_output=True, text=True, timeout=300, cwd=ROOT)
     said = (done.stdout + done.stderr).strip()
     check(f"a dry run of '{target}' after its build has nothing to do (said: {said[:400]})",
           done.returncode == 0 and said.startswith("Up to date"))
     # The linker takes options from LINK as well: with other ones every program is linked again,
     # and no source is compiled again for them.
     env = dict(os.environ, LINK=(os.environ.get("LINK", "") + " /NOLOGO").strip())
-    done = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", BUILD,
-                           "-Target", target, "-Config", config, "-DryRun"],
-                          capture_output=True, text=True, timeout=300, cwd=ROOT, env=env)
+    done = subprocess.run(dry_run, capture_output=True, text=True, timeout=300, cwd=ROOT, env=env)
     lines = (done.stdout + done.stderr).splitlines()
     links = [line for line in lines if re.match(r"\s+link \S+: made another way", line)]
     compiles = [line for line in lines if re.match(r"\s+cl ", line)]

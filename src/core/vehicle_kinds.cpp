@@ -573,7 +573,10 @@ bool SameVehicleWishes(const std::vector<VehicleWish>& a, const std::vector<Vehi
   if (a.size() != b.size()) return false;
   for (size_t i = 0; i < a.size(); ++i) {
     if (a[i].item != b[i].item || a[i].kind != b[i].kind || a[i].heading != b[i].heading || a[i].take != b[i].take ||
-        a[i].track.get() != b[i].track.get() || a[i].wrecked != b[i].wrecked) {
+        a[i].track.get() != b[i].track.get() || a[i].wrecked != b[i].wrecked ||
+        a[i].burst_frame != b[i].burst_frame || a[i].playing != b[i].playing ||
+        a[i].hold_live != b[i].hold_live || a[i].settling_walk != b[i].settling_walk ||
+        (!a[i].playing && a[i].wreck_age != b[i].wreck_age) || a[i].engine != b[i].engine) {
       return false;
     }
     for (int k = 0; k < 3; ++k) {

@@ -226,6 +226,7 @@ void DirectorUi::StartDriveTool(int item_id) {
   StopPlayback();
   drive_vehicle_ = item_id;
   drive_drawn_ = -1;
+  drive_extending_ = false;
   drive_height_ = FlightHeightOf(kit);
   vehicle_ = item_id;
   page_ = Page::Vehicle;
@@ -237,14 +238,55 @@ void DirectorUi::StartDriveTool(int item_id) {
                "Esc gives it up.");
 }
 
+void DirectorUi::ExtendDrive(int item_id, int drive_index) {
+  const Item* vehicle = VehicleOf(*doc_, item_id);
+  if (!vehicle || drive_index < 0 || drive_index >= static_cast<int>(vehicle->drives.size())) return;
+  if (!vehicle->drives[static_cast<size_t>(drive_index)].take.empty()) return;
+  const VehicleMover mover = DriveTimingOf(vehicle->kit).mover;
+  if (mover == VehicleMover::Fixed || vehicle->hidden || placing_ || placing_vehicle_) return;
+  const Drive target = vehicle->drives[static_cast<size_t>(drive_index)];
+  const std::string name = vehicle->name;
+  const std::string kit = vehicle->kit;
+  float height = FlightHeightOf(kit);
+  if (mover == VehicleMover::Air && !target.points.empty()) {
+    const WalkPoint& last = target.points.back();
+    height = std::max(1.0f, last[1] - GroundUnderDrivePoint(*vehicle, last));
+  }
+  EndWalkTool();
+  EndDriveTool(true);
+  if (vehicle_following_) EndVehicleFollowing(true);
+  if (picking_light_) EndPickingLight();
+  StopPlayback();
+  drive_vehicle_ = item_id;
+  drive_drawn_ = drive_index;
+  drive_extending_ = true;
+  drawn_drive_ = target;
+  drive_revision_ = doc_->revision();
+  drive_height_ = height;
+  drive_item_ = item_id;
+  drive_index_ = drive_index;
+  drive_point_ = static_cast<int>(target.points.size()) - 1;
+  drive_focus_ = true;
+  walk_focus_ = false;
+  vehicle_focus_ = false;
+  vehicle_ = item_id;
+  page_ = Page::Vehicle;
+  panels_.right = true;
+  Notify(mover == VehicleMover::Air
+             ? "Click the ground under each point to extend " + name + "'s flight. Enter, a double click or a right click ends it; Esc cancels."
+             : "Click the ground to extend " + name + "'s drive. Enter, a double click or a right click ends it; Esc cancels.");
+}
+
 void DirectorUi::EndDriveTool(bool keep) {
   if (drive_vehicle_ == 0) return;
   FollowDrawnDrive();
   const int vehicle = drive_vehicle_;
   const int drawn = drive_drawn_;
+  const bool extending = drive_extending_;
   const Drive was = drawn_drive_;
   drive_vehicle_ = 0;
   drive_drawn_ = -1;
+  drive_extending_ = false;
   if (drawn < 0) {
     // Its points were all taken back (Backspace): a step that drew and took back is nothing, and what
     // there was to redo before it is there again.
@@ -255,10 +297,13 @@ void DirectorUi::EndDriveTool(bool keep) {
     doc_->EndGesture();
     return;
   }
-  // Given up (Esc): the drawing's step is dropped whole, with what there was to redo before it given back
-  // (Document::AbandonGesture). Of a drawing another edit split, the part before that edit is left: it is
-  // taken away too, in a step of its own.
+  // Given up (Esc): when extending an existing drive, only roll back the points added in this gesture;
+  // never delete the pre-existing drive.
   doc_->AbandonGesture(kDrawGesture);
+  if (extending) {
+    Notify("Cancelled extending the drive.");
+    return;
+  }
   if (const Item* item = VehicleOf(*doc_, vehicle)) {
     for (size_t i = 0; i < item->drives.size(); ++i) {
       const Drive& left = item->drives[i];
@@ -325,10 +370,9 @@ float DirectorUi::GroundUnderDrivePoint(const Item& item, const WalkPoint& point
 
 bool DirectorUi::DrivePointUnder(const CameraView& view, float aspect, float u, float v, int* item_id, int* drive,
                                  int* point) const {
-  const int shown = page_ == Page::Vehicle && panels_.right ? ShownVehicle() : 0;
   for (const Item& item : doc_->shot().items) {
     if (item.kind != ItemKind::Vehicle || item.hidden || item.drives.empty()) continue;
-    if (item.id != shown && item.id != drive_vehicle_ && item.id != drive_item_) continue;
+    if (item.id != vehicle_ && item.id != drive_vehicle_) continue;
     // The drives' points as walks' (core/walk_plan.h WalkPointAt): where they are, and a flight's also
     // where their shadows are on the ground.
     std::vector<Walk> at(item.drives.size());
@@ -350,6 +394,13 @@ bool DirectorUi::DrivePointUnder(const CameraView& view, float aspect, float u, 
 }
 
 void DirectorUi::DrawDrivesInPicture(ImDrawList* list, const CameraView& view, float aspect) {
+  const PathOverlayMode mode = settings_.path_overlays;
+  const auto shadow_height = [&](const Item& item, const WalkPoint& point) {
+    const std::array<float, 4> key{point[0], point[1], point[2], item.position[1]};
+    const auto [it, inserted] = drive_shadow_heights_.try_emplace(key, 0.0f);
+    if (inserted) it->second = GroundUnderDrivePoint(item, point);
+    return it->second;
+  };
   const auto at = [&](const float world[3], ImVec2* out) {
     float u = 0, v = 0;
     if (!PictureOf(view, aspect, world, &u, &v)) return false;
@@ -358,29 +409,21 @@ void DirectorUi::DrawDrivesInPicture(ImDrawList* list, const CameraView& view, f
   };
   // A path in the picture, in runs of what is in view.
   const auto runs_of = [&](const std::vector<WalkPoint>& path) {
-    std::vector<std::vector<ImVec2>> runs(1);
-    for (const WalkPoint& world : path) {
-      ImVec2 here;
-      if (at(world.data(), &here)) {
-        runs.back().push_back(here);
-      } else if (!runs.back().empty()) {
-        runs.emplace_back();
-      }
-    }
-    return runs;
+    return ProjectPath(view, aspect, monitor_, path);
   };
   const auto note = [&](const std::string& name, ImVec2 middle, float r) {
     boxes_[name] = Rect{middle.x - r, middle.y - r, r * 2, r * 2};
   };
   const int fps = std::max(1, doc_->film().fps);
   const std::shared_ptr<const DriveTracks> tracks = host_->DriveTracksNow(*doc_);
-  const int shown = page_ == Page::Vehicle && panels_.right ? ShownVehicle() : 0;
   for (const Item& item : doc_->shot().items) {
     if (item.kind != ItemKind::Vehicle || item.hidden || item.drives.empty()) continue;
+    const bool selected = item.id == vehicle_ || item.id == drive_vehicle_;
+    if (mode == PathOverlayMode::Selected && !selected) continue;
     const DriveTiming timing = DriveTimingOf(item.kit);
     if (timing.mover == VehicleMover::Fixed) continue;
+    const int first_vertex = list->VtxBuffer.Size;
     const bool air = timing.mover == VehicleMover::Air;
-    const bool lit = item.id == shown || item.id == drive_vehicle_ || item.id == drive_item_;
     const float length = VehicleSizeOf(item.kit).length;
     const std::vector<DriveBlock> blocks = DriveBlocks(item, fps);
     // Where it stops, if it does: it would run into something there (a clash of the bake), and holds.
@@ -406,12 +449,13 @@ void DirectorUi::DrawDrivesInPicture(ImDrawList* list, const CameraView& view, f
     for (size_t d = 0; d < item.drives.size() && d < blocks.size(); ++d) {
       const Drive& drive = item.drives[d];
       const DriveBlock& block = blocks[d];
-      const bool picked = item.id == drive_item_ && static_cast<int>(d) == drive_index_;
-      const float width = px(lit ? 2.5f : 2.0f);
-      const ImU32 line = lit ? (picked ? color::Accent() : WithAlpha(color::Accent(), 200)) : IM_COL32(255, 255, 255, 110);
+      const bool picked = selected && item.id == drive_item_ && static_cast<int>(d) == drive_index_;
+      const float width = px(2.5f);
+      const ImU32 tint = selected ? color::Accent() : IM_COL32_WHITE;
+      const ImU32 line = picked ? tint : WithAlpha(tint, 200);
       std::vector<WalkPoint> path;
       path.push_back(block.from);
-      for (const WalkPoint& point : DrivePath(block.from, block.from_heading, drive, length)) path.push_back(point);
+      for (const WalkPoint& point : DrivePath(block.from, block.from_heading, drive, length, timing)) path.push_back(point);
       // The part it gets to, and the part it never does: all of it when it stops before this drive (or at
       // once), none after it, else from the path's point nearest where it stops.
       std::vector<WalkPoint> done = path, never;
@@ -436,19 +480,36 @@ void DirectorUi::DrawDrivesInPicture(ImDrawList* list, const CameraView& view, f
           never.insert(never.end(), path.begin() + static_cast<std::ptrdiff_t>(nearest) + 1, path.end());
         }
       }
+      // A spin replaces the rest of the route. Draw the same descent that
+      // playback samples, leaving the authored handles available for editing.
+      if (air && tracks && !stops && item.spin_out >= 0 && item.spin_out < block.start + block.frames) {
+        if (const auto track = TrackOf(*tracks, item.id); track && !track->poses.empty()) {
+          done.clear();
+          if (block.start <= item.spin_out) {
+            const int last = static_cast<int>(track->poses.size()) - 1;
+            const int stride = std::max(1, (last - block.start) / 300);
+            for (int f = block.start; f < last; f += stride) {
+              const auto& pos = track->poses[f].position;
+              done.push_back({pos[0], pos[1], pos[2]});
+            }
+            const auto& pos = track->poses.back().position;
+            done.push_back({pos[0], pos[1], pos[2]});
+          }
+        }
+      }
       // A flight's shadow: a faint line on the ground under its points.
       if (air) {
         std::vector<WalkPoint> shadow;
-        shadow.push_back({block.from[0], GroundUnderDrivePoint(item, block.from), block.from[2]});
-        for (const WalkPoint& point : drive.points) shadow.push_back({point[0], GroundUnderDrivePoint(item, point), point[2]});
+        shadow.push_back({block.from[0], shadow_height(item, block.from), block.from[2]});
+        for (const WalkPoint& point : drive.points) shadow.push_back({point[0], shadow_height(item, point), point[2]});
         for (const std::vector<ImVec2>& run : runs_of(shadow)) {
           if (run.size() >= 2) {
-            list->AddPolyline(run.data(), static_cast<int>(run.size()), IM_COL32(0, 0, 0, lit ? 90 : 60), ImDrawFlags_None,
+            list->AddPolyline(run.data(), static_cast<int>(run.size()), IM_COL32(0, 0, 0, 90), ImDrawFlags_None,
                               px(1.5f));
           }
         }
       }
-      GlowPath(list, runs_of(done), line, width, lit, s_);
+      GlowPath(list, runs_of(done), line, width, selected, s_);
       for (const std::vector<ImVec2>& run : runs_of(never)) {
         DashedRun(list, run, IM_COL32(0, 0, 0, 120), width + px(2), px(7), px(5));
         DashedRun(list, run, color::kRecord, width, px(7), px(5));
@@ -463,18 +524,18 @@ void DirectorUi::DrawDrivesInPicture(ImDrawList* list, const CameraView& view, f
         const bool chosen = picked && static_cast<int>(p) == drive_point_;
         const float r = px(end ? 5.0f : 3.5f) + (chosen ? px(1.5f) : 0.0f);
         if (air) {
-          const float ground[3] = {point[0], GroundUnderDrivePoint(item, point), point[2]};
+          const float ground[3] = {point[0], shadow_height(item, point), point[2]};
           ImVec2 foot;
           if (at(ground, &foot)) {
             list->AddLine(here, foot, IM_COL32(0, 0, 0, 110), px(3.0f));
-            list->AddLine(here, foot, lit ? WithAlpha(color::Accent(), 150) : IM_COL32(255, 255, 255, 90), px(1.25f));
+            list->AddLine(here, foot, WithAlpha(tint, 150), px(1.25f));
             // Its shadow: a dark disc lying on the ground.
             constexpr int kSegments = 20;
             float ring[kSegments * 2];
             if (RingInPicture(view, aspect, ground, 0.6f, kSegments, ring)) {
               ImVec2 disc[kSegments];
               for (int i = 0; i < kSegments; ++i) disc[i] = ImVec2(monitor_.x + ring[i * 2] * monitor_.w, monitor_.y + ring[i * 2 + 1] * monitor_.h);
-              list->AddConvexPolyFilled(disc, kSegments, IM_COL32(0, 0, 0, lit ? 120 : 80));
+              list->AddConvexPolyFilled(disc, kSegments, IM_COL32(0, 0, 0, 120));
             }
             note("drive-shadow:" + std::to_string(item.id) + ":" + std::to_string(d) + ":" + std::to_string(p), foot, px(4));
           }
@@ -497,6 +558,7 @@ void DirectorUi::DrawDrivesInPicture(ImDrawList* list, const CameraView& view, f
         note("clash:" + std::to_string(item.id), mark, r);
       }
     }
+    if (mode == PathOverlayMode::Transparent && !selected) FadePathVertices(list, first_vertex);
   }
 }
 
@@ -796,15 +858,18 @@ void DirectorUi::DrawDriveSection(int item_id) {
     return;
   }
 
-  // Its drives, one a row: a click picks one, the cross removes it.
+  // Its drives, one a row: a click picks one, Extend adds points to its end, the cross removes it.
   const float row = px(28);
   for (size_t i = 0; i < vehicle.drives.size() && i < blocks.size(); ++i) {
     ImGui::PushID(static_cast<int>(i));
     const bool picked = static_cast<int>(i) == shown;
+    const bool editable = vehicle.drives[i].take.empty();
     const float button = px(24);
+    const float ext_w = editable ? px(52) : 0.0f;
+    const float actions_w = button + (ext_w > 0.0f ? ext_w + px(4) : 0.0f);
     const float right = at.x + row_width_;
     ImGui::SetCursorScreenPos(at);
-    if (ImGui::InvisibleButton("##drive-row", ImVec2(row_width_ - button - px(4), row - px(2)))) {
+    if (ImGui::InvisibleButton("##drive-row", ImVec2(std::max(1.0f, row_width_ - actions_w - px(4)), row - px(2)))) {
       drive_item_ = item_id;
       drive_index_ = static_cast<int>(i);
       drive_point_ = -1;
@@ -817,8 +882,25 @@ void DirectorUi::DrawDriveSection(int item_id) {
     std::snprintf(text, sizeof(text), "%s  from %s", DriveText(vehicle.drives[i], blocks[i], air).c_str(),
                   ClockOf(blocks[i].start, fps).c_str());
     DrawTextFit(list, fonts_.caption, ImVec2(at.x + px(4), at.y + std::round((row - px(2) - fonts_.caption->FontSize) * 0.5f)),
-                right - button - at.x - px(10), picked ? color::Accent() : hovered ? color::kText : color::kTextDim, text);
-    if (IconButton("##remove-drive", Icon::Close, ImVec2(right - button, at.y + std::round((row - px(2) - button) * 0.5f)), button,
+                right - actions_w - at.x - px(10), picked ? color::Accent() : hovered ? color::kText : color::kTextDim, text);
+    const float btn_top = at.y + std::round((row - px(2) - button) * 0.5f);
+    if (editable) {
+      const bool extending_this = drive_vehicle_ == item_id && drive_drawn_ == static_cast<int>(i);
+      const ImVec2 ext_min(right - button - ext_w - px(4), btn_top);
+      const ImVec2 ext_max(right - button - px(4), btn_top + button);
+      const bool extend = TextButton("##extend-drive", extending_this ? "Done" : "Extend", ext_min, ext_max,
+                                     extending_this ? std::string("Finish extending this ") + word
+                                                    : std::string("Click the ground to add more points to the end of this ") + word);
+      NoteBox("drive:extend:" + std::to_string(i));
+      if (extend) {
+        if (extending_this) {
+          EndDriveTool(true);
+        } else {
+          ExtendDrive(item_id, static_cast<int>(i));
+        }
+      }
+    }
+    if (IconButton("##remove-drive", Icon::Close, ImVec2(right - button, btn_top), button,
                    air ? "Remove this flight" : "Remove this drive", {})) {
       drive_item_ = item_id;
       drive_index_ = static_cast<int>(i);

@@ -208,6 +208,9 @@ Value ItemValue(const Item& item) {
   // The same for drives: a film without any is written as before drives were.
   if (!item.drives.empty()) out.Set("drives", DrivesValue(item.drives));
   if (!item.cues.empty()) out.Set("cues", CuesValue(item.cues));
+  // Written only switched off: a film of on engines is written as before engines were.
+  if (item.spin_out >= 0) out.Set("spin_out", Value::Number(item.spin_out));
+  if (!item.engine) out.Set("engine", Value::Bool(false));
   out.Set("animation", Value::String(item.animation));
   out.Set("speed", Value::Number(item.speed));
   out.Set("focal_mm", Value::Number(item.focal_mm));
@@ -493,6 +496,8 @@ void ReadItem(const Value& object, Item* item) {
   if (item->kind == ItemKind::Vehicle) {
     ReadDrives(object, item);
     ReadCues(object, item);
+    item->spin_out = std::max(-1, IntField(object, "spin_out", -1));
+    item->engine = BoolField(object, "engine", true);
   }
   item->animation = TextField(object, "animation");
   item->speed = FloatField(object, "speed", defaults.speed);
@@ -576,11 +581,12 @@ bool Refuse(std::string* error, const std::string& reason) {
 
 }  // namespace
 
-std::string FilmToText(const Film& film) {
+std::string FilmToText(const Film& film, const std::string* recovery_file) {
   Value root = Value::Object();
   root.Set("format", Value::String(kFormat));
   root.Set("version", Value::Number(kVersion));
   root.Set("title", Value::String(film.title));
+  if (recovery_file) root.Set("recovery_file", Value::String(*recovery_file));
   root.Set("fps", Value::Number(film.fps));
   Value shots = Value::Array();
   for (const Shot& shot : film.shots) shots.Push(ShotValue(shot));
@@ -588,7 +594,7 @@ std::string FilmToText(const Film& film) {
   return json::Write(root);
 }
 
-bool FilmFromText(std::string_view text, Film* film, std::string* error) {
+bool FilmFromText(std::string_view text, Film* film, std::string* error, std::string* recovery_file) {
   Value root;
   std::string reason;
   if (!json::Parse(text, &root, &reason)) return Refuse(error, "not a BF6 Director film (" + reason + ")");
@@ -602,6 +608,11 @@ bool FilmFromText(std::string_view text, Film* film, std::string* error) {
 
   Film result;
   result.title = TextField(root, "title");
+  if (recovery_file) {
+    // Older recovery records predate file tracking. A new, explicitly
+    // unsaved film must never acquire a file simply by sharing its title.
+    *recovery_file = root.Find("recovery_file") ? TextField(root, "recovery_file") : result.title + ".bf6film";
+  }
   result.fps = std::clamp(IntField(root, "fps", kDefaultFps), 1, kMostFps);
   for (size_t s = 0; s < shot_values.size(); ++s) {
     const Value& shot_value = shot_values[s];

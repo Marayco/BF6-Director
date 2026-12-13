@@ -29,6 +29,9 @@ int MoveClip(std::vector<Clip>* clips, int index, int start, int shot_length);
 // end of the shot. False when there is no such clip or its length stays as it is.
 bool ResizeClip(std::vector<Clip>* clips, int index, int length, int shot_length);
 // The clip the time is inside of (from its start up to, not including, its end), -1 when none.
+// An authored death overrides the remainder of a walk until the next authored action.
+bool DeathClip(const Clip& clip);
+const Clip* DeathAt(const Item& actor, double frame);
 int ClipAt(const std::vector<Clip>& clips, double time);
 
 // Something a clip asks of its actor.
@@ -87,6 +90,8 @@ struct CueClock {
 // The clock under which a cue stands at `point`, whatever `elapsed` says: its length and its
 // start both there, and no starting over.
 CueClock HeldAt(int point);
+// Pose the outgoing cycle at the incoming foot phase, at the outgoing clip's resolution.
+int FadingStridePoint(const CueClock& own, double phase, int substeps);
 // The clock under which a cue held at `point` runs on from there: its own length and loop, begun
 // at the point. `late`: the 60ths that went by between the asking and the game's taking the
 // request, which the cue is set ahead by (it stays with the film).
@@ -150,6 +155,8 @@ struct ClipOrder {
   // `substeps` 1 and `units` equal to `sixtieths` everywhere else.
   int units = 0;
   int substeps = 1;
+  bool stride = false;   // a gait cycle whose moment is locked to distance along a path
+  StrideFade fade;
 };
 
 // Follows the actors' clips from tick to tick and says what to ask of their soldiers, each thing
@@ -166,7 +173,7 @@ class ClipFollower {
   // `substeps`: the parts of a 60th a Slow or ThroughFrozen pace poses in (PoseSubsteps,
   // FrozenPoseSubsteps); the other paces take whole 60ths.
   std::vector<ClipOrder> Tick(const Shot& shot, double time, int fps, FilmPace pace, const SoldierOf& soldier_of,
-                              int substeps = 1);
+                              int substeps = 1, int stride_parts = 0);
   // The film lets its actors go: everyone it had at something ends it.
   std::vector<ClipOrder> Leave();
   // Something else (a cue by hand) took the actor: what he was asked is forgotten without an end, and

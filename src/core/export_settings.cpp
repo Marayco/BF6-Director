@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
 
 namespace bf6d {
@@ -219,7 +220,12 @@ ExportPlan PlanExport(const ExportSettings& settings, const ExportSource& source
   ExportPlan plan;
   const int film_fps = std::max(1, source.film_fps);
   plan.fps = settings.fps > 0 ? std::clamp(settings.fps, kExportFpsLeast, kExportFpsMost) : film_fps;
-  const double speed = source.film_speed > 0 ? source.film_speed : 1.0;
+  double speed = source.film_speed > 0 && std::isfinite(source.film_speed) ? source.film_speed : 1.0;
+  // Document stores speed as a float. Promoting 0.1f directly makes each step
+  // slightly too long and drops the last key. Recover exact decimal settings
+  // only when they round-trip to the supplied speed.
+  const double hundredths = std::round(speed * 100.0) / 100.0;
+  if (hundredths > 0 && static_cast<float>(hundredths) == speed) speed = hundredths;
   plan.step = speed * film_fps / plan.fps;
   const int last_frame = std::max(0, source.film_length - 1);
   switch (settings.range) {
@@ -245,7 +251,12 @@ ExportPlan PlanExport(const ExportSettings& settings, const ExportSource& source
                                                             : "The last frame has to come after the first.";
     return plan;
   }
-  plan.frames = static_cast<int>(std::floor((plan.last - plan.first) / plan.step + 1e-6)) + 1;
+  const double intervals = std::floor((static_cast<double>(plan.last) - plan.first) / plan.step + 1e-6);
+  if (intervals >= std::numeric_limits<int>::max()) {
+    plan.problem = "Too many video frames. Choose a shorter range or a lower frame rate.";
+    return plan;
+  }
+  plan.frames = static_cast<int>(intervals) + 1;
   plan.seconds = static_cast<double>(plan.frames) / plan.fps;
   ExportSize(source.picture_width, source.picture_height, settings.height, settings.format == ExportFormat::Mp4,
              &plan.width, &plan.height);

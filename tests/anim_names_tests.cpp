@@ -321,6 +321,28 @@ void TestAClipAloneHasTheGamesNumber() {
   CHECK(ClipTitleAlone("HPoses_Rifle") == "Pose");
 }
 
+void TestCuratedBrowserHidesSlopAndKeepsFullPerformances() {
+  // Good full-body performances, actions, loops, and cinematics stay.
+  CHECK(ClipCurated("Animations/Glacier/Assets/3P/Traversal/Vault/A_3P_Vault_High_01", 124));
+  CHECK(ClipCurated("Animations/Glacier/Assets/3P/Campaign/AI/AI_3P_SP_Patrol_Rifle_Stand_IdleBreaker_01", 210));
+  CHECK(ClipCurated("Animations/Glacier/Assets/3P/Locomotion/Stand/L_3P_Rifle_Stand_Idle_01", 180));
+  CHECK(ClipCurated("Animations/Glacier/Assets/3P/Weapons/Rifles/HK433/A_3P_HK433_Stand_ReloadEmpty_01", 150));
+  CHECK(ClipCurated("Animations/Glacier/Assets/Campaign/Cinematics/m01/AS_Stand_Civilian_Vignette_M01_GivingOrders_C", 0));
+  // Micro-transitions, static poses, additives, deprecated/placeholder, 1P, face, vehicle seats, and < 0.4 s clips are hidden.
+  CHECK(!ClipCurated("Animations/Glacier/Assets/3P/Loco/T_3P_Stand_To_Crouch_01", 30));
+  CHECK(!ClipCurated("Animations/Glacier/Assets/3P/Poses/P_3P_Stand_Rifle_01", 60));
+  CHECK(!ClipCurated("Animations/Glacier/Assets/3P/Poses/HPoses_Rifle", 60));
+  CHECK(!ClipCurated("Animations/Glacier/Assets/3P/Loco/Adtv_3P_Hit_Chest_01", 40));
+  CHECK(!ClipCurated("Animations/Glacier/Assets/3P/Loco/CAdtv_3P_Lean_01", 40));
+  CHECK(!ClipCurated("Animations/Glacier/Assets/1P/Common/Loco/A_1P_Run_Fwd", 60));
+  CHECK(!ClipCurated("Animations/Glacier/Assets/3P/Loco/A_3P_Stand_Short_01", 12));
+  CHECK(!ClipCurated("Animations/Glacier/Assets/Campaign/Cinematics/m01/C_m01_Soldier_Face", 120));
+  CHECK(!ClipCurated("Animations/Glacier/Assets/Campaign/Cinematics/m01/C_m01_Condor_Landing", 120));
+  CHECK(!ClipCurated("Animations/Glacier/Assets/3P/Seats/A_3P_OpenSeat_Idle", 120));
+  CHECK(!ClipCurated("Animations/Glacier/Assets/3P/Loco/A_3P_TinySteps_Left", 60));
+  CHECK(!ClipCurated("Animations/Glacier/Assets/3P/Old/A_3P_Move_Deprecated", 90));
+}
+
 }  // namespace
 
 int main() {
@@ -328,6 +350,7 @@ int main() {
   TestAClipWithNoKnownWordKeepsItsOwnWords();
   TestClipsOfOneTitleAreNumberedInTheirFolder();
   TestAClipAloneHasTheGamesNumber();
+  TestCuratedBrowserHidesSlopAndKeepsFullPerformances();
   TestAPathOfPrintableTextIsAName();
   TestEmptyOrUnprintableTextIsNotAName();
   TestTheShortNameIsWhatFollowsTheLastSlash();

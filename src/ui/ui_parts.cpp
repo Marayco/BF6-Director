@@ -1,4 +1,5 @@
 #include "ui/ui_parts.h"
+#include "core/cast.h"
 
 #include <cmath>
 #include <cstdint>
@@ -44,6 +45,21 @@ void Note(ImFont* font, float x, float y, float width, const char* text) {
   Note(font, x, y, width, text, color::kTextFaint);
 }
 
+std::vector<std::vector<ImVec2>> ProjectPath(const CameraView& view, float aspect, const Rect& area,
+                                             const std::vector<WalkPoint>& path) {
+  std::vector<std::vector<ImVec2>> runs;
+  for (size_t i = 1; i < path.size(); ++i) {
+    float uv[4];
+    if (!PictureSegment(view, aspect, path[i - 1].data(), path[i].data(), uv)) continue;
+    const ImVec2 a(area.x + area.w * uv[0], area.y + area.h * uv[1]);
+    const ImVec2 b(area.x + area.w * uv[2], area.y + area.h * uv[3]);
+    if (a.x == b.x && a.y == b.y) continue;
+    if (runs.empty() || runs.back().back().x != a.x || runs.back().back().y != a.y) runs.push_back({a});
+    runs.back().push_back(b);
+  }
+  return runs;
+}
+
 void GlowPath(ImDrawList* list, const std::vector<std::vector<ImVec2>>& runs, ImU32 line, float width, bool lit, float scale) {
   const auto px = [scale](float units) { return std::round(units * scale); };
   // The glow under it.
@@ -58,6 +74,14 @@ void GlowPath(ImDrawList* list, const std::vector<std::vector<ImVec2>>& runs, Im
     }
     list->AddPolyline(run.data(), n, IM_COL32(0, 0, 0, 120), ImDrawFlags_None, width + px(2));
     list->AddPolyline(run.data(), n, line, ImDrawFlags_None, width);
+  }
+}
+
+void FadePathVertices(ImDrawList* list, int first) {
+  constexpr float kOpacity = 0.30f;
+  for (int i = first; i < list->VtxBuffer.Size; ++i) {
+    ImU32& colour = list->VtxBuffer[i].col;
+    colour = WithAlpha(colour, static_cast<uint32_t>((colour >> IM_COL32_A_SHIFT) * kOpacity));
   }
 }
 

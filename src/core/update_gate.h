@@ -31,6 +31,7 @@ struct UpdateGateCounters {
 
 // Room to keep for one gate.
 constexpr size_t kUpdateGateSize = 128;
+constexpr size_t kBodyGateSize = 192;
 
 // The layout WriteUpdateGate writes. 1: skipped and last only (plugins before 2026-12-09 14:30).
 constexpr int kUpdateGateVersion = 2;
@@ -48,5 +49,17 @@ size_t WriteUpdateGate(uint8_t* out, uint64_t original, uint32_t part_at, uint32
 // the code is not such a gate (or `size` is too short to hold one).
 bool ReadUpdateGate(const uint8_t* code, size_t size, uint64_t* original, UpdateGateCounters** counters,
                     uint32_t* part_at = nullptr, uint32_t* index_at = nullptr, int* version = nullptr);
+
+// A gate in front of MotionMachineBody::slot14 (IsActive, 0x143C2CC50, table 0x1488B3528 + 0x70):
+// when a vehicle is being unspawned, its state index (+0x1E68) is negative and its physics proxy's
+// world holder ([[this+0x12C0]+0x30]) can be null, crashing concurrent physics/server readers at
+// 0x143C2CCFD (dumps bf6.exe.20344.dmp & bf6.exe.2740.dmp). This gate validates the active path
+// (+0x17B0, +0x1E58) and the detached fallback chain (+0x12C0 -> +0x30 -> +0x28 -> +0xC68, and +0x38)
+// before jumping to `original`, returning false (0) and counting a skip whenever any link is null.
+// Writes to `out` (at least kBodyGateSize bytes) and returns its length.
+size_t WriteBodyActiveGate(uint8_t* out, uint64_t original, UpdateGateCounters* counters);
+
+// Reads back a gate WriteBodyActiveGate wrote.
+bool ReadBodyActiveGate(const uint8_t* code, size_t size, uint64_t* original, UpdateGateCounters** counters);
 
 }  // namespace bf6d

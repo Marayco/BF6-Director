@@ -6,6 +6,8 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
+#include <vector>
 
 #include "core/call_queue.h"
 #include "core/pass_thunk.h"
@@ -45,9 +47,31 @@ struct Probe {
 // A probe that was taken off stays in this list, with its slots and its thunks, until the
 // plugin leaves: a thread that fetched a thunk's address a moment before the table was put
 // back can still run through it and must find everything where it was.
-std::mutex g_mutex;
+// Uses a shared_mutex so hot-path TableOf() readers never contend with each other, and heavy
+// VirtualQuery / thunk setup in Add() plus grace sleeps in Remove() happen outside the lock.
+std::shared_mutex g_mutex;
 std::vector<std::unique_ptr<Probe>> g_probes;
 std::atomic<int> g_inside{0};
+
+// Caches the last executable MEMORY_BASIC_INFORMATION region so scanning a 675-slot vtable inside
+// bf6.exe's .text section does ~1 VirtualQuery instead of 675 kernel transitions.
+struct CodeRegionCache {
+  uintptr_t base = 0;
+  uintptr_t end = 0;
+  bool IsCode(uintptr_t address) {
+    if (address >= base && address < end) return true;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<LPCVOID>(address), &mbi, sizeof(mbi))) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    const DWORD protect = mbi.Protect & 0xFF;
+    const bool exec = protect == PAGE_EXECUTE || protect == PAGE_EXECUTE_READ ||
+                      protect == PAGE_EXECUTE_READWRITE || protect == PAGE_EXECUTE_WRITECOPY;
+    if (!exec) return false;
+    base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    end = base + mbi.RegionSize;
+    return true;
+  }
+};
 
 void OnPass(void* context, void*) {
   g_inside.fetch_add(1, std::memory_order_acq_rel);
@@ -88,25 +112,26 @@ Probe* Find(uintptr_t object) {
   return nullptr;
 }
 
-// Puts the object's own table back if it still carries ours, then lets go of the copy.
-void Release(Probe* probe) {
+// Puts the object's own table back if it still carries ours and marks inactive. Caller sleeps
+// kGraceMs outside g_mutex before calling Detach() (or Detach() leaves storage alive until unload).
+void BeginReleaseLocked(Probe* probe) {
   void** current = nullptr;
   if (xhook::memory::ReadValue(probe->object, &current) && current == probe->hook.shadow_vtable()) {
     xhook::memory::WriteValue(probe->object, probe->hook.original_vtable());
   }
-  Sleep(kGraceMs);
-  probe->hook.Detach();
   probe->active = false;
 }
 
 }  // namespace
 
 bool Add(uintptr_t object, uint32_t slots, std::string* error, uint32_t* watched) {
-  std::lock_guard<std::mutex> lock(g_mutex);
-  DropStale();
-  if (Find(object)) {
-    *error = "there is already a table probe on that object";
-    return false;
+  {
+    std::unique_lock<std::shared_mutex> lock(g_mutex);
+    DropStale();
+    if (Find(object)) {
+      *error = "there is already a table probe on that object";
+      return false;
+    }
   }
   uintptr_t table = 0;
   if (!xhook::memory::ReadValue(object, &table) || !table) {
@@ -114,19 +139,38 @@ bool Add(uintptr_t object, uint32_t slots, std::string* error, uint32_t* watched
     return false;
   }
   if (slots > kMaxSlots) slots = kMaxSlots;
-  // The copy always covers the whole table: a shorter one hands the game a null for every slot
-  // past its end (on 2026-12-07 `vprobe add <brain> 48` crashed the game at slot 62). A count
-  // given is only a floor: a table with fewer entries than that is refused.
+  // Scan the entire vtable OUTSIDE g_mutex using batched reads and cached code-region lookups so
+  // TableOf() on the render/flight/glide threads never stalls behind a 675-slot setup.
+  std::vector<uintptr_t> functions;
+  functions.reserve(256);
+  CodeRegionCache code_cache;
   uint32_t count = 0;
-  static uintptr_t functions[kMaxSlots];  // under g_mutex
-  for (; count < kMaxSlots; ++count) {
-    uintptr_t function = 0;
-    if (!xhook::memory::ReadValue(table + count * sizeof(void*), &function) || !safe_point::IsCode(function)) break;
-    functions[count] = function;
+  constexpr uint32_t kChunk = 64;
+  uintptr_t chunk[kChunk];
+  while (count < kMaxSlots) {
+    const uint32_t want = (kMaxSlots - count) < kChunk ? (kMaxSlots - count) : kChunk;
+    uint32_t got = want;
+    if (!xhook::memory::ReadSafe(table + count * sizeof(void*), chunk, want * sizeof(void*))) {
+      // Page boundary: read one word at a time for the tail.
+      got = 0;
+      for (; got < want; ++got) {
+        if (!xhook::memory::ReadValue(table + (count + got) * sizeof(void*), &chunk[got])) break;
+      }
+    }
+    bool ended = false;
+    for (uint32_t i = 0; i < got; ++i) {
+      if (!code_cache.IsCode(chunk[i])) {
+        ended = true;
+        break;
+      }
+      functions.push_back(chunk[i]);
+      ++count;
+    }
+    if (ended || got < want) break;
   }
   if (count == kMaxSlots) {
     uintptr_t next = 0;
-    if (xhook::memory::ReadValue(table + count * sizeof(void*), &next) && safe_point::IsCode(next)) {
+    if (xhook::memory::ReadValue(table + count * sizeof(void*), &next) && code_cache.IsCode(next)) {
       *error = "the table goes on past " + std::to_string(kMaxSlots) + " entries: a copy would cut it short";
       return false;
     }
@@ -166,42 +210,64 @@ bool Add(uintptr_t object, uint32_t slots, std::string* error, uint32_t* watched
   }
   FlushInstructionCache(GetCurrentProcess(), probe->code, code_size);
 
-  // Attach hands the object an exact copy of its table; the entries are then pointed at
-  // the thunks one by one. Each of those writes is a single pointer, and the old and the
-  // new value are both valid ways into the function, so a call in between goes right.
-  const xhook::Status attached =
-      probe->hook.Attach(reinterpret_cast<void*>(object), count, 1, "table probe " + xhook::HexAddress(object));
-  if (!attached) {
-    *error = std::string("cannot attach: ") + xhook::StatusCodeName(attached.code) +
-             (attached.detail.empty() ? "" : " (" + attached.detail + ")");
-    VirtualFree(probe->code, 0, MEM_RELEASE);
-    return false;
+  // Brief unique lock only to publish the shadow vtable pointer and register the probe.
+  {
+    std::unique_lock<std::shared_mutex> lock(g_mutex);
+    DropStale();
+    if (Find(object)) {
+      VirtualFree(probe->code, 0, MEM_RELEASE);
+      *error = "there is already a table probe on that object";
+      return false;
+    }
+    uintptr_t current_table = 0;
+    if (!xhook::memory::ReadValue(object, &current_table) || current_table != table) {
+      VirtualFree(probe->code, 0, MEM_RELEASE);
+      *error = "the object's function table changed before the probe attached";
+      return false;
+    }
+    const xhook::Status attached =
+        probe->hook.Attach(reinterpret_cast<void*>(object), count, 1, "table probe " + xhook::HexAddress(object));
+    if (!attached) {
+      *error = std::string("cannot attach: ") + xhook::StatusCodeName(attached.code) +
+               (attached.detail.empty() ? "" : " (" + attached.detail + ")");
+      VirtualFree(probe->code, 0, MEM_RELEASE);
+      return false;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+      probe->hook.HookSlot(i, probe->code + static_cast<size_t>(i) * kPassThunkSize, nullptr);
+    }
+    probe->active = true;
+    g_probes.push_back(std::move(probe));
   }
-  for (uint32_t i = 0; i < count; ++i) {
-    probe->hook.HookSlot(i, probe->code + static_cast<size_t>(i) * kPassThunkSize, nullptr);
-  }
-  probe->active = true;
   log::Line("table probe on %s: table %s, %u slots", xhook::HexAddress(object).c_str(),
             xhook::HexAddress(table).c_str(), count);
   *watched = count;
-  g_probes.push_back(std::move(probe));
   return true;
 }
 
 bool Remove(uintptr_t object, std::string* error) {
-  std::lock_guard<std::mutex> lock(g_mutex);
-  Probe* probe = Find(object);
-  if (!probe) {
-    *error = "no table probe on that object";
-    return false;
+  Probe* probe = nullptr;
+  {
+    std::unique_lock<std::shared_mutex> lock(g_mutex);
+    probe = Find(object);
+    if (!probe) {
+      *error = "no table probe on that object";
+      return false;
+    }
+    BeginReleaseLocked(probe);
   }
-  Release(probe);
+  // Grace wait runs outside g_mutex so hot-path TableOf() readers never stall for 40 ms.
+  Sleep(kGraceMs);
+  {
+    std::unique_lock<std::shared_mutex> lock(g_mutex);
+    probe->hook.Detach();
+  }
   log::Line("table probe taken off %s", xhook::HexAddress(object).c_str());
   return true;
 }
 
 bool Redirect(uintptr_t object, uint32_t slot, uintptr_t function, std::string* error) {
-  std::lock_guard<std::mutex> lock(g_mutex);
+  std::unique_lock<std::shared_mutex> lock(g_mutex);
   DropStale();
   Probe* probe = Find(object);
   if (!probe || slot >= probe->count) {
@@ -224,7 +290,7 @@ bool Redirect(uintptr_t object, uint32_t slot, uintptr_t function, std::string* 
 }
 
 bool Restore(uintptr_t object, uint32_t slot, std::string* error) {
-  std::lock_guard<std::mutex> lock(g_mutex);
+  std::unique_lock<std::shared_mutex> lock(g_mutex);
   DropStale();
   Probe* probe = Find(object);
   if (!probe || slot >= probe->count) {
@@ -245,21 +311,22 @@ Inside::Inside() { g_inside.fetch_add(1, std::memory_order_acq_rel); }
 Inside::~Inside() { g_inside.fetch_sub(1, std::memory_order_acq_rel); }
 
 bool Has(uintptr_t object) {
-  std::lock_guard<std::mutex> lock(g_mutex);
-  DropStale();
-  return Find(object) != nullptr;
+  std::shared_lock<std::shared_mutex> lock(g_mutex);
+  const Probe* probe = Find(object);
+  return probe != nullptr && !Stale(*probe);
 }
 
 uintptr_t TableOf(uintptr_t object) {
-  std::lock_guard<std::mutex> lock(g_mutex);
-  DropStale();
-  if (const Probe* probe = Find(object)) return probe->table;
+  {
+    std::shared_lock<std::shared_mutex> lock(g_mutex);
+    if (const Probe* probe = Find(object); probe && !Stale(*probe)) return probe->table;
+  }
   uintptr_t table = 0;
   return xhook::memory::ReadValue(object, &table) ? table : 0;
 }
 
 std::vector<ProbeInfo> List() {
-  std::lock_guard<std::mutex> lock(g_mutex);
+  std::unique_lock<std::shared_mutex> lock(g_mutex);
   DropStale();
   std::vector<ProbeInfo> out;
   for (auto& probe : g_probes) {
@@ -287,20 +354,30 @@ std::vector<ProbeInfo> List() {
 }
 
 bool RemoveAll() {
-  std::lock_guard<std::mutex> lock(g_mutex);
-  bool any = false;
-  for (auto& probe : g_probes) {
-    if (!probe->active) continue;
-    Release(probe.get());
-    any = true;
+  std::vector<Probe*> releasing;
+  {
+    std::unique_lock<std::shared_mutex> lock(g_mutex);
+    for (auto& probe : g_probes) {
+      if (!probe->active) continue;
+      BeginReleaseLocked(probe.get());
+      releasing.push_back(probe.get());
+    }
   }
-  if (g_probes.empty()) return true;
+  if (!releasing.empty()) {
+    Sleep(kGraceMs);
+    std::unique_lock<std::shared_mutex> lock(g_mutex);
+    for (Probe* probe : releasing) probe->hook.Detach();
+  }
+  if (releasing.empty()) {
+    std::shared_lock<std::shared_mutex> lock(g_mutex);
+    if (g_probes.empty()) return true;
+  }
   // Wait for calls that were already on their way through a thunk.
   for (int waited = 0; waited < 2000; waited += 10) {
     if (g_inside.load(std::memory_order_acquire) == 0) break;
     Sleep(10);
   }
-  if (any) Sleep(kGraceMs);
+  if (!releasing.empty()) Sleep(kGraceMs);
   const bool clean = g_inside.load(std::memory_order_acquire) == 0;
   if (!clean) log::Line("a call is still inside a table probe");
   return clean;
@@ -310,9 +387,9 @@ safe_point::CallStatus Call(uintptr_t object, uint32_t slot_index, uintptr_t fun
                             uint32_t timeout_ms, uint64_t* value, uint32_t* fault, uint32_t* thread) {
   Slot* slot = nullptr;
   {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::shared_lock<std::shared_mutex> lock(g_mutex);
     Probe* probe = Find(object);
-    if (probe && slot_index < probe->count) slot = &probe->slots[slot_index];
+    if (probe && !Stale(*probe) && slot_index < probe->count) slot = &probe->slots[slot_index];
   }
   if (!slot) return safe_point::CallStatus::NoProbe;
 

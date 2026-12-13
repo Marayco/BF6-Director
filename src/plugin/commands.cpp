@@ -2671,6 +2671,15 @@ std::string Guard(const Tokens& t) {
       .U64("gate_version", static_cast<uint64_t>(s.gate_version))
       .Addr("gate_replaced", s.gate_replaced)
       .Str("gate_note", s.gate_note)
+      .Bool("body_gated", s.body_gated)
+      .Bool("body_gate_adopted", s.body_adopted)
+      .Addr("body_gate", s.body_gate)
+      .U64("body_gate_skipped", s.body_gate_skipped)
+      .Addr("body_gate_last", s.body_gate_last)
+      .Addr("body_gate_caller", s.body_gate_caller)
+      .U64("body_gate_thread", s.body_gate_thread)
+      .U64("body_gate_tsc", s.body_gate_tsc)
+      .Str("body_gate_note", s.body_gate_note)
       .Done();
 }
 

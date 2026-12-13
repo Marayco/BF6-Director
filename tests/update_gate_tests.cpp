@@ -314,6 +314,150 @@ void AFarOriginalIsReached() {
   CHECK(found);
 }
 
+// Mock layout of Frostbite's MotionMachineBody and its fallback physics chain for 0x143C2CC50:
+//   body + 0x12C0 = proxy*
+//   body + 0x17B0 = root*
+//   body + 0x1E58 = map*
+//   body + 0x1E68 = int32 state_index
+//   proxy + 0x30  = holder*  (holder + 0x28 = world*, world + 0x0C68 = bitset*)
+//   proxy + 0x38  = index*
+struct MockWorld {
+  uint8_t pad[0x0C68];
+  void* bitset;
+};
+struct MockHolder {
+  uint8_t pad[0x28];
+  MockWorld* world;
+};
+struct MockProxy {
+  uint8_t pad[0x30];
+  MockHolder* holder;
+  uint32_t* index_ptr;
+};
+struct MockBody {
+  uint8_t pad0[0x12C0];
+  MockProxy* proxy;
+  uint8_t pad1[0x17B0 - 0x12C8];
+  void* root;
+  uint8_t pad2[0x1E58 - 0x17B8];
+  void* map;
+  uint8_t pad3[0x1E68 - 0x1E60];
+  int32_t state_index;
+};
+static_assert(offsetof(MockWorld, bitset) == 0x0C68, "world bitset offset");
+static_assert(offsetof(MockHolder, world) == 0x28, "holder world offset");
+static_assert(offsetof(MockProxy, holder) == 0x30, "proxy holder offset");
+static_assert(offsetof(MockProxy, index_ptr) == 0x38, "proxy index_ptr offset");
+static_assert(offsetof(MockBody, proxy) == 0x12C0, "body proxy offset");
+static_assert(offsetof(MockBody, root) == 0x17B0, "body root offset");
+static_assert(offsetof(MockBody, map) == 0x1E58, "body map offset");
+static_assert(offsetof(MockBody, state_index) == 0x1E68, "body state_index offset");
+
+int g_body_calls = 0;
+uint64_t g_body_seen = 0;
+__declspec(noinline) uint8_t MockBodyIsActive(uint64_t body) {
+  ++g_body_calls;
+  g_body_seen = body;
+  return 1;
+}
+using BodyIsActiveFn = uint8_t (*)(uint64_t);
+
+__declspec(noinline) uint8_t CallBodyGate(const uint8_t* gate, uint64_t body) {
+  volatile uint8_t r = reinterpret_cast<BodyIsActiveFn>(gate)(body);
+  return r;
+}
+
+void BodyActiveGateGuardsTeardownAndPassesLiveBodies() {
+  auto* code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+  CHECK(code != nullptr);
+  if (!code) return;
+  std::memset(code, 0xCC, 4096);
+  UpdateGateCounters counters{};
+  const uint64_t orig = Address(reinterpret_cast<const void*>(&MockBodyIsActive));
+  const size_t length = WriteBodyActiveGate(code, orig, &counters);
+  CHECK(length > 0 && length <= kBodyGateSize);
+  DWORD old = 0;
+  VirtualProtect(code, 4096, PAGE_EXECUTE_READ, &old);
+  FlushInstructionCache(GetCurrentProcess(), code, 4096);
+
+  // Round-trip decoder.
+  uint64_t read_orig = 0;
+  UpdateGateCounters* read_counters = nullptr;
+  CHECK(ReadBodyActiveGate(code, length, &read_orig, &read_counters));
+  CHECK(read_orig == orig && read_counters == &counters);
+  CHECK(!ReadBodyActiveGate(code, length - 1, &read_orig, &read_counters));
+
+  int dummy = 1;
+  uint32_t idx = 0;
+  MockWorld world{};
+  world.bitset = &dummy;
+  MockHolder holder{};
+  holder.world = &world;
+  MockProxy proxy{};
+  proxy.holder = &holder;
+  proxy.index_ptr = &idx;
+  auto* body = new MockBody{};
+
+  // Null body -> skipped cleanly.
+  g_body_calls = 0;
+  CHECK(CallBodyGate(code, 0) == 0);
+  CHECK(g_body_calls == 0 && counters.skipped == 1 && counters.last == 0);
+
+  // Active path (state_index >= 0): missing root or map skips; both present passes through.
+  body->state_index = 0;
+  body->root = nullptr;
+  body->map = &dummy;
+  CHECK(CallBodyGate(code, Address(body)) == 0);
+  CHECK(g_body_calls == 0 && counters.skipped == 2);
+  body->root = &dummy;
+  body->map = nullptr;
+  CHECK(CallBodyGate(code, Address(body)) == 0);
+  CHECK(g_body_calls == 0 && counters.skipped == 3);
+  body->map = &dummy;
+  CHECK(CallBodyGate(code, Address(body)) == 1);
+  CHECK(g_body_calls == 1 && g_body_seen == Address(body) && counters.skipped == 3);
+
+  // Fallback path (state_index < 0): every null link skips, intact chain passes through.
+  body->state_index = -1;
+  body->proxy = nullptr;
+  CHECK(CallBodyGate(code, Address(body)) == 0);
+  CHECK(g_body_calls == 1 && counters.skipped == 4);
+
+  body->proxy = &proxy;
+  proxy.holder = nullptr;  // exact 20344.dmp & 2740.dmp crash at 0x143C2CCFD!
+  const uint64_t from = __rdtsc();
+  CHECK(CallBodyGate(code, Address(body)) == 0);
+  const uint64_t to = __rdtsc();
+  const uint64_t caller = CodeOf(reinterpret_cast<const void*>(&CallBodyGate));
+  CHECK(g_body_calls == 1 && counters.skipped == 5 && counters.last == Address(body));
+  CHECK(counters.caller > caller && counters.caller < caller + 0x100);
+  CHECK(counters.thread == GetCurrentThreadId());
+  CHECK(counters.tsc >= from && counters.tsc <= to);
+
+  proxy.holder = &holder;
+  holder.world = nullptr;
+  CHECK(CallBodyGate(code, Address(body)) == 0);
+  CHECK(g_body_calls == 1 && counters.skipped == 6);
+
+  holder.world = &world;
+  world.bitset = nullptr;
+  CHECK(CallBodyGate(code, Address(body)) == 0);
+  CHECK(g_body_calls == 1 && counters.skipped == 7);
+
+  world.bitset = &dummy;
+  proxy.index_ptr = nullptr;
+  CHECK(CallBodyGate(code, Address(body)) == 0);
+  CHECK(g_body_calls == 1 && counters.skipped == 8);
+
+  // All links intact -> calls original.
+  proxy.index_ptr = &idx;
+  CHECK(CallBodyGate(code, Address(body)) == 1);
+  CHECK(g_body_calls == 2 && g_body_seen == Address(body) && counters.skipped == 8);
+
+  delete body;
+  VirtualFree(code, 0, MEM_RELEASE);
+}
+
 }  // namespace
 
 int main() {
@@ -327,5 +471,6 @@ int main() {
   TheCallersValuesSurviveBothPaths();
   AGateReadsBack();
   AFarOriginalIsReached();
+  BodyActiveGateGuardsTeardownAndPassesLiveBodies();
   return test::Finish("update_gate_tests");
 }

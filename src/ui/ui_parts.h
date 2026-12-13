@@ -6,6 +6,8 @@
 #include <vector>
 
 #include "imgui.h"
+#include "core/film.h"
+#include "core/ui_layout.h"
 
 namespace bf6d::ui {
 
@@ -32,7 +34,11 @@ void Note(ImFont* font, float x, float y, float width, const char* text, ImU32 c
 // it, widest and faintest first and brighter when `lit` (in the accent then, else white), a dark edge,
 // then the line itself in `line`, `width` pixels wide. `scale`: the editor's size (DirectorUi::px).
 // An actor's walks and a vehicle's drives are drawn with it, so they look alike.
+std::vector<std::vector<ImVec2>> ProjectPath(const CameraView& view, float aspect, const Rect& area,
+                                             const std::vector<WalkPoint>& path);
 void GlowPath(ImDrawList* list, const std::vector<std::vector<ImVec2>>& runs, ImU32 line, float width, bool lit, float scale);
+// Fade the path geometry added since `first`, including its glow, markers, and shadows.
+void FadePathVertices(ImDrawList* list, int first);
 
 // A key on the timeline: a small lit diamond of radius `r` in `fill`, with a dark rim, so it reads on any lane.
 void KeyDiamond(ImDrawList* list, ImVec2 c, float r, ImU32 fill);

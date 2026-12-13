@@ -91,9 +91,10 @@ inline constexpr double kDriveWheelbase = 0.6;
 // The lead-in: a vehicle sets off along the way it faces, min(length / 2, the first leg / 2) ahead, then
 // turns for the first point; none when that is under kDriveLeadIn.
 inline constexpr double kDriveLeadIn = 0.02;
-// The path a drive takes from `from`, facing `from_heading` (radians): the lead-in point, then its points,
-// every corner rounded by its curve (core/walk_plan.h RoundedPath). `length`: the vehicle's.
-std::vector<WalkPoint> DrivePath(const WalkPoint& from, float from_heading, const Drive& drive, float length);
+// The path from `from`, with corners rounded by the drive's curve. Ground vehicles and jets use a
+// lead-in along the heading. Helicopters and drones go directly toward their first point.
+std::vector<WalkPoint> DrivePath(const WalkPoint& from, float from_heading, const Drive& drive, float length,
+                                const DriveTiming& timing = DriveTiming());
 
 // --- blocks on the timeline ---
 
@@ -260,11 +261,35 @@ struct DriveTrack {
   bool profiled = true;   // false while the ground under one of its drives is not read (heights are its points')
   DriveClash clash;
   int moves_from = 0;     // its first drive's start
+  int touchdown = -1;     // actual spin-out contact, not the end of the keyed route
+  std::vector<VehicleCue> impact;  // derived, never written into the film
+  float RotorDrive(double frame) const {
+    return touchdown < 0 || frame < touchdown ? 1.0f : 0.0f;
+  }
   bool flies = false;     // a helicopter's, a jet's or a drone's (VehicleMover::Air): held all along (HoldWayOf)
 };
 // The pose at `frame` (with a part of a frame): between the frames' poses, the position straight and
 // the rotation the short way; before the first and after the last, those.
 VehiclePose TrackAt(const DriveTrack& track, double frame);
+// How fast it goes at `frame` (metres a second, x y z) and turns (radians a second about x y z, the world's
+// axes), the film's clock running at `rate` frames a second (positive forward, negative reverse scrubbing):
+// the difference of its poses half a frame either side (within the track). Nothing before its first pose,
+// at or after its last, or while the film stands (`rate == 0`).
+void TrackMotion(const DriveTrack& track, double frame, double rate, float velocity[3], float spin[3]);
+// Rotates a world-space vector into a vehicle's local frame (+Z forward, +X left, +Y up, matching
+// VehiclePlace / VehicleAttitude) using the conjugate of `rotation` (x y z w). Frostbite's MotionMachine
+// LinearVelocity and AngularVelocity are vehicle-local (verified live 2026-12-10 on Marauders facing -X/+Z
+// and an M1 Abrams: local (0, 0, +5) rolls all four wheels at +7.08 rad/s and both tracks at +15.66 rad/s).
+void WorldToVehicleLocal(const float rotation[4], const float world[3], float local[3]);
+// Front-wheel steering along the track at `frame`, normalized to [-1, 1] (+1 full left, -1 full right,
+// matching heading's CCW convention). Computed from the path's curvature (dHeading / ds) with an Ackermann
+// bicycle model of `wheelbase` metres and max lock `kMaxSteerRadians`, independent of playback speed so
+// scrubbing, slow-mo and frame-by-frame video export steer identically.
+inline constexpr float kMaxSteerRadians = 0.610865f;   // 35 degrees
+float TrackSteering(const DriveTrack& track, double frame, float wheelbase = 3.5f);
+// Converts TrackSteering (+1 left, -1 right) to Frostbite's MotionMachine "SteeringAngle" parameter, which
+// uses the opposite sign (-1.0 = full left, +1.0 = full right; verified visually on Marauder & Flyer 60).
+float MachineSteeringAngle(float track_steer);
 
 // An actor of the film whose place at some frame is inside a moving vehicle's ground: not held, only
 // told (the person may mean it: a vehicle driving past a soldier who steps aside).
@@ -281,8 +306,27 @@ struct DriveTracks {
   std::vector<DriveWarning> warnings;
   bool profiled = true;
 };
+// The prompt and the reaction must agree on range, including the height of aircraft.
+inline constexpr float kBlastRange = 12.0f;
+// Additional displacement for a death by explosion beside a timed vehicle blast.
+void BlastReaction(const std::vector<Item>& items, const DriveTracks* tracks, const Clip& death,
+                   double frame, int fps, float position[3]);
+
+// Walks and surface drives need the game's motion machines awake even in slow motion.
+bool NeedsMotionClock(const std::vector<Item>& items, const DriveTracks* tracks);
+
 // The track of `item`, or none.
 std::shared_ptr<const DriveTrack> TrackOf(const DriveTracks& tracks, int item);
+
+// All destruction consumers share the same first event. An authored earlier
+// blast wins, while a later one cannot destroy the same wreck twice.
+inline const std::vector<VehicleCue>& PlaybackCues(const Item& item, const DriveTrack* track) {
+  if (track && !track->impact.empty()) {
+    const int authored = FirstExplodeFrame(item.cues);
+    if (authored < 0 || track->touchdown < authored) return track->impact;
+  }
+  return item.cues;
+}
 
 // Bakes the tracks of the shot's vehicles at `fps`, from the ground and the person's soldier in `world`.
 // Pure: the same items and world give the same tracks. Frame by frame each moving vehicle is checked, in

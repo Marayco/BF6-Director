@@ -22,6 +22,7 @@
 namespace bf6d {
 
 inline constexpr wchar_t kPortraitPackResource[] = L"PORTRAITS";   // its name among the module's resources
+inline constexpr wchar_t kVehiclePreviewPackResource[] = L"VEHICLE_PREVIEWS";
 
 struct PackedPortrait {
   std::string name;                  // the last part of the path of the kit it shows
@@ -31,10 +32,12 @@ struct PackedPortrait {
 // The pictures of a pack, in its order. False, and none, for anything that is not a whole pack of
 // this version with pictures of a cell's size. The pictures point into `data`.
 bool ReadPortraitPack(const uint8_t* data, size_t size, std::vector<PackedPortrait>* out);
+bool ReadPortraitPackSized(const uint8_t* data, size_t size, int width, int height, std::vector<PackedPortrait>* out);
 
 // A picture as a cell of the sheet takes it (core/portrait.h MakePortrait): red, green, blue and
 // an opaque alpha. Empty without a picture.
 std::vector<uint8_t> PortraitPixels(const PackedPortrait& portrait);
+std::vector<uint8_t> PortraitPixelsSized(const PackedPortrait& portrait, int width, int height);
 
 // What a kit's picture is called: the last part of the kit's path.
 std::string PortraitName(std::string_view kit);
@@ -43,5 +46,6 @@ std::string PortraitName(std::string_view kit);
 // sheet's first cells in their order. -1 for a kind without a picture, and for one whose picture
 // the sheet has no cell for. Names are compared without regard to case.
 int PackedCell(const std::vector<PackedPortrait>& pack, std::string_view kit);
+int PackedCellSized(const std::vector<PackedPortrait>& pack, std::string_view kit, int max_cells);
 
 }  // namespace bf6d

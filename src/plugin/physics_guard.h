@@ -60,6 +60,16 @@ struct State {
   uint64_t gate_thread = 0;      // the thread
   uint64_t gate_tsc = 0;         // the time stamp counter
   std::string gate_note;         // why there is no gate, when there is none
+  // MotionMachineBody::slot14 (0x143C2CC50, table 0x1488B3528 + 0x70) gate against teardown null-proxy crashes.
+  bool body_gated = false;
+  bool body_adopted = false;
+  uintptr_t body_gate = 0;
+  uint64_t body_gate_skipped = 0;
+  uintptr_t body_gate_last = 0;
+  uintptr_t body_gate_caller = 0;
+  uint64_t body_gate_thread = 0;
+  uint64_t body_gate_tsc = 0;
+  std::string body_gate_note;
 };
 
 State Get();

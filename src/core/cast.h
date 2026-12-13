@@ -72,6 +72,8 @@ uint64_t SoldierInTheMiddle(const CameraView& view, float aspect, const std::vec
 // The picture seen through `view` (`view.fov` up and down, `aspect` times as wide, its roll
 // included) as the editor's monitor shows it: (u, v) from its top left corner, 0 to 1 across and
 // down. Where a point of the world shows in it; false when the point is not in front of the camera.
+// Clip a whole segment before perspective division. Both endpoints may be outside the picture.
+bool PictureSegment(const CameraView& view, float aspect, const float a[3], const float b[3], float uv[4]);
 bool PictureOf(const CameraView& view, float aspect, const float world[3], float* u, float* v);
 
 // The point of the level plane `height` metres up that shows at (u, v) in the picture: where a
@@ -365,7 +367,13 @@ struct SlotChoice {
 // the soldier is made, and he is made again elsewhere when it is wrong (WorthMakingAgain). False
 // when none can take a request, or without a kit. The choice says what its spawner is known for:
 // the stage refuses one known to ignore the kit, and says so when it is not an ordinary one.
+// Per-spawner live soldier ceiling observed in Frostbite's ServerDiceAISpawnerEntity (measured live
+// 2026-12-10: a spawner with 4 living soldiers silently ignores Spawn events with pending=0).
+inline constexpr int kSpawnerMaxAlive = 4;
 bool ChooseSlot(const std::vector<SpawnerSlot>& slots, std::string_view kit, SlotChoice* out);
+// Same as ChooseSlot, skipping any spawners in `skip` (e.g. ones that just refused to build a soldier).
+bool ChooseSlot(const std::vector<SpawnerSlot>& slots, std::string_view kit, const std::vector<uint64_t>& skip,
+                SlotChoice* out);
 // A soldier who came out wrong (of another kind than asked, or with empty hands) is made again
 // elsewhere, this many times at most for one soldier.
 inline constexpr int kArmedTries = 4;
@@ -381,6 +389,10 @@ std::string CommonestKit(const std::vector<SpawnerSlot>& slots);
 // A spawner takes all its soldiers away at once (the game's Unspawn): it may be asked to when it
 // has soldiers and every one of them is the director's own.
 bool MayUnspawn(const SpawnerSlot& slot);
+// When the campaign's 99-player AI pool is full, picks an ambient level-only spawner (alive > 0,
+// ours == 0, not in `skip`) to unspawn so a new film actor can be created without touching any
+// film actor. Prefers ordinary ambient spawners over special/story spawners. 0 when none exists.
+uint64_t ChooseReclaimSpawner(const std::vector<SpawnerSlot>& slots, const std::vector<uint64_t>& skip = {});
 
 // The film's actors are made to match the film: an actor of a kind (Item::kit) that has no
 // soldier gets one, and a soldier the director made that no actor has is taken away again.
@@ -516,6 +528,8 @@ struct TravelStep {
   float turned = 0;       // radians from the heading he was last turned to (0 without a facing)
   float off = 0;          // metres he is seen off his mark once a move has had time to show (0: not looked)
   float turned_off = 0;   // radians he is seen turned away from it, the same
+  float height_off = 0;   // deviation from an explicitly posed height
+  float below_floor = 0;  // penetration of the floor beneath a grounded reaction, excluding its arc
 };
 Carry CarryTravel(const TravelStep& step);
 

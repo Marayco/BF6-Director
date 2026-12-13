@@ -243,9 +243,11 @@ void DirectorUi::PrepareBrowser() {
   std::fill(std::begin(browser_section_matches_), std::end(browser_section_matches_), size_t{0});
   browser_matching_ = 0;
   const std::string filter = FilterWithChips(anim_filter_, browser_chips_);
-  const bool partial = browser_fit_ >= 1, every_rig = browser_fit_ >= 2;
+  const bool curated = browser_fit_ == 0;
+  const bool partial = browser_fit_ >= 2, every_rig = browser_fit_ >= 3;
   for (size_t i = 0; i < anims_.shown.size(); ++i) {
     const AnimInfo& clip = anims_.shown[i];
+    if (curated && !ClipCurated(clip.name, clip.sixtieths)) continue;
     // Its words and its title's: "stumble" finds the explosion reactions.
     if (!ClipMatches(clip.name + ' ' + TitleOf(clip.name), filter) || !FitShown(FitFor(clip), partial, every_rig)) continue;
     ++browser_matching_;
@@ -373,27 +375,28 @@ void DirectorUi::DrawAnimBrowser() {
   EndPopOut();
 }
 
-// Which clips are offered: those that fit the actor (his rig, his whole body), and partial ones
-// (upper body, weapon parts), or every rig. One well, the choice raised.
+// Which clips are offered: Curated full-body clips for the actor (hiding micro-transitions, static
+// poses, additives and seat/vehicle fragments), All fitting his rig, Partial ones, or Every rig.
 float DirectorUi::DrawFitChoice(ImVec2 min, float width) {
   ImDrawList* list = ImGui::GetWindowDrawList();
   const float height = px(26);
   uint64_t soldier = 0;
   const Item* actor = BrowserActor(&soldier);
   const bool known = !browser_rig_.rigs.empty() || !browser_rig_.dofs.empty();
-  const std::string first = known && actor ? "Fits " + actor->name : actor ? "Fits " + actor->name + " (not known)" : "No actor";
-  const char* labels[3] = {first.c_str(), "And partial", "Every rig"};
-  const char* tips[3] = {
-      "Clips made for his body: the same rig as his own cues, the whole body",
+  const std::string best = known && actor ? "Best for " + actor->name : "Best";
+  const char* labels[4] = {best.c_str(), "All fitting", "Partial", "Every rig"};
+  const char* tips[4] = {
+      "Curated full-body performances and actions: hides short transitions, static poses, additives and seat fragments",
+      "Every full-body clip that fits his rig, including short transitions and poses",
       "Also clips of his rig that move only part of him (upper body, weapon parts)",
       "Every clip, first-person arms, props and vehicles included: they may give a wrong pose",
   };
   Recessed(list, min, ImVec2(min.x + width, min.y + height), px(5), color::kInset);
   const float inset = px(2) + Pixel();
   float x = min.x;
-  const float widths[3] = {std::round(width * 0.44f), std::round(width * 0.28f), 0};
-  for (int i = 0; i < 3; ++i) {
-    const float cell = i == 2 ? min.x + width - x : widths[i];
+  const float widths[4] = {std::round(width * 0.34f), std::round(width * 0.24f), std::round(width * 0.20f), 0};
+  for (int i = 0; i < 4; ++i) {
+    const float cell = i == 3 ? min.x + width - x : widths[i];
     const ImVec2 cell_min(x, min.y), cell_max(x + cell, min.y + height);
     ImGui::SetCursorScreenPos(cell_min);
     ImGui::PushID(i);
@@ -402,9 +405,9 @@ float DirectorUi::DrawFitChoice(ImVec2 min, float width) {
     ImGui::PopID();
     const bool lit = browser_fit_ == i;
     if (lit) ButtonFace(list, ImVec2(cell_min.x + inset, cell_min.y + inset), ImVec2(cell_max.x - inset, cell_max.y - inset), px(4), Face::Rest);
-    DrawTextFit(list, fonts_.caption, ImVec2(cell_min.x + px(9), cell_min.y + std::round((height - fonts_.caption->FontSize) * 0.5f)),
-                cell - px(18), lit ? color::kText : hovered ? color::kTextDim : color::kTextFaint, labels[i]);
-    if (hovered) Tooltip(i == 0 && !known ? "What fits him is not known yet: every clip is offered until it is" : tips[i], {});
+    DrawTextFit(list, fonts_.caption, ImVec2(cell_min.x + px(8), cell_min.y + std::round((height - fonts_.caption->FontSize) * 0.5f)),
+                cell - px(16), lit ? color::kText : hovered ? color::kTextDim : color::kTextFaint, labels[i]);
+    if (hovered) Tooltip(i == 0 && !known ? "Curated full-body clips (actor rig not read yet)" : tips[i], {});
     if (clicked) browser_fit_ = i;
     x += cell;
   }

@@ -525,9 +525,55 @@ void AFailedTravelReadingIsAskedAgainAndAnAnswerIsKept() {
   CHECK(!keeper.Of("Idle", era(9), read) && asked == 4);
 }
 
+void FallFollowsSourceAtEveryFrame() {
+  CueTravel source;
+  auto& t = source.trajectory;
+  for (int frame = 0; frame <= 100; ++frame) {
+    auto& k = t.keys.emplace_back();
+    k.frame = static_cast<float>(frame);
+    k.position[0] = 3;
+    k.position[1] = 1 + 0.01f * std::max(0, 25 - std::abs(frame - 25));
+  }
+  CHECK(!Grounded(t));
+  CHECK(KeepFallHeight(&t));
+  Clip clip;
+  clip.start = 595;
+  clip.length = 100;
+  for (int i = 0; i < 1453; ++i) {
+    for (int frame : {i, 1452 - i, (i * 137) % 1453}) {
+      CHECK(Near(FallHeight(&source, clip, frame, 60), 0.003 * std::max(0, 25 - std::abs(frame - 620))));
+    }
+  }
+  CHECK(Near(FallHeight(nullptr, clip, 620, 60), 0));
+  clip.speed = 2;
+  CHECK(Near(FallHeight(&source, clip, 607.5, 60), 0.075));
+  clip.length = 6;
+  CHECK(Near(FallHeight(&source, clip, 700, 60), 0.03));
+  clip = {595, 100, "A_3P_Stand_Death_Right_Explosion_02"};
+  const auto height = [&](double f) { return FallHeight(nullptr, clip, 595 + f, 60); };
+  CHECK(height(0) == 0 && height(19) > 0.54f && height(19) < 0.6f);
+  for (int f = 1; f <= 100; ++f) {
+    if (f <= 14) CHECK(height(f) > height(f - 1));
+    if (f >= 16) CHECK(height(f) <= height(f - 1));
+    if (f >= 18 && f <= 19)
+      CHECK(std::fabs((height(f) - 2 * height(f-1) + height(f-2)) * 3600 + 9.81) < 0.002);
+    CHECK(Near(height(f), FallHeight(&source, clip, 595 + f, 60)));
+    if (f >= 45) CHECK(height(f) == 0);
+  }
+  CHECK(height(30) > 0.35 && height(34) > 0.25);
+  clip.speed = 2;
+  CHECK(Near(height(9.5), FallHeight(nullptr, clip, 614, 120)));
+  clip.in = 19;
+  clip.hold = true;
+  CHECK(Near(height(0), height(70)) && height(0) > 0.48f);
+  t.keys[21].position[1] = NAN;
+  CHECK(!KeepFallHeight(&t));
+}
+
 }  // namespace
 
 int main() {
+  FallFollowsSourceAtEveryFrame();
   TravelUndoneAndBetweenTwoMoments();
   AClipsSettingsTakeHimAlongWhatItShows();
   ConstantChannelsComeFromTheirBases();

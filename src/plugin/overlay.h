@@ -82,6 +82,7 @@ bool Show(bool visible, std::string* error);
 // Record mode: while on (and the interface is shown), only the take's timer is drawn, at the top
 // right of the picture; the editor takes no input and the cursor is the game's.
 void SetRecording(bool on);
+uint64_t PresentCount();
 State Get();
 
 // The parts of the editor's work that are timed, for `ui state`.
@@ -151,6 +152,12 @@ void Portraits(size_t* kept, size_t* uploaded);
 // kPortraitPackResource; core/portrait_pack.h reads them): where their bytes are and how many,
 // for as long as the plugin is loaded. False for a plugin built without them.
 bool PackedPortraits(const uint8_t** data, size_t* size);
+
+// Landscape studio previews for the vehicle picker (core/portrait.h kVehiclePreview*): mirrored
+// from the soldier portrait sheet above, on its own GPU texture slot.
+bool SetVehiclePreview(int cell, const std::vector<uint8_t>& rgba);
+bool VehiclePreviewReady(int cell);
+bool PackedVehiclePreviews(const uint8_t** data, size_t* size);
 
 // Takes the detour out and lets go of everything. False when it could not be taken out
 // cleanly: the plugin must then stay mapped.

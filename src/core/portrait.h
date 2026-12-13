@@ -21,10 +21,21 @@ constexpr int kPortraitCells = kPortraitColumns * kPortraitRows;
 constexpr int kPortraitSheetWidth = 1024;
 constexpr int kPortraitSheetHeight = 1024;
 
+// Landscape studio previews for the vehicle picker (4 x 7 = 28 cells in a 1024x1024 sheet).
+constexpr int kVehiclePreviewWidth = 240;
+constexpr int kVehiclePreviewHeight = 135;
+constexpr int kVehiclePreviewColumns = 4;
+constexpr int kVehiclePreviewRows = 7;
+constexpr int kVehiclePreviewCells = kVehiclePreviewColumns * kVehiclePreviewRows;
+constexpr int kVehiclePreviewSheetWidth = 1024;
+constexpr int kVehiclePreviewSheetHeight = 1024;
+
 // Where cell `cell` begins in the sheet, in pixels. False when there is no such cell.
 bool PortraitCellOrigin(int cell, int* x, int* y);
 // The cell in the sheet's texture coordinates, top left and bottom right.
 bool PortraitCell(int cell, float uv0[2], float uv1[2]);
+bool VehiclePreviewCellOrigin(int cell, int* x, int* y);
+bool VehiclePreviewCell(int cell, float uv0[2], float uv1[2]);
 
 // A portrait from a picture (`rgb`: 3 bytes a pixel, rows top to bottom): the part of it from
 // (u0, v0) to (u1, v1), 0 to 1 across and down, scaled to a portrait's size as red, green, blue

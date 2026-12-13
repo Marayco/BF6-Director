@@ -876,8 +876,7 @@ try {
   Check 'film: the key dropped while playing is taken away again' ("$($r.json.keys)" -eq '0 15 30')
   # N in the director's own view: the film plays and the camera stays where the director put it;
   # only Play cinematic flies it. At a quarter of the speed, so the film (two thirds of a second) is
-  # still playing when it is paused and the cinematic below is still under way when the camera is
-  # read (as above).
+  # still playing when it is paused.
   $null = Tool cmd --pid $b.id film speed 0.25
   $null = Tool cmd --pid $b.id film playhead 0
   $r = Tool cmd --pid $b.id film pause
@@ -890,11 +889,14 @@ try {
   Check 'film pause: a paused film says so' ($r.json.playing -eq $false -and $r.json.paused -eq $true)
   $null = Tool cmd --pid $b.id film stop
   $null = Tool cmd --pid $b.id film playhead 15
-  $null = Tool cmd --pid $b.id film play cinematic
-  # A cinematic plays from its first key, wherever the playhead was: a few frames in, it is under way.
-  $null = ReadWhen { (Tool cmd --pid $b.id film state).json } { param($p) $p.time -gt 3 }
-  $s = (Tool cmd --pid $b.id fly state).json
-  Check 'film view free: a playing film carries the camera along' ($s.x -gt 0.05 -and $s.x -lt 9.95 -and -not (Near $s.y 2))
+  # The free view is restored at the last key. Give the half-second path ten seconds and
+  # observe the flight itself, so a slow command between two reads can't miss the whole path.
+  $null = Tool cmd --pid $b.id film speed 0.05
+  $r = Tool cmd --pid $b.id film play cinematic
+  $inFlight = { param($f) $f.x -gt 0.05 -and $f.x -lt 9.95 -and (Near $f.y 0) }
+  $s = FlyStateWhen $b.id $inFlight
+  Check 'film view free: a playing film carries the camera along' ($r.code -eq 0 -and $r.json.cinematic -eq $true -and
+    $r.json.playhead -eq 0 -and (& $inFlight $s))
   $null = Tool cmd --pid $b.id film speed 1
   $deadline = (Get-Date).AddSeconds(5)
   do {

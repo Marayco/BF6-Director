@@ -26,6 +26,15 @@ namespace {
 constexpr uintptr_t kSetTransformFault = 0x142F064B6;   // mov r10,[rax+28h], rax = [rcx] = the world
 constexpr uintptr_t kSetPlaceFault = 0x142F072A1;       // mov r8,[rsi+28h], rsi = [rdi] = the world
 constexpr uintptr_t kBodyFault = 0x140DBCA94;           // mov eax,[r8+220h], r8 = [rcx+100h] = the body
+// MotionMachineBody::slot14 (IsActive, 0x143C2CC50, vtable 0x1488B3528 + 0x70): concurrent reads on a
+// vehicle being unspawned take the state_index < 0 fallback and deref null proxy/world/bitset links
+// (crashes in bf6.exe.20344.dmp & bf6.exe.2740.dmp at 0x143C2CCFD).
+constexpr uintptr_t kMmBodySlot14 = 0x1488B3598;        // 0x1488B3528 + 14 * 8 (.rdata)
+constexpr uintptr_t kMmBodyIsActive = 0x143C2CC50;
+constexpr uintptr_t kMmBodyFaultBegin = 0x143C2CCF9;    // mov rax,[rdx+30h] .. movzx eax,[rax+r8]
+constexpr uintptr_t kMmBodyFaultEnd = 0x143C2CD1C;
+constexpr uintptr_t kResumeMmVehicle = 0x140E2DFDE;     // 0x140E2DFDB call [rdx+70h] (20344.dmp)
+constexpr uintptr_t kResumeMmEval = 0x143C27914;        // 0x143C27911 call [rax+70h] (2740.dmp)
 // After the calls of 0x140DBCA70 (the skeleton follows its owner's activity entry).
 constexpr uintptr_t kResumeServer = 0x140DEF4F7;        // 0x140DEF490, the server component's update
 constexpr uintptr_t kResumeOther = 0x140D54A49;         // 0x140D548D0
@@ -69,6 +78,13 @@ bool BodyGone(const CONTEXT& fault, const CONTEXT&) {
   return fault.R8 == 0 && fault.Rcx == fault.R14 && Plausible(fault.Rcx);
 }
 
+// 0x143C2CC50's fallback path (state_index < 0) reads [rdx+30h] -> [rax+28h] -> [rcx+0C68h] and
+// [rdx+38h] -> [rax] -> [rax+r8] with zero side effects; a null link during concurrent vehicle
+// unspawn faults on one of those reads.
+bool MmBodyTeardown(const CONTEXT& fault, const CONTEXT&) {
+  return fault.Rdx == 0 || fault.Rax == 0 || fault.Rcx == 0 || fault.R8 == 0;
+}
+
 std::vector<fault_skip::Rule> Rules() {
   fault_skip::Rule transform;
   transform.rip_begin = kSetTransformFault;
@@ -87,7 +103,14 @@ std::vector<fault_skip::Rule> Rules() {
   body.rip_end = kBodyFault + 1;
   body.frames = 1;
   body.accept = &BodyGone;
-  return {transform, place, body};
+  fault_skip::Rule mm_body;
+  mm_body.rip_begin = kMmBodyFaultBegin;
+  mm_body.rip_end = kMmBodyFaultEnd;
+  mm_body.frames = 1;
+  mm_body.resume[0] = kResumeMmVehicle;
+  mm_body.resume[1] = kResumeMmEval;
+  mm_body.accept = &MmBodyTeardown;
+  return {transform, place, body, mm_body};
 }
 
 uintptr_t Word(uintptr_t address) {
@@ -108,6 +131,8 @@ struct Gate {
 };
 Gate g_gate;               // under g_mutex
 uint64_t g_gate_logged = 0;
+Gate g_body_gate;          // MotionMachineBody::slot14 gate, under g_mutex
+uint64_t g_body_gate_logged = 0;
 
 uint64_t ReadCount(const volatile uint64_t* at) {
   uint64_t value = 0;
@@ -213,6 +238,57 @@ void PutGateLocked() {
   log::Line("physics guard: no gate (%s)", g_gate.note.c_str());
 }
 
+bool OurBodyGate(uintptr_t code, UpdateGateCounters** counters) {
+  uint8_t copy[kBodyGateSize] = {};
+  uint64_t original = 0;
+  if (!Plausible(code & ~uintptr_t{7}) || !xhook::memory::ReadSafe(code, copy, sizeof(copy))) return false;
+  if (!ReadBodyActiveGate(copy, sizeof(copy), &original, counters)) return false;
+  return original == kMmBodyIsActive && *counters &&
+         xhook::memory::ReadSafe(reinterpret_cast<uintptr_t>(*counters), copy, sizeof(UpdateGateCounters));
+}
+
+void PutBodyGateLocked() {
+  const uintptr_t now = Word(kMmBodySlot14);
+  UpdateGateCounters* counters = nullptr;
+  if (now != kMmBodyIsActive) {
+    if (!OurBodyGate(now, &counters)) {
+      g_body_gate.note = "MotionMachineBody::slot14 holds " + Hex(now) + ", neither IsActive nor a gate: left alone";
+      log::Line("physics guard: %s", g_body_gate.note.c_str());
+      return;
+    }
+    g_body_gate = Gate{true, true, now, counters, {}, kUpdateGateVersion, 0};
+    g_body_gate_logged = ReadCount(&counters->skipped);
+    log::Line("physics guard: MotionMachineBody::IsActive is gated (the gate at %p, put in before; %llu skipped so far)",
+              reinterpret_cast<void*>(now), static_cast<unsigned long long>(g_body_gate_logged));
+    return;
+  }
+  counters = static_cast<UpdateGateCounters*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+  auto* code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+  DWORD old = 0;
+  if (!counters || !code) {
+    g_body_gate.note = "no memory for the body gate";
+  } else {
+    std::memset(code, 0xCC, 4096);
+    WriteBodyActiveGate(code, kMmBodyIsActive, counters);
+    if (!VirtualProtect(code, 4096, PAGE_EXECUTE_READ, &old)) {
+      g_body_gate.note = "the body gate could not be made executable";
+    } else {
+      FlushInstructionCache(GetCurrentProcess(), code, 4096);
+      if (SwapWord(kMmBodySlot14, kMmBodyIsActive, reinterpret_cast<uintptr_t>(code))) {
+        g_body_gate = Gate{true, false, reinterpret_cast<uintptr_t>(code), counters, {}, kUpdateGateVersion, 0};
+        g_body_gate_logged = 0;
+        log::Line("physics guard: MotionMachineBody::IsActive is gated (the gate at %p; it stays when the plugin goes)",
+                  static_cast<void*>(code));
+        return;
+      }
+      g_body_gate.note = "MotionMachineBody::slot14 could not be written";
+    }
+  }
+  if (code) VirtualFree(code, 0, MEM_RELEASE);
+  if (counters) VirtualFree(counters, 0, MEM_RELEASE);
+  log::Line("physics guard: no body gate (%s)", g_body_gate.note.c_str());
+}
+
 std::mutex g_mutex;
 std::condition_variable g_wake;
 std::thread g_thread;
@@ -274,6 +350,18 @@ void Report() {
       g_gate_logged = skipped;
     }
   }
+  if (g_body_gate.counters) {
+    const uint64_t skipped = ReadCount(&g_body_gate.counters->skipped);
+    if (skipped > g_body_gate_logged && (skipped <= 50 || skipped >= g_body_gate_logged * 10)) {
+      log::Line("physics guard: the body gate skipped %llu IsActive calls on a torn-down MotionMachineBody "
+                "(last body %p, asked by %p on thread %llu)",
+                static_cast<unsigned long long>(skipped),
+                reinterpret_cast<void*>(ReadCount(&g_body_gate.counters->last)),
+                reinterpret_cast<void*>(ReadCount(&g_body_gate.counters->caller)),
+                static_cast<unsigned long long>(ReadCount(&g_body_gate.counters->thread)));
+      g_body_gate_logged = skipped;
+    }
+  }
 }
 
 void ReporterThread() {
@@ -293,6 +381,7 @@ void Init(bool supported_build) {
   std::lock_guard<std::mutex> lock(g_mutex);
   if (g_on) return;
   if (!g_gate.gated) PutGateLocked();
+  if (!g_body_gate.gated) PutBodyGateLocked();
   if (!fault_skip::Install(Rules())) {
     log::Line("physics guard: the handler could not be put in");
     return;
@@ -320,6 +409,8 @@ void Shutdown() {
   // The gate stays in, and in the descriptor: skeletons made meanwhile call it for as long as they
   // live, and the next plugin adopts it.
   if (g_gate.gated) log::Line("physics guard: off; the gate at %p stays", reinterpret_cast<void*>(g_gate.code));
+  if (g_body_gate.gated)
+    log::Line("physics guard: the body gate at %p stays", reinterpret_cast<void*>(g_body_gate.code));
 }
 
 State Get() {
@@ -347,6 +438,17 @@ State Get() {
       state.gate_thread = ReadCount(&g_gate.counters->thread);
       state.gate_tsc = ReadCount(&g_gate.counters->tsc);
     }
+  }
+  state.body_gated = g_body_gate.gated && Word(kMmBodySlot14) == g_body_gate.code;
+  state.body_adopted = g_body_gate.adopted;
+  state.body_gate = g_body_gate.code;
+  state.body_gate_note = g_body_gate.note;
+  if (g_body_gate.counters) {
+    state.body_gate_skipped = ReadCount(&g_body_gate.counters->skipped);
+    state.body_gate_last = static_cast<uintptr_t>(ReadCount(&g_body_gate.counters->last));
+    state.body_gate_caller = static_cast<uintptr_t>(ReadCount(&g_body_gate.counters->caller));
+    state.body_gate_thread = ReadCount(&g_body_gate.counters->thread);
+    state.body_gate_tsc = ReadCount(&g_body_gate.counters->tsc);
   }
   return state;
 }

@@ -21,6 +21,42 @@ Clip Make(int start, int length, const char* label = "Kneel") {
   return clip;
 }
 
+void DeathSupersedesAnOverlappingStride() {
+  Shot shot;
+  Item actor;
+  actor.id = 4;
+  actor.clips = {Make(591, 100, "A_3P_Stand_Death_Right_Explosion_02"), Make(0, 800, "stride")};
+  actor.clips[1].moment = 52;
+  shot.items.push_back(actor);
+  ClipFollower follower;
+  auto sample = [&](double time) {
+    return follower.Tick(shot,time,60,FilmPace::Running,[](int) { return uint64_t{4}; });
+  };
+  CHECK(sample(590).at(0).cue == "stride");
+  CHECK(sample(591).at(0).cue == actor.clips[0].label);
+  CHECK(sample(641).at(0).units == 50);
+  CHECK(sample(699).at(0).units == 99);
+  CHECK(sample(700).empty());
+  CHECK(sample(590).at(0).cue == "stride");
+  actor.walks.emplace_back().start = 710;
+  CHECK(DeathAt(actor,720) == nullptr);
+
+  ClipFollower mixed;
+  for (int pass = 0; pass < 2; ++pass) {
+    for (int n = 0; n < 100; ++n) {
+      const int i = pass ? 99 - n : n;
+      const FilmPace pace = i % 2 ? FilmPace::Slow : FilmPace::Running;
+      const auto orders = mixed.Tick(shot, 591 + i, 60, pace, [](int) { return uint64_t{4}; }, i % 5 + 1, 8);
+      if (pass && n == 0 && orders.empty()) continue;
+      CHECK(orders.size() == 1);
+      if (orders.empty()) continue;
+      CHECK(orders.front().substeps == 8);
+      CHECK(orders.front().units == 8 * i);
+    }
+  }
+
+}
+
 void PlacingKeepsOrderAndNeverOverlaps() {
   std::vector<Clip> clips;
   CHECK_EQ(PlaceClip(&clips, Make(100, 60), 600), 0);
@@ -179,6 +215,14 @@ void TheMomentOfACueToShow() {
   // A cue whose length is not known cannot be held anywhere.
   CHECK_EQ(CuePoint(60, 0, false), 0);
   CHECK_EQ(CuePoint(60, -1, true), 0);
+
+  // Half a step in a 120-frame run is also half a step in a 168-frame walk.
+  CHECK_EQ(FadingStridePoint({168, 0, true}, 60.0 / 120, 1), 84);
+  CHECK_EQ(FadingStridePoint({120, 0, true}, 84.0 / 168, 4), 240);
+  CHECK_EQ(FadingStridePoint({168, 0, true}, 0, 1), 1);
+  CHECK_EQ(FadingStridePoint({120, 0, false}, 0.5, 1), 0);
+  CHECK_EQ(FadingStridePoint({0, 0, true}, 0.5, 1), 0);
+  CHECK_EQ(FadingStridePoint({120, 0, true}, -0.1, 1), 0);
 }
 
 void ClocksThatHoldAndRunOn() {
@@ -717,6 +761,11 @@ void AStrideLockedToTheGroundIsPosedAtItsMoment() {
   stride.rate = 0.5f;
   stride.moment = 37.3;
   const Shot shot = ShotWith({stride});
+  for (const auto pace : {FilmPace::Running, FilmPace::Slow, FilmPace::Standing, FilmPace::ThroughFrozen}) {
+    ClipFollower pinned;
+    const auto pose = pinned.Tick(shot, 10, 60, pace, OneEach, 4, 8);
+    CHECK(pose.size() == 1 && pose[0].substeps == 8 && pose[0].units == 298);
+  }
   ClipFollower running;
   std::vector<ClipOrder> orders = running.Tick(shot, 10, 60, FilmPace::Running, OneEach);
   CHECK_EQ(orders.size(), size_t{1});
@@ -932,6 +981,7 @@ int main() {
   ASpedReversedOrFrozenClipIsPosed();
   AStrideLockedToTheGroundIsPosedAtItsMoment();
   AClipAtASlowerRateIsPosedAtItsOwnMoment();
+  DeathSupersedesAnOverlappingStride();
   PlacingKeepsOrderAndNeverOverlaps();
   PlacingIsRefusedWithoutRoomOrLabel();
   MovingAndResizing();

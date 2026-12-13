@@ -21,6 +21,7 @@
 // Every action lives in one registry. The command palette, the keyboard shortcuts, the
 // tooltips and the shortcut sheet are all generated from it, so they cannot disagree.
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -31,6 +32,7 @@
 #include <vector>
 
 #include "core/anim_names.h"
+#include "core/path_preview.h"
 #include "core/camera_rig.h"
 #include "core/clip_fit.h"
 #include "core/drive_plan.h"
@@ -171,6 +173,7 @@ struct FilmVehicleNow {
   bool stuck = false;         // the game threw it off its place again and again: taken away until moved (`note`)
   bool moving = false;        // it goes along one of its drives now (core/vehicle_keeper.h HoldWay::Moving)
   bool wrecked = false;       // an Explode cue blew it up: a wreck now (core/vehicle_cue.h)
+  float rpm = 0;              // its rotors' speed now (for helicopters and drones)
   float lag_ms = 0;           // how far behind its track it was when last read back, in milliseconds
 };
 
@@ -490,6 +493,13 @@ class Host {
 };
 
 struct FrameInput {
+  bool effects_pending = false;
+  bool steering = false;
+  bool near_explosion = false;
+  bool clearing_effects = false;
+  bool* retain_picture = nullptr;
+  PathPreview* path_frames = nullptr;
+  ImTextureID path_sheet = nullptr;
   float width = 0;
   float height = 0;
   float scale = 1.0f;
@@ -502,6 +512,8 @@ struct FrameInput {
   ImVec2 picture_uv1 = ImVec2(1, 1);
   // The sheet of the soldiers' portraits (core/portrait.h), for the catalog's cards; null with none.
   ImTextureID portraits = nullptr;
+  // The sheet of the vehicles' studio previews (core/portrait.h), for the vehicle picker; null with none.
+  ImTextureID vehicle_previews = nullptr;
   bool connected = false;             // true when the picture comes from the game
   std::string link;                    // one line for the status bar
   bool own_clock = true;               // the editor moves a playing film on; false: the host does
@@ -572,6 +584,7 @@ class DirectorUi {
   const Rect& monitor() const { return monitor_; }
   // True while a text field has the keyboard.
   bool typing() const { return typing_; }
+  bool scrubbing() const { return scrubbing_; }
   // The catalog ("Select your actor"), which + opens, and the card chosen in it.
   bool catalog_open() const { return catalog_open_; }
   int catalog_index() const { return catalog_index_; }
@@ -850,6 +863,7 @@ class DirectorUi {
   // Walk or Run is chosen in a small pop-up in the picture's corner. Each walk is a bar on his
   // timeline track, as long as its path and gait make it (core/walk_plan.h), moved by a drag.
   void StartWalkTool(int item_id);
+  void ExtendWalk(int item_id, int walk_index);
   void EndWalkTool();
   // Draws every actor's walks on the ground, the picked ones' lit.
   void DrawWalksInPicture(ImDrawList* list, const CameraView& view, float aspect);
@@ -869,7 +883,7 @@ class DirectorUi {
   bool WalkBarInput(const Item& item, bool clip_under, float lane_x, float lane_w, float span, bool hovered,
                     bool activated, bool active, bool deactivated);
   void DrawWalkBars(ImDrawList* rows, const Item& item, float top, float row, float lane_x, float lane_w, float span,
-                    bool hovered);
+                    bool hovered, bool gait_row_open);
   void RemovePickedWalk();
   // Puts an actor's walks in order (SettleWalks), makes the shot long enough for them, and stores
   // them in the edit `label`, part of `gesture`'s step when it has one.
@@ -890,6 +904,14 @@ class DirectorUi {
   // The actors' tracks opened by the arrow on their name: a row under each for its walks' gait keys
   // (walk_tool.cpp).
   std::set<int> open_tracks_;
+  int monitor_path_ = 0;
+  int previous_lens_ = 0;
+  int seek_preview_ = -1;
+  bool manual_view_ = false;
+  int previous_frame_ = -1;
+  bool camera_monitor_ = false;
+  bool focus_monitor_ = false;
+  void DrawCameraMonitor();
   int gait_key_item_ = 0;              // the gait key picked on such a row: its actor, walk and frame in it
   int gait_key_walk_ = -1;
   int gait_key_at_ = 0;
@@ -911,6 +933,7 @@ class DirectorUi {
   // on the timeline: dragged to move it, its end dragged for its speed. The vehicle is drawn where
   // its track has it (core/drive_plan.h).
   void StartDriveTool(int item_id);
+  void ExtendDrive(int item_id, int drive_index);
   // keep: the drive drawn so far stays; else it is given up whole (Esc).
   void EndDriveTool(bool keep);
   void DrawDrivesInPicture(ImDrawList* list, const CameraView& view, float aspect);
@@ -927,15 +950,31 @@ class DirectorUi {
   // The tool's pop-up in the picture's corner (a flight's height, Done): before the picture's input.
   void DrawDriveTool(ImDrawList* list);
   void DrawDriveSection(int item_id);   // the Vehicle page
-  // A vehicle's Explode cues (vehicle_cue_ui.cpp): the page's section, and a burst on its lane at each.
+  // Each explosion is a point on its vehicle's lane.
   void DrawCueSection(int item_id);
+  void DrawReactionQuestion();
+  struct ReactionQuestion {
+    int actor = 0, frame = 0;
+    std::string detail;
+    StageCue cue;
+  } reaction_;
+  uint64_t reaction_doc_ = 0, reaction_revision_ = 0;
+  int reaction_shot_ = -1;
+  bool reaction_scan_ = true;
+  std::set<std::array<int, 3>> reaction_seen_;
   void DrawCueMarks(ImDrawList* rows, const Item& item, float top, float row, float lane_x, float lane_w, float span, bool hovered);
   // A cue's burst on the lane dragged to move it (snapping as drives and clips do, Alt held: where the pointer
   // says). True while one of this vehicle's has the lane's drag.
   bool CueMarkInput(const Item& item, float lane_x, float lane_w, float span, bool hovered, bool activated, bool active,
                     bool deactivated);
+  void RemovePickedCue();
+  int cue_item_ = 0;                   // the vehicle whose explosion marker is picked
+  int cue_index_ = -1;                 // and which cue of it is picked
+  bool cue_focus_ = false;             // Delete removes the picked explosion cue
   int cue_drag_item_ = 0;              // the vehicle whose explosion is dragged on the timeline
   int cue_drag_frame_ = 0;             // and the frame it is at now
+  int cue_drag_grab_ = 0;              // offset from the centre of the marker in frames
+  bool cue_dragged_ = false;           // a click seeks on release, a drag leaves the playhead alone
   // The timeline: the drives of `item` as bars in its lane (x of a frame: lane_x + lane_w * frame /
   // span). True while a bar has the lane's drag.
   bool DriveBarInput(const Item& item, float lane_x, float lane_w, float span, bool hovered, bool activated, bool active,
@@ -954,9 +993,17 @@ class DirectorUi {
   std::vector<Drive> DrivesMovedBy(const Item& item, const std::vector<Drive>& from, const float by[3]) const;
   int drive_vehicle_ = 0;              // the vehicle the tool draws a drive for; 0: the tool is off
   int drive_drawn_ = -1;               // the drive it draws, once its first point is down
+  bool drive_extending_ = false;       // extending an existing drive: Esc undoes only added points
   Drive drawn_drive_;                  // that drive as the tool last saw it
   uint64_t drive_revision_ = 0;        // the film's revision when the tool last wrote it
   float drive_height_ = 30.0f;         // a flight's new points are this far over the ground
+  // Only for drawing overlays. Picking, dragging and baking still query live terrain.
+  std::map<std::array<float, 4>, float> drive_shadow_heights_;
+  std::map<WalkPoint, float> actor_ring_heights_;
+  uint64_t overlay_document_ = 0;
+  uint64_t overlay_revision_ = 0;
+  int overlay_shot_ = -1;
+  double overlay_sample_time_ = -1.0;
   int drive_item_ = 0;                 // the drive picked: its vehicle, the drive, and a point of it (-1 none)
   int drive_index_ = -1;
   int drive_point_ = -1;
@@ -1263,6 +1310,7 @@ class DirectorUi {
   std::vector<Toast> toasts_;
   Page page_ = Page::Camera;
   bool typing_ = false;
+  bool scrubbing_ = false;
 
   struct Motion {
     float value = 0;
@@ -1288,7 +1336,6 @@ class DirectorUi {
   int menu_open_ = -1;                 // the menu of the top bar that is open, -1 none
   int menu_closing_ = -1;              // the menu a press on its own name closed
 
-  std::string film_path_;              // the film's file; empty until it is saved
   FilmDialog film_dialog_ = FilmDialog::None;
   bool film_dialog_focus_ = false;     // the dialog takes the keyboard in its next frame
   std::vector<SavedFilm> saved_films_; // as the Open dialog lists them
@@ -1343,6 +1390,7 @@ class DirectorUi {
   bool keys_open_ = true;              // the outliner lists the keys of the camera in use
   int key_sweep_ = -1;                 // the frame of the key of the list a press began on; -1 none
   bool key_sweep_left_ = false;        // that press has been dragged onto another row since
+  bool key_seek_ = false;              // a plain press can seek if released without dragging
   std::vector<int> sweep_beside_;      // what was picked when a sweep with Ctrl held began
   bool key_press_picked_ = false;      // the key pressed on the timeline was among the picked already
   bool key_press_moved_ = false;       // the press on a key has gone far enough to be a drag, not a click

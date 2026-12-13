@@ -15,6 +15,7 @@
 #include "core/motion.h"
 #include "core/time_control.h"
 #include "core/timecode.h"
+#include "core/vehicle_cue.h"
 #include "core/walk_plan.h"
 #include "core/window_frame.h"
 #include "imgui_internal.h"
@@ -96,7 +97,7 @@ void DirectorUi::BuildActions() {
   // In the game the director's keys (F3 here, N for freeze) are the free camera watcher's: the
   // overlay never gives them to the editor, so a key shown beside an action does one thing.
   add("cinematic", "Play cinematic", "Playback", ImGuiKey_F3, 0, false, [this] {
-    if (doc_->playing()) {
+    if (doc_->cinematic()) {
       StopPlayback();
     } else if (!doc_->PlayCinematic()) {
       Notify("Place three keys or more on a camera, then play it as a cinematic.", 2);
@@ -149,6 +150,8 @@ void DirectorUi::BuildActions() {
       false, [this] {
     if (gait_key_focus_ && gait_key_item_ != 0) {
       RemovePickedGaitKey();   // walk_tool.cpp: the picked gait key of a walk
+    } else if (cue_focus_ && cue_item_ != 0 && cue_index_ >= 0) {
+      RemovePickedCue();       // vehicle_cue_ui.cpp: the picked explosion marker
     } else if (walk_focus_ && walk_item_ != 0) {
       RemovePickedWalk();   // walk_tool.cpp: the picked point, else the picked walk
     } else if (drive_focus_ && drive_item_ != 0) {
@@ -420,6 +423,10 @@ void DirectorUi::BuildActions() {
   add("toggle-right", "Show or hide the properties", "View", ImGuiKey_3, 1, false,
       [this] { panels_.right = !panels_.right; });
   add("guides", "Show or hide framing guides", "View", ImGuiKey_G, 0, false, [this] { guides_ = !guides_; });
+  add("camera-monitor", "Pop out the camera monitor", "View", ImGuiKey_None, 0, false, [this] {
+    camera_monitor_ = !camera_monitor_;
+    focus_monitor_ = camera_monitor_;
+  });
   add("camera-label", "Show or hide the camera label on the picture", "View", ImGuiKey_None, 0, false, [this] {
     Settings next = settings_;
     next.camera_label = !next.camera_label;
@@ -1262,6 +1269,19 @@ void DirectorUi::DrawActorsInPicture() {
     *out = ImVec2(monitor_.x + u * monitor_.w, monitor_.y + v * monitor_.h);
     return true;
   };
+  // Heights are world-space. Reproject every frame but only resample stationary
+  // points periodically, so streamed terrain can replace the fallback floor.
+  const double sample_time = ImGui::GetTime();
+  if (overlay_document_ != doc_->serial() || overlay_revision_ != doc_->revision() ||
+      overlay_shot_ != doc_->shot_index() || sample_time < overlay_sample_time_ ||
+      sample_time - overlay_sample_time_ >= 0.25) {
+    drive_shadow_heights_.clear();
+    actor_ring_heights_.clear();
+    overlay_document_ = doc_->serial();
+    overlay_revision_ = doc_->revision();
+    overlay_shot_ = doc_->shot_index();
+    overlay_sample_time_ = sample_time;
+  }
   DrawWalksInPicture(list, view, aspect);   // walk_tool.cpp: under the rings
   DrawDrivesInPicture(list, view, aspect);  // drive_tool.cpp: the vehicles' drives and flights
   // A ring on the ground under each actor (its mark when it has one), lit when picked, and its name
@@ -1280,8 +1300,15 @@ void DirectorUi::DrawActorsInPicture() {
     }
     const bool picked = picks_.count(item.id) > 0 || item.id == carrying_;   // the one carried is lit as a picked one is
     // On the floor he stands on, whatever height his mark was given.
+    const WalkPoint mark{feet[0], feet[1], feet[2]};
     float floor = 0;
-    if (FloorUnder(feet, &floor)) feet[1] = floor;
+    const auto cached = actor_ring_heights_.find(mark);
+    if (cached != actor_ring_heights_.end()) {
+      feet[1] = cached->second;
+    } else if (FloorUnder(feet, &floor)) {
+      feet[1] = floor;
+      actor_ring_heights_.emplace(mark, floor);
+    }
     const ImU32 colour = picked ? color::Accent() : IM_COL32(255, 255, 255, 120);
     // A circle lying on the ground, 0.45 m around his feet, as the camera sees it: it keeps to
     // the ground when the camera rolls (an ellipse drawn upright in the picture did not).
@@ -1440,6 +1467,7 @@ void DirectorUi::DrawActorsInPicture() {
   if (ImGui::IsItemActivated() && !flying && !click_taken) {
     const uint64_t hit = SoldierAt(view, aspect, u, v, candidates, kReach);
     const bool ctrl = io.KeyCtrl;
+    if (!ctrl) vehicle_ = 0;
     if (hit) {
       const int id = static_cast<int>(hit);
       PickActor(id, ctrl);
@@ -1632,6 +1660,10 @@ void DirectorUi::HandleShortcuts() {
   }
   // So has the catalog, whose keys are its own (DrawCatalog), and the vehicle picker.
   if (catalog_open_ || vehicle_picker_open_) return;
+  if (reaction_.actor) {
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) reaction_ = {};
+    return;
+  }
   if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
     if (ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
       // A menu is open (the top bar's, an actor's, Played by's list): Esc closes it, and does nothing
@@ -1887,6 +1919,40 @@ void DirectorUi::RowPlate(ImDrawList* list, ImVec2 min, ImVec2 max, bool selecte
 
 void DirectorUi::Frame(const FrameInput& input) {
   in_ = &input;
+  scrubbing_ = false;
+  // Only collect film footage while looking through an authored camera.
+  // Skip the first frame after a lens change or seek (still the old view).
+  const Item* lens = (doc_->looking_through() || (doc_->playing() && doc_->cinematic())) ? Camera() : nullptr;
+  const int id = lens && !lens->keys.empty() ? lens->id : 0;
+  const int fps = std::max(1, doc_->film().fps);
+  const int frame = doc_->playhead();
+  seek_preview_ = -1;
+  // Only a fixed path view can reuse an exposure. Keep following a manual
+  // adjustment after the mouse is released, until the next seek.
+  if (id != previous_lens_ || frame != previous_frame_) manual_view_ = false;
+  if (input.steering) manual_view_ = true;
+  const bool preview = input.effects_pending && id && !manual_view_ && !panels_.clean;
+  if (preview && input.path_frames && input.path_sheet) {
+    // At faster playback the sheet can have gaps. Bound any temporary
+    // preview by the nearest bursts, even when two vehicles go up together.
+    int first = 0, last = frame + fps;
+    for (const auto& item : doc_->shot().items) {
+      if (item.hidden || item.kind != ItemKind::Vehicle || item.kit.empty()) continue;
+      const int cue = FirstExplodeFrame(item.cues);
+      if (cue <= frame) first = std::max(first, cue);
+      else last = std::min(last, cue - 1);
+    }
+    seek_preview_ = input.path_frames->Find({doc_->serial(), doc_->revision(), doc_->shot_index(), id, frame},
+                                            fps / 15, first, last);
+  }
+  if (input.retain_picture) *input.retain_picture = preview && !ImGui::IsMouseDown(0);
+  if (!input.effects_pending && !manual_view_ && input.path_frames && id && id == previous_lens_ &&
+      std::abs(frame - previous_frame_) <= (doc_->playing() ? std::max(1, fps / 5) : 0)) {
+    input.path_frames->Request({doc_->serial(), doc_->revision(), doc_->shot_index(), id, frame}, fps,
+                               doc_->playing(), input.near_explosion);
+  }
+  previous_lens_ = id;
+  previous_frame_ = frame;
   ++motion_frame_;
   if ((motion_frame_ & 255) == 0) ForgetOldMotions();
   s_ = input.scale;
@@ -1920,6 +1986,7 @@ void DirectorUi::Frame(const FrameInput& input) {
     if (!(on_page && page_ == Page::Actor)) actor_focus_ = false;
     if (!(on_page && page_ == Page::Vehicle)) vehicle_focus_ = false;   // a click on one takes it again below
     if (!(on_page && page_ == Page::Vehicle)) drive_focus_ = false;     // so does a click on a drive's point or bar
+    if (!(on_page && page_ == Page::Vehicle)) cue_focus_ = false;
     if (!(on_page && page_ == Page::Camera)) key_focus_ = false;
     clip_focus_ = false;   // a click on a clip of the timeline, in the drawing below, takes it again
   }
@@ -1957,6 +2024,7 @@ void DirectorUi::Frame(const FrameInput& input) {
   if (!panels_.clean) {
     DrawSettings();
     DrawAnimBrowser();
+    if (camera_monitor_) DrawCameraMonitor();
   }
   DrawCatalog();
   DrawVehiclePicker();   // vehicles_ui.cpp
@@ -1972,6 +2040,7 @@ void DirectorUi::Frame(const FrameInput& input) {
   DrawPalette();
   DrawShortcutSheet();
   DrawFilmDialog();
+  DrawReactionQuestion();
   DrawUnsavedQuestion();
   DrawCloseQuestion();
   DrawWindowEdges();   // last: the sides are in front of everything else
@@ -2026,7 +2095,12 @@ void DirectorUi::DrawPicture() {
     VLine(list, monitor_.right(), monitor_.y, monitor_.bottom(), IM_COL32_BLACK);
   }
 
-  if (in_->picture) {
+  if (seek_preview_ >= 0) {
+    const float x = static_cast<float>(seek_preview_ % PathPreview::columns);
+    const float y = static_cast<float>(seek_preview_ / PathPreview::columns);
+    const auto uv = [](float u, float v) { return ImVec2(u / PathPreview::columns, v / PathPreview::rows); };
+    list->AddImage(in_->path_sheet, Min(monitor_), Max(monitor_), uv(x+0.003f,y+0.004f), uv(x+0.997f,y+0.996f));
+  } else if (in_->picture) {
     list->AddImage(in_->picture, Min(monitor_), Max(monitor_), in_->picture_uv0, in_->picture_uv1);
   } else {
     FillV(list, Min(monitor_), Max(monitor_), Hex(0x1C1C1C), Hex(0x161616));
@@ -2035,6 +2109,17 @@ void DirectorUi::DrawPicture() {
                   ImVec2(monitor_.x + (monitor_.w - TextWidth(fonts_.body, text)) * 0.5f,
                          monitor_.y + monitor_.h * 0.5f - fonts_.body->FontSize * 0.5f),
                   color::kTextFaint, text.c_str());
+  }
+
+  if (in_->effects_pending && !panels_.clean) {
+    const std::string label = seek_preview_ >= 0
+        ? "Preview   " + FormatTimecode(in_->path_frames->samples[seek_preview_].frame, doc_->film().fps)
+        : in_->clearing_effects ? "Clearing previous take..." : "Preparing explosion...";
+    const char* status = label.c_str();
+    const ImVec2 pos(monitor_.x + px(12), monitor_.y + px(12));
+    list->AddRectFilled(pos, ImVec2(pos.x + TextWidth(fonts_.caption, status) + px(20),
+                        pos.y + fonts_.caption->FontSize + px(12)), Hex(0x181818,220), px(4));
+    list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(pos.x+px(10),pos.y+px(6)), color::kText, status);
   }
 
   // The aspect gate: what lies outside it is darkened, never cut away, so the monitor and the
@@ -2154,6 +2239,65 @@ void DirectorUi::DrawPicture() {
 }
 
 // --- top bar ---------------------------------------------------------------------------------
+
+// Pin a keyed camera independently of selection. When flying freely, use
+// the matching frame from its last pass, never the editor's own picture.
+void DirectorUi::DrawCameraMonitor() {
+  std::vector<const Item*> paths;
+  for (const auto& item : doc_->shot().items)
+    if (!item.hidden && item.kind == ItemKind::Camera && !item.keys.empty()) paths.push_back(&item);
+  const Item* path = paths.empty() ? nullptr : paths.front();
+  for (auto* candidate : paths) if (candidate->id == monitor_path_) path = candidate;
+  monitor_path_ = path ? path->id : 0;
+  const int fps = std::max(1, doc_->film().fps);
+  const bool through = path && Camera() == path && (doc_->looking_through() || (doc_->playing() && doc_->cinematic()));
+  const std::string title = path ? path->name + "   /   Camera path" : "Camera path";
+  Rect box;
+  const bool focus = focus_monitor_;
+  focus_monitor_ = false;
+  const ImVec2 anchor(monitor_.x + monitor_.w - px(10), monitor_.y + px(10));
+  if (BeginPopOut("##camera-monitor", title.c_str(), ImVec2(px(366), px(262)), ImVec2(px(242), px(185)),
+                  &camera_monitor_, focus, &box, &anchor)) {
+    const float aspect = in_->picture_aspect > 0 ? in_->picture_aspect : 16.0f / 9.0f;
+    const Rect frame = FitAspect(Rect{box.x, box.y, box.w, std::max(1.0f, box.h - px(22))}, aspect);
+    ImDrawList* list = ImGui::GetWindowDrawList();
+    FillV(list, Min(frame), Max(frame), Hex(0x272B32), Hex(0x121418));
+    const auto* sheet = in_->path_frames;
+    const int tile = sheet && path ? sheet->Find({doc_->serial(), doc_->revision(), doc_->shot_index(),
+        path->id, doc_->playhead()}, std::max(1, fps / 8)) : -1;
+    std::string hint;
+    if (through && in_->picture && previous_lens_ == path->id && !in_->effects_pending) {
+      list->AddImage(in_->picture, Min(frame), Max(frame), in_->picture_uv0, in_->picture_uv1);
+      hint = "Live   " + FormatTimecode(doc_->playhead(), fps);
+    } else if (tile >= 0 && in_->path_sheet) {
+      const float x = static_cast<float>(tile % PathPreview::columns);
+      const float y = static_cast<float>(tile / PathPreview::columns);
+      const auto uv = [](float u, float v) { return ImVec2(u / PathPreview::columns, v / PathPreview::rows); };
+      list->AddImage(in_->path_sheet, Min(frame), Max(frame), uv(x+0.003f,y+0.004f), uv(x+0.997f,y+0.996f));
+      hint = "Preview   " + FormatTimecode(sheet->samples[tile].frame, fps);
+    } else {
+      const char* note = path ? "Click to preview this path" : "Add a camera key to preview";
+      DrawTextFit(list, fonts_.caption, ImVec2(frame.x+px(12), frame.y+frame.h*0.45f),
+                  frame.w-px(24), color::kTextDim, note);
+      hint = path ? "Play through the camera once" : "No keyed camera";
+    }
+    const Rect gate = kAspects[aspect_].ratio > 0 ? FitAspect(frame, kAspects[aspect_].ratio) : frame;
+    list->AddRect(Min(gate), Max(gate), Hex(0xFFFFFF,110));
+    if (paths.size() > 1) hint += "    Right click for next path";
+    DrawTextFit(list, fonts_.caption, ImVec2(box.x,box.bottom()-px(17)), box.w, color::kTextDim, hint);
+    ImGui::SetCursorScreenPos(Min(frame));
+    if (ImGui::InvisibleButton("##camera-swap", ImVec2(frame.w,frame.h)) && path && !doc_->cinematic()) {
+      if (!through) doc_->Select(path->id);
+      doc_->SetLookingThrough(!through);
+    }
+    if (paths.size() > 1 && ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+      auto it = std::find(paths.begin(), paths.end(), path);
+      monitor_path_ = (++it == paths.end() ? paths.front() : *it)->id;
+    }
+    NoteBox("camera-monitor");
+  }
+  EndPopOut();
+}
 
 void DirectorUi::DrawTopBar() {
   ImDrawList* list = ImGui::GetWindowDrawList();
@@ -2276,17 +2420,17 @@ void DirectorUi::DrawTopBar() {
   }
   {
     const Item* camera = CinematicCamera(doc_->shot(), doc_->selected_id());
-    const bool stop = doc_->playing() && camera != nullptr;
+    const bool stop = doc_->cinematic();
     const auto [clicked, hovered] = pill(
-        "##cinematic", cine_x, cine_width, camera != nullptr, false,
+        "##cinematic", cine_x, cine_width, stop || camera != nullptr, false,
         [&](ImVec2 c, bool on) {
           DrawIcon(list, stop ? Icon::Stop : Icon::Play, c, px(12),
                    !on ? color::kTextFaint : stop ? color::kText : color::kGo);
         },
         stop ? "Stop Cine" : "Play Cine", cine_key);
     if (hovered) {
-      Tooltip(camera == nullptr ? std::string("Play Cine plays a camera's path once the camera has three keys")
-              : stop            ? std::string("Stop playing")
+      Tooltip(stop ? std::string("Stop cinematic playback")
+              : camera == nullptr ? std::string("Play Cine plays a camera's path once the camera has three keys")
                                 : "Look through " + camera->name + " and play its path once, from its first key to its last",
               {});
     }
@@ -2306,6 +2450,10 @@ void DirectorUi::DrawTopBar() {
                                "brings it back when it stops. Click to look through the film's camera"),
               view_key);
     }
+    if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+      camera_monitor_ = !camera_monitor_;
+      focus_monitor_ = camera_monitor_;
+    }
     if (clicked && view_action) view_action->run();
   }
 
@@ -2317,7 +2465,7 @@ void DirectorUi::DrawTopBar() {
     ImGui::SetCursorScreenPos(ImVec2(x + px(6), y));
     ImGui::Dummy(ImVec2(std::min(TextWidth(fonts_.body, title), title_room - px(6)), button));
     if (ImGui::IsItemHovered()) {
-      Tooltip(doc_->dirty() ? "This film has changes that are not saved" : film_path_.empty() ? "Not saved yet" : "Saved",
+      Tooltip(doc_->dirty() ? "This film has changes that are not saved" : doc_->file_path().empty() ? "Not saved yet" : "Saved",
               {});
     }
   }

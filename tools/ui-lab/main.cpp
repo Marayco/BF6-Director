@@ -138,7 +138,8 @@ struct Gpu {
   ID3D11Texture2D* offscreen = nullptr;
   ID3D11ShaderResourceView* picture = nullptr;
   float picture_aspect = 16.0f / 9.0f;
-  ID3D11ShaderResourceView* portraits = nullptr;   // the sheet of the catalog's pictures; null with none
+  ID3D11ShaderResourceView* portraits = nullptr;          // the sheet of the catalog's pictures; null with none
+  ID3D11ShaderResourceView* vehicle_previews = nullptr;   // the sheet of the vehicles' previews; null with none
 };
 
 Gpu g_gpu;
@@ -147,6 +148,7 @@ int g_resize_height = 0;
 // The pictures of the kinds of soldier that came with the lab (core/portrait_pack.h), as the
 // plugin has them: they point into the lab's own resource.
 std::vector<PackedPortrait> g_pack;
+std::vector<PackedPortrait> g_vehicle_pack;
 
 // --- the stand-in picture ------------------------------------------------------------------
 
@@ -353,6 +355,44 @@ void CreatePortraits() {
   ID3D11Texture2D* texture = nullptr;
   if (FAILED(g_gpu.device->CreateTexture2D(&desc, &pixels, &texture))) return;
   g_gpu.device->CreateShaderResourceView(texture, nullptr, &g_gpu.portraits);
+  texture->Release();
+}
+
+void CreateVehiclePreviews() {
+  const HRSRC found = FindResourceW(nullptr, kVehiclePreviewPackResource, MAKEINTRESOURCEW(10));   // RT_RCDATA
+  const HGLOBAL loaded = found ? LoadResource(nullptr, found) : nullptr;
+  const void* data = loaded ? LockResource(loaded) : nullptr;
+  if (!data || !ReadPortraitPackSized(static_cast<const uint8_t*>(data), SizeofResource(nullptr, found),
+                                      kVehiclePreviewWidth, kVehiclePreviewHeight, &g_vehicle_pack)) {
+    return;
+  }
+  if (g_vehicle_pack.empty()) return;
+  std::vector<uint8_t> sheet(static_cast<size_t>(kVehiclePreviewSheetWidth) * kVehiclePreviewSheetHeight * 4);
+  for (size_t i = 0; i < g_vehicle_pack.size() && i < static_cast<size_t>(kVehiclePreviewCells); ++i) {
+    int x = 0, y = 0;
+    const std::vector<uint8_t> cell = PortraitPixelsSized(g_vehicle_pack[i], kVehiclePreviewWidth, kVehiclePreviewHeight);
+    if (cell.empty() || !VehiclePreviewCellOrigin(static_cast<int>(i), &x, &y)) continue;
+    for (int row = 0; row < kVehiclePreviewHeight; ++row) {
+      std::copy(cell.begin() + static_cast<ptrdiff_t>(row) * kVehiclePreviewWidth * 4,
+                cell.begin() + static_cast<ptrdiff_t>(row + 1) * kVehiclePreviewWidth * 4,
+                sheet.begin() + (static_cast<ptrdiff_t>(y + row) * kVehiclePreviewSheetWidth + x) * 4);
+    }
+  }
+  D3D11_TEXTURE2D_DESC desc{};
+  desc.Width = static_cast<UINT>(kVehiclePreviewSheetWidth);
+  desc.Height = static_cast<UINT>(kVehiclePreviewSheetHeight);
+  desc.MipLevels = 1;
+  desc.ArraySize = 1;
+  desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  desc.SampleDesc.Count = 1;
+  desc.Usage = D3D11_USAGE_IMMUTABLE;
+  desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  D3D11_SUBRESOURCE_DATA pixels{};
+  pixels.pSysMem = sheet.data();
+  pixels.SysMemPitch = static_cast<UINT>(kVehiclePreviewSheetWidth) * 4;
+  ID3D11Texture2D* texture = nullptr;
+  if (FAILED(g_gpu.device->CreateTexture2D(&desc, &pixels, &texture))) return;
+  g_gpu.device->CreateShaderResourceView(texture, nullptr, &g_gpu.vehicle_previews);
   texture->Release();
 }
 
@@ -724,6 +764,8 @@ class LabHost : public ui::Host {
       VehicleKind kind;
       if (!ParseVehicleKind(std::string("Game/GlacierSP/Gameplay/Hardware/Vehicles/CustomazationAssets/") + path, &kind)) continue;
       kind.id = ++id;
+      kind.preview = PackedCellSized(g_vehicle_pack, kind.path, kVehiclePreviewCells);
+      if (kind.preview < 0) kind.preview = PackedCellSized(g_vehicle_pack, kind.model, kVehiclePreviewCells);
       out.push_back(kind);
     }
     return out;
@@ -767,6 +809,7 @@ class LabHost : public ui::Host {
                     static_cast<double>(x), static_cast<double>(y), static_cast<double>(row.x), static_cast<double>(row.y),
                     static_cast<double>(row.w), static_cast<double>(row.h));
       out += text;
+      out += ",\"icon\":" + std::to_string(static_cast<int>(ui::VehicleIcon(item.kit)));
       // Its drives.
       const std::vector<DriveBlock> blocks = DriveBlocks(item, fps);
       out += ",\"drives\":[";
@@ -1362,7 +1405,7 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     doc->Select(selected);
     doc->EndGesture();
   }
-  if (state == "actor-mark" || state == "actor-walk" || state == "actor-walk-keys") {
+  if (state == "actor-mark" || state == "actor-walk" || state == "actor-walk-keys" || state == "actor-walk-death") {
     // Actor 1 placed on a mark in front of the camera, Actor 2 in the level's hands beside him.
     // "actor-walk": and a walk of his from frame 110, the Actor page's Walk section with a row.
     const int selected = doc->selected_id();
@@ -1375,13 +1418,20 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     placed->position[1] = 199.1f;
     placed->position[2] = 171.0f;
     placed->marked = true;
-    if (state == "actor-walk" || state == "actor-walk-keys") {
+    if (state == "actor-walk" || state == "actor-walk-keys" || state == "actor-walk-death") {
       Walk walk;
       walk.start = 110;
       walk.points = {{-960.0f, 199.1f, 168.0f}, {-952.0f, 199.1f, 166.0f}};
       // "actor-walk-keys": and a run keyed 90 frames into it.
-      if (state == "actor-walk-keys") walk.gait_keys = {{90, Gait::Run}};
+      if (state == "actor-walk-keys" || state == "actor-walk-death") walk.gait_keys = {{90, Gait::Run}};
       placed->walks.push_back(walk);
+      if (state == "actor-walk-death") {
+        Clip death;
+        death.start = 290;
+        death.length = 85;
+        death.label = "Animations/Deaths/A_3P_Stand_Death_Right_Explosion_02";
+        placed->clips.push_back(death);
+      }
       doc->SetPlayhead(200);   // 90 frames into it
     }
     doc->Select(selected);
@@ -1394,7 +1444,7 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
     host->view_.pitch = -0.12f;
     host->view_.roll = 0.0f;
   }
-  if (state == "actor" || state == "actor-empty" || state == "actor-mark" || state == "actor-walk" || state == "actor-walk-keys") editor->ShowPage(ui::DirectorUi::Page::Actor);
+  if (state == "actor" || state == "actor-empty" || state == "actor-mark" || state == "actor-walk" || state == "actor-walk-keys" || state == "actor-walk-death") editor->ShowPage(ui::DirectorUi::Page::Actor);
   // Cameras that work with an actor (core/camera_rig.h), on the Camera page: Actor 1 on a mark ahead of
   // Camera 1's keys, Actor 2 without one. "camera-watch", "camera-follow", "camera-eyes": Camera 1 works
   // with Actor 1 so. "camera-rig-own": the actors are there, the camera is its own. "camera-rig-empty":
@@ -1540,7 +1590,7 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
   // 91 m long. "vehicle-drive-clash": the tank's drive runs into a UH-60
   // standing across its way, past Actor 1 on his mark. "vehicle-gun": an M2 gun, which never moves.
   if (state == "vehicle-drive" || state == "vehicle-drive-tool" || state == "vehicle-flight" ||
-      state == "vehicle-drive-lanes" || state == "vehicle-drive-clash" || state == "vehicle-gun" || state == "vehicle-cue") {
+      state == "vehicle-drive-lanes" || state == "vehicle-drive-clash" || state == "vehicle-reaction" || state == "vehicle-gun" || state == "vehicle-cue") {
     const int selected = doc->selected_id();
     const auto add = [&](const char* name, const char* path, float x, float z, float heading) {
       const int id = doc->AddItem(ItemKind::Vehicle, name, "lab-vehicles", false);
@@ -1581,10 +1631,10 @@ void ApplyState(const std::string& state, Document* doc, LabHost* host, ui::Dire
       drive(heli, 60, {{-961.0f, 219.1f, 135.0f}, {-952.0f, 219.1f, 120.0f}, {-940.0f, 219.1f, 118.0f}});
       host->view_.pitch = 0.10f;
     }
-    if (state == "vehicle-drive-clash") {
+    if (state == "vehicle-drive-clash" || state == "vehicle-reaction") {
       const int tank = add("M1 Abrams", "CombatGround/Vehicle_Abrams_Team_SP", -961.0f, 165.0f, 0.0f);
       drive(tank, 30, {{-961.0f, 199.1f, 150.0f}, {-961.0f, 199.1f, 125.0f}});
-      add("UH-60 Black Hawk", "TransportAir/Vehicle_UH60_Enemy_SP", -961.0f, 135.0f, 90.0f);
+      if (state != "vehicle-reaction") add("UH-60 Black Hawk", "TransportAir/Vehicle_UH60_Enemy_SP", -961.0f, 135.0f, 90.0f);
       doc->EndGesture();
       const int actor = doc->AddItem(ItemKind::Actor, "Actor 1");
       host->GiveSoldier(actor, 0x1001);
@@ -1979,6 +2029,7 @@ int wmain(int argc, wchar_t** argv) {
     return 1;
   }
   CreatePortraits();
+  CreateVehiclePreviews();
 
   IMGUI_CHECKVERSION();
   ImGui::CreateContext();
@@ -2038,6 +2089,7 @@ int wmain(int argc, wchar_t** argv) {
       input.picture_uv1.y = 1.0f - input.picture_uv0.y;
     }
     input.portraits = static_cast<ImTextureID>(g_gpu.portraits);
+    input.vehicle_previews = static_cast<ImTextureID>(g_gpu.vehicle_previews);
     input.connected = false;
     input.link = "Stand-in picture, not the game";
     host.Tick();
@@ -2232,7 +2284,7 @@ int wmain(int argc, wchar_t** argv) {
                                      ",\"top_at\":" + place(laid.top) + ",\"cursor\":\"" + CursorName(ImGui::GetMouseCursor()) +
                                      "\"";
           std::printf("{\"ok\":true,\"width\":%d,\"height\":%d,\"scale\":%.2f,\"state\":\"%s\",\"accent\":\"%s\","
-                      "\"camera_label\":%s,\"interface_size\":%.2f,\"playhead\":%d,\"length\":%d,\"playing\":%s,\"frozen\":%s,"
+                      "\"camera_label\":%s,\"interface_size\":%.2f,\"playhead\":%d,\"length\":%d,\"playing\":%s,\"cinematic\":%s,\"frozen\":%s,"
                       "\"keys\":[%s],\"eases\":[%s],\"picked\":[%s],\"can_undo\":%s,\"can_redo\":%s,"
                       "\"undo\":\"%s\",\"redo\":\"%s\",\"actors\":[%s],\"placing\":%s,\"catalog\":%s,\"chosen\":%d,"
                       "\"catalog_at\":%s,\"cards_at\":%s,\"chosen_at\":%s,\"status_at\":%s,"
@@ -2248,7 +2300,7 @@ int wmain(int argc, wchar_t** argv) {
                       options.width, options.height, static_cast<double>(scale), options.state.c_str(),
                       AccentText(kept.accent).c_str(), kept.camera_label ? "true" : "false",
                       static_cast<double>(kept.interface_size), document.playhead(), document.shot().length,
-                      document.playing() ? "true" : "false", host.Get(ui::Knob::WorldFrozen) > 0.5f ? "true" : "false",
+                      flag(document.playing()), flag(document.cinematic()), flag(host.Get(ui::Knob::WorldFrozen) > 0.5f),
                       keys.c_str(), eases.c_str(), picked.c_str(), flag(document.CanUndo()), flag(document.CanRedo()),
                       document.UndoLabel().c_str(), document.RedoLabel().c_str(), host.ActorsJson().c_str(),
                       flag(editor.placing()), flag(editor.catalog_open()), editor.catalog_index(),

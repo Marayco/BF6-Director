@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace bf6d {
 namespace {
@@ -67,6 +68,21 @@ bool ResizeClip(std::vector<Clip>* clips, int index, int length, int shot_length
   if (wanted == clip.length) return false;
   clip.length = wanted;
   return true;
+}
+
+bool DeathClip(const Clip& clip) {
+  return clip.label.find("/Deaths/") != std::string::npos || clip.label.find("_Death_") != std::string::npos ||
+         clip.label.find("_death_") != std::string::npos;
+}
+
+const Clip* DeathAt(const Item& actor, double frame) {
+  const Clip* last = nullptr;
+  for (const Clip& clip : actor.clips) {
+    if (clip.moment < 0 && clip.start <= frame && (!last || last->start <= clip.start)) last = &clip;
+  }
+  if (!last || !DeathClip(*last) || last->reverse || last->hold) return nullptr;
+  for (const Walk& walk : actor.walks) if (walk.start > last->start && walk.start <= frame) return nullptr;
+  return last;
 }
 
 int ClipAt(const std::vector<Clip>& clips, double time) {
@@ -170,6 +186,13 @@ int CuePoint(int sixtieths, int length, bool loops) {
 
 CueClock HeldAt(int point) { return CueClock{point, point, false}; }
 
+int FadingStridePoint(const CueClock& own, double phase, int substeps) {
+  if (!own.loops || !(phase >= 0 && phase < 1) || substeps < 1 || substeps > kMostPoseSubsteps ||
+      own.length <= 0 || own.length > std::numeric_limits<int>::max() / substeps) return 0;
+  const int length = own.length * substeps;
+  return CuePoint(static_cast<int>(std::floor(phase * length + 1e-6)), length, true);
+}
+
 CueClock RunningFrom(const CueClock& own, int point, int late) {
   return CueClock{own.length, point + std::max(0, late), own.loops};
 }
@@ -255,7 +278,7 @@ int ChooseCopy(const std::vector<int>& others, int mine) {
 }
 
 std::vector<ClipOrder> ClipFollower::Tick(const Shot& shot, double time, int fps, FilmPace pace,
-                                          const SoldierOf& soldier_of, int substeps) {
+                                          const SoldierOf& soldier_of, int substeps, int stride_parts) {
   std::vector<ClipOrder> orders;
   const auto end = [&](int item, uint64_t soldier) {
     ClipOrder order;
@@ -288,7 +311,8 @@ std::vector<ClipOrder> ClipFollower::Tick(const Shot& shot, double time, int fps
       had = given_.end();
     }
     if (!soldier) continue;
-    const int index = ClipAt(item.clips, time);
+    const Clip* death = DeathAt(item, time);
+    const int index = death ? static_cast<int>(death - item.clips.data()) : ClipAt(item.clips, time);
     if (index < 0) {
       if (had == given_.end()) continue;
       // While the film stands, one posed in a clip that is still there holds its nearer edge: an end
@@ -304,6 +328,7 @@ std::vector<ClipOrder> ClipFollower::Tick(const Shot& shot, double time, int fps
         // reversed clip begins at the moment it would end at.
         Want want;
         want.order = given.order;
+        want.order.fade = {};
         want.order.soldier = soldier;
         want.order.sixtieths = want.order.units = SixtiethsInto(*kept, edge, fps);
         want.order.substeps = 1;
@@ -321,12 +346,16 @@ std::vector<ClipOrder> ClipFollower::Tick(const Shot& shot, double time, int fps
     order.item = item.id;
     order.soldier = soldier;
     order.cue = clip.label;
-    order.sixtieths = order.units = SixtiethsInto(clip, time, fps);
+    order.stride = clip.moment >= 0;
+    order.fade = clip.fade;
+    // Keep the final sampled pose after the fall, also when seeking directly beyond it.
+    const double sample = death ? std::min(time, static_cast<double>(End(clip) - 1)) : time;
+    order.sixtieths = order.units = SixtiethsInto(clip, sample, fps);
     order.what = pace == FilmPace::Running ? ClipOrder::What::Play : ClipOrder::What::Pose;
-    const double moment = ClipMoment(clip, time, fps);
+    const double moment = ClipMoment(clip, sample, fps);
     // A slowed film, or one through a frozen world, is posed in parts of a 60th (PoseSubsteps,
     // FrozenPoseSubsteps), so that the body moves at every tick.
-    if (!GamePlaysClip(clip)) {
+    if (death || !GamePlaysClip(clip)) {
       // A clip the game cannot play on its own clock (another rate or speed than the game's, reversed,
       // frozen, or a stride locked to the ground he covers) is posed, even while the film runs, at its
       // own moment, in as many parts of a 60th as move it at every 60th of the film (and finer as the
@@ -334,10 +363,13 @@ std::vector<ClipOrder> ClipFollower::Tick(const Shot& shot, double time, int fps
       const double rate = RateOf(clip) * static_cast<double>(ClipSpeed(clip.speed));
       const int pace_parts = (pace == FilmPace::Slow || pace == FilmPace::ThroughFrozen) ? std::max(1, substeps) : 1;
       const double parts = clip.hold ? 1.0 : std::ceil(static_cast<double>(pace_parts) / std::min(1.0, rate) - 1e-4);
-      const int cut = static_cast<int>(std::clamp(parts, 1.0, static_cast<double>(kMostPoseSubsteps)));
+      // Keep strides and falls on one timebase across speed and play/pause
+      // boundaries. Rescaling a shared outgoing cycle mid-fade skips poses.
+      const int cut = (order.stride || death) && stride_parts > 0 ? std::clamp(stride_parts, 1, kMostPoseSubsteps)
+          : static_cast<int>(std::clamp(parts, 1.0, static_cast<double>(kMostPoseSubsteps)));
       order.what = ClipOrder::What::Pose;
       order.substeps = cut;
-      order.units = UnitsOf(ClipMoment(clip, time, fps), cut);
+      order.units = UnitsOf(moment, cut);
       order.sixtieths = order.units / cut;
     } else if ((pace == FilmPace::Slow || pace == FilmPace::ThroughFrozen) && substeps > 1) {
       order.substeps = substeps;
@@ -375,7 +407,8 @@ std::vector<ClipOrder> ClipFollower::Tick(const Shot& shot, double time, int fps
       const Given& given = had->second;
       const bool same_clip = given.order.what == order.what && given.order.cue == order.cue && given.clip_start == want.clip_start;
       // A cue that plays goes on by itself; a pose stands until the playhead says another moment.
-      const bool same_moment = given.order.units == order.units && given.order.substeps == order.substeps;
+      const bool same_moment = given.order.units == order.units && given.order.substeps == order.substeps &&
+                               given.order.fade.cue == order.fade.cue && given.order.fade.phase == order.fade.phase;
       if (same_clip && (order.what == ClipOrder::What::Play ? in_step : same_moment)) continue;
     }
     given_[order.item] = Given{order, want.clip_start};

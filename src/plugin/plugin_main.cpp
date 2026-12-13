@@ -127,16 +127,17 @@ DWORD WINAPI Worker(LPVOID) {
   tweaks::RestoreAll();
   director::Shutdown();
   lights::Shutdown();  // the lights back to the level's state, through the game view's probe
-  vehicles::Shutdown();  // the film's vehicles taken away, through the stage's call point
+  const bool vehicles_clean = vehicles::Shutdown();  // take the film's vehicles away through the stage's call point
   walker::Shutdown();  // its thread calls into the stage
-  stage::Shutdown();  // before the seek: its thread waits on a scan
+  const bool stage_clean = stage::Shutdown();  // before the seek: its thread waits on a scan
   seek::Shutdown();   // a scan's thread must not outlive the plugin
   data_watch::Stop();  // the threads' debug registers, and the handler that is our code
   physics_guard::Shutdown();  // after the vehicles are gone; its handler is our code too
   scratch_memory::Shutdown();  // blocks still out stay: the game may hold on to them
   world_time::Shutdown();
   const bool tables_clean = vtable_probe::RemoveAll();
-  if (!safe_point::RemoveAll() || !tables_clean || !picture_clean || !tap_clean || !window_clean || !input_clean) {
+  if (!safe_point::RemoveAll() || !tables_clean || !picture_clean || !tap_clean || !window_clean || !input_clean ||
+      !stage_clean || !vehicles_clean) {
     // Mapped for good, with threads of ours perhaps still in it: its last words stay in.
     log::Line("a probe could not be removed: staying mapped, no longer serving");
     log::Close();

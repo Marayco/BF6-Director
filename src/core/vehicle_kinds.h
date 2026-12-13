@@ -29,6 +29,7 @@ struct VehicleKind {
   std::string title;          // "M1 Abrams"
   std::string version;        // "Team", "Player, no turret"; "Standard" for the plain one
   VehicleGroup group = VehicleGroup::Other;
+  int preview = -1;           // its preview cell in FrameInput::vehicle_previews (core/portrait.h); -1 when none
 };
 
 // The kind a record's path names. False for a path that is not a vehicle of the campaign's own (the
@@ -232,6 +233,16 @@ struct VehicleWish {
   // Destroy once the vehicle is made, and stops holding it; wished whole again, it takes the wreck away
   // and makes a new vehicle.
   bool wrecked = false;
+  // Seconds past the Explode cue when paused (negative when whole or not seeking), and whether the film
+  // is currently playing/exporting (so the explosion runs freely rather than freezing at wreck_age).
+  double wreck_age = -1.0;
+  bool hold_live = false;   // paused at the last frame submitted by rolling playback
+  bool settling_walk = false;  // a walking actor is still behind that frame
+  int burst_frame = -1;  // last frame a vehicle follows its path before becoming a wreck
+  bool playing = false;
+  // Its engine runs (Item::engine; core/vehicle_engine.h): a helicopter's rotors turn while it stands, and
+  // run down when it is switched off.
+  bool engine = true;
 };
 // Whether two lists of wishes ask the same of the keeper, item by item: anything that differs, the take
 // and the track (the same object, not the same poses: the bake hands out a new one only when they

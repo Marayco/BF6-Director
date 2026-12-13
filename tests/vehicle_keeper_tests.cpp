@@ -10,6 +10,65 @@ using namespace bf6d;
 
 namespace {
 
+void ExportCorrectsPersistentFlightDrift() {
+  ExportPositionCorrection trim;
+  const float target[3] = {-1085, 229, 245};
+  const float turn[4] = {0, 0, 0, 1};
+  const float drift[3] = {0.303f, -0.18f, -0.135f};
+  float actual[3] = {};
+  trim.Begin(1, 0);
+  for (int i = 0; i < 6; ++i) {
+    for (int j = 0; j < 3; ++j) actual[j] = target[j] + trim.offset[j] + drift[j];
+    trim.Observe(target, actual, i * 60'000'000ll);
+    if (!i) CHECK(trim.offset[0] == 0);  // previous pose still in transit
+  }
+  CHECK(VehiclePosedWithin(target, turn, actual, turn));
+  CHECK(trim.offset[0] < -0.25f && trim.offset[1] > 0.12f);
+  const float last = trim.offset[0];
+  trim.Begin(2, 500'000'000);
+  trim.Observe(target, target, 501'000'000);
+  CHECK(trim.offset[0] == last);
+  float nowhere[3] = {};
+  trim.Observe(target, nowhere, 600'000'000);
+  CHECK(trim.offset[0] == last);
+  nowhere[0] = NAN;
+  trim.Observe(target, nowhere, 700'000'000);
+  CHECK(trim.offset[0] == last);
+  for (int i = 0; i < 20; ++i) {
+    actual[0] = target[0] - 1;
+    trim.Observe(target, actual, 800'000'000 + i * 60'000'000ll);
+  }
+  CHECK(trim.offset[0] <= 2.0f && trim.offset[0] > 0);
+  trim = {};
+  // Scene frame 375: the old clamp left about half a metre of error.
+  trim.Begin(1, 0);
+  for (int i = 1; i <= 9; ++i) {
+    actual[0] = target[0] + trim.offset[0] - 1.44f;
+    actual[1] = target[1] + trim.offset[1] - 0.62f;
+    actual[2] = target[2] + trim.offset[2] - 0.84f;
+    trim.Observe(target, actual, i * 50'000'000ll);
+  }
+  CHECK(VehiclePosedWithin(target, turn, actual, turn));
+  const float held = trim.offset[0];
+  actual[0] = target[0] - 2.1f;
+  trim.Observe(target, actual, 600'000'000ll);
+  CHECK(trim.offset[0] == held);
+  trim = {};
+  CHECK(trim.offset[0] == 0 && trim.next_sample == 0);
+  // At 1x the wheeled vehicle ran 6 cm ahead. Correct its lead without
+  // moving the wheels off the road or chasing airborne displacements.
+  trim.Begin(3, 0);
+  actual[0] = target[0] - 0.04f;
+  actual[1] = target[1];
+  actual[2] = target[2] + 0.046f;
+  trim.Observe(target, actual, 60'000'000, false);
+  CHECK(trim.offset[0] > 0.02f && trim.offset[2] < -0.02f);
+  actual[1] += 0.1f;
+  for (int i = 1; i <= 20; ++i) trim.Observe(target, actual, (i + 1) * 60'000'000ll, false);
+  CHECK(trim.offset[1] == 0.0f);
+  CHECK(std::hypot(trim.offset[0], trim.offset[2]) <= 0.151f);
+}
+
 // Found in review (2026-12-09), not seen live: a vehicle made again after the one before it was destroyed
 // or taken by the level kept that one's count of puts: it would at once have been left where the game held
 // it, or taken away as thrown off after three puts, and while it was too young to go the stuck rule wrote
@@ -130,6 +189,61 @@ void AFlightOnItsDriveIsHeldWhileTheFilmStands() {
   CHECK(HoldWayOf(true, 60, 0, true) == HoldWay::Moving);
   CHECK(HoldWayOf(false, 0, 0, true) == HoldWay::Still);    // no track: it hovers on its mark as before
   CHECK(HoldWayOf(true, 0, kSettlesAfterNs, false) == HoldWay::Still);
+  // During frame-by-frame video export, movers stay Moving even when a 2x frame takes longer than kSettlesAfterNs.
+  CHECK(HoldWayOf(true, 0, 10'000'000'000LL, false, true) == HoldWay::Moving);
+  CHECK(HoldWayOf(false, 0, 0, false, true) == HoldWay::Still);
+}
+
+// Wheel/track motion rate in film frames per simulation second: track_fps while playing (even in slow-mo,
+// since world_time already scales simulation time) and while exporting frames, and 0 when stopped/scrubbed.
+void MotionRateMatchesLiveSlowMoAndExport() {
+  CHECK(Near(VehiclePathFrame(641, 589), 589));
+  CHECK(Near(VehiclePathFrame(588.5, 589), 588.5));
+  CHECK(Near(VehiclePathFrame(641, -1), 641));
+  VehicleClock clock;
+  clock.wall_ns = 1'000'000'000;
+  clock.rate = 60.0;
+  CHECK(Near(VehicleMotionRate(clock, 60, clock.wall_ns + 50'000'000), 60.0));
+  clock.rate = 15.0;   // 0.25x slow-mo: simulation rate is still 60 film frames per sim-second
+  CHECK(Near(VehicleMotionRate(clock, 60, clock.wall_ns + 50'000'000), 60.0));
+  CHECK(Near(VehicleMotionRate(clock, 60, clock.wall_ns + kClockReachNs + 1), 0.0));   // director stopped ticking
+  clock.rate = 0.0;
+  CHECK(Near(VehicleMotionRate(clock, 60, clock.wall_ns), 0.0));
+  clock.exporting = true;   // video export: rate is 0 (frame-stepped) but wheels still roll at sim rate
+  CHECK(Near(VehicleMotionRate(clock, 60, clock.wall_ns + 5'000'000'000LL), 60.0));
+  CHECK(Near(VehicleMotionRate(clock, 0, clock.wall_ns), 0.0));
+  const float playing = MotionWorldScale(1, 0.25f, true);
+  CHECK(Near(playing, kMotionWorldScale, 1e-6));
+  CHECK(Near(60 * WheelRateFactor(0.25f, playing) * playing, 15, 1e-6));
+  const float exporting = MotionWorldScale(0.24f, 0.25f, true);
+  CHECK(Near(exporting, kMotionWorldScale, 1e-6));
+  CHECK(Near(60 * WheelRateFactor(0.06f, exporting) * exporting, 3.6, 1e-6));
+  CHECK(Near(MotionWorldScale(0.5f, 0.5f, true), kMotionWorldScale, 1e-6));
+  CHECK(Near(MotionWorldScale(1, 0.26f, true), 0.26, 1e-6));
+  CHECK(Near(MotionWorldScale(1, 0.50f, true), 0.50, 1e-6));
+  CHECK(Near(MotionWorldScale(1, 0.23f, false), 0.23, 1e-6));
+  CHECK(Near(MotionWorldScale(0, 0.25f, true), 0, 1e-6));
+  CHECK(Near(WheelRateFactor(0.5f, 0.5f), 1));
+  CHECK(Near(WheelRateFactor(0, 0), 1));
+}
+
+void ScrubbingDrivesSignedWheelRateAndStopsAtRest() {
+  ScrubMotion scrub;
+  // First sample establishes baseline: zero rate.
+  CHECK(Near(VehicleScrubRate(&scrub, 100.0, 60, 1'000'000'000LL), 0.0));
+  // Scrubbing forward 1 frame in 1/60 s -> +60 fps.
+  const double fwd = VehicleScrubRate(&scrub, 101.0, 60, 1'000'000'000LL + 16'666'667LL);
+  CHECK(fwd > 50.0 && fwd < 70.0);
+  // Continuing forward at same pace stays smooth and positive.
+  const double fwd2 = VehicleScrubRate(&scrub, 102.0, 60, 1'000'000'000LL + 33'333'334LL);
+  CHECK(fwd2 > 50.0 && fwd2 < 70.0);
+  // Scrubbing backwards immediately flips sign so wheels roll in reverse.
+  const double rev = VehicleScrubRate(&scrub, 100.0, 60, 1'000'000'000LL + 50'000'000LL);
+  CHECK(rev < -80.0);
+  // Holding still past kScrubStopNs drops rate cleanly back to 0.
+  CHECK(Near(VehicleScrubRate(&scrub, 100.0, 60, 1'000'000'000LL + 50'000'000LL + kScrubStopNs + 1), 0.0));
+  ResetScrubMotion(&scrub);
+  CHECK(!scrub.has && Near(scrub.rate, 0.0));
 }
 
 // A vehicle stands where it was put within 5 cm and half a degree, q and -q alike; a turn that is no
@@ -162,10 +276,40 @@ void AVehicleIsPosedWithinItsLimits() {
 
 }  // namespace
 
+void RemovingAFlightRespawnsCleanlyInsteadOfSlamming() {
+  CHECK(ShouldRespawnOnTrackDrop(true, false, false));   // flight removed -> respawn on ground mark
+  CHECK(ShouldRespawnOnTrackDrop(true, true, false));    // switched from flight to ground drive -> respawn
+  CHECK(!ShouldRespawnOnTrackDrop(true, true, true));    // still flying -> keep gliding
+  CHECK(!ShouldRespawnOnTrackDrop(false, false, false)); // ground drive removed -> keep on ground
+  CHECK(!ShouldRespawnOnTrackDrop(false, true, false));
+}
+
 int main() {
+  ExportCorrectsPersistentFlightDrift();
+  VehicleClock idle;
+  CHECK(FlightSeekScale(false, 0, 800'000'000) == 0);
+  CHECK(FlightSeekScale(true, 0, 800'000'000) == 2);
+  CHECK(FlightSeekScale(true, 450'000'000, 350'000'000) == 1);
+  CHECK(FlightSeekScale(true, kSettlesAfterNs - 1, 0) == 1);
+  CHECK(FlightSeekScale(true, kSettlesAfterNs, 1) == 1);
+  CHECK(FlightSeekScale(true, kSettlesAfterNs, 0) == 0);
+  CHECK(FlightSeekScale(true, 10'000'000'000, -1) == 0);
+  CHECK(HoldFlightFrame(idle, true, false, true, kSettlesAfterNs));
+  CHECK(!HoldFlightFrame(idle, true, false, true, kSettlesAfterNs - 1));
+  CHECK(!HoldFlightFrame(idle, true, false, false, kSettlesAfterNs));
+  CHECK(!HoldFlightFrame(idle, false, false, true, kSettlesAfterNs));
+  CHECK(!HoldFlightFrame(idle, true, true, true, kSettlesAfterNs));
+  idle.exporting = true;
+  CHECK(!HoldFlightFrame(idle, true, false, true, kSettlesAfterNs));
+  idle.exporting = false;
+  idle.rate = 6;
+  CHECK(!HoldFlightFrame(idle, true, false, true, kSettlesAfterNs));
+  RemovingAFlightRespawnsCleanlyInsteadOfSlamming();
   TheClockRunsOnBetweenTicksButNotFar();
   AMoverSettlesAMomentAfterItsPoseStops();
   AFlightOnItsDriveIsHeldWhileTheFilmStands();
+  MotionRateMatchesLiveSlowMoAndExport();
+  ScrubbingDrivesSignedWheelRateAndStopsAtRest();
   AVehicleIsPosedWithinItsLimits();
   AVehicleMadeAgainStartsItsFightAfresh();
   ARemovalsNoteGoesWhenTheFilmWishesItAgain();

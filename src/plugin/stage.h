@@ -186,10 +186,14 @@ void Perform(uintptr_t client_soldier, const std::string& cue, int sixtieths = 0
 // `units` into the cue in parts of a 60th, `substeps` parts to a 60th (core/performance
 // PoseSubsteps; 1: `units` are 60ths). Parts are shown by cutting the clip's own time scale
 // (stage.cpp CutClipLocked), put back when nobody of the film's is at it any more.
-void Pose(uintptr_t client_soldier, const std::string& cue, int units, int substeps = 1);
+void Pose(uintptr_t client_soldier, const std::string& cue, int units, int substeps = 1, bool stride = false,
+          const StrideFade& fade = {});
 void EndPerformance(uintptr_t client_soldier);
 // Whether the film has him standing at a moment of a cue (Pose).
 bool HeldByTheFilm(uintptr_t client_soldier);
+// A clip path's original un-cut length in 60ths (using the scale the level gave it before CutClipLocked
+// cut clip+0x50 for substeps), or 0 when not loaded.
+int ClipSixtiethsOf(const std::string& path);
 // Where a cue takes him (core/root_motion.h): the trajectory of its clip, read from the level's
 // copy of the cue, with the cue's own clock. A state's clip player part (table 0x1488B9EE0) plays a
 // ClipControllerAsset (table 0x14854C688, at the part's +0x28 or +0x48) whose animation (+0x40) is
@@ -259,6 +263,8 @@ struct Keep {
   // until it does he is the game's. He is not put back, turned or released meanwhile (each would end
   // the walk: a soldier of the director's own who strayed is settled, which stops what his AI is at).
   bool walking = false;
+  bool grounded_reaction = false;
+  float reaction_floor = 0;
 };
 void KeepMarks(const std::vector<Keep>& marks);
 // Every kept soldier is put on his mark once more, strayed or not (others may have pushed him).
@@ -415,6 +421,6 @@ struct Kept {
 };
 Kept KeptState();
 
-void Shutdown();
+bool Shutdown();
 
 }  // namespace bf6d::stage

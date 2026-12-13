@@ -1,3 +1,4 @@
+#include "core/seek_settle.h"
 #include <algorithm>
 #include <cmath>
 #include <map>
@@ -185,6 +186,13 @@ void TestAPointShowsWhereTheLensPutsIt() {
   CHECK(Near(u, 1.0f) && Near(v, 0.5f));
   const float behind[3] = {0.0f, 1.2f, 10.0f};
   CHECK(!PictureOf(view, kAspect, behind, &u, &v));
+  float uv[4];
+  const float left[3] = {-100,1.2f,-10}, right[3] = {100,1.2f,-10};
+  CHECK(PictureSegment(view,kAspect,left,right,uv));
+  CHECK(Near(uv[0],0) && Near(uv[2],1));
+  CHECK(PictureSegment(view,kAspect,behind,side,uv));
+  CHECK(Near(uv[2],1));
+  CHECK(!PictureSegment(view,kAspect,behind,behind,uv));
 }
 
 // Rolled to the right (its right side down), the picture turns the other way: what is on the
@@ -1359,6 +1367,19 @@ TravelStep Stepped(float moved, float turned = 0, float off = 0, float turned_of
 }
 
 void TestATravellingMarkIsFollowedSmoothlyStepByStep() {
+  TravelStep fall;
+  fall.height_off = 1.6f;
+  CHECK(CarryTravel(fall) == Carry::Glide);
+  fall.height_off = 0.01f;
+  CHECK(CarryTravel(fall) == Carry::Nothing);
+  fall.moved = 0.02f;
+  fall.below_floor = 0.15f;
+  CHECK(CarryTravel(fall) == Carry::Glide);
+  fall.below_floor = 0.16f;
+  CHECK(CarryTravel(fall) == Carry::Jump);
+  fall.moved = 0;
+  fall.below_floor = 2.6f;
+  CHECK(CarryTravel(fall) == Carry::Jump);
   CHECK(CarryTravel(Stepped(0.01f)) == Carry::Glide);
   CHECK(CarryTravel(Stepped(0.002f)) == Carry::Glide);   // a slow film: millimetres a frame
   CHECK(CarryTravel(Stepped(0.0005f)) == Carry::Nothing);
@@ -1421,7 +1442,46 @@ void TestAnActorRecastLetsGoOfASoldierOfAnotherKind() {
   CHECK(!LetGoOfSoldier(medic, true, ""));         // made, but of a kind not known
 }
 
+// Regression (2026-12-10): ServerDiceAISpawnerEntity stops building soldiers once it has 4 living
+// soldiers (pending=0). ChooseSlot spreads spawns across spawners with fewer living soldiers, avoids
+// full spawners (>= kSpawnerMaxAlive), and honors the `skip` list of spawners that refused.
+void TestSpawnersSpreadBelowCapAndHonorSkipList() {
+  const std::string ordinary = "Game/GlacierSP/Kits/Friendlies_Assault_US";
+  const std::string wanted = "Game/GlacierSP/Kits/Squad_Assault_M09";
+  SpawnerSlot full{0x100, ordinary, 4, 3, true, Arms::Armed, Kits::Given, false};
+  SpawnerSlot busy{0x200, ordinary, 2, 1, true, Arms::Armed, Kits::Given, false};
+  SpawnerSlot light{0x300, ordinary, 1, 0, true, Arms::Armed, Kits::Given, false};
+  SlotChoice choice;
+  // Never pick the full (alive=4) spawner when lighter ones exist; prefer alive=1 over alive=2.
+  CHECK(ChooseSlot({full, busy, light}, wanted, &choice));
+  CHECK(choice.spawner == 0x300);
+  // Skipping 0x300 falls back to 0x200 (alive=2), still avoiding full 0x100 (alive=4).
+  CHECK(ChooseSlot({full, busy, light}, wanted, {0x300}, &choice));
+  CHECK(choice.spawner == 0x200);
+  // Skipping both light ones falls back to 0x100; skipping all returns false.
+  CHECK(ChooseSlot({full, busy, light}, wanted, {0x300, 0x200}, &choice));
+  CHECK(choice.spawner == 0x100);
+  CHECK(!ChooseSlot({full, busy, light}, wanted, {0x300, 0x200, 0x100}, &choice));
+}
+
+void TestReclaimSpawnerPicksUnusedAmbientSlotWhenPoolFull() {
+  const std::string ordinary = "Game/GlacierSP/Kits/Friendlies_Assault_US";
+  const std::string squad = "Game/GlacierSP/Kits/Squad_Recon_M01";
+  const SpawnerSlot empty{0x10, ordinary, 0, 0, true};
+  const SpawnerSlot film{0x20, ordinary, 2, 1, true};         // has one of the director's actors: never touch
+  const SpawnerSlot squad_slot{0x30, squad, 1, 0, true};      // special story spawner
+  const SpawnerSlot ambient_big{0x40, ordinary, 4, 0, true};  // ordinary ambient, 4 soldiers
+  const SpawnerSlot ambient_one{0x50, ordinary, 1, 0, true};  // ordinary ambient, 1 soldier (preferred)
+  const std::vector<SpawnerSlot> slots = {empty, film, squad_slot, ambient_big, ambient_one};
+  CHECK(ChooseReclaimSpawner(slots) == 0x50);
+  CHECK(ChooseReclaimSpawner(slots, {0x50}) == 0x40);
+  CHECK(ChooseReclaimSpawner(slots, {0x50, 0x40}) == 0x30);
+  CHECK(ChooseReclaimSpawner(slots, {0x50, 0x40, 0x30}) == 0);  // never touches `film` (ours=1) or `empty`
+}
+
 int main() {
+  TestReclaimSpawnerPicksUnusedAmbientSlotWhenPoolFull();
+  TestSpawnersSpreadBelowCapAndHonorSkipList();
   TestAnActorRecastLetsGoOfASoldierOfAnotherKind();
   TestAPlaceLeftBehindIsWrittenBack();
   TestASoldierTheStageMadeIsHisOwnServersWhateverIsNearer();
@@ -1493,5 +1553,20 @@ int main() {
   TestAMarkThatJumpsIsATeleport();
   TestOneLeftShortOfAStillMarkIsCarriedAgain();
   TestActorsAreKeptWhileATakeIsRecorded();
+  bf6d::SeekSettle seek;
+  seek.Start(1.0);
+  CHECK(!seek.Waiting(1.01, 0.08));
+  seek.Start(2.0);
+  CHECK(seek.Waiting(2.01, 23.19));
+  CHECK(seek.Waiting(2.04, 0.01));
+  CHECK(seek.Waiting(2.06, 23.19));
+  CHECK(seek.Waiting(2.09, 0.01));
+  CHECK(seek.Waiting(2.12, 0.01));
+  CHECK(!seek.Waiting(2.15, 0.01));
+  seek.Start(3.0);
+  CHECK(seek.Waiting(3.1, 30));
+  CHECK(!seek.Waiting(5.5, 30));
+  seek.Start(6.0);
+  CHECK(!seek.Waiting(6.01, 0));
   return test::Finish("cast_tests");
 }

@@ -29,6 +29,7 @@
 #include "core/camera_track.h"
 #include "core/cast.h"
 #include "core/drive_plan.h"
+#include "core/explosion_reconstruction.h"
 #include "core/export_settings.h"
 #include "core/film.h"
 #include "core/film_carry.h"
@@ -49,6 +50,8 @@
 #include "core/still_settings.h"
 #include "core/take.h"
 #include "core/time_control.h"
+#include "core/vehicle_keeper.h"
+#include "core/vehicle_kinds.h"
 #include "core/video_writer.h"
 #include "plugin/actors.h"
 #include "plugin/stage.h"
@@ -59,6 +62,8 @@
 #include "plugin/keys.h"
 #include "plugin/lights.h"
 #include "plugin/log.h"
+#include "plugin/playback_trace.h"
+#include "core/seek_settle.h"
 #include "plugin/overlay.h"
 #include "plugin/settings.h"
 #include "plugin/sl_tap.h"
@@ -264,6 +269,7 @@ struct Snapshot {
   float value[kFieldCount] = {};   // as ReadField gives it
   uint8_t raw[kFieldCount][kLargestField] = {};   // its bytes as read: film grain's colour is in them
   fly::State flight;
+  sl_tap::Camera drawn;
   world_time::State time;
 };
 Snapshot g_snap;
@@ -396,6 +402,7 @@ std::atomic<bool> g_portrait_busy{false};
 // cell after them. Under g_portrait_mutex. The pack is a resource of this module: its pixels stay
 // as long as the plugin.
 std::vector<PackedPortrait> g_packed;
+std::vector<PackedPortrait> g_vehicle_packed;
 
 // Not under g_mutex but a lock of its own, taken last: the seconds the flight's ticks could not
 // move the film on because g_mutex was taken, for the next tick that gets it (Tick).
@@ -860,15 +867,18 @@ constexpr float kFrozenLift = 0.01f;   // the same while the world stands still
 // not told of one. The game's ground answers only on the game's own thread, in the editor's frame:
 // what it said last holds for the same spot from any other.
 // The same for any spot the actor stands on (`at`): his mark, or where a cue has taken him from it.
-bool FloorAt(int id, const float at[3], float* height) {
+bool FloorAt(int id, const float at[3], float* height, bool moving = false) {
+  // Between rendered frames keep the last terrain sample for a short step.
+  // A missed cast must never apply the 30 cm spawn lift to a walking actor.
+  const float reach = moving && !g_in_frame ? 0.35f : 0.01f;
   Floor& floor = g_floors[id];
   float found = 0;
-  if (ground::Below(at, kFloorReach, kFloorDepth, &found)) {
+  if ((!moving || g_in_frame) && ground::Below(at, kFloorReach, kFloorDepth, &found)) {
     for (int i = 0; i < 3; ++i) floor.at[i] = at[i];
     floor.height = found;
     floor.known = true;
-  } else if (floor.known && (std::fabs(floor.at[0] - at[0]) > 0.01f || std::fabs(floor.at[1] - at[1]) > 0.01f ||
-                             std::fabs(floor.at[2] - at[2]) > 0.01f)) {
+  } else if (floor.known && (std::fabs(floor.at[0] - at[0]) > reach || std::fabs(floor.at[1] - at[1]) > 0.01f ||
+                             std::fabs(floor.at[2] - at[2]) > reach)) {
     floor.known = false;
   }
   if (floor.known) *height = floor.height;
@@ -903,7 +913,8 @@ const CueTravel* CueTravelOf(const std::string& cue) {
     if (IsClipPath(cue) && !library.done) return TravelKeeper::Read::NotYet;   // nor the clips
     std::string why;
     if (!stage::TravelOf(cue, out, &why)) return TravelKeeper::Read::Failed;
-    return Moves(*out) ? TravelKeeper::Read::Moves : TravelKeeper::Read::Nowhere;
+    const bool fall = cue.find("_Death_") != std::string::npos && cue.find("Explosion") != std::string::npos;
+    return fall || Moves(*out) ? TravelKeeper::Read::Moves : TravelKeeper::Read::Nowhere;
   });
 }
 
@@ -942,16 +953,19 @@ constexpr auto kTurnBackFor = std::chrono::seconds(3);
 // while it changes.
 struct Placed {
   Placement at;
+  float elevation = 0;
   std::chrono::steady_clock::time_point changed{};
 };
 std::map<int, Placed> g_placed;
 // Kept at it a while after the last change, so that the stage can see him there (stage.h Keep).
 constexpr auto kStillTravelling = std::chrono::milliseconds(2000);
 
+std::shared_ptr<const DriveTracks> DriveTracksLocked();
+
 bool HasTravel(const Item& item) {
   if (!item.walks.empty()) return true;   // his walks take him from his mark (core/walk_plan.h)
   for (const Clip& clip : item.clips) {
-    if (CueTravelOf(clip.label)) return true;
+    if (DeathClip(clip) || CueTravelOf(clip.label)) return true;
   }
   const auto hand = g_hand_cues.find(item.id);
   return hand != g_hand_cues.end() && CueTravelOf(hand->second.cue);
@@ -966,6 +980,12 @@ double g_travel_time = 0;
 Travel ClipTravel(const Item& item) {
   return TravelAlong(item.clips, g_travel_time, std::max(1, g_doc->film().fps),
                      [](const std::string& cue) { return CueTravelOf(cue); });
+}
+
+float RollHeight(const Item& actor) {
+  const auto* fall = DeathAt(actor, g_travel_time);
+  if (!fall || fall->label.find("Explosion") == std::string::npos) return 0;
+  return FallHeight(CueTravelOf(fall->label), *fall, g_travel_time, g_doc->film().fps);
 }
 
 // Where the actor stands now: his mark, taken along by his clips and a cue by hand. False when no
@@ -988,12 +1008,16 @@ bool PlacementOf(const Item& item, uintptr_t soldier, Placement* out) {
     }
     mark.heading = from->second;
   }
+  const Clip* death = DeathAt(item, g_travel_time);
   // Where his walks have him at the film's time; his clips take him on from there.
   if (!item.walks.empty()) {
-    const Stand stand = StandAt(item.walks, MarkOf(item), mark.heading, g_travel_time, std::max(1, g_doc->film().fps),
+    const Stand stand = StandAt(item.walks, MarkOf(item), mark.heading, death ? death->start : g_travel_time, std::max(1, g_doc->film().fps),
                                 MeasuredGaits());
     for (int i = 0; i < 3; ++i) mark.position[i] = stand.position[i];
     mark.heading = stand.heading;
+  }
+  if (death) {
+    BlastReaction(g_doc->shot().items, DriveTracksLocked().get(), *death, g_travel_time, g_doc->film().fps, mark.position);
   }
   Placement placed = Moved(mark, ClipTravel(item));
   const auto hand = g_hand_cues.find(item.id);
@@ -1029,6 +1053,9 @@ bool SoldierPlace(int item, Placement* out) {
 PlanSource RigSource(RigFill fill) {
   PlanSource source;
   source.fps = std::max(1, g_doc->film().fps);
+  source.blast = [tracks = DriveTracksLocked(), fps = source.fps, items = g_doc->shot().items](const Clip& clip, double t, float* at) {
+    BlastReaction(items, tracks.get(), clip, t, fps, at);
+  };
   source.travel_of = [](const std::string& cue) { return CueTravelOf(cue); };
   source.facing = [](int item, float* heading) {
     const auto from = g_travel_from.find(item);
@@ -1066,7 +1093,7 @@ void KeepMarks() {
   std::vector<stage::Keep> marks;
   if (g_supported && KeepsActors(fly::Get().flying, g_taking)) {
     CheckLeases();
-    const bool frozen = world_time::Get().frozen;
+    const bool frozen = world_time::Get().stopped();
     const auto now = std::chrono::steady_clock::now();
     for (const auto& [id, lease] : g_leases) {
       const Item* item = ActorItem(id);
@@ -1087,6 +1114,7 @@ void KeepMarks() {
       const bool travelled = PlacementOf(*item, lease.soldier, &placed);
       if (travelled) {
         keep.position[0] = placed.position[0];
+        keep.position[1] = placed.position[1];
         keep.position[2] = placed.position[2];
         keep.faced = true;
         keep.heading = placed.heading;
@@ -1118,12 +1146,25 @@ void KeepMarks() {
       }
       // He stands on the floor under his mark, put a few centimetres above it.
       float height = 0;
-      if (FloorAt(id, keep.position, &height)) {
-        keep.position[1] = height;
+      const Clip* death = DeathAt(*item, g_travel_time);
+      if (death) keep.travels = true;
+      if (keep.travels) keep.lift = kFrozenLift;
+      if (FloorAt(id, keep.position, &height, keep.travels)) {
+        // A fall stays on its authored approach surface. Debris and gaps
+        // in the road can return a lower storey for one ray in the roll.
+        if (!death || std::fabs(height - keep.position[1]) <= 0.35f) keep.position[1] = height;
         // In a frozen world he does not fall the last centimetres (he would hang over the floor), nor
         // while a cue takes him along (moved many times a second, he would hop).
-        keep.lift = frozen || keep.travels ? kFrozenLift : kGroundLift;
+        // A rewind can still be rebuilding wrecks when the walk settles.
+        // Keep the walk's ground offset even before the timeline freeze takes effect.
+        const bool held_walk = !g_doc->playing() && !item->walks.empty();
+        keep.lift = frozen || held_walk || keep.travels ? kFrozenLift : kGroundLift;
       }
+      keep.grounded_reaction = death && death->label.find("Explosion") != std::string::npos;
+      keep.reaction_floor = keep.position[1];
+      keep.position[1] += RollHeight(*item);
+      log::Trace("actor f=%.4f id=%d target=%.4f,%.4f,%.4f heading=%.4f lift=%.3f death=%d",
+                 g_travel_time, id, keep.position[0], keep.position[1], keep.position[2], keep.heading, keep.lift, death != nullptr);
       marks.push_back(keep);
     }
   }
@@ -1191,9 +1232,9 @@ void FollowTravel(double seconds) {
   // it). In a frozen world the director poses it at the film's speed, as a film through it; until
   // then it waited for the world, and a Play Cine that let the world run let it run out mid-film.
   const bool frozen = world.found && world.frozen;
-  const double pace = frozen ? static_cast<double>(g_doc->speed()) : world.found ? static_cast<double>(world.value) : 1.0;
+  const double pace = frozen ? static_cast<double>(g_doc->speed()) : world.found ? static_cast<double>(world.motion_scale()) : 1.0;
   const bool true_pace = !frozen && (!world.found || GamePlaysCuesTrue(world.value));
-  const int substeps = frozen ? FrozenPoseSubsteps(g_doc->speed()) : world.found ? PoseSubsteps(world.value) : 1;
+  const int substeps = frozen ? FrozenPoseSubsteps(g_doc->speed()) : world.found ? PoseSubsteps(world.motion_scale()) : 1;
   std::vector<int> over;
   for (auto& [id, hand] : g_hand_cues) {
     if (!ActorItem(id)) {
@@ -1224,8 +1265,14 @@ void FollowTravel(double seconds) {
     CarryHand(hand, hand.driver.Tick(hand.seconds, true_pace, substeps));
   }
   for (int id : over) EndHandCue(id);
+  if (!over.empty()) KeepMarks();
+}
+
+// Sample the mark on the animation tick. Present can be several ticks behind.
+void FollowMarks() {
+  if (!g_supported || !g_doc || !fly::Get().flying) return;
   const auto now = std::chrono::steady_clock::now();
-  bool changed = !over.empty();
+  bool changed = false;
   for (auto placed = g_placed.begin(); placed != g_placed.end();) {
     if (!g_leases.count(placed->first)) {
       placed = g_placed.erase(placed);
@@ -1245,10 +1292,14 @@ void FollowTravel(double seconds) {
     const bool fresh = last == g_placed.end();
     // A millimetre, as finely as the stage glides him (core/cast kGlideMoved): at a slow film speed
     // a coarser step showed as a step.
-    if (fresh || std::hypot(at.position[0] - last->second.at.position[0], at.position[2] - last->second.at.position[2]) > kGlideMoved ||
+    const float elevation = RollHeight(*item);
+    if (fresh || std::fabs(elevation - last->second.elevation) > kGlideMoved ||
+        std::fabs(at.position[1] - last->second.at.position[1]) > kGlideMoved ||
+        std::hypot(at.position[0] - last->second.at.position[0], at.position[2] - last->second.at.position[2]) > kGlideMoved ||
         HeadingApart(at.heading, last->second.at.heading) > kGlideTurned * 0.5f) {
       Placed& one = g_placed[id];
       one.at = at;
+      one.elevation = elevation;
       one.changed = fresh ? std::chrono::steady_clock::time_point{} : now;
       changed = true;
     } else if (now - last->second.changed < kStillTravelling + std::chrono::milliseconds(100) &&
@@ -1778,6 +1829,28 @@ bool g_carried_out = false;
 
 // The plugin goes: a film with anything in it is written for the next one, the time it was written on
 // its first line. With g_mutex held.
+std::string RecoveryText(const Document& doc) {
+  const std::string name = std::filesystem::u8path(doc.file_path()).filename().u8string();
+  return FilmToText(doc.film(), &name);
+}
+
+void RestoreDocument(Film film, const std::string& name) {
+  *g_doc = Document(std::move(film));
+  g_doc->MarkRecovered();
+  if (name.empty()) return;
+  // Resolve only an actual film in the library. Never trust a path in recovery JSON.
+  for (const auto& saved : ui::SavedFilms()) {
+    if (saved.name + ui::kFilmExtension != name) continue;
+    std::string original, error;
+    Film previous;
+    if (!ui::ReadText(saved.path, &original, &error) || !FilmFromText(original, &previous, &error)) return;
+    if (previous.title != g_doc->film().title && saved.name != g_doc->film().title) return;
+    g_doc->SetFilePath(saved.path);
+    if (FilmToText(previous) == FilmToText(g_doc->film())) g_doc->MarkSaved();
+    return;
+  }
+}
+
 void CarryFilmOut() {
   if (!g_doc || !FilmWorthCarrying(g_doc->film())) return;
   const std::string path = CarryPath();
@@ -1802,7 +1875,7 @@ void CarryFilmOut() {
     }
     leases.push_back(std::move(one));
   }
-  if (path.empty() || !ui::WriteText(path, CarryText(NowSeconds(), leases, FilmToText(g_doc->film())), &error)) {
+  if (path.empty() || !ui::WriteText(path, CarryText(NowSeconds(), leases, RecoveryText(*g_doc)), &error)) {
     log::Line("film: not kept for the next plugin: %s", error.c_str());
     return;
   }
@@ -1884,11 +1957,12 @@ void CarryFilmIn() {
     return;
   }
   Film film;
-  if (!FilmFromText(film_text, &film, &error)) {
+  std::string origin;
+  if (!FilmFromText(film_text, &film, &error, &origin)) {
     log::Line("film: the one kept by the plugin before did not open: %s", error.c_str());
     return;
   }
-  *g_doc = Document(std::move(film));
+  RestoreDocument(std::move(film), origin);
   g_carry_watch.Taken(SteadySeconds(), g_doc->serial());
   // Each actor gets the soldier he had, where the game still has him (the level's own soldiers are
   // in no film; one the stage made is found again by his kind as well).
@@ -1974,6 +2048,7 @@ std::string KeptPath() {
 // The document and its revision as last written (or as found when this plugin came), when that was,
 // and the thread writing it.
 uint64_t g_kept_serial = 0, g_kept_revision = 0;
+std::string g_kept_file;
 std::chrono::steady_clock::time_point g_kept_at{};
 std::thread g_kept_thread;
 std::atomic<bool> g_kept_busy{false};
@@ -1985,6 +2060,7 @@ std::string g_kept_notice;
 // the game: the stand-in the tests run never reads or writes the person's kept film. With g_mutex
 // held, g_doc made.
 void KeptFilmIn() {
+  std::string origin;
   const uint32_t self = static_cast<uint32_t>(_getpid());
   const std::string path = KeptPath();
   if (g_supported && !path.empty() && ui::FileExists(path)) {
@@ -1994,7 +2070,7 @@ void KeptFilmIn() {
     std::string_view film_text;
     Film film;
     if (ui::ReadText(path, &text, &error) && ReadKeptText(text, &written, &writer, &film_text) &&
-        FilmFromText(film_text, &film, &error)) {
+        FilmFromText(film_text, &film, &error, &origin)) {
       KeptFilmFound found;
       found.film_empty = !FilmWorthCarrying(g_doc->film()) && g_carry_taken == 0;
       found.writer = writer;
@@ -2004,7 +2080,7 @@ void KeptFilmIn() {
       found.now = NowSeconds();
       found.worth = FilmWorthCarrying(film);
       if (OpenKeptFilm(found)) {
-        *g_doc = Document(std::move(film));
+        RestoreDocument(std::move(film), origin);
         CheckLeases();
         log::Line("film: opened the one kept on disk by game %u, which has gone (%lld s old)", writer,
                   static_cast<long long>(found.now - written));
@@ -2023,14 +2099,16 @@ void KeptFilmIn() {
 void KeepFilm() {
   if (!g_supported || !g_doc || g_kept_busy.load()) return;
   const auto now = std::chrono::steady_clock::now();
-  const bool changed = g_doc->serial() != g_kept_serial || g_doc->revision() != g_kept_revision;
+  const bool changed = g_doc->serial() != g_kept_serial || g_doc->revision() != g_kept_revision ||
+                       g_doc->file_path() != g_kept_file;
   if (!KeepFilmNow(changed, std::chrono::duration<double>(now - g_kept_at).count())) return;
   const std::string path = KeptPath();
   if (path.empty()) return;
   g_kept_serial = g_doc->serial();
   g_kept_revision = g_doc->revision();
+  g_kept_file = g_doc->file_path();
   g_kept_at = now;
-  std::string text = KeptText(NowSeconds(), static_cast<uint32_t>(_getpid()), FilmToText(g_doc->film()));
+  std::string text = KeptText(NowSeconds(), static_cast<uint32_t>(_getpid()), RecoveryText(*g_doc));
   if (g_kept_thread.joinable()) g_kept_thread.join();   // done: it was not busy
   g_kept_busy.store(true);
   g_kept_thread = std::thread([path, text = std::move(text)]() {
@@ -2088,7 +2166,7 @@ void Carry(const std::vector<ClipOrder>& orders) {
         stage::EndPerformance(soldier);
         break;
       case ClipOrder::What::Pose:
-        stage::Pose(soldier, order.cue, order.units, order.substeps);
+        stage::Pose(soldier, order.cue, order.units, order.substeps, order.stride, order.fade);
         break;
       case ClipOrder::What::Play:
         stage::Perform(soldier, order.cue, order.sixtieths);
@@ -2101,6 +2179,7 @@ void Carry(const std::vector<ClipOrder>& orders) {
 // cues in, or through one too slow for them (core/performance GamePlaysCuesTrue).
 FilmPace RunningPace(const world_time::State& world) {
   if (world.frozen) return FilmPace::ThroughFrozen;
+  if (world.effect_window) return FilmPace::Slow;   // sample the film clock instead of playing at the world's rate
   return !world.found || GamePlaysCuesTrue(world.value) ? FilmPace::Running : FilmPace::Slow;
 }
 
@@ -2155,14 +2234,20 @@ Strides StridesNow(const Shot& shot) {
         return anim_library::Lookup(path, &clip) && clip.loaded && clip.animation;
       },
       chosen);   // kept while it is in memory (a new one mid-walk is a blend mid-step)
-  // Each cycle's own length: a gait key carries his step from one into the next (WithStrides).
+  // Each cycle's own length (uncut, from stage::ClipSixtiethsOf so CutClipLocked's substeps scale on
+  // clip+0x50 never triples the length every 2 s): a gait key carries his step from one into the next.
   const auto length_of = [](const std::string& path) {
+    if (path.empty()) return 0;
+    const int own = stage::ClipSixtiethsOf(path);
+    if (own > 0) return own;
     anim_library::Clip clip;
-    return !path.empty() && anim_library::Lookup(path, &clip) ? std::max(0, clip.sixtieths) : 0;
+    return anim_library::Lookup(path, &clip) ? std::max(0, clip.sixtieths) : 0;
   };
   chosen.walk_length = length_of(chosen.walk);
   chosen.run_length = length_of(chosen.run);
   chosen.crouch_length = length_of(chosen.crouch);
+  chosen.stance_length = length_of(chosen.stance.path);
+  chosen.fast_walk_length = length_of(chosen.fast_walk);
   const bool crouched = std::any_of(shot.items.begin(), shot.items.end(), [](const Item& item) {
     return std::any_of(item.walks.begin(), item.walks.end(), [](const Walk& walk) {
       return walk.gait == Gait::Crouch ||
@@ -2193,7 +2278,7 @@ void FollowClips(double time, FilmPace pace) {
   // at each of the game's ticks.
   const world_time::State world = world_time::Get();
   int substeps = 1;
-  if (pace == FilmPace::Slow && world.found) substeps = PoseSubsteps(world.value);
+  if (pace == FilmPace::Slow && world.found) substeps = PoseSubsteps(world.motion_scale());
   if (pace == FilmPace::ThroughFrozen) substeps = FrozenPoseSubsteps(doc.speed());
   // A walk he is glided along rather than walked by the game has his legs take the gait's cycle
   // (core/walk_plan.h WithStrides): every walk while the game walks nobody, else the one it gave up.
@@ -2207,13 +2292,35 @@ void FollowClips(double time, FilmPace pace) {
         doc.shot(), fps, MeasuredGaits(), StridesNow(doc.shot()),
         [game_walks](int item, int walk) { return !game_walks || g_walk_follower.GaveUp(item) == walk; }, time);
   }
-  // An order the stage refused before it had read the level (right after a swap: about 9 s) is asked
-  // again once it has, from where the playhead is (regression, 2026-12-09). Not one under a cue by hand.
+  // The level and animation indexes finish independently. A first read may
+  // include walk cycles but miss the authored fall. Request one early refresh
+  // per document instead of discovering that only at the instant of impact.
+  const auto library = anim_library::Get();
+  static uint64_t checked_doc = 0;
+  if (!library.scanning && checked_doc != doc.serial()) {
+    bool missing = false;
+    for (const auto& item : doc.shot().items) {
+      if (item.kind != ItemKind::Actor || item.hidden) continue;
+      for (const auto& clip : item.clips) {
+        if (!IsClipPath(clip.label)) continue;
+        anim_library::Clip asset;
+        if (!anim_library::Lookup(clip.label, &asset) || !asset.loaded) {
+          missing = true;
+          break;
+        }
+      }
+      if (missing) break;
+    }
+    if (library.done || !missing) checked_doc = doc.serial();
+    if (missing) anim_library::Scan(nullptr);
+  }
+  // A stationary pose will never issue another order on its own. Retry
+  // previously refused requests when either index publishes, including on pause.
   std::vector<int> actors;
   for (const Item& item : doc.shot().items) {
     if (item.kind == ItemKind::Actor) actors.push_back(item.id);
   }
-  for (const int item : g_ask_again.Due(stage::Get().readings, actors, [](int item) {
+  for (const int item : g_ask_again.Due(stage::Get().readings + library.generation, actors, [](int item) {
          const uintptr_t soldier = SoldierOf(item);
          return soldier != 0 && !g_hand_cues.count(item) && !stage::FilmNote(soldier).empty();
        })) {
@@ -2221,7 +2328,7 @@ void FollowClips(double time, FilmPace pace) {
   }
   const std::vector<ClipOrder> orders = g_follower.Tick(
       walks ? strided : doc.shot(), time, fps, pace, [](int item) { return static_cast<uint64_t>(SoldierOf(item)); },
-      substeps);
+      substeps, 8);
   // The film comes before a cue by hand: what it asks of an actor takes that cue's place, and the
   // cue's own end is never carried out (regression, 2026-12-08: a Perform left waiting in a frozen
   // world ran out 15 s into Play Cine and ended the film's cue under actor 2; the keeper asked it
@@ -2273,10 +2380,81 @@ std::map<int, uint32_t> g_vehicle_takes;
 // once the playhead rested on the cue's other side.
 struct CueWreck {
   bool wrecked = false;
+  double live_frame = -1;
+  bool settling_walk = false;
   double frame = -1;
+  int cue_frame = -1;
+  double settled_age = -1.0;
   std::chrono::steady_clock::time_point moved_at = std::chrono::steady_clock::now();
 };
 std::map<int, CueWreck> g_cue_wrecks;
+std::map<int, double> g_rebuilding;
+uint64_t g_wreck_doc = 0;
+SeekSettle g_seek_settle;
+bool g_wait_for_marks = false;
+ExplosionResume g_blast_resume;
+
+// Includes the short rest before a scrub becomes a request, then the
+// entire worker pass, even while the old vehicles are being removed.
+const std::vector<VehicleCue>& LiveCues(const Item& item) {
+  if (item.spin_out < 0 || !g_supported) return item.cues;
+  // DriveBakery owns the current tracks while the document lock is held.
+  return PlaybackCues(item, TrackOf(*DriveTracksLocked(), item.id).get());
+}
+
+bool ExplosionPending(bool include_removal) {
+  if (!g_supported || !g_doc) return false;
+  bool past_cue = false;
+  for (const auto& item : g_doc->shot().items) {
+    if (item.hidden || item.kind != ItemKind::Vehicle || (item.cues.empty() && item.spin_out < 0) || item.kit.empty()) continue;
+    const double age = ExplosionAgeSeconds(LiveCues(item), g_doc->time(), g_doc->film().fps);
+    const auto it = g_cue_wrecks.find(item.id);
+    if (it == g_cue_wrecks.end()) continue;
+    if (age < 0) {
+      if (it->second.wrecked) return true;
+      continue;
+    }
+    if (std::fabs(it->second.settled_age - age) > 0.009) return true;
+    past_cue = true;
+  }
+  return (past_cue || include_removal) && vehicles::SeekingExplosion();
+}
+
+// On a seek, the actor's rendered position can keep returning from the old
+// pose after the replacement vehicles are ready. Start every track together.
+bool AwaitingActorMarks() {
+  const double now = SteadySeconds();
+  if (!g_doc || now >= g_seek_settle.deadline) return false;
+  double worst = 0;
+  for (const auto& [id, target] : g_placed) {
+    const Item* item = ActorItem(id);
+    if (!item || item->hidden || item->walks.empty() || !item->marked) continue;
+    Placement actual;
+    const double miss = SoldierPlace(id, &actual)
+        ? std::hypot(target.at.position[0] - actual.position[0], target.at.position[2] - actual.position[2])
+        : 1e6;
+    worst = std::max(worst, miss);
+    log::Trace("seek_actor f=%.4f id=%d miss=%.4f", g_doc->time(), id, miss);
+  }
+  return g_seek_settle.Waiting(now, worst);
+}
+
+// Rewinding a detonation replaces its vehicle. A just-spawned aircraft
+// starts on the ground. Keep the timeline at the requested frame while
+// the replacement settles. Never wait on a failed spawn indefinitely.
+bool AwaitingRewind() {
+  if (g_rebuilding.empty() || !g_doc || g_doc->serial() != g_wreck_doc) return false;
+  const auto state = vehicles::GetDrives();
+  const double now = SteadySeconds();
+  for (auto it = g_rebuilding.begin(); it != g_rebuilding.end();) {
+    const auto ready = std::find_if(state.movers.begin(), state.movers.end(), [&](const vehicles::Mover& m) {
+      return m.item == it->first && m.waited && m.made && !m.lifting && (m.posed || m.writes > 0);
+    });
+    if (ready != state.movers.end() || now >= it->second) it = g_rebuilding.erase(it);
+    else ++it;
+  }
+  return !g_rebuilding.empty();
+}
 
 // --- the film's drives (core/drive_plan.h) ---
 // Under g_mutex: what the drives move through (the ground read under their paths, the person's soldier
@@ -2293,6 +2471,8 @@ int g_drive_paths_shot = -1;
 std::unique_ptr<ProfileReader> g_drive_reader;
 uint64_t g_drive_casts = 0;
 std::chrono::steady_clock::time_point g_own_read_at{};
+LevelWatch g_drive_level;
+bool g_drive_level_ready = false;
 // A video's frames that went out before every vehicle on a drive was read back at its pose, and those
 // that had any (VideoVehicleLag); written by the video's thread.
 std::atomic<uint64_t> g_video_vehicle_lag{0}, g_video_vehicle_frames{0};
@@ -2306,40 +2486,97 @@ constexpr auto kVehiclePreRoll = std::chrono::seconds(10);
 // The tracks of the film's vehicles on a drive, baked again only when the film or the world changed.
 std::shared_ptr<const DriveTracks> DriveTracksLocked() { return g_drive_bakery.Get(*g_doc, g_drive_world); }
 
+// A fast walk can be more than a metre behind when the playhead stops.
+// Freezing at that instant leaves the client alternating between its old
+// position and the stage's corrections. Only allow a short catch-up on a
+// genuine pause, never on a seek, export, idle actor or death performance.
+bool WalkBehindAtPause(double frame, float tolerance) {
+  const auto at = std::chrono::steady_clock::now();
+  for (const auto& [id, target] : g_placed) {
+    if (at - target.changed >= std::chrono::milliseconds(600)) continue;
+    const Item* item = ActorItem(id);
+    if (!item || !item->marked || item->hidden || item->walks.empty() || DeathAt(*item, frame)) continue;
+    Placement actual;
+    if (SoldierPlace(id, &actual) &&
+        std::hypot(target.at.position[0] - actual.position[0], target.at.position[2] - actual.position[2]) > tolerance)
+      return true;
+  }
+  return false;
+}
+
 uint64_t FollowVehicles() {
+  if (g_doc && g_wreck_doc != g_doc->serial()) {
+    g_wreck_doc = g_doc->serial();
+    g_cue_wrecks.clear();
+    g_rebuilding.clear();
+  }
   std::vector<VehicleSpot> wanted;
   std::map<int, uint32_t> kinds;
   std::map<int, const Item*> marks;
   std::map<int, bool> wrecks;
+  std::map<int, double> wreck_ages;
+  const bool playing = g_doc && ((g_doc->playing() && !g_blast_resume.waiting) || g_exporting.load());
   std::shared_ptr<const DriveTracks> tracks;
   if (g_supported && g_doc) {
     tracks = DriveTracksLocked();
     const double now = g_doc->time();
+    const int fps = std::max(1, g_doc->film().fps);
     for (const Item& item : g_doc->shot().items) {
-      if (item.kind != ItemKind::Vehicle || item.hidden || item.kit.empty()) continue;
+      if (item.kind != ItemKind::Vehicle) continue;
+      if (item.hidden || item.kit.empty()) {
+        g_cue_wrecks.erase(item.id);
+        continue;
+      }
       const uint32_t kind = vehicles::KindOf(item.kit);
       if (kind == 0) continue;   // a kind this game has not (another build's film), or its catalog not read yet
       kinds[item.id] = kind;
       marks[item.id] = &item;
-      if (item.cues.empty()) {
+      const auto& cues = PlaybackCues(item, tracks ? TrackOf(*tracks, item.id).get() : nullptr);
+      if (cues.empty()) {
         g_cue_wrecks.erase(item.id);
       } else {
         CueWreck& state = g_cue_wrecks[item.id];
         const double frame = now;   // the film's time is in frames (Document::time)
+        const int cue_frame = FirstExplodeFrame(cues);
+        // Use the editor's exact last submitted frame. The vehicle worker
+        // can be several ticks behind by the time it observes the pause.
+        if (playing) {
+          state.live_frame = frame;
+          state.settling_walk = false;
+        } else if (frame != state.live_frame || cue_frame != state.cue_frame) {
+          state.live_frame = -1;
+          state.settling_walk = false;
+        } else if (state.wrecked && !g_taking) {
+          state.settling_walk = WalkBehindAtPause(frame, state.settling_walk ? kTravelOff : kGlideReach);
+        }
         const auto at = std::chrono::steady_clock::now();
-        if (std::fabs(frame - state.frame) > 0.5) {
+        if (std::fabs(frame - state.frame) > 0.5 || cue_frame != state.cue_frame) {
           state.frame = frame;
+          state.cue_frame = cue_frame;
           state.moved_at = at;
         }
         const int64_t rested = std::chrono::duration_cast<std::chrono::nanoseconds>(at - state.moved_at).count();
         // A video being made steps the film itself, a frame at a time: it plays, for this.
         const bool was = state.wrecked;
-        state.wrecked = WreckWanted(item.cues, frame, g_doc->playing() || g_exporting.load(), state.wrecked, rested);
+        const bool dragging = g_ui && g_ui->scrubbing() && !g_doc->playing();
+        state.wrecked = WreckWanted(cues, frame, playing, state.wrecked, rested, dragging);
+        if (state.wrecked) g_rebuilding.erase(item.id);
+        if (was && !state.wrecked && tracks && TrackOf(*tracks, item.id) && !g_exporting.load())
+          g_rebuilding[item.id] = SteadySeconds() + 5.0;
         if (state.wrecked != was) {
           log::Line("film: item %d is %s a wreck by its explosion cue (the playhead is at frame %.1f)", item.id,
                     state.wrecked ? "now" : "no longer", frame);
         }
+        const double age = ExplosionAgeSeconds(cues, frame, fps);
+        if (state.wrecked) {
+          if (playing || (!dragging && rested >= kCueRestNs)) {
+            state.settled_age = age;
+          }
+        } else {
+          state.settled_age = -1.0;
+        }
         wrecks[item.id] = state.wrecked;
+        wreck_ages[item.id] = state.settled_age;
       }
       VehicleSpot spot;
       spot.item = item.id;
@@ -2380,9 +2617,25 @@ uint64_t FollowVehicles() {
     wish.take = take == g_vehicle_takes.end() ? 0 : take->second;
     const auto wreck = wrecks.find(spot.item);
     wish.wrecked = wreck != wrecks.end() && wreck->second;
+    const auto age = wreck_ages.find(spot.item);
+    wish.wreck_age = (wish.wrecked && age != wreck_ages.end()) ? age->second : -1.0;
+    wish.playing = playing;
+    if (!playing && wish.wrecked) {
+      const auto cue = g_cue_wrecks.find(spot.item);
+      wish.hold_live = cue != g_cue_wrecks.end() && cue->second.live_frame >= 0;
+      wish.settling_walk = wish.hold_live && cue->second.settling_walk;
+    }
+    const auto mark = marks.find(spot.item);
+    if (mark != marks.end()) wish.burst_frame = FirstExplodeFrame(PlaybackCues(*mark->second, wish.track.get()));
+    wish.engine = mark == marks.end() || mark->second->engine;
     wishes.push_back(wish);
   }
-  return vehicles::Keep(std::move(wishes));
+  // Publish the clock together with the cue state. A seek must never run
+  // a new flight against the previous time, or the previous wreck state.
+  if (!g_doc || g_exporting.load()) return vehicles::Keep(std::move(wishes));
+  const double rate = playing && !g_wait_for_marks && g_rebuilding.empty()
+                          ? static_cast<double>(g_doc->speed()) * std::max(1, g_doc->film().fps) : 0.0;
+  return vehicles::Keep(std::move(wishes), g_doc->time(), rate, (!playing || !g_wait_for_marks) && !g_taking && fly::Get().flying);
 }
 
 // Where the person's own soldier stands, to whole metres, for the drives to keep clear of (core/drive_plan.h
@@ -2396,7 +2649,14 @@ void ReadOwnSoldier() {
   const uintptr_t mine = actors::Mine();
   float raw[3] = {};
   float heading = 0;
-  if (!mine || !actors::Place(mine, raw, &heading)) {
+  const bool placed = mine && actors::Place(mine, raw, &heading);
+  // A recovered film can request hundreds of casts while the first level
+  // is loading. A physics-world pointer alone does not mean it can answer.
+  // Use the same stable-player test as spawning, even in a vehicle-only shot.
+  bool changed = false;
+  g_drive_level_ready = LevelStands(&g_drive_level, placed ? mine : 0, CastSeconds(), &changed);
+  if (changed) g_drive_reader.reset();
+  if (!placed) {
     if (g_drive_world.has_own) {
       g_drive_world.has_own = false;
       ++g_drive_world.serial;
@@ -2455,7 +2715,7 @@ void ReadDriveGround() {
                                           [&key](const ProfileWant& want) { return want.key == key; });
     if (!still_wanted) g_drive_reader.reset();   // its path changed or went: what it read is of no use
   }
-  if (g_drive_wants.empty() || !g_supported) return;
+  if (g_drive_wants.empty() || !g_supported || !g_drive_level_ready) return;
   const ground::State ground_before = ground::Get();
   if (!ground_before.usable) return;
   if (!g_drive_reader) g_drive_reader = std::make_unique<ProfileReader>(g_drive_wants.front());
@@ -2522,6 +2782,7 @@ ui::FilmVehicleNow FilmVehicleOf(int item) {
   out.crew = held.crew;
   out.moving = held.moving;
   out.wrecked = held.wrecked;
+  out.rpm = held.rpm;
   out.lag_ms = held.lag_ms;
   const fly::State camera = fly::Get();
   if (camera.flying) out.distance = DistanceBetween(camera.position, held.position);
@@ -2790,6 +3051,36 @@ void LoadPackedPortraits() {
   log::Line("catalog: %zu pictures of kinds of soldier came with the plugin, %zu in the sheet", pack.size(), given);
   std::lock_guard<std::mutex> lock(g_portrait_mutex);
   g_packed = std::move(pack);
+}
+
+void LoadPackedVehiclePreviews() {
+  const uint8_t* data = nullptr;
+  size_t size = 0;
+  std::vector<PackedPortrait> pack;
+  if (!overlay::PackedVehiclePreviews(&data, &size) ||
+      !ReadPortraitPackSized(data, size, kVehiclePreviewWidth, kVehiclePreviewHeight, &pack)) {
+    return;
+  }
+  size_t given = 0;
+  for (size_t i = 0; i < pack.size() && i < static_cast<size_t>(kVehiclePreviewCells); ++i) {
+    given += overlay::SetVehiclePreview(static_cast<int>(i),
+                                        PortraitPixelsSized(pack[i], kVehiclePreviewWidth, kVehiclePreviewHeight))
+                 ? 1
+                 : 0;
+  }
+  log::Line("vehicles: %zu studio previews came with the plugin, %zu in the sheet", pack.size(), given);
+  std::lock_guard<std::mutex> lock(g_portrait_mutex);
+  g_vehicle_packed = std::move(pack);
+}
+
+int VehiclePreviewOf(const VehicleKind& kind) {
+  int cell = -1;
+  {
+    std::lock_guard<std::mutex> lock(g_portrait_mutex);
+    cell = PackedCellSized(g_vehicle_packed, kind.path, kVehiclePreviewCells);
+    if (cell < 0) cell = PackedCellSized(g_vehicle_packed, kind.model, kVehiclePreviewCells);
+  }
+  return cell >= 0 && overlay::VehiclePreviewReady(cell) ? cell : -1;
 }
 
 // The picture of the kind with this id and kit in the sheet: the one that came with the plugin,
@@ -3247,7 +3538,10 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
   const bool running = world.found && !world.frozen;
   const float speed_before = world.held ? world.scale : world.value;
   if (running) {
+    std::lock_guard<std::mutex> lock(g_mutex);
     std::string ignored;
+    const bool motion = g_supported && NeedsMotionClock(g_doc->shot().items, DriveTracksLocked().get());
+    world_time::SetTimescale(g_doc->speed(), motion, &ignored);
     world_time::SetScale(static_cast<float>(speed_before / (plan.fps * frame_seconds)), &ignored);
   }
   // The film's vehicles on a drive (core/drive_plan.h), ready at the first frame before it is taken:
@@ -3271,7 +3565,7 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
         movers = g_supported && tracks && !tracks->by_item.empty();
         profiled = !ground_usable || !tracks || tracks->profiled;
         FollowVehicles();
-        epoch = vehicles::SetClockFrame(plan.first);
+        epoch = vehicles::SetClockFrame(plan.first, true);
       }
       if (!movers) break;
       const bool posed = vehicles::WaitPosed(epoch, 500);
@@ -3346,20 +3640,35 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
       const std::shared_ptr<const DriveTracks> tracks = DriveTracksLocked();
       has_movers = g_supported && tracks && !tracks->by_item.empty();
       FollowVehicles();
-      vehicle_epoch = vehicles::SetClockFrame(frame);
+      vehicle_epoch = vehicles::SetClockFrame(frame, true);
     }
     lights::WaitKept(lights_asked, 500);   // before the frames counted below: they show the switch
     if (has_movers) {
       // A frame taken before they are there counts against the video (`vehicle_lag`).
       g_video_vehicle_frames.fetch_add(1);
-      if (!vehicles::WaitPosed(vehicle_epoch, 500)) g_video_vehicle_lag.fetch_add(1);
+      if (!vehicles::WaitPosed(vehicle_epoch, 500)) {
+        g_video_vehicle_lag.fetch_add(1);
+        if (log::Tracing()) {
+          for (const auto& m : vehicles::GetDrives().movers) {
+            if (!m.waited || m.posed_epoch >= vehicle_epoch) continue;
+            log::Trace("export_late f=%.4f id=%d epoch=%llu posed=%llu target=%.3f,%.3f,%.3f at=%.3f,%.3f,%.3f stalls=%llu",
+                       frame, m.item, vehicle_epoch, m.posed_epoch, m.wanted[0], m.wanted[1], m.wanted[2],
+                       m.at[0], m.at[1], m.at[2], static_cast<unsigned long long>(m.stalls));
+          }
+        }
+      }
     }
     const uint64_t placed_presents = overlay::Get().presents;
     // A frame that took longer than its share starts the clock again from here.
     if (Clock::now() > due + std::chrono::milliseconds(40)) due = Clock::now();
     std::this_thread::sleep_until(due + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(settle_seconds)));
     // And the game has drawn the new place a few times: at 2x it draws about five frames a second.
-    WaitForPresents(placed_presents, kExportFramesEach, 5.0);
+    if (!WaitForPresents(placed_presents, kExportFramesEach, 5.0)) {
+      error = "no fresh picture for export frame " + std::to_string(i);
+      break;
+    }
+    log::Trace("export f=%.4f index=%d epoch=%llu presents=%llu wait_ms=%.3f", frame, i, vehicle_epoch,
+               overlay::PresentCount() - placed_presents, ms(placed, Clock::now()));
     const Clock::time_point settled = Clock::now();
     overlay::Stats stats;
     std::vector<uint8_t> pixels;
@@ -3463,6 +3772,7 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
       g_doc->SetTime(time_before);
       g_placed_time = -1;
       Apply();
+      vehicles::SetClock(time_before, 0.0);
       if (own.kept && fly::Get().flying) fly::Place(own.position, own.angles, own.fov);
     }
   }
@@ -3516,7 +3826,10 @@ void Widest(std::atomic<float>& most, float value) {
 }
 bool DrawnView(const fly::State& flight, CameraView* view) {
   sl_tap::Camera camera;
-  if (!sl_tap::DrawnCamera(&camera, kDrawnCameraAge)) return false;
+  if (g_in_frame) {
+    camera = g_snap.drawn;
+    if (!camera.valid) return false;
+  } else if (!sl_tap::DrawnCamera(&camera, kDrawnCameraAge)) return false;
   CameraView drawn;
   if (!ViewFromDrawnCamera(camera.position, camera.right, camera.up, camera.forward, camera.fov, &drawn)) return false;
   const float dx = drawn.position[0] - flight.position[0], dy = drawn.position[1] - flight.position[1],
@@ -4153,7 +4466,11 @@ class GameHost : public ui::Host {
 
   // The film's vehicles (plugin/vehicles.h): the keeper makes and holds them; the editor shows how.
   bool CanVehicle() const override { return g_supported; }
-  std::vector<VehicleKind> VehicleKinds() const override { return vehicles::Kinds(); }
+  std::vector<VehicleKind> VehicleKinds() const override {
+    std::vector<VehicleKind> kinds = vehicles::Kinds();
+    for (VehicleKind& kind : kinds) kind.preview = VehiclePreviewOf(kind);
+    return kinds;
+  }
   ui::FilmVehicleNow FilmVehicle(int item) const override { return FilmVehicleOf(item); }
   void RemakeVehicle(int item) override { ++g_vehicle_takes[item]; }
   // The tracks the keeper moves the vehicles along, with the level's ground and the person's soldier
@@ -4385,27 +4702,53 @@ void Tick(float seconds) {
   std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
   overlay::Took(overlay::Cost::TickWait, asked);
   if (!lock.owns_lock()) {
+    log::Trace("skip dt=%.6f", seconds);
     overlay::TickSkipped();
     std::lock_guard<std::mutex> owed(g_owed_mutex);
     g_owed += seconds;
     return;
   }
-  seconds += TakeOwed();
+  const float owed_seconds = TakeOwed();
+  seconds += owed_seconds;
   if (!g_doc) return;
   // A video being written moves the film itself, frame by frame.
   if (g_exporting.load(std::memory_order_acquire)) return;
-  // The world runs at the film's speed (host_timescale).
-  if (g_doc->speed() != world_time::Timescale()) {
-    std::string error;
-    if (!world_time::SetTimescale(g_doc->speed(), &error)) log::Line("film: the world's speed: %s", error.c_str());
-  }
-  if (g_doc->playing()) g_doc->Advance(seconds);
-  FollowClips(g_doc->time(), PaceNow());
+  // A held walk or a ground drive can stall at quarter speed, even while the film advances.
+  const bool motion = g_supported && NeedsMotionClock(g_doc->shot().items, DriveTracksLocked().get());
+  std::string error;
+  const bool clearing = !g_taking && vehicles::ClearingEffects();
+  const bool sought = std::fabs(g_doc->time() - g_travel_time) > 0.5;
+  const bool rolling = g_doc->playing() && !g_taking;
+  const bool pending = rolling && g_blast_resume.NeedsCheck(sought) && ExplosionPending(false);
+  const bool reconstructing = g_blast_resume.Hold(rolling, sought, pending, SteadySeconds());
+  const float seek_scale = (!g_doc->playing() || clearing || reconstructing) && !g_taking ? vehicles::SeekScale() : 0.0f;
+  const float scale = seek_scale > 0 ? seek_scale : g_doc->speed();
+  const auto& items = g_doc->shot().items;
+  const bool effect_window = scale > 1 && rolling && !clearing && !reconstructing &&
+      std::any_of(items.begin(), items.end(), [&](const Item& item) {
+        return item.kind == ItemKind::Vehicle && !item.hidden && !item.kit.empty() &&
+               ExplosionPlaybackWindow(LiveCues(item), g_doc->time(), g_doc->film().fps, scale);
+      });
+  if (!world_time::SetTimescale(scale, motion, &error, effect_window, (clearing && seek_scale > 0) || seek_scale > 4))
+    log::Line("film: the world's speed: %s", error.c_str());
+  if (sought) g_seek_settle.Start(SteadySeconds());
+  const bool rebuilding = AwaitingRewind();
+  g_wait_for_marks = sought || clearing || rebuilding || reconstructing || AwaitingActorMarks();
+  if (g_doc->playing() && !g_wait_for_marks) g_doc->Advance(seconds);
+  const auto begin_pose = log::Tracing() ? overlay::Now() : 0;
+  log::Trace("tick f=%.4f present=%llu dt=%.6f owed=%.6f speed=%.3f playing=%d seek=%d clear=%d rewind=%d reconstruct=%d wait=%d scale=%.3f",
+             g_doc->time(), overlay::PresentCount(), seconds, owed_seconds, g_doc->speed(), rolling, sought, clearing,
+             rebuilding, reconstructing, g_wait_for_marks, scale);
+  FollowClips(g_doc->time(), g_wait_for_marks ? FilmPace::Standing : PaceNow());
+  const auto clips = begin_pose ? overlay::Now() : 0;
+  FollowMarks();
+  const auto marks = begin_pose ? overlay::Now() : 0;
   Apply();
   FollowLights(g_doc->playhead(), g_doc->playing());
+  const auto view = begin_pose ? overlay::Now() : 0;
   FollowVehicles();
-  // The film's clock for the vehicles on a drive: the keeper's thread reads it on between these ticks.
-  vehicles::SetClock(g_doc->time(), g_doc->playing() ? static_cast<double>(g_doc->speed()) * std::max(1, g_doc->film().fps) : 0.0);
+  if (begin_pose) log::Trace("done f=%.4f setup=%lld clips=%lld marks=%lld view=%lld vehicles=%lld",
+                             g_doc->time(), begin_pose - asked, clips - begin_pose, marks - clips, view - marks, overlay::Now() - view);
 }
 
 std::string KnobName(Knob knob) {
@@ -4433,6 +4776,7 @@ const Item* CameraInUse() { return g_doc ? ViewCamera(g_doc->shot(), g_doc->sele
 
 void Init(bool supported_build) {
   LoadPackedPortraits();
+  LoadPackedVehiclePreviews();
   std::lock_guard<std::mutex> lock(g_mutex);
   g_supported = supported_build;
   Ensure();
@@ -4493,6 +4837,9 @@ void Shutdown() {
 
 void RestoreLook() {
   std::lock_guard<std::mutex> lock(g_mutex);
+  // The vehicle worker outlives the fly tick. Retire its stopped preview
+  // before giving the level back, even if the last frame held a blast.
+  if (g_doc) vehicles::SetClock(g_doc->time(), 0.0);
   for (size_t i = 0; i < kFieldCount; ++i) RestoreField(i);
   PutRenderScaleBackLocked();   // an export drawn larger ends drawn at the game's own size
   // The grain's colour goes with the grain: the game's own is grey.
@@ -4605,6 +4952,7 @@ void EditorFrame(void* context) {
   // The game's values are read once for the whole frame, and the editor is answered from them.
   const int64_t reading = overlay::Now();
   ReadGame();
+  g_snap.drawn = args.drawn;
   overlay::Took(overlay::Cost::Reads, reading);
   const InFrame in_frame;
   g_ui->SetFonts(fonts);
@@ -4617,8 +4965,44 @@ void EditorFrame(void* context) {
   input.scale = args.scale;
   input.dt = args.dt;
   input.picture = args.picture;
+  input.retain_picture = args.retain_picture;
+  input.steering = g_snap.flight.steering;
+  // Only a stopped editor can show a cached exposure. A cinematic starting
+  // over waits at its first key until the old ground fire has run out.
+  input.clearing_effects = vehicles::ClearingEffects() || !g_rebuilding.empty();
+  const bool paused_seek = (!g_doc->playing() || g_blast_resume.waiting) && !g_exporting.load();
+  if (!paused_seek && !g_exporting.load()) {
+    for (const auto& item : g_doc->shot().items) {
+      if (item.hidden || item.kind != ItemKind::Vehicle || (item.cues.empty() && item.spin_out < 0) || item.kit.empty()) continue;
+      // Use the existing sheet at full cadence only around ignition. A
+      // neighbouring tile may show an intact vehicle in place of a burst.
+      const int cue = FirstExplodeFrame(LiveCues(item));
+      const int fps = g_doc->film().fps;
+      if (cue >= 0 && g_doc->playhead() >= cue - fps / 2 && g_doc->playhead() <= cue + 2 * fps) {
+        input.near_explosion = true;
+        break;
+      }
+    }
+  }
+  // Server acknowledgement precedes the client picture by a few presents.
+  static double effect_ready_at = 0, waiting_since = 0;
+  static int waiting_frame = -1;
+  const double now = SteadySeconds();
+  if (!paused_seek) effect_ready_at = 0;
+  else if (g_blast_resume.waiting || ExplosionPending(true)) effect_ready_at = now + 0.16;
+  input.effects_pending = input.clearing_effects || (paused_seek && now < effect_ready_at);
+  // Missing vehicles or a frozen level must never lock the editor picture.
+  if (!input.effects_pending) waiting_since = 0;
+  else if (waiting_since == 0 || waiting_frame != g_doc->playhead()) {
+    waiting_since = now;
+    waiting_frame = g_doc->playhead();
+  }
+  else if (now - waiting_since > 9.0) input.effects_pending = false;
+  input.path_frames = args.path_frames;
+  input.path_sheet = args.path_sheet;
   input.picture_aspect = args.picture_aspect;
   input.portraits = args.portraits;
+  input.vehicle_previews = args.vehicle_previews;
   if (std::isfinite(args.picture_aspect) && args.picture_aspect > 0.1f) g_picture_aspect = args.picture_aspect;
   input.connected = true;
   input.link = g_snap.flight.flying ? "In the game: hold the right mouse button to fly" : "In the game";
@@ -4651,6 +5035,18 @@ void EditorFrame(void* context) {
   g_monitor[2] = monitor.w;
   g_monitor[3] = monitor.h;
   FollowTravel(args.dt);
+  if (!g_doc->playing() || !g_hand_cues.empty()) FollowMarks();
+  // Terrain casts are available on the editor thread only. Refresh the
+  // sampled ground without advancing a mark or resending the previous pose.
+  if (g_doc->playing()) {
+    for (const auto& [id, placed] : g_placed) {
+      const Item* actor = ActorItem(id);
+      if (!actor || actor->walks.empty()) continue;
+      float point[3] = {placed.at.position[0], placed.at.position[1], placed.at.position[2]};
+      float height = 0;
+      FloorAt(id, point, &height, true);
+    }
+  }
   Apply();
 }
 
@@ -5074,6 +5470,7 @@ bool SetPlayhead(int frame, std::string* error) {
     *error = "the film is " + std::to_string(g_doc->shot().length) + " frames long";
     return false;
   }
+  log::Trace("seek from=%.4f to=%d", g_doc->time(), frame);
   g_doc->Stop();
   g_doc->SetPlayhead(frame);
   Apply();
@@ -6161,6 +6558,17 @@ bool ShowVehicle(int item, bool shown, std::string* error) {
   return true;
 }
 
+bool SetVehicleEngine(int item, bool on, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  if (!VehicleItem(item)) {
+    *error = "no vehicle " + std::to_string(item) + " in the film";
+    return false;
+  }
+  g_doc->EditItem(item, on ? "Start engine" : "Stop engine")->engine = on;
+  return true;
+}
+
 bool RecastVehicle(int item, const std::string& kind_words, std::string* error) {
   VehicleKind kind;
   if (!VehicleKindNamed(kind_words, &kind, error)) return false;
@@ -6192,6 +6600,7 @@ std::vector<VehicleState> FilmVehicles() {
     for (int i = 0; i < 3; ++i) state.position[i] = item.position[i];
     state.heading = item.heading;
     state.hidden = item.hidden;
+    state.engine = item.engine;
     state.now = FilmVehicleOf(item.id);
     out.push_back(std::move(state));
   }
@@ -6398,6 +6807,28 @@ bool LiftDrive(int item, int index, float metres, std::string* error) {
   std::vector<Drive> drives = vehicle->drives;
   for (WalkPoint& point : drives[static_cast<size_t>(index)].points) point[1] += metres;
   return StoreDrives(item, std::move(drives), "Lift drive", error);
+}
+
+bool SetSpinOut(int item, int frame, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* vehicle = DrivenItem(item, false, error);
+  if (!vehicle) return false;
+  VehicleKind kind;
+  if (!ParseVehicleKind(vehicle->kit, &kind) || kind.group != VehicleGroup::Helicopters) {
+    *error = "choose a helicopter";
+    return false;
+  }
+  const auto blocks = DriveBlocks(*vehicle, std::max(1, g_doc->film().fps));
+  if (frame >= 0 && (blocks.empty() || frame < blocks.front().start || frame >= DrivesEnd(blocks))) {
+    *error = "choose a frame on the flight";
+    return false;
+  }
+  if (vehicle->spin_out != frame) {
+    g_doc->EditItem(item, "Set spin out")->spin_out = frame;
+    g_doc->EndGesture();
+  }
+  return true;
 }
 
 bool RemoveDrive(int item, int index, std::string* error) {

@@ -634,6 +634,18 @@ void DirectorUi::DrawEditorPage(const Rect& area) {
        "The camera's name and field of view in the top left corner of the picture. Also in the View menu.");
 
   ImGui::SetCursorScreenPos(ImVec2(at.x, ImGui::GetCursorScreenPos().y + px(18)));
+  static const Choice kPathModes[] = {
+      {0.0f, "On selected", nullptr}, {1.0f, "On always", nullptr}, {2.0f, "On always transparent", nullptr}};
+  Rect path_choices;
+  const int path_mode = ChoiceField("Path overlays", kPathModes, 3, static_cast<float>(settings_.path_overlays), &path_choices);
+  boxes_["settings:path-overlays"] = path_choices;
+  if (path_mode >= 0) {
+    Settings next = settings_;
+    next.path_overlays = static_cast<PathOverlayMode>(path_mode);
+    ChangeSettings(next);
+  }
+
+  ImGui::SetCursorScreenPos(ImVec2(at.x, ImGui::GetCursorScreenPos().y + px(18)));
   bool motion = settings_.motion;
   if (ToggleField("Animations", &motion)) {
     Settings next = settings_;

@@ -27,11 +27,13 @@
 #include "plugin/actors.h"
 #include "plugin/anim_library.h"
 #include "plugin/log.h"
+#include "plugin/playback_trace.h"
 #include "plugin/scratch_memory.h"
 #include "plugin/seek.h"
 #include "plugin/vtable_probe.h"
 #include "plugin/world_time.h"
 #include "xhook/core/memory.hpp"
+#include "xhook/hooks/hook_engine.hpp"
 
 namespace bf6d::stage {
 namespace {
@@ -130,6 +132,13 @@ std::map<uintptr_t, Kits> g_kits;
 // kit from: 3 of the 23 that share one record in the Prologue. Kept once seen: a soldier's path is
 // forgotten by the game while a state plays on him and when he is moved.
 std::set<uintptr_t> g_walks;
+// Spawners that took a Spawn request and built no soldier (e.g. hit Frostbite's 4-player per-spawner cap):
+// skipped for 60 s or until their living soldier count drops, so Spawn immediately falls back to another spawner.
+struct RefusedSpawner {
+  size_t alive = 0;
+  std::chrono::steady_clock::time_point at{};
+};
+std::map<uintptr_t, RefusedSpawner> g_refused_spawners;
 // The plugin is going: no new work is taken, and a soldier is not made a second time.
 std::atomic<bool> g_leaving{false};
 // Client soldiers playing a cue the director gave them (Play): until Stop for a cue that loops,
@@ -168,6 +177,8 @@ struct Role {
   uintptr_t state = 0;
   uintptr_t part = 0;
   bool posed = false;   // held at a moment of it (Pose); else it runs (Perform)
+  bool stride = false;
+  uintptr_t fading_part = 0;  // the actor's preceding stride, only during a walk/run blend
 };
 std::map<uintptr_t, Role> g_roles;
 // Part -> the clock the level gave it and the one the stage wrote there last, for every part the
@@ -421,10 +432,9 @@ bool WriteClock(uintptr_t part, const CueClock& clock) {
 constexpr uintptr_t kClipScale = 0x50;
 std::map<uintptr_t, float> g_own_scales;
 
-// Cuts a 60th of the clip the part plays into `substeps` parts (1: as the level made it). With
-// g_clock_mutex held. False when the part has no clip of its own or its scale does not read as one.
-bool CutClipLocked(uintptr_t part, int substeps) {
-  const uintptr_t clip = part ? ClipControllerOf(part) : 0;
+// Cuts a 60th of `clip` (a ClipControllerAsset) into `substeps` parts (1: as the level made it).
+// With g_clock_mutex held. False when its scale does not read as one.
+bool CutClipAssetLocked(uintptr_t clip, int substeps) {
   float now = 0;
   if (!clip || !Read(clip + kClipScale, &now) || !(now > 0.001f) || now > 16.0f) return false;
   const auto kept = g_own_scales.find(clip);
@@ -433,6 +443,12 @@ bool CutClipLocked(uintptr_t part, int substeps) {
   if (now == want) return true;
   if (kept == g_own_scales.end()) g_own_scales[clip] = now;
   return xhook::memory::WriteSafe(clip + kClipScale, &want, sizeof(want));
+}
+
+// Cuts a 60th of the clip the part plays into `substeps` parts (1: as the level made it). With
+// g_clock_mutex held. False when the part has no clip of its own or its scale does not read as one.
+bool CutClipLocked(uintptr_t part, int substeps) {
+  return CutClipAssetLocked(part ? ClipControllerOf(part) : 0, substeps);
 }
 
 // A clip of the browser's is played through a cue of the level's, its host (core/clip_swap.h): the
@@ -802,11 +818,48 @@ void Scan() {
   }
   std::sort(cues.begin(), cues.end(), [](const Cue& a, const Cue& b) { return a.name < b.name; });
   const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  // Snapshot prior state briefly, then perform all guarded memory checks OUTSIDE g_mutex so
+  // stage::Get() on the game's render/tick thread never stalls behind KitRecordOf/FamilyOf scans.
+  std::vector<Made> made_snap;
+  std::vector<uintptr_t> old_spawners, old_vehicle_spawners, old_followers;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    made_snap = g_made;
+    old_spawners = g_spawners;
+    old_vehicle_spawners = g_vehicle_spawners;
+    old_followers = g_followers;
+  }
+  for (const Made& made : made_snap) {
+    if (Alive(made.server_soldier) &&
+        std::find(soldiers.begin(), soldiers.end(), made.server_soldier) == soldiers.end()) {
+      soldiers.push_back(made.server_soldier);
+    }
+  }
+  for (uintptr_t soldier : soldiers) spawners.push_back(Word(soldier + 0x130));
+  spawners.insert(spawners.end(), old_spawners.begin(), old_spawners.end());
+  std::vector<uintptr_t> valid_spawners;
+  for (uintptr_t spawner : spawners) {
+    if (IsSpawner(spawner) &&
+        std::find(valid_spawners.begin(), valid_spawners.end(), spawner) == valid_spawners.end()) {
+      valid_spawners.push_back(spawner);
+    }
+  }
+  std::sort(valid_spawners.begin(), valid_spawners.end());
+  std::set<uintptr_t> families;
+  for (uintptr_t spawner : valid_spawners) families.insert(FamilyOf(spawner));
+  std::vector<uintptr_t> kept_spawners, kept_followers;
+  for (uintptr_t one : old_vehicle_spawners) {
+    if (IsVehicleSpawner(one)) kept_spawners.push_back(one);
+  }
+  for (uintptr_t one : old_followers) {
+    if (IsSplineFollower(one)) kept_followers.push_back(one);
+  }
   {
   std::lock_guard<std::mutex> lock(g_mutex);
-  // A soldier made while the scan ran may have been missed by it: he is known all the same.
+  // Also preserve any soldier made during the brief window between snapshot and commit.
   for (const Made& made : g_made) {
-    if (Alive(made.server_soldier) && std::find(soldiers.begin(), soldiers.end(), made.server_soldier) == soldiers.end()) {
+    if (made.server_soldier &&
+        std::find(soldiers.begin(), soldiers.end(), made.server_soldier) == soldiers.end()) {
       soldiers.push_back(made.server_soldier);
     }
   }
@@ -815,19 +868,7 @@ void Scan() {
     const bool found = std::find(g_soldiers.begin(), g_soldiers.end(), it->second) != g_soldiers.end();
     it = found ? std::next(it) : g_pairs.erase(it);
   }
-  // The spawners: the scan's own, those the soldiers came from, and those known before.
-  for (uintptr_t soldier : g_soldiers) spawners.push_back(Word(soldier + 0x130));
-  spawners.insert(spawners.end(), g_spawners.begin(), g_spawners.end());
-  g_spawners.clear();
-  for (uintptr_t spawner : spawners) {
-    if (IsSpawner(spawner) && std::find(g_spawners.begin(), g_spawners.end(), spawner) == g_spawners.end()) {
-      g_spawners.push_back(spawner);
-    }
-  }
-  std::sort(g_spawners.begin(), g_spawners.end());
-  // What is known of a family of spawners is kept while a spawner of it is still there.
-  std::set<uintptr_t> families;
-  for (uintptr_t spawner : g_spawners) families.insert(FamilyOf(spawner));
+  g_spawners = std::move(valid_spawners);
   for (auto it = g_arms.begin(); it != g_arms.end();) {
     it = families.count(it->first) ? std::next(it) : g_arms.erase(it);
   }
@@ -838,16 +879,6 @@ void Scan() {
     it = std::binary_search(g_spawners.begin(), g_spawners.end(), *it) ? std::next(it) : g_walks.erase(it);
   }
   g_cues = std::move(cues);
-  // The vehicle spawners and followers as the character spawners: one found once stays known while it
-  // still reads as one (a scan misses idle ones; found in review, 2026-12-09: one that missed the level's
-  // only vehicle spawner would have left the vehicles with none), the scan's own first.
-  std::vector<uintptr_t> kept_spawners, kept_followers;
-  for (uintptr_t one : g_vehicle_spawners) {
-    if (IsVehicleSpawner(one)) kept_spawners.push_back(one);
-  }
-  for (uintptr_t one : g_followers) {
-    if (IsSplineFollower(one)) kept_followers.push_back(one);
-  }
   g_vehicle_spawners = MergeScanned(std::move(vehicle_spawners), kept_spawners);
   g_followers = MergeScanned(std::move(followers), kept_followers);
   g_status.ready = true;
@@ -1027,9 +1058,125 @@ bool Resolve(uintptr_t client_soldier, Cast* cast, std::string* error) {
   return true;
 }
 
+using TeleportFn = void (*)(uintptr_t, const float*, uint8_t, uint64_t);
+xhook::hooks::InlineHook g_teleport_hook;
+std::atomic<uintptr_t> g_teleport_orig{0};
+std::array<std::atomic<uintptr_t>, 64> g_guarded_soldiers{};
+std::atomic<uint64_t> g_blocked_teleports{0};
+
+void GuardServerSoldier(uintptr_t server_soldier) {
+  if (!server_soldier) return;
+  for (auto& slot : g_guarded_soldiers) {
+    if (slot.load(std::memory_order_relaxed) == server_soldier) return;
+  }
+  for (auto& slot : g_guarded_soldiers) {
+    uintptr_t empty = 0;
+    if (slot.compare_exchange_strong(empty, server_soldier, std::memory_order_acq_rel)) return;
+  }
+}
+
+bool IsGuardedSoldier(uintptr_t server_soldier) {
+  if (!server_soldier) return false;
+  for (const auto& slot : g_guarded_soldiers) {
+    if (slot.load(std::memory_order_acquire) == server_soldier) return true;
+  }
+  return false;
+}
+
+void UnguardServerSoldier(uintptr_t server_soldier) {
+  if (!server_soldier) return;
+  for (auto& slot : g_guarded_soldiers) {
+    uintptr_t cur = server_soldier;
+    slot.compare_exchange_strong(cur, 0, std::memory_order_acq_rel);
+  }
+}
+
+void ClearGuardedSoldiers() {
+  for (auto& slot : g_guarded_soldiers) slot.store(0, std::memory_order_release);
+}
+
+void DetourTeleport(uintptr_t soldier, const float* transform, uint8_t flag, uint64_t r9) {
+  const uintptr_t orig = g_teleport_orig.load(std::memory_order_acquire);
+  if (!g_leaving && IsGuardedSoldier(soldier)) {
+    const uint64_t count = g_blocked_teleports.fetch_add(1, std::memory_order_relaxed) + 1;
+    static std::atomic<int64_t> last_log_ns{0};
+    const int64_t now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+    int64_t prev = last_log_ns.load(std::memory_order_relaxed);
+    if (count <= 2 || (now_ns - prev > 60'000'000'000LL && last_log_ns.compare_exchange_strong(prev, now_ns))) {
+      float tx = 0, ty = 0, tz = 0;
+      if (transform) {
+        tx = transform[12];
+        ty = transform[13];
+        tz = transform[14];
+      }
+      log::Line("stage: blocked game teleport #%llu of %p to (%.2f, %.2f, %.2f) from %p",
+                static_cast<unsigned long long>(count), reinterpret_cast<void*>(soldier), tx, ty, tz,
+                _ReturnAddress());
+    }
+    return;
+  }
+  if (orig) reinterpret_cast<TeleportFn>(orig)(soldier, transform, flag, r9);
+}
+
+std::mutex g_teleport_install_mutex;
+std::atomic<int64_t> g_teleport_retry_ns{0};
+
+void InstallTeleportGuard() {
+  std::lock_guard<std::mutex> lock(g_teleport_install_mutex);
+  if (g_leaving || g_teleport_orig.load(std::memory_order_acquire) != 0) return;
+  xhook::hooks::InlineHookConfig config;
+  config.name = "ServerSoldier::Teleport";
+  config.target = kTeleport;
+  config.detour = reinterpret_cast<uintptr_t>(&DetourTeleport);
+  // A replacement can start while the previous copy is still draining. Its trampoline
+  // belongs to that copy and will disappear when it unloads.
+  config.foreign_policy = xhook::ForeignHookPolicy::FailClosed;
+  // 0x14502C0D0 begins with a clean 15-byte straight-line prologue (no branches or RIP-relative ops).
+  // Allow a 14-byte absolute jump fallback when Frostbite fills the +-2 GB region around bf6.exe
+  // (otherwise Install failed with StatusCode::AllocationFailed = code 9 on 2 of 3 loads).
+  config.allow_far_patch = true;
+  const xhook::Status st = g_teleport_hook.Install(config);
+  if (st) {
+    g_teleport_orig.store(reinterpret_cast<uintptr_t>(g_teleport_hook.Original<TeleportFn>()),
+                          std::memory_order_release);
+    log::Line("stage: teleport guard installed at 0x%llX", static_cast<unsigned long long>(kTeleport));
+  } else {
+    log::Line("stage: teleport guard not installed (code %d)", static_cast<int>(st.code));
+  }
+}
+
+// Retries installing the teleport guard after a hot-swap once the previous DLL has drained and
+// released kTeleport (throttled to twice a second).
+void EnsureTeleportGuard() {
+  if (!g_supported || g_leaving || g_teleport_orig.load(std::memory_order_acquire) != 0) return;
+  const int64_t now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+  int64_t prev = g_teleport_retry_ns.load(std::memory_order_relaxed);
+  if (now_ns - prev < 500'000'000LL) return;
+  if (!g_teleport_retry_ns.compare_exchange_strong(prev, now_ns)) return;
+  InstallTeleportGuard();
+}
+
+bool RemoveTeleportGuard() {
+  std::lock_guard<std::mutex> install_lock(g_teleport_install_mutex);
+  std::lock_guard<std::mutex> lock(g_mutex);
+  ClearGuardedSoldiers();
+  if (g_teleport_orig.load(std::memory_order_acquire) != 0) {
+    const xhook::Status status = g_teleport_hook.Remove(100);
+    if (!status) {
+      log::Line("stage: teleport guard did not drain (code %d)", static_cast<int>(status.code));
+      return false;
+    }
+    g_teleport_orig.store(0, std::memory_order_release);
+  }
+  return true;
+}
+
 }  // namespace
 
-void Init(bool supported_build) { g_supported = supported_build; }
+void Init(bool supported_build) {
+  g_supported = supported_build;
+  if (supported_build) InstallTeleportGuard();
+}
 
 bool Refresh(std::string* error) {
   if (!g_supported) {
@@ -1037,6 +1184,10 @@ bool Refresh(std::string* error) {
     return false;
   }
   std::lock_guard<std::mutex> lock(g_mutex);
+  if (g_leaving) {
+    *error = "the stage is shutting down";
+    return false;
+  }
   if (g_status.scanning) {
     *error = "a scan is running";
     return false;
@@ -1143,7 +1294,8 @@ bool MoveServer(uintptr_t soldier, uintptr_t brain, const float position[3], flo
   const float transform[16] = {-c, 0, s, 0, 0, 1, 0, 0, -s, 0, -c, 0, position[0], position[1], position[2], 1};
   std::memcpy(reinterpret_cast<void*>(block), transform, sizeof(transform));
   const uint64_t args[4] = {soldier, block, 0, 0};
-  const bool ok = OnBrain(brain, kTeleport, args, error);
+  const uintptr_t orig = g_teleport_orig.load(std::memory_order_acquire);
+  const bool ok = OnBrain(brain, orig ? orig : kTeleport, args, error);
   scratch_memory::Free(block);
   return ok;
 }
@@ -1152,8 +1304,10 @@ bool MoveServer(uintptr_t soldier, uintptr_t brain, const float position[3], flo
 // The move keeps his facing; with a heading he is turned to it as well (Face).
 bool MarkAt(uintptr_t client_soldier, const float position[3], std::string* error, bool logged,
             const float* heading = nullptr) {
+  EnsureTeleportGuard();
   Cast cast;
   if (!Resolve(client_soldier, &cast, error)) return false;
+  GuardServerSoldier(cast.soldier);
   float h = 0;
   actors::Actor actor;
   if (heading) {
@@ -1390,7 +1544,7 @@ bool Face(uintptr_t client_soldier, float heading, std::string* error) {
   // was empty were turned back within 0.4 s, by a turn on the spot that stops up to 0.4 rad short;
   // with the aim written he turned to it and stayed). So where he aims is written first, each
   // time: his body and his aim then agree and his AI has nothing to turn.
-  const bool frozen = world_time::Get().frozen;
+  const bool frozen = world_time::Get().stopped();
   bool held = false;
   for (int attempt = 0; attempt < kTurnAttempts; ++attempt) {
     world_time::Breathe(400);   // a frozen world's motion machines stand still (world_time.h)
@@ -1867,6 +2021,8 @@ struct Asked {
   int units = 0;       // the same in parts of a 60th (Pose in a slowed world; core/performance PoseSubsteps)
   int substeps = 1;
   bool hold = false;   // he stands at that moment (Pose); else he plays on from it (Perform)
+  bool stride = false;
+  StrideFade fade;
   std::chrono::steady_clock::time_point at{};
 };
 // A cue begun part-way in: held at its moment until the game has taken the request, then let run.
@@ -1955,10 +2111,11 @@ bool ClipOfPath(const std::string& path, PathClip* out, std::string* error) {
 // film's is at it; else one nobody plays; else one only the level's soldiers play (they would play
 // his clip too). `self`: his server soldier.
 bool HostFor(uintptr_t client_soldier, uintptr_t self, uintptr_t machine, Cue* cue_out, uintptr_t* part_out,
-             std::string* error) {
+             std::string* error, uintptr_t stride_clip = 0) {
   std::vector<Cue> cues;
   std::map<uintptr_t, int> others;   // state -> soldiers of the film's at it, he left out
   uintptr_t mine = 0;
+  uintptr_t outgoing = 0;
   std::vector<uintptr_t> soldiers;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -1969,6 +2126,7 @@ bool HostFor(uintptr_t client_soldier, uintptr_t self, uintptr_t machine, Cue* c
     for (const auto& [soldier, role] : g_roles) {
       if (soldier == client_soldier) {
         mine = role.state;
+        if (stride_clip && role.stride && ClipControllerOf(role.part) != stride_clip) outgoing = role.part;
       } else {
         ++others[role.state];
       }
@@ -1999,7 +2157,7 @@ bool HostFor(uintptr_t client_soldier, uintptr_t self, uintptr_t machine, Cue* c
     choices[i].mine = candidates[i].cue.state == mine;
     his = his || (choices[i].mine && choices[i].others == 0);
   }
-  if (!his) {
+  if (!his || outgoing) {
     // What the level's soldiers play now: they would play his clip too.
     std::set<uintptr_t> played;
     for (const uintptr_t soldier : soldiers) {
@@ -2008,7 +2166,23 @@ bool HostFor(uintptr_t client_soldier, uintptr_t self, uintptr_t machine, Cue* c
     }
     for (size_t i = 0; i < candidates.size(); ++i) choices[i].level_plays = played.count(candidates[i].cue.state) > 0;
   }
-  const int chosen = ChooseHost(choices);
+  // Swapping the clip in the running state cuts the pose. Give the incoming stride a different
+  // state so the game can blend, and let TidyClocks keep the outgoing clip until the fade ends.
+  int chosen = -1;
+  if (outgoing) {
+    std::vector<uint64_t> swapped;
+    {
+      std::lock_guard<std::mutex> clocks(g_clock_mutex);
+      swapped = g_swaps.Parts();
+    }
+    std::vector<HostChoice> alternate = choices;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      const uintptr_t part = candidates[i].part;
+      alternate[i].usable = part != outgoing && std::find(swapped.begin(), swapped.end(), part) == swapped.end();
+    }
+    chosen = ChooseHost(alternate);
+  }
+  if (chosen < 0) chosen = ChooseHost(choices);
   if (chosen < 0) {
     *error = candidates.empty() ? "no cue of this level can carry a clip for him (scan the stage first)"
                                 : "every cue that could carry a clip for him carries another actor's";
@@ -2167,6 +2341,45 @@ bool EndRole(uintptr_t client_soldier) {
   return false;
 }
 
+// The game blends the states, but both of their clocks are held by the film.
+// Advance the old one in phase with the new one until the overlap ends. Never
+// reclaim a retired part or change the shared time scale of another actor.
+uintptr_t FollowFadingStride(const Asked& asked, const Role& before, uintptr_t incoming) {
+  if (!before.stride || !asked.stride || asked.fade.cue.empty()) return 0;
+  const uintptr_t part = before.part == incoming ? before.fading_part : before.part;
+  if (!part || part == incoming) return 0;
+  anim_library::Clip clip;
+  if (!anim_library::Lookup(asked.fade.cue, &clip) || !clip.loaded || !clip.asset) return 0;
+  std::lock_guard<std::mutex> clocks(g_clock_mutex);
+  const auto* swap = g_swaps.Find(part);
+  if (!swap || swap->clip != clip.asset || Word(part + 0x28) != clip.asset) return 0;
+  int cut = 1;
+  const auto scale = g_own_scales.find(clip.asset);
+  if (scale != g_own_scales.end()) {
+    float now = 0;
+    if (!Read(clip.asset + kClipScale, &now) || !(now > 0.001f)) return 0;
+    cut = std::clamp(static_cast<int>(std::lround(scale->second / now)), 1, kMostPoseSubsteps);
+  }
+  std::lock_guard<std::mutex> lock(g_mutex);
+  for (const auto& [soldier, role] : g_roles) {
+    if (soldier != asked.client_soldier && (role.part == part || role.fading_part == part)) return 0;
+  }
+  const auto kept = g_own_clocks.find(part);
+  if (kept == g_own_clocks.end()) return 0;
+  CueClock now;
+  if (!ReadClock(part, &now) || !(now == kept->second.last)) return 0;
+  // The fast-walk bridge is tagged as a one-shot by the level. A stride fade
+  // supplies a cyclic foot phase even for that asset. Preserve its native clock.
+  CueClock cycle = kept->second.own;
+  cycle.loops = true;
+  const int point = FadingStridePoint(cycle, asked.fade.phase, cut);
+  if (point <= 0) return 0;
+  const CueClock next = HeldAt(point);
+  if (!(now == next) && !WriteClock(part, next)) return 0;
+  kept->second.last = next;
+  return part;
+}
+
 // The film has him stand at a moment of a cue. One who is at that copy already is moved by its
 // clock alone; another takes it up, held from the start. True when a state was taken up or left.
 bool PoseAt(const Asked& asked, std::string* error) {
@@ -2182,14 +2395,19 @@ bool PoseAt(const Asked& asked, std::string* error) {
   uintptr_t part = 0;
   CueClock own;
   bool holdable = false;
-  if (IsClipPath(asked.cue)) {
-    // A clip of the browser's: into its host first, held at the moment in whole 60ths.
-    PathClip clip;
-    if (!ClipOfPath(asked.cue, &clip, error) || !HostFor(asked.client_soldier, cast.soldier, machine, &cue, &part, error) ||
-        !SwapIn(part, clip, HeldAt(CuePoint(asked.sixtieths, clip.clock.length, clip.clock.loops)), error)) {
+  int parts = std::clamp(asked.substeps, 1, kMostPoseSubsteps);
+  PathClip path_clip;
+  const bool is_path = IsClipPath(asked.cue);
+  if (is_path) {
+    // Let the outgoing stride blend into the hit instead of overwriting
+    // the walk's pose with the first frame of a standing fall.
+    const bool from_stride = asked.stride || asked.cue.find("Stand_Death_Right_Explosion_02") != std::string::npos;
+    if (!ClipOfPath(asked.cue, &path_clip, error) ||
+        !HostFor(asked.client_soldier, cast.soldier, machine, &cue, &part, error,
+                 from_stride ? path_clip.clip.asset : 0)) {
       return EndRole(asked.client_soldier);
     }
-    own = clip.clock;
+    own = path_clip.clock;
     holdable = true;
   } else {
     if (!CopyForTheFilm(asked.client_soldier, machine, asked.cue, &cue)) {
@@ -2211,23 +2429,30 @@ bool PoseAt(const Asked& asked, std::string* error) {
     const auto found = g_roles.find(asked.client_soldier);
     if (found != g_roles.end()) before = found->second;
   }
-  // In parts of a 60th where the film asks for them and the clip can be cut so (CutClipLocked);
-  // else in whole 60ths, the clip as the level made it.
-  int parts = std::clamp(asked.substeps, 1, kMostPoseSubsteps);
+  // Cut the target clip's scale BEFORE writing its held clock, and skip SwapIn when `part` already holds
+  // this clip (regression, 2026-12-10: calling SwapIn every frame with uncut `asked.sixtieths` strobed
+  // part+0x70/+0x74 between point/substeps and point on every tick, causing skeletal ghosting during walks).
+  bool already_in_part = false;
   {
     std::lock_guard<std::mutex> clocks(g_clock_mutex);
-    if (parts > 1 && !CutClipLocked(part, parts)) parts = 1;
-    if (parts == 1) CutClipLocked(part, 1);
+    const uintptr_t target_clip = is_path ? path_clip.clip.asset : (part ? ClipControllerOf(part) : 0);
+    if (parts > 1 && !CutClipAssetLocked(target_clip, parts)) parts = 1;
+    if (parts == 1) CutClipAssetLocked(target_clip, 1);
+    if (is_path) already_in_part = Word(part + 0x28) == path_clip.clip.asset;
   }
-  const int point = parts > 1 ? CuePoint(asked.units, own.length * parts, own.loops) : CuePoint(asked.sixtieths, own.length, own.loops);
-  if (!SetClock(part, HeldAt(point))) {
+  const int point =
+      parts > 1 ? CuePoint(asked.units, own.length * parts, own.loops) : CuePoint(asked.sixtieths, own.length, own.loops);
+  if (is_path && !already_in_part) {
+    if (!SwapIn(part, path_clip, HeldAt(point), error)) return EndRole(asked.client_soldier);
+  } else if (!SetClock(part, HeldAt(point))) {
     *error = "the cue's clock could not be written";
     return false;
   }
   const bool at_it = before.state == cue.state && StateInMailbox(player, nullptr) == cue.state;
+  const uintptr_t fading = FollowFadingStride(asked, before, part);
   {
     std::lock_guard<std::mutex> lock(g_mutex);
-    g_roles[asked.client_soldier] = Role{cue.state, part, true};
+    g_roles[asked.client_soldier] = Role{cue.state, part, true, asked.stride, fading};
     if (at_it) g_performing[asked.client_soldier] = Act{};
   }
   if (at_it) return false;
@@ -2257,11 +2482,15 @@ bool PlayFrom(const Asked& asked, std::vector<Begun>* begun, std::string* error)
   uintptr_t part = 0;
   CueClock own;
   bool holdable = false;
+  bool clip_changed = false;
   if (IsClipPath(asked.cue)) {
     // A clip of the browser's: into its host first, under its own clock.
     PathClip clip;
-    if (!ClipOfPath(asked.cue, &clip, error) || !HostFor(asked.client_soldier, cast.soldier, machine, &cue, &part, error) ||
-        !SwapIn(part, clip, clip.clock, error)) {
+    if (!ClipOfPath(asked.cue, &clip, error) || !HostFor(asked.client_soldier, cast.soldier, machine, &cue, &part, error)) {
+      return EndRole(asked.client_soldier);
+    }
+    clip_changed = Word(part + 0x28) != clip.clip.asset;
+    if (!SwapIn(part, clip, clip.clock, error)) {
       return EndRole(asked.client_soldier);
     }
     own = clip.clock;
@@ -2287,7 +2516,23 @@ bool PlayFrom(const Asked& asked, std::vector<Begun>* begun, std::string* error)
     std::lock_guard<std::mutex> clocks(g_clock_mutex);
     CutClipLocked(part, 1);
   }
-  const bool at_it = before.state == cue.state && StateInMailbox(player, nullptr) == cue.state;
+  uint8_t mailbox_layer = 0;
+  bool at_it = before.state == cue.state && StateInMailbox(player, &mailbox_layer) == cue.state;
+  // Frostbite does not reset a state's elapsed counter if kPlay is sent for the exact same state already
+  // sitting in the mailbox (so replaying a non-looping browser clip or switching clips on the same host
+  // stayed frozen on the last frame). Abort the layer briefly first so the clip starts cleanly from frame 0.
+  if (at_it && (clip_changed || asked.sixtieths == 0)) {
+    const uint64_t abort_args[4] = {player, mailbox_layer, 0, 0};
+    std::string ignored;
+    world_time::Breathe(250);
+    if (OnBrain(cast.brain, kAbortLayer, abort_args, &ignored)) {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(180);
+      while (!g_stop && StateInMailbox(player, nullptr) == cue.state && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      }
+      at_it = StateInMailbox(player, nullptr) == cue.state;
+    }
+  }
   const int point = holdable && (asked.sixtieths > 0 || at_it) ? CuePoint(asked.sixtieths, own.length, own.loops) : 0;
   if (point > 0) {
     if (!SetClock(part, HeldAt(point))) {
@@ -2395,7 +2640,8 @@ void Perform(uintptr_t client_soldier, const std::string& cue, int sixtieths) {
   Ask(std::move(asked));
 }
 
-void Pose(uintptr_t client_soldier, const std::string& cue, int units, int substeps) {
+void Pose(uintptr_t client_soldier, const std::string& cue, int units, int substeps, bool stride,
+          const StrideFade& fade) {
   if (cue.empty()) return;
   Asked asked;
   asked.client_soldier = client_soldier;
@@ -2404,6 +2650,8 @@ void Pose(uintptr_t client_soldier, const std::string& cue, int units, int subst
   asked.units = std::max(0, units);
   asked.sixtieths = asked.units / asked.substeps;
   asked.hold = true;
+  asked.stride = stride;
+  asked.fade = fade;
   Ask(std::move(asked));
 }
 
@@ -2423,6 +2671,13 @@ bool HeldByTheFilm(uintptr_t client_soldier) {
   std::lock_guard<std::mutex> lock(g_mutex);
   const auto role = g_roles.find(client_soldier);
   return role != g_roles.end() && role->second.posed;
+}
+
+int ClipSixtiethsOf(const std::string& path) {
+  if (!g_supported || path.empty()) return 0;
+  PathClip clip;
+  std::string ignored;
+  return ClipOfPath(path, &clip, &ignored) ? clip.clock.length : 0;
 }
 
 namespace {
@@ -2489,7 +2744,7 @@ bool ReadRawTrajectory(uintptr_t animation, float rate, Trajectory* out, std::st
 }
 
 // The trajectory of a clip's root (its ClipControllerAsset), its length from its last key.
-bool ReadClipTravel(uintptr_t clip, CueTravel* out, std::string* why) {
+bool ReadClipTravel(uintptr_t clip, CueTravel* out, std::string* why, bool fall = false) {
   const uintptr_t animation = Word(clip + 0x40);
   const uintptr_t table = vtable_probe::TableOf(animation);
   if (table != kDctAnimation && table != kRawAnimation) {
@@ -2504,7 +2759,7 @@ bool ReadClipTravel(uintptr_t clip, CueTravel* out, std::string* why) {
   if (table == kRawAnimation) {
     CueTravel travel;
     if (!ReadRawTrajectory(animation, rate, &travel.trajectory, why)) return false;
-    if (!Grounded(travel.trajectory)) {
+    if (fall ? !KeepFallHeight(&travel.trajectory) : !Grounded(travel.trajectory)) {
       *why = "the cue's root leaves the ground (a seat, a crate)";
       return false;
     }
@@ -2541,7 +2796,7 @@ bool ReadClipTravel(uintptr_t clip, CueTravel* out, std::string* why) {
                            &travel.trajectory, why)) {
     return false;
   }
-  if (!Grounded(travel.trajectory)) {
+  if (fall ? !KeepFallHeight(&travel.trajectory) : !Grounded(travel.trajectory)) {
     *why = "the cue's root leaves the ground (a seat, a crate)";
     return false;
   }
@@ -2594,7 +2849,8 @@ bool TravelOf(const std::string& cue, CueTravel* out, std::string* why) {
     if (known.state != clip.clip.asset) {
       known = ReadTravel{};
       known.state = clip.clip.asset;
-      known.ok = ReadClipTravel(clip.clip.asset, &known.travel, &known.why);
+      const bool fall = cue.find("_Death_") != std::string::npos && cue.find("Explosion") != std::string::npos;
+      known.ok = ReadClipTravel(clip.clip.asset, &known.travel, &known.why, fall);
       if (known.ok) {
         known.travel.length = clip.clock.length;
         known.travel.loops = clip.clock.loops;
@@ -2768,10 +3024,19 @@ std::vector<uintptr_t> SoldiersOf(uintptr_t character) {
   return soldiers;
 }
 
-size_t AiPlayers() {
-  const uintptr_t manager = Word(kAiManager);
+size_t AiPlayers(uintptr_t manager = Word(kAiManager)) {
   const uintptr_t begin = manager ? Word(manager + 0x10) : 0, end = manager ? Word(manager + 0x18) : 0;
   return begin && end >= begin ? static_cast<size_t>((end - begin) / 8) : 0;
+}
+
+bool AiPlayerPoolFull() {
+  // In the supported campaign build, the allocator refused new soldiers with 99 players
+  // and an empty pool, then made one as soon as a slot was released.
+  constexpr size_t kAiPlayerLimit = 99;
+  const uintptr_t manager = Word(kAiManager);
+  uintptr_t begin = 0, end = 0;
+  return manager && AiPlayers(manager) >= kAiPlayerLimit &&
+         Read(manager + 0x438, &begin) && Read(manager + 0x440, &end) && begin && begin == end;
 }
 
 bool ReadSpawner(uintptr_t character, Spawner* out) {
@@ -3112,6 +3377,7 @@ bool Unspawn(const std::vector<uintptr_t>& characters, size_t* taken, std::strin
     if (std::find(stayed.begin(), stayed.end(), soldier) == stayed.end()) went.push_back(soldier);
   }
   Forget(went);
+  for (uintptr_t soldier : went) UnguardServerSoldier(soldier);
   *taken = went.size();
   size_t let_go = 0;
   for (uintptr_t soldier : went) {
@@ -3168,7 +3434,7 @@ Took QuietMade(uintptr_t client_soldier) {
   if (!ShouldClearMailbox(state, played, performing)) return Took::Nothing;
   // Asked once, it goes when his motion machine next runs: in a frozen world that is when the world
   // moves, and asking again each pass would only hold up the keeper (core/cast AskOut).
-  const bool frozen = world_time::Get().frozen;
+  const bool frozen = world_time::Get().stopped();
   {
     const auto now = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -3243,6 +3509,8 @@ bool Still(uintptr_t client_soldier, std::string* with) {
   if (!out) log::Line("stage: the cue that ends what %p was at stayed in his mailbox: %s", reinterpret_cast<void*>(cast.soldier), error.c_str());
   return out;
 }
+
+void PlaceMachineToo(uintptr_t client_soldier, const float position[3]);
 
 // Settles a soldier of the stage's own just put in his place (`lifted`: his mark, and how far over
 // it he was put): on it, standing, turned to `heading`, with nothing of the level's on him. What he
@@ -3331,6 +3599,9 @@ float SettlePlaced(uintptr_t client_soldier, const float lifted[3], float headin
       char text[64];
       std::snprintf(text, sizeof(text), ", put back from %.2f m", standing.off);
       if (MarkAt(client_soldier, lifted, &error, false)) {
+        // Also move his motion machine's transform slot so the next evaluation tick does not pull him
+        // straight back to his previous slot position (seen live 2026-12-10: 251.51 m twice in a row).
+        PlaceMachineToo(client_soldier, lifted);
         did += text;
         std::this_thread::sleep_for(std::chrono::milliseconds(150));   // his client half follows
       } else {
@@ -3476,6 +3747,7 @@ bool MakeAt(const Spawner& spawner, const SlotChoice& choice, uintptr_t kit, con
     g_soldiers.push_back(made.server_soldier);
     g_status.soldiers = g_soldiers.size();
     g_made.push_back(made);
+    GuardServerSoldier(made.server_soldier);
     g_played.erase(made.server_soldier);   // nothing was played on him yet, whoever had his memory before
   }
   StartKeeper();
@@ -3618,9 +3890,61 @@ bool Spawn(const float position[3], float heading, const std::vector<uintptr_t>&
     }
     kit_path = AsciiAt(Word(kit + 0x18), 200);
   }
+  std::vector<uint64_t> skipped;
+  {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (auto it = g_refused_spawners.begin(); it != g_refused_spawners.end();) {
+      const bool expired = now - it->second.at > std::chrono::seconds(60) || ListCount(it->first) < it->second.alive;
+      if (expired) {
+        it = g_refused_spawners.erase(it);
+      } else {
+        skipped.push_back(it->first);
+        ++it;
+      }
+    }
+  }
+  constexpr int kMaxSpawnerTries = 6;
+  int spawner_tries = 0;
+  std::vector<uint64_t> reclaim_skip;
+  int reclaim_tries = 0;
   for (int attempt = 0;; ++attempt) {
     std::vector<Spawner> spawners;
-    const std::vector<SpawnerSlot> slots = ReadSlots(&spawners);
+    std::vector<SpawnerSlot> slots = ReadSlots(&spawners);
+    if (AiPlayerPoolFull()) {
+      // Protect any spawner that holds a borrowed film actor so we only reclaim unused ambient AI.
+      if (reclaim_tries == 0) {
+        std::vector<uintptr_t> active_actors = taken;
+        for (uintptr_t kept : KeptSoldiers()) active_actors.push_back(kept);
+        for (uintptr_t actor_client : active_actors) {
+          const uintptr_t server = ServerOf(actor_client);
+          const uintptr_t actor_spawner = server ? Word(server + 0x130) : 0;
+          if (actor_spawner &&
+              std::find(reclaim_skip.begin(), reclaim_skip.end(), actor_spawner) == reclaim_skip.end()) {
+            reclaim_skip.push_back(actor_spawner);
+          }
+        }
+      }
+      while (AiPlayerPoolFull() && reclaim_tries < 3 && !g_leaving && !g_stop) {
+        const uint64_t victim = ChooseReclaimSpawner(slots, reclaim_skip);
+        if (!victim) break;
+        reclaim_skip.push_back(victim);
+        ++reclaim_tries;
+        size_t freed = 0;
+        std::string reclaim_err;
+        if (Unspawn({static_cast<uintptr_t>(victim)}, &freed, &reclaim_err) && freed > 0) {
+          WaitFor(2500, [] { return !AiPlayerPoolFull(); });
+          log::Line("stage: freed %zu ambient AI soldier(s) from spawner %p to make room in the 99-player pool (now %zu active)",
+                    freed, reinterpret_cast<void*>(victim), AiPlayers());
+          slots = ReadSlots(&spawners);
+          if (!AiPlayerPoolFull()) break;
+        }
+      }
+      if (AiPlayerPoolFull()) {
+        *error = "the campaign AI pool is full (99 active AI players)";
+        return false;
+      }
+    }
     if (!kit) {
       // No kind in particular: the level's ordinary soldier.
       kit_path = CommonestKit(slots);
@@ -3633,8 +3957,12 @@ bool Spawn(const float position[3], float heading, const std::vector<uintptr_t>&
       return false;
     }
     SlotChoice choice;
-    if (!ChooseSlot(slots, kit_path, &choice)) {
-      *error = "none of the level's spawners can take a request now";
+    if (!ChooseSlot(slots, kit_path, skipped, &choice)) {
+      if (!skipped.empty()) {
+        *error = "every ready spawner refused to make a soldier";
+      } else {
+        *error = "none of the level's spawners can take a request now";
+      }
       return false;
     }
     if (choice.kits == Kits::Ignored) {
@@ -3660,6 +3988,19 @@ bool Spawn(const float position[3], float heading, const std::vector<uintptr_t>&
     if (!MakeAt(spawner, choice, kit, kit_path, position, heading, lift, &made, &seen, error)) {
       // What was built and could not be finished goes again, when it can go alone.
       if (made.server_soldier && choice.alone) Unspawn({spawner.character}, &gone, &ignored);
+      // If this spawner built nobody (e.g. hit Frostbite's 4-soldier per-spawner cap), remember it and
+      // immediately fall back to the next ready spawner instead of failing the user's add-actor request.
+      if (!made.server_soldier && !g_leaving && !g_stop && ++spawner_tries < kMaxSpawnerTries) {
+        {
+          std::lock_guard<std::mutex> lock(g_mutex);
+          g_refused_spawners[spawner.character] = RefusedSpawner{ListCount(spawner.character), std::chrono::steady_clock::now()};
+        }
+        skipped.push_back(spawner.character);
+        log::Line("stage: trying another spawner after %p failed (%s)", reinterpret_cast<void*>(spawner.character),
+                  error->c_str());
+        --attempt;   // spawner refusal does not consume a kit/weapon attempt
+        continue;
+      }
       return false;
     }
     // What the spawner gave is known now (core/cast KitsSeen, ArmsSeen).
@@ -4012,6 +4353,7 @@ bool Adopt(uintptr_t client_soldier, uintptr_t server_soldier, uintptr_t spawner
     made.right = true;   // he played an actor: he was of the kit asked for
     made.armed = true;
     g_made.push_back(made);
+    GuardServerSoldier(server_soldier);
     if (std::find(g_soldiers.begin(), g_soldiers.end(), server_soldier) == g_soldiers.end()) {
       g_soldiers.push_back(server_soldier);
       g_status.soldiers = g_soldiers.size();
@@ -4048,6 +4390,8 @@ constexpr auto kTravelPass = std::chrono::milliseconds(4);
 constexpr auto kRescan = std::chrono::seconds(15);
 
 std::mutex g_keep_mutex;
+std::condition_variable g_marks_changed;
+uint64_t g_marks_revision = 0;
 std::vector<Keep> g_marks;
 Kept g_kept;
 
@@ -4065,6 +4409,9 @@ struct Held {
   float sent[3] = {0, 0, 0};   // the mark he was last put on
   float lift = 0;              // how far above it
   bool ever = false;
+  bool jump_pending = false;   // validate the last seek before repeating a lost jump
+  std::chrono::steady_clock::time_point check_floor_at{};
+  bool was_travelling = false; // last pass glided him: sync ServerPosition when the travel ends
   std::chrono::steady_clock::time_point at{};
   float turned = 0;            // the heading he was last turned to
   bool ever_turned = false;
@@ -4166,31 +4513,30 @@ void TravelOn(const Keep& mark, float lift, Held* h) {
   // turns so written during a stumble, none shown), one written between updates holds, and one the
   // game lost is not left lost.
   const float lifted[3] = {mark.position[0], mark.position[1] + lift, mark.position[2]};
+  bool turned = true;
   if (mark.faced) {
-    ok = FaceNow(mark.client_soldier, mark.heading, &error);
+    std::string turn_err;
+    turned = FaceNow(mark.client_soldier, mark.heading, &turn_err);
     h->turned = mark.heading;
     h->ever_turned = true;
     h->turned_at = std::chrono::steady_clock::now();
   }
-  if (ok) {
-    // The move carries his heading in its transform: while a cue plays, the game turns him back to
-    // the one a move carries (measured live 2026-12-08: moved with the heading the person still saw,
-    // he was turned back to it on every move of a stumble; moved with the turn, he kept it).
-    if (mark.faced) {
-      Cast cast;
-      ok = Resolve(mark.client_soldier, &cast, &error) && MoveServer(cast.soldier, cast.brain, lifted, mark.heading, &error);
-    } else {
-      ok = MarkAt(mark.client_soldier, lifted, &error, false);
-    }
-    if (ok) PlaceMachineToo(mark.client_soldier, mark.position);
-    for (int i = 0; i < 3; ++i) h->sent[i] = mark.position[i];
-    h->lift = lift;
-    h->at = std::chrono::steady_clock::now();
+  // Always move even if FaceNow failed (proposal 11: skipping the teleport left him stuck off his
+  // path and retried every 4 ms).
+  if (mark.faced) {
+    Cast cast;
+    ok = Resolve(mark.client_soldier, &cast, &error) && MoveServer(cast.soldier, cast.brain, lifted, mark.heading, &error);
+  } else {
+    ok = MarkAt(mark.client_soldier, lifted, &error, false);
   }
+  if (ok) PlaceMachineToo(mark.client_soldier, mark.position);
+  for (int i = 0; i < 3; ++i) h->sent[i] = mark.position[i];
+  h->lift = lift;
+  h->at = std::chrono::steady_clock::now();
   std::lock_guard<std::mutex> lock(g_keep_mutex);
   if (ok) {
     ++g_kept.moves;
-    if (mark.faced) ++g_kept.turns;
+    if (mark.faced && turned) ++g_kept.turns;
   } else {
     ++g_kept.failures;
     g_kept.error = error;
@@ -4220,7 +4566,9 @@ bool Glide(const Keep& mark, Held* h, std::string* error) {
     return false;
   }
   place[0] = mark.position[0];
-  place[1] += mark.position[1] - h->sent[1];
+  // Anchor directly to the ground height + lift when known so initial spawn/ground offsets never leave boots
+  // hovering 5-10 cm above the tarmac throughout a glided walk (captured live 2026-12-10).
+  place[1] = mark.lift > 0.0f ? mark.position[1] + mark.lift : place[1] + (mark.position[1] - h->sent[1]);
   place[2] = mark.position[2];
   if (mark.faced) StoreAim(cast.soldier, mark.heading);
   if (!StoreTurn(rotation - 16, place)) {
@@ -4240,6 +4588,7 @@ bool Glide(const Keep& mark, Held* h, std::string* error) {
     h->turned_at = now;
   }
   for (int i = 0; i < 3; ++i) h->sent[i] = mark.position[i];
+  h->lift = mark.lift;
   h->at = now;
   return true;
 }
@@ -4248,21 +4597,53 @@ bool Glide(const Keep& mark, Held* h, std::string* error) {
 void FollowTravelling(const Keep& mark, float lift, Held* h, std::chrono::steady_clock::time_point now) {
   TravelStep step;
   step.moved = Apart(mark.position, h->sent);
+  if (mark.lift > 0) step.moved = std::max(step.moved, std::fabs(mark.lift - h->lift));
   step.turned = mark.faced ? HeadingApart(mark.heading, h->turned) : 0;
   // Where a cue puts him is exact: once a step has had time to show, he is looked at, and carried
   // again when he stands off it (a step the game lost, a turn written as a cue was taken up: measured
   // live 2026-12-08, the playhead brought back into a clip from past it, that turn did not show once
   // in eleven).
-  if (now - h->at > kTravelShown && now - h->turned_at > kTravelShown) {
+  const auto shown = h->jump_pending || (mark.lift > 0 && mark.lift <= 0.02f)
+                         ? std::chrono::milliseconds(85) : kTravelShown;
+  const bool settled = now - h->at > shown && now - h->turned_at > shown;
+  // Each glide restarts the normal pose check. A slow-motion roll can glide
+  // on every tick while the simulation pulls the actor through the road.
+  // Check the floor separately, never the airborne part of the intended arc.
+  const bool check_floor = mark.grounded_reaction && now >= h->check_floor_at;
+  if (check_floor) h->check_floor_at = now + std::chrono::milliseconds(32);
+  if (settled || check_floor) {
     actors::Actor actor;
     if (actors::Find(mark.client_soldier, &actor)) {
-      step.off = std::hypot(actor.position[0] - mark.position[0], actor.position[2] - mark.position[2]);
-      step.turned_off = mark.faced ? HeadingApart(actor.heading, mark.heading) : 0;
+      if (settled) {
+        step.off = std::hypot(actor.position[0] - mark.position[0], actor.position[2] - mark.position[2]);
+        if (mark.lift > 0 && mark.lift <= 0.02f)
+          step.height_off = std::fabs(actor.position[1] - (mark.position[1] + mark.lift));
+        step.turned_off = mark.faced ? HeadingApart(actor.heading, mark.heading) : 0;
+      }
+      if (check_floor && std::hypot(actor.position[0] - mark.position[0], actor.position[2] - mark.position[2]) <= kGlideReach)
+        step.below_floor = mark.reaction_floor - actor.position[1];
     }
   }
+  // While the particle clock is held and a walk is catching up, the old
+  // interpolated position is not a new request to teleport. Keep gliding
+  // to the unchanged mark instead of repeatedly restarting interpolation.
+  if (step.moved <= kGlideMoved && step.off > kGlideReach && step.off <= 2.0f &&
+      !mark.grounded_reaction && world_time::Get().effects_only)
+    step.off = kGlideReach;
   const Carry carry = CarryTravel(step);
-  if (carry == Carry::Nothing) return;
-  if (carry == Carry::Glide) {
+  if (carry != Carry::Nothing || step.below_floor > 0.05f)
+    log::Trace("carry actor=%llu mode=%d moved=%.4f off=%.4f vertical=%.4f below=%.4f settled=%d",
+               static_cast<unsigned long long>(mark.client_soldier), static_cast<int>(carry), step.moved, step.off,
+               step.height_off, step.below_floor, settled);
+  if (carry == Carry::Nothing) {
+    if (now - h->at > shown && now - h->turned_at > shown) h->jump_pending = false;
+    return;
+  }
+  // A scrub can leave the animation at its old mark despite a successful jump.
+  // Retry a nearby missed mark once through the normal playback movement.
+  const bool retry = h->jump_pending && step.moved <= kGlideMoved && step.off > kGlideReach && step.off <= 30.0f;
+  h->jump_pending = false;
+  if (carry == Carry::Glide || retry) {
     std::string error;
     if (Glide(mark, h, &error)) {
       std::lock_guard<std::mutex> lock(g_keep_mutex);
@@ -4286,6 +4667,8 @@ void FollowTravelling(const Keep& mark, float lift, Held* h, std::chrono::steady
     }
   }
   TravelOn(mark, lift, h);
+  h->check_floor_at = h->at + std::chrono::milliseconds(160);
+  h->jump_pending = true;
 }
 
 // A soldier of the stage's own does not walk the level's paths: the following of his waypoint
@@ -4361,8 +4744,10 @@ void KeepLoop() {
       for (auto& one : held) one.second.ever = false;
     }
     std::vector<Keep> marks;
+    uint64_t revision = 0;
     {
       std::lock_guard<std::mutex> lock(g_keep_mutex);
+      revision = g_marks_revision;
       marks = g_marks;
     }
     for (auto it = held.begin(); it != held.end();) {
@@ -4370,6 +4755,7 @@ void KeepLoop() {
       it = kept ? std::next(it) : held.erase(it);
     }
     const auto now = std::chrono::steady_clock::now();
+    EnsureTeleportGuard();
     const Status status = Get();
     if (!marks.empty() && !status.ready && !status.scanning && now - scanned > kRescan) {
       std::string ignored;
@@ -4381,6 +4767,11 @@ void KeepLoop() {
     if (status.ready) {
       for (const Keep& mark : marks) {
         if (g_keeper_stop) break;
+        {
+          Cast cast;
+          std::string ignored;
+          if (Resolve(mark.client_soldier, &cast, &ignored)) GuardServerSoldier(cast.soldier);
+        }
         Held& h = held[mark.client_soldier];
         const bool performing = Performing(mark.client_soldier);
         // What the level plays on a soldier of the director's own is stopped (it comes a second or
@@ -4412,9 +4803,12 @@ void KeepLoop() {
         // Taken along by a cue: moved and turned with his mark as it goes, nothing else.
         if (mark.travels && h.ever) {
           busy = travelling = true;   // looked at again soon: the mark goes on
+          h.was_travelling = true;
           FollowTravelling(mark, lift, &h, now);
           continue;
         }
+        const bool just_finished_travel = h.was_travelling;
+        h.was_travelling = false;
         if (!performing && ShouldRelease(h.tug, Seconds(now), IsMade(mark.client_soldier))) {
           Release(mark, &h);
           busy = true;
@@ -4422,7 +4816,9 @@ void KeepLoop() {
         }
         // Moved with his mark; and put down again once the floor under a mark he was dropped onto
         // from a guess is known (in a frozen world he would hang where he was dropped from).
-        bool move = !h.ever || Apart(mark.position, h.sent) > kMoved || h.lift - lift > 0.1f;
+        // When a glided walk/clip just finished, sync ServerPosition + MotionMachine onto the final spot
+        // so the server half never snaps him back to where the walk started (or his spawner 250 m away).
+        bool move = !h.ever || just_finished_travel || Apart(mark.position, h.sent) > kMoved || h.lift - lift > 0.1f;
         // A mark moved starts a pin over: the game may let him have the new place.
         if (move) h.pin = Pin{};
         bool strayed = false;
@@ -4483,7 +4879,7 @@ void KeepLoop() {
         }
         std::string error;
         const bool ok = MarkAt(mark.client_soldier, lifted, &error, false);
-        if (ok && performing) PlaceMachineToo(mark.client_soldier, mark.position);
+        if (ok) PlaceMachineToo(mark.client_soldier, mark.position);
         for (int i = 0; i < 3; ++i) h.sent[i] = mark.position[i];
         h.lift = lift;
         h.ever = true;
@@ -4538,13 +4934,11 @@ void KeepLoop() {
       }
       if (since >= 1.0) swept = now;
     }
-    // While a mark travels he is written to many times a tick, so the game's tick takes up a step
-    // at most a few milliseconds old and the steps come out even.
-    if (travelling) {
-      std::this_thread::sleep_for(kTravelPass);
-    } else {
-      std::this_thread::sleep_for(std::chrono::milliseconds(busy ? 15 : 100));
-    }
+    // New film samples wake the keeper immediately, including the first
+    // frame after a stationary mark. Keep periodic readback for missed moves.
+    std::unique_lock<std::mutex> lock(g_keep_mutex);
+    g_marks_changed.wait_for(lock, travelling ? kTravelPass : std::chrono::milliseconds(busy ? 15 : 100),
+                             [&] { return revision != g_marks_revision || g_keeper_stop.load(); });
   }
 }
 
@@ -4568,8 +4962,10 @@ void KeepMarks(const std::vector<Keep>& marks) {
   {
     std::lock_guard<std::mutex> lock(g_keep_mutex);
     g_marks = marks;
+    ++g_marks_revision;
     g_kept.marks = marks.size();
   }
+  g_marks_changed.notify_one();
   if (!marks.empty()) StartKeeper();
 }
 
@@ -4580,7 +4976,7 @@ Kept KeptState() {
   return g_kept;
 }
 
-void Shutdown() {
+bool Shutdown() {
   // No new work from here on; what is being done is finished (a soldier half made is no better
   // than one made).
   g_leaving = true;
@@ -4671,6 +5067,7 @@ void Shutdown() {
   }
   g_stop = true;
   if (g_worker.joinable()) g_worker.join();
+  return RemoveTeleportGuard();
 }
 
 }  // namespace bf6d::stage

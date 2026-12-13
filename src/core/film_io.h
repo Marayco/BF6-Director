@@ -12,7 +12,7 @@
 namespace bf6d {
 
 // The film as the text of a .bf6film file: JSON.
-std::string FilmToText(const Film& film);
+std::string FilmToText(const Film& film, const std::string* recovery_file = nullptr);
 
 // Reads such a text. False, with a reason a person can act on in *error, when it is not one;
 // *film is untouched then. It is not one when it is not JSON (the reason says where it goes
@@ -32,6 +32,6 @@ std::string FilmToText(const Film& film);
 // only when it is four numbers (place, heading); anything else leaves the key unanchored.
 // Strings are kept as they are. A film already in that
 // form reads back exactly as it was written. Either pointer may be null.
-bool FilmFromText(std::string_view text, Film* film, std::string* error);
+bool FilmFromText(std::string_view text, Film* film, std::string* error, std::string* recovery_file = nullptr);
 
 }  // namespace bf6d

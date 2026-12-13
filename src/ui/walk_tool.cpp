@@ -117,6 +117,33 @@ void DirectorUi::StartWalkTool(int item_id) {
   Notify("Click the ground for each point of " + actor->name + "'s walk. Esc, Enter or a right click ends it.");
 }
 
+void DirectorUi::ExtendWalk(int item_id, int walk_index) {
+  const Item* actor = nullptr;
+  for (const Item& item : doc_->shot().items) {
+    if (item.id == item_id && item.kind == ItemKind::Actor) actor = &item;
+  }
+  if (!actor || walk_index < 0 || walk_index >= static_cast<int>(actor->walks.size())) return;
+  if (IsTake(actor->walks[static_cast<size_t>(walk_index)])) return;
+  if (placing_) return;
+  const Walk target = actor->walks[static_cast<size_t>(walk_index)];
+  const std::string name = actor->name;
+  EndWalkTool();
+  EndDriveTool(true);
+  StopPlayback();
+  PickActor(item_id, false);
+  walk_actor_ = item_id;
+  walk_drawn_ = walk_index;
+  drawn_walk_ = target;
+  walk_revision_ = doc_->revision();
+  walk_gait_ = target.gait;
+  walk_item_ = item_id;
+  walk_index_ = walk_index;
+  walk_point_ = static_cast<int>(target.points.size()) - 1;
+  walk_focus_ = true;
+  drive_focus_ = false;
+  Notify("Click the ground to extend " + name + "'s walk. Esc, Enter or a right click ends it.");
+}
+
 void DirectorUi::EndWalkTool() {
   if (walk_actor_ != 0 && walk_drawn_ >= 0) doc_->EndGesture();
   walk_actor_ = 0;
@@ -157,6 +184,7 @@ void DirectorUi::RemovePickedWalk() {
 }
 
 void DirectorUi::DrawWalksInPicture(ImDrawList* list, const CameraView& view, float aspect) {
+  const PathOverlayMode mode = settings_.path_overlays;
   const auto at = [&](const WalkPoint& world, ImVec2* out) {
     float u = 0, v = 0;
     if (!PictureOf(view, aspect, world.data(), &u, &v)) return false;
@@ -166,28 +194,21 @@ void DirectorUi::DrawWalksInPicture(ImDrawList* list, const CameraView& view, fl
   const int fps = std::max(1, doc_->film().fps);
   for (const Item& item : doc_->shot().items) {
     if (item.kind != ItemKind::Actor || item.hidden || item.walks.empty() || !item.marked) continue;
-    const bool lit = picks_.count(item.id) > 0 || item.id == walk_actor_;
+    const bool selected = picks_.count(item.id) > 0 || item.id == walk_actor_;
+    if (mode == PathOverlayMode::Selected && !selected) continue;
+    const int first_vertex = list->VtxBuffer.Size;
     const std::vector<WalkBlock> blocks = WalkBlocksOf(item, fps, MeasuredGaits());
     for (size_t w = 0; w < item.walks.size(); ++w) {
       const Walk& walk = item.walks[w];
-      const bool picked = item.id == walk_item_ && static_cast<int>(w) == walk_index_;
+      const bool picked = selected && item.id == walk_item_ && static_cast<int>(w) == walk_index_;
       // A run is drawn bolder than a walk.
       const float width = px(walk.gait == Gait::Run ? 3.0f : 2.0f);
-      const ImU32 line = lit ? (picked ? color::Accent() : WithAlpha(color::Accent(), 200)) : IM_COL32(255, 255, 255, 110);
+      const ImU32 tint = selected ? color::Accent() : IM_COL32_WHITE;
+      const ImU32 line = picked ? tint : WithAlpha(tint, 200);
       // The path he walks (its corners rounded as the walk's curve says), in runs of what is in view.
-      std::vector<std::vector<ImVec2>> runs(1);
-      const auto add = [&](const WalkPoint& world) {
-        ImVec2 here;
-        if (at(world, &here)) {
-          runs.back().push_back(here);
-        } else if (!runs.back().empty()) {
-          runs.emplace_back();
-        }
-      };
-      add(blocks[w].from);
-      for (const WalkPoint& point : PathOfWalk(walk, blocks[w])) add(point);
-      // Under it a soft glow (ui_parts.h), brighter on an actor who is picked.
-      GlowPath(list, runs, line, width, lit, s_);
+      auto path = PathOfWalk(walk, blocks[w]);
+      path.insert(path.begin(), blocks[w].from);
+      GlowPath(list, ProjectPath(view, aspect, monitor_, path), line, width, selected, s_);
       // The dots: where he goes through, the last one larger (where the walk ends).
       for (size_t p = 0; p < walk.points.size(); ++p) {
         ImVec2 here;
@@ -195,10 +216,13 @@ void DirectorUi::DrawWalksInPicture(ImDrawList* list, const CameraView& view, fl
         const bool end = p + 1 == walk.points.size();
         const bool chosen = picked && static_cast<int>(p) == walk_point_;
         const float r = px(end ? 5.0f : 3.5f) + (chosen ? px(1.5f) : 0.0f);
+        boxes_["walk-point:" + std::to_string(item.id) + ":" + std::to_string(w) + ":" + std::to_string(p)] =
+            Rect{here.x - r, here.y - r, 2 * r, 2 * r};
         list->AddCircleFilled(here, r + px(1.5f), IM_COL32(0, 0, 0, 140), 16);
         list->AddCircleFilled(here, r, chosen ? IM_COL32(255, 255, 255, 255) : line, 16);
       }
     }
+    if (mode == PathOverlayMode::Transparent && !selected) FadePathVertices(list, first_vertex);
   }
 }
 
@@ -251,6 +275,7 @@ bool DirectorUi::WalkInput(ImDrawList* list, const CameraView& view, float aspec
         walk_item_ = drawing->id;
         walk_index_ = walk_drawn_;
         walk_point_ = static_cast<int>(drawing->walks[static_cast<size_t>(walk_drawn_)].points.size()) - 1;
+        drawn_walk_ = drawing->walks[static_cast<size_t>(walk_drawn_)];
         walk_focus_ = true;
         drive_focus_ = false;
       }
@@ -414,12 +439,14 @@ void DirectorUi::DrawWalkSection(int item_id, const std::string& name) {
     const bool picked = walk_item_ == item_id && walk_index_ == static_cast<int>(i);
     const bool open = picked || actor->walks.size() == 1;
     const float button = px(24);
+    const float ext_w = IsTake(walk) ? 0.0f : px(52);
     const float right = at.x + row_width_;
-    // Each walk a row of its own as wide as the page, its name and what it covers, the X at its
-    // end. A click on the row picks the walk.
+    const float actions_w = button + (ext_w > 0.0f ? ext_w + px(4) : 0.0f);
+    // Each walk a row of its own as wide as the page, its name and what it covers, Extend and X at its end.
+    // A click on the row picks the walk.
     const ImVec2 row_min(at.x, at.y), row_max(right, at.y + row - px(2));
     ImGui::SetCursorScreenPos(row_min);
-    const bool row_clicked = ImGui::InvisibleButton("##walk-row", ImVec2(std::max(1.0f, row_width_ - button - px(4)), row - px(2)));
+    const bool row_clicked = ImGui::InvisibleButton("##walk-row", ImVec2(std::max(1.0f, row_width_ - actions_w - px(4)), row - px(2)));
     const bool row_hovered = ImGui::IsItemHovered();
     if (row_hovered) Tooltip(IsTake(walk) ? "Pick this take" : "Pick this walk: its gait, curve and pace show under it", {});
     if (row_clicked) {
@@ -431,14 +458,31 @@ void DirectorUi::DrawWalkSection(int item_id, const std::string& name) {
     RowPlate(list, row_min, row_max, picked && actor->walks.size() > 1, row_hovered);
     const std::string title = IsTake(walk) ? walk.name : "Walk " + std::to_string(i + 1);
     const float text_y = at.y + std::round((row - px(2) - fonts_.body->FontSize) * 0.5f);
-    const float title_w = std::min(TextWidth(fonts_.body, title), row_width_ * 0.4f);
+    const float title_w = std::min(TextWidth(fonts_.body, title), row_width_ * 0.35f);
     DrawTextFit(list, fonts_.body, ImVec2(at.x + px(8), text_y), title_w, open ? color::kText : color::kTextDim, title);
     char text[96];
     std::snprintf(text, sizeof(text), "%.1f m, %.1f s, from %d", blocks[i].metres, blocks[i].seconds, walk.start);
     DrawTextFit(list, fonts_.caption,
-                ImVec2(at.x + px(8) + title_w + px(10), at.y + std::round((row - px(2) - fonts_.caption->FontSize) * 0.5f)),
-                right - button - (at.x + px(8) + title_w + px(10)) - px(6), color::kTextFaint, text);
-    if (IconButton("##remove-walk", Icon::Close, ImVec2(right - button, at.y + std::round((row - px(2) - button) * 0.5f)), button,
+                ImVec2(at.x + px(8) + title_w + px(8), at.y + std::round((row - px(2) - fonts_.caption->FontSize) * 0.5f)),
+                right - actions_w - (at.x + px(8) + title_w + px(8)) - px(6), color::kTextFaint, text);
+    const float btn_top = at.y + std::round((row - px(2) - button) * 0.5f);
+    if (!IsTake(walk)) {
+      const bool extending_this = walk_actor_ == item_id && walk_drawn_ == static_cast<int>(i);
+      const ImVec2 ext_min(right - button - ext_w - px(4), btn_top);
+      const ImVec2 ext_max(right - button - px(4), btn_top + button);
+      const bool extend = TextButton("##extend-walk", extending_this ? "Done" : "Extend", ext_min, ext_max,
+                                     extending_this ? "Finish extending this walk"
+                                                    : "Click the ground to add more points to the end of this walk");
+      NoteBox("walk:extend:" + std::to_string(i));
+      if (extend) {
+        if (extending_this) {
+          EndWalkTool();
+        } else {
+          ExtendWalk(item_id, static_cast<int>(i));
+        }
+      }
+    }
+    if (IconButton("##remove-walk", Icon::Close, ImVec2(right - button, btn_top), button,
                    IsTake(walk) ? "Remove this take" : "Remove this walk", {})) {
       walk_item_ = item_id;
       walk_index_ = static_cast<int>(i);
@@ -647,7 +691,7 @@ bool DirectorUi::WalkBarInput(const Item& item, bool clip_under, float lane_x, f
 }
 
 void DirectorUi::DrawWalkBars(ImDrawList* rows, const Item& item, float top, float row, float lane_x, float lane_w, float span,
-                              bool hovered) {
+                              bool hovered, bool gait_row_open) {
   if (item.walks.empty()) return;
   const int fps = std::max(1, doc_->film().fps);
   const ImVec2 mouse = ImGui::GetIO().MousePos;
@@ -669,12 +713,13 @@ void DirectorUi::DrawWalkBars(ImDrawList* rows, const Item& item, float top, flo
     for (size_t k = 0; k < item.walks[i].gait_keys.size(); ++k) {
       const float x = x_of(blocks[i].start + item.walks[i].gait_keys[k].at);
       if (x < min.x || x > max.x) continue;
-      const float r = px(4.0f);
-      const ImVec2 pts[4] = {ImVec2(x, max.y - px(2) - r * 2), ImVec2(x + r, max.y - px(2) - r), ImVec2(x, max.y - px(2)), ImVec2(x - r, max.y - px(2) - r)};
-      rows->AddConvexPolyFilled(pts, 4, color::Accent());
-      rows->AddPolyline(pts, 4, IM_COL32(0, 0, 0, 160), ImDrawFlags_Closed, Pixel());
+      const float r = px(gait_row_open ? 2.5f : 4.0f);
+      const float cy = max.y - px(6);
+      const ImVec2 pts[4] = {ImVec2(x, cy - r), ImVec2(x + r, cy), ImVec2(x, cy + r), ImVec2(x - r, cy)};
+      rows->AddConvexPolyFilled(pts, 4, gait_row_open ? WithAlpha(color::Accent(), 92) : color::Accent());
+      if (!gait_row_open) rows->AddPolyline(pts, 4, IM_COL32(0, 0, 0, 160), ImDrawFlags_Closed, Pixel());
       boxes_["walk-gait-key:" + std::to_string(item.id) + ":" + std::to_string(i) + ":" + std::to_string(k)] =
-          Rect{x - r, max.y - px(2) - r * 2, r * 2, r * 2};
+          Rect{x - r, cy - r, r * 2, r * 2};
     }
     if (max.x - min.x > px(30)) {
       rows->PushClipRect(ImVec2(min.x + px(2), min.y), ImVec2(max.x - px(3), max.y), true);
@@ -697,7 +742,7 @@ void DirectorUi::GaitKeyRow(ImDrawList* rows, const Item& item, float left, floa
   ImGui::PushID("gait-keys");
   ImGui::InvisibleButton("##head", ImVec2(header, height));
   ImGui::SameLine(0, 0);
-  ImGui::InvisibleButton("##lane", ImVec2(std::max(1.0f, width - header), height));
+  const bool clicked = ImGui::InvisibleButton("##lane", ImVec2(std::max(1.0f, width - header), height));
   const bool hovered = ImGui::IsItemHovered();
   const bool activated = ImGui::IsItemActivated();
   const bool active = ImGui::IsItemActive();
@@ -718,11 +763,14 @@ void DirectorUi::GaitKeyRow(ImDrawList* rows, const Item& item, float left, floa
 
   // What is under the pointer: a key (its walk and frame in it).
   int under_walk = -1, under_at = 0;
+  float nearest = px(7);
   const ImVec2 m = io.MousePos;
   for (size_t w = 0; w < item.walks.size() && w < blocks.size(); ++w) {
     for (const GaitKey& key : item.walks[w].gait_keys) {
       const float x = x_of(blocks[w].start + key.at);
-      if (std::fabs(m.x - x) <= px(7) && std::fabs(m.y - cy) <= px(9)) {
+      const float distance = std::fabs(m.x - x);
+      if (distance <= nearest && std::fabs(m.y - cy) <= px(9)) {
+        nearest = distance;
         under_walk = static_cast<int>(w);
         under_at = key.at;
       }
@@ -737,7 +785,6 @@ void DirectorUi::GaitKeyRow(ImDrawList* rows, const Item& item, float left, floa
       gait_key_focus_ = true;
       gait_key_dragging_ = false;
       walk_focus_ = drive_focus_ = clip_focus_ = actor_focus_ = key_focus_ = false;
-      doc_->SetPlayhead(item.walks[static_cast<size_t>(under_walk)].start + under_at);
     } else {
       gait_key_item_ = 0;
       gait_key_focus_ = false;
@@ -746,6 +793,7 @@ void DirectorUi::GaitKeyRow(ImDrawList* rows, const Item& item, float left, floa
   }
   const bool mine = gait_key_item_ == item.id && gait_key_walk_ >= 0 && gait_key_walk_ < static_cast<int>(item.walks.size());
   if (active && mine && ImGui::IsMouseDragging(ImGuiMouseButton_Left, px(3))) {
+    gait_key_dragging_ = true;
     // Moved along its walk: never onto its first frame or past its end, never onto another key.
     const Walk& walk = item.walks[static_cast<size_t>(gait_key_walk_)];
     const int frames = blocks[static_cast<size_t>(gait_key_walk_)].frames;
@@ -758,16 +806,21 @@ void DirectorUi::GaitKeyRow(ImDrawList* rows, const Item& item, float left, floa
       }
       SettleGaitKeys(&walks[static_cast<size_t>(gait_key_walk_)].gait_keys);
       gait_key_at_ = wanted;
-      gait_key_dragging_ = true;
-      doc_->SetPlayhead(walk.start + wanted);
       StoreWalks(item.id, std::move(walks), "Move gait key", "drag-gait-key");
     }
     ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
   } else if (active && !mine) {
     doc_->SetPlayhead(std::max(0, frame_of(m.x)));
   }
-  if (deactivated && gait_key_dragging_) {
-    doc_->EndGesture();
+  if (deactivated) {
+    if (gait_key_dragging_) {
+      doc_->EndGesture();
+    } else if (clicked && mine && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+      const ImVec2 delta = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left, px(3));
+      if (delta.x == 0 && delta.y == 0) {
+        doc_->SetPlayhead(blocks[static_cast<size_t>(gait_key_walk_)].start + gait_key_at_);
+      }
+    }
     gait_key_dragging_ = false;
   }
   if (right_clicked && under_walk >= 0) {
@@ -801,7 +854,7 @@ void DirectorUi::GaitKeyRow(ImDrawList* rows, const Item& item, float left, floa
   }
   if (hovered && under_walk >= 0 && !active) {
     ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-    Tooltip("Gait key: drag it along the walk, right-click for walk, run or crouch, Delete removes it", {});
+    Tooltip("Click to jump to this gait key, drag to move it, right-click to change the gait, Delete removes it", {});
   }
 
   // The walks' stretches and their keys.

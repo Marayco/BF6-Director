@@ -17,6 +17,8 @@
 
 #include "core/cast.h"
 #include "core/drive_plan.h"
+#include "core/portrait.h"
+#include "core/vehicle_engine.h"
 #include "core/vehicle_kinds.h"
 #include "imgui_internal.h"
 #include "ui/director_ui.h"
@@ -91,6 +93,41 @@ bool SamePaths(const std::vector<Drive>& a, const std::vector<Drive>& b) {
 // A strip of mark tape, as the outliner's other rows have.
 void TapeStrip(ImDrawList* list, ImVec2 min, ImVec2 max, ImU32 tape, float rounding) {
   FillV(list, min, max, Shade(tape, 1.12f), Shade(tape, 0.82f), rounding);
+}
+
+// Fallback vehicle silhouette inside the picker's preview card when no studio thumbnail is packed for a model.
+void VehicleSilhouette(ImDrawList* list, ImVec2 min, ImVec2 max, VehicleGroup group, ImU32 colour) {
+  const float w = max.x - min.x, h = max.y - min.y;
+  const float cx = min.x + w * 0.5f, cy = min.y + h * 0.50f;
+  list->PushClipRect(min, max, true);
+  if (group == VehicleGroup::Helicopters) {
+    list->AddLine(ImVec2(cx - w * 0.34f, cy - h * 0.22f), ImVec2(cx + w * 0.34f, cy - h * 0.22f), colour, 3.0f);
+    list->AddLine(ImVec2(cx, cy - h * 0.22f), ImVec2(cx, cy - h * 0.08f), colour, 3.0f);
+    list->AddRectFilled(ImVec2(cx - w * 0.16f, cy - h * 0.08f), ImVec2(cx + w * 0.18f, cy + h * 0.14f), colour, h * 0.10f);
+    list->AddLine(ImVec2(cx - w * 0.15f, cy), ImVec2(cx - w * 0.36f, cy - h * 0.04f), colour, 5.0f);
+    list->AddCircle(ImVec2(cx - w * 0.36f, cy - h * 0.06f), h * 0.08f, colour, 16, 2.0f);
+    list->AddLine(ImVec2(cx - w * 0.12f, cy + h * 0.20f), ImVec2(cx + w * 0.16f, cy + h * 0.20f), colour, 2.5f);
+  } else if (group == VehicleGroup::Jets) {
+    const ImVec2 body[4] = {ImVec2(cx + w * 0.34f, cy), ImVec2(cx - w * 0.28f, cy - h * 0.10f),
+                            ImVec2(cx - w * 0.34f, cy), ImVec2(cx - w * 0.28f, cy + h * 0.10f)};
+    list->AddConvexPolyFilled(body, 4, colour);
+    const ImVec2 wing[3] = {ImVec2(cx + w * 0.06f, cy), ImVec2(cx - w * 0.14f, cy - h * 0.28f),
+                            ImVec2(cx - w * 0.20f, cy)};
+    list->AddConvexPolyFilled(wing, 3, colour);
+    const ImVec2 wing2[3] = {ImVec2(cx + w * 0.06f, cy), ImVec2(cx - w * 0.14f, cy + h * 0.28f),
+                             ImVec2(cx - w * 0.20f, cy)};
+    list->AddConvexPolyFilled(wing2, 3, colour);
+  } else if (group == VehicleGroup::Tanks) {
+    list->AddRectFilled(ImVec2(cx - w * 0.28f, cy + h * 0.02f), ImVec2(cx + w * 0.26f, cy + h * 0.20f), colour, h * 0.09f);
+    list->AddRectFilled(ImVec2(cx - w * 0.16f, cy - h * 0.12f), ImVec2(cx + w * 0.12f, cy + h * 0.04f), colour, h * 0.05f);
+    list->AddLine(ImVec2(cx + w * 0.10f, cy - h * 0.05f), ImVec2(cx + w * 0.34f, cy - h * 0.08f), colour, 4.0f);
+  } else {
+    list->AddRectFilled(ImVec2(cx - w * 0.26f, cy - h * 0.04f), ImVec2(cx + w * 0.26f, cy + h * 0.14f), colour, h * 0.06f);
+    list->AddRectFilled(ImVec2(cx - w * 0.14f, cy - h * 0.18f), ImVec2(cx + w * 0.12f, cy - h * 0.02f), colour, h * 0.05f);
+    list->AddCircleFilled(ImVec2(cx - w * 0.16f, cy + h * 0.15f), h * 0.09f, colour, 20);
+    list->AddCircleFilled(ImVec2(cx + w * 0.16f, cy + h * 0.15f), h * 0.09f, colour, 20);
+  }
+  list->PopClipRect();
 }
 
 }  // namespace
@@ -242,10 +279,11 @@ void DirectorUi::DrawVehiclePicker() {
   }
   const int rows_shown = std::max(kRowsLeast, std::min(kRowsShown, most_models));
   const float rows_h = static_cast<float>(rows_shown) * row_h;
+  const float preview_h = std::round(inner * static_cast<float>(kVehiclePreviewHeight) / static_cast<float>(kVehiclePreviewWidth));
   const float chips_h = static_cast<float>(most_lines) * (chip_h + chip_gap) - chip_gap;
   const float caption_h = fonts_.caption->FontSize + px(6);
   const float buttons_h = px(32);
-  const float content_h = tab_h + px(10) + rows_h + px(12) + caption_h + chips_h + px(14) + buttons_h;
+  const float content_h = tab_h + px(10) + rows_h + px(10) + preview_h + px(10) + caption_h + chips_h + px(14) + buttons_h;
   const float height = px(46) + px(10) + content_h + px(14);
   const float top = layout_.picture.y + px(10);
   const ImVec2 anchor((layout_.left.w > 0 ? layout_.left.right() : 0.0f) + px(10) + width, top);
@@ -317,7 +355,8 @@ void DirectorUi::DrawVehiclePicker() {
         ImGui::PopID();
         const bool current = i == vehicle_model_;
         RowPlate(rows, ImVec2(at.x, at.y + px(1)), ImVec2(at.x + row_w, at.y + row_h - px(1)), current, hovered);
-        DrawIcon(rows, Icon::Vehicle, ImVec2(at.x + px(15), at.y + row_h * 0.5f), px(15),
+        const Icon model_icon = m.versions.empty() ? Icon::Vehicle : VehicleIcon(m.versions.front().path);
+        DrawIcon(rows, model_icon, ImVec2(at.x + px(15), at.y + row_h * 0.5f), px(15),
                  current ? color::Accent() : color::kTextDim);
         const std::string aside = m.versions.size() == 1 ? std::string() : std::to_string(m.versions.size()) + " versions";
         const float aside_w = aside.empty() ? 0.0f : TextWidth(fonts_.caption, aside) + px(10);
@@ -358,8 +397,41 @@ void DirectorUi::DrawVehiclePicker() {
     }
     ImGui::EndChild();
 
+    // --- studio preview of the chosen vehicle (pre-made sheet, matching "Select your actor") ---
+    const float preview_y = rows_y + rows_h + px(10);
+    {
+      const ImVec2 pmin(content.x, preview_y);
+      const ImVec2 pmax(content.x + inner, preview_y + preview_h);
+      Recessed(list, pmin, pmax, px(6), Hex(0x141414));
+      const ImVec2 face_min(pmin.x + Pixel(), pmin.y + Pixel());
+      const ImVec2 face_max(pmax.x - Pixel(), pmax.y - Pixel());
+      float uv0[2], uv1[2];
+      if (chosen && in_->vehicle_previews && VehiclePreviewCell(chosen->preview, uv0, uv1)) {
+        list->AddImageRounded(in_->vehicle_previews, face_min, face_max, ImVec2(uv0[0], uv0[1]), ImVec2(uv1[0], uv1[1]),
+                              IM_COL32_WHITE, px(5));
+      } else if (model) {
+        VehicleSilhouette(list, face_min, face_max, model->group, Hex(0x323232));
+      }
+      if (chosen && model) {
+        const float scrim_h = fonts_.caption->FontSize + px(12);
+        list->AddRectFilledMultiColor(ImVec2(face_min.x, face_max.y - scrim_h), face_max, Hex(0x0B0B0B, 0),
+                                      Hex(0x0B0B0B, 0), Hex(0x0B0B0B, 210), Hex(0x0B0B0B, 210));
+        const VehicleSize sz = VehicleSizeOf(chosen->path);
+        char dims_buf[32];
+        std::snprintf(dims_buf, sizeof(dims_buf), "%.1f x %.1f m", sz.length, sz.width);
+        const std::string dims = dims_buf;
+        const float dims_w = TextWidth(fonts_.caption, dims);
+        const float label_y = face_max.y - fonts_.caption->FontSize - px(5);
+        DrawTextFit(list, fonts_.caption, ImVec2(face_min.x + px(8), label_y),
+                    std::max(1.0f, inner - dims_w - px(22)), color::kText, model->title);
+        list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(face_max.x - px(8) - dims_w, label_y),
+                      color::kTextDim, dims.c_str());
+      }
+      list->AddRect(pmin, pmax, Hex(0x383838), px(6), 0, Pixel());
+    }
+
     // --- the chosen model's versions, as chips ---
-    float y = rows_y + rows_h + px(12);
+    float y = preview_y + preview_h + px(10);
     list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(content.x, y), color::kTextFaint, "Version");
     y += caption_h;
     if (model) {
@@ -671,7 +743,7 @@ void DirectorUi::DrawVehicleList(ImDrawList* list, float width) {
               px(1.5f));
     // Lit while it stands in the level, faint while hidden or not made.
     const ImU32 icon = item.hidden || (now.looked && !now.made) ? color::kTextFaint : current ? color::Accent() : color::kTextDim;
-    DrawIcon(list, Icon::Vehicle, ImVec2(at.x + px(36), at.y + height * 0.5f), px(17), icon);
+    DrawIcon(list, VehicleIcon(item.kit), ImVec2(at.x + px(36), at.y + height * 0.5f), px(17), icon);
     const std::string distance = !hovered ? Metres(now.distance) : std::string();
     const float distance_width = distance.empty() ? 0.0f : TextWidth(fonts_.caption, distance) + px(8);
     const float text_x = at.x + px(54);
@@ -758,7 +830,6 @@ void DirectorUi::DrawVehiclePage() {
   }
   // Copies: the edits below change the document the item lies in.
   const Item item = *chosen;
-  vehicle_ = item.id;
   const FilmVehicleNow now = host_->FilmVehicle(item.id);
 
   list->AddText(fonts_.title, fonts_.title->FontSize, ImVec2(at.x, at.y + px(2)), color::kText, item.name.c_str());
@@ -771,6 +842,12 @@ void DirectorUi::DrawVehiclePage() {
   bool visible = !item.hidden;
   if (ToggleField("Visible", &visible)) {
     if (Item* edit = doc_->EditItem(item.id, visible ? "Show vehicle" : "Hide vehicle")) edit->hidden = !visible;
+  }
+  if (TurnsRotors(item.kit)) {
+    bool engine = item.engine;
+    if (ToggleField("Engine", &engine)) {
+      if (Item* edit = doc_->EditItem(item.id, engine ? "Start engine" : "Stop engine")) edit->engine = engine;
+    }
   }
 
   // Its version: the other versions of its model, as chips; another one is made in its place.
@@ -1173,6 +1250,7 @@ bool DirectorUi::VehiclesInPicture(ImDrawList* list, const CameraView& view, flo
   if (ImGui::IsItemActivated() && !flying && under && !over_actor && !walks_click) {
     const Item* item = find(under);
     vehicle_ = under;
+    if (!io.KeyCtrl) picks_.clear();
     vehicle_focus_ = true;
     walk_focus_ = false;   // Delete is the vehicle's now
     drive_focus_ = false;

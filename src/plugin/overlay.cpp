@@ -55,8 +55,10 @@ constexpr size_t kPresentSlot = 8;     // IDXGISwapChain::Present
 constexpr size_t kPresent1Slot = 22;   // IDXGISwapChain1::Present1
 constexpr UINT kMaxBuffers = 8;
 constexpr UINT kTextures = 8;          // room in the texture heap; the font takes the first
-constexpr UINT kPictureSlot = 1;       // the copy of the game's frame
-constexpr UINT kPortraitSlot = 2;      // the sheet of the soldiers' portraits (core/portrait.h)
+constexpr UINT kPathSlot = 4;
+constexpr UINT kPictureSlot = 1;          // the copy of the game's frame
+constexpr UINT kPortraitSlot = 2;         // the sheet of the soldiers' portraits (core/portrait.h)
+constexpr UINT kVehiclePreviewSlot = 3;   // the sheet of the vehicles' studio previews (core/portrait.h)
 constexpr size_t kQueueSearchWords = 0x100;   // how far into a swap chain its queue is looked for
 constexpr DWORD kDrainMs = 3000;
 constexpr DWORD kGraceMs = 50;
@@ -122,7 +124,11 @@ struct Renderer {
   UINT texture_size = 0;                 // from one descriptor of the texture heap to the next
   // The game's frame as it was before the editor was drawn over it: the editor shows it in
   // its monitor. Kept in the COPY_DEST state between frames.
+  ID3D12Resource* path_sheet = nullptr;
+  PathPreview path_frames;
+  D3D12_CPU_DESCRIPTOR_HANDLE back_target{};
   ID3D12Resource* picture = nullptr;
+  bool picture_ready = false;
   UINT picture_width = 0;
   UINT picture_height = 0;
   DXGI_FORMAT picture_format = DXGI_FORMAT_UNKNOWN;
@@ -133,6 +139,10 @@ struct Renderer {
   ID3D12Resource* portrait_upload = nullptr;
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT portrait_footprint{};
   bool portraits_failed = false;
+  ID3D12Resource* vehicle_previews = nullptr;
+  ID3D12Resource* vehicle_preview_upload = nullptr;
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT vehicle_preview_footprint{};
+  bool vehicle_previews_failed = false;
   ui::Fonts fonts;
   float scale = 0;
   // The picture's size and the window's DPI as FollowScale saw them last, and since when they
@@ -471,6 +481,22 @@ void ForgetPortraitUploads() {
   g_portraits_waiting.store(waiting);
 }
 
+// Vehicle studio previews (SetVehiclePreview), mirrored from portraits above.
+std::mutex g_vehicle_preview_mutex;
+std::vector<uint8_t> g_vehicle_preview_pixels[kVehiclePreviewCells];
+bool g_vehicle_preview_waiting[kVehiclePreviewCells] = {};
+std::atomic<int> g_vehicle_previews_waiting{0};
+
+void ForgetVehiclePreviewUploads() {
+  std::lock_guard<std::mutex> lock(g_vehicle_preview_mutex);
+  int waiting = 0;
+  for (int i = 0; i < kVehiclePreviewCells; ++i) {
+    g_vehicle_preview_waiting[i] = !g_vehicle_preview_pixels[i].empty();
+    waiting += g_vehicle_preview_waiting[i] ? 1 : 0;
+  }
+  g_vehicle_previews_waiting.store(waiting);
+}
+
 bool WaitForFence(Renderer& r, UINT64 value, DWORD timeout_ms) {
   if (r.fence->GetCompletedValue() >= value) return true;
   if (FAILED(r.fence->SetEventOnCompletion(value, r.event))) return false;
@@ -490,10 +516,15 @@ void ReleaseRenderer() {
     ImGui::DestroyContext();
   }
   for (FrameSlot& slot : r.slots) Release(slot.allocator);
+  Release(r.path_sheet);
   Release(r.picture);
+  r.picture_ready = false;
   Release(r.portraits);
   Release(r.portrait_upload);
   ForgetPortraitUploads();   // a renderer made later starts with an empty sheet
+  Release(r.vehicle_previews);
+  Release(r.vehicle_preview_upload);
+  ForgetVehiclePreviewUploads();
   Release(r.list);
   Release(r.fence);
   if (r.event) CloseHandle(r.event);
@@ -544,7 +575,7 @@ bool Bind(IDXGISwapChain* swap, const DXGI_SWAP_CHAIN_DESC& desc, std::string* p
 
   D3D12_DESCRIPTOR_HEAP_DESC targets{};
   targets.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-  targets.NumDescriptors = kMaxBuffers;
+  targets.NumDescriptors = kMaxBuffers + 1;
   D3D12_DESCRIPTOR_HEAP_DESC textures{};
   textures.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
   textures.NumDescriptors = kTextures;
@@ -672,6 +703,7 @@ bool EnsurePicture(Renderer& r, ID3D12Resource* buffer) {
   if (r.picture) {
     Drain(r);
     Release(r.picture);
+    r.picture_ready = false;
   }
   D3D12_HEAP_PROPERTIES heap{};
   heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -702,6 +734,49 @@ bool EnsurePicture(Renderer& r, ID3D12Resource* buffer) {
   r.picture_height = desc.Height;
   r.picture_format = desc.Format;
   return true;
+}
+
+// Render the clean picture into a single tile using the existing ImGui
+// image pipeline. No CPU readback, second Present, or scene camera change.
+ImTextureID PathSheet(Renderer& r) {
+  if (!r.path_sheet) {
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    auto desc = r.picture->GetDesc();
+    desc.Width = PathPreview::width * PathPreview::columns;
+    desc.Height = PathPreview::height * PathPreview::rows;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    if (FAILED(r.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&r.path_sheet)))) return nullptr;
+    auto target = r.target_heap->GetCPUDescriptorHandleForHeapStart();
+    target.ptr += static_cast<SIZE_T>(kMaxBuffers) * r.target_size;
+    r.device->CreateRenderTargetView(r.path_sheet, nullptr, target);
+    auto slot = r.texture_heap->GetCPUDescriptorHandleForHeapStart();
+    slot.ptr += static_cast<SIZE_T>(kPathSlot) * r.texture_size;
+    r.device->CreateShaderResourceView(r.path_sheet, nullptr, slot);
+  }
+  auto handle = r.texture_heap->GetGPUDescriptorHandleForHeapStart();
+  handle.ptr += static_cast<UINT64>(kPathSlot) * r.texture_size;
+  return reinterpret_cast<ImTextureID>(handle.ptr);
+}
+
+void BeginTile(const ImDrawList*, const ImDrawCmd* cmd) {
+  Renderer& r = *static_cast<Renderer*>(cmd->UserCallbackData);
+  Transition(r.list, r.path_sheet, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+  auto target = r.target_heap->GetCPUDescriptorHandleForHeapStart();
+  target.ptr += static_cast<SIZE_T>(kMaxBuffers) * r.target_size;
+  r.list->OMSetRenderTargets(1, &target, FALSE, nullptr);
+  const int slot = r.path_frames.pending;
+  D3D12_VIEWPORT tile{static_cast<float>((slot % PathPreview::columns) * PathPreview::width),
+                      static_cast<float>((slot / PathPreview::columns) * PathPreview::height),
+                      PathPreview::width, PathPreview::height, 0.0f, 1.0f};
+  r.list->RSSetViewports(1, &tile);
+}
+
+void EndTile(const ImDrawList*, const ImDrawCmd* cmd) {
+  Renderer& r = *static_cast<Renderer*>(cmd->UserCallbackData);
+  Transition(r.list, r.path_sheet, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+  r.list->OMSetRenderTargets(1, &r.back_target, FALSE, nullptr);
 }
 
 ImTextureID PictureId(const Renderer& r) {
@@ -808,6 +883,104 @@ bool UploadPortrait(Renderer& r) {
   from.PlacedFootprint = r.portrait_footprint;
   r.list->CopyTextureRegion(&to, static_cast<UINT>(x), static_cast<UINT>(y), 0, &from, nullptr);
   Transition(r.list, r.portraits, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+  return true;
+}
+
+bool EnsureVehiclePreviews(Renderer& r) {
+  if (r.vehicle_previews) return true;
+  if (r.vehicle_previews_failed) return false;
+  D3D12_HEAP_PROPERTIES heap{};
+  heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+  D3D12_RESOURCE_DESC sheet{};
+  sheet.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  sheet.Width = kVehiclePreviewSheetWidth;
+  sheet.Height = kVehiclePreviewSheetHeight;
+  sheet.DepthOrArraySize = 1;
+  sheet.MipLevels = 1;
+  sheet.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  sheet.SampleDesc.Count = 1;
+  sheet.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+  D3D12_RESOURCE_DESC cell = sheet;
+  cell.Width = kVehiclePreviewWidth;
+  cell.Height = kVehiclePreviewHeight;
+  UINT64 bytes = 0;
+  r.device->GetCopyableFootprints(&cell, 0, 1, 0, &r.vehicle_preview_footprint, nullptr, nullptr, &bytes);
+  D3D12_HEAP_PROPERTIES upload{};
+  upload.Type = D3D12_HEAP_TYPE_UPLOAD;
+  D3D12_RESOURCE_DESC buffer{};
+  buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  buffer.Width = bytes;
+  buffer.Height = 1;
+  buffer.DepthOrArraySize = 1;
+  buffer.MipLevels = 1;
+  buffer.Format = DXGI_FORMAT_UNKNOWN;
+  buffer.SampleDesc.Count = 1;
+  buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  if (bytes == 0 ||
+      FAILED(r.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &sheet,
+                                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                               IID_PPV_ARGS(&r.vehicle_previews))) ||
+      FAILED(r.device->CreateCommittedResource(&upload, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                               nullptr, IID_PPV_ARGS(&r.vehicle_preview_upload)))) {
+    Release(r.vehicle_previews);
+    Release(r.vehicle_preview_upload);
+    r.vehicle_previews_failed = true;
+    return false;
+  }
+  D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+  view.Format = sheet.Format;
+  view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  view.Texture2D.MipLevels = 1;
+  D3D12_CPU_DESCRIPTOR_HANDLE slot = r.texture_heap->GetCPUDescriptorHandleForHeapStart();
+  slot.ptr += static_cast<SIZE_T>(kVehiclePreviewSlot) * r.texture_size;
+  r.device->CreateShaderResourceView(r.vehicle_previews, &view, slot);
+  return true;
+}
+
+ImTextureID VehiclePreviewsId(const Renderer& r) {
+  D3D12_GPU_DESCRIPTOR_HANDLE handle = r.texture_heap->GetGPUDescriptorHandleForHeapStart();
+  handle.ptr += static_cast<UINT64>(kVehiclePreviewSlot) * r.texture_size;
+  return reinterpret_cast<ImTextureID>(handle.ptr);
+}
+
+bool UploadVehiclePreview(Renderer& r) {
+  if (g_vehicle_previews_waiting.load(std::memory_order_acquire) <= 0 || !EnsureVehiclePreviews(r)) return false;
+  void* mapped = nullptr;
+  const D3D12_RANGE none{0, 0};
+  if (FAILED(r.vehicle_preview_upload->Map(0, &none, &mapped)) || !mapped) return false;
+  int cell = -1;
+  {
+    std::lock_guard<std::mutex> lock(g_vehicle_preview_mutex);
+    for (int i = 0; i < kVehiclePreviewCells && cell < 0; ++i) {
+      if (g_vehicle_preview_waiting[i]) cell = i;
+    }
+    if (cell >= 0) {
+      const size_t row = static_cast<size_t>(kVehiclePreviewWidth) * 4;
+      const uint8_t* from = g_vehicle_preview_pixels[cell].data();
+      uint8_t* to = static_cast<uint8_t*>(mapped) + r.vehicle_preview_footprint.Offset;
+      for (int y = 0; y < kVehiclePreviewHeight; ++y) {
+        std::memcpy(to + static_cast<size_t>(y) * r.vehicle_preview_footprint.Footprint.RowPitch,
+                    from + static_cast<size_t>(y) * row, row);
+      }
+      g_vehicle_preview_waiting[cell] = false;
+      g_vehicle_previews_waiting.fetch_sub(1);
+    }
+  }
+  r.vehicle_preview_upload->Unmap(0, nullptr);
+  int x = 0, y = 0;
+  if (cell < 0 || !VehiclePreviewCellOrigin(cell, &x, &y)) return false;
+  Transition(r.list, r.vehicle_previews, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+  D3D12_TEXTURE_COPY_LOCATION to{};
+  to.pResource = r.vehicle_previews;
+  to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  to.SubresourceIndex = 0;
+  D3D12_TEXTURE_COPY_LOCATION from{};
+  from.pResource = r.vehicle_preview_upload;
+  from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  from.PlacedFootprint = r.vehicle_preview_footprint;
+  r.list->CopyTextureRegion(&to, static_cast<UINT>(x), static_cast<UINT>(y), 0, &from, nullptr);
+  Transition(r.list, r.vehicle_previews, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
   return true;
 }
 
@@ -1506,6 +1679,11 @@ void EditorFaulted(uint32_t fault) {
 }
 
 bool DrawFrame(IDXGISwapChain* swap) {
+  // Pair the view with this back buffer before fence waits, readback and editor work.
+  director::FrameArgs args;
+  bool retain_picture = false;
+  args.retain_picture = &retain_picture;
+  sl_tap::DrawnCamera(&args.drawn, 250);
   Renderer& r = g_renderer;
   IDXGISwapChain3* swap3 = nullptr;
   if (FAILED(swap->QueryInterface(IID_PPV_ARGS(&swap3)))) return false;
@@ -1555,14 +1733,19 @@ bool DrawFrame(IDXGISwapChain* swap) {
   ReadInput(r, io, taking);
   ImGui_ImplDX12_NewFrame();
   ImGui::NewFrame();
-  director::FrameArgs args;
   args.width = static_cast<float>(r.width);
   args.height = static_cast<float>(r.height);
   args.scale = r.scale;
   args.dt = io.DeltaTime;
   args.picture = picture ? PictureId(r) : nullptr;
+  r.path_frames.pending = -1;
+  if (picture) {
+    args.path_sheet = PathSheet(r);
+    if (args.path_sheet) args.path_frames = &r.path_frames;
+  }
   args.picture_aspect = r.height ? static_cast<float>(r.width) / static_cast<float>(r.height) : 16.0f / 9.0f;
   args.portraits = r.portraits ? PortraitsId(r) : nullptr;
+  args.vehicle_previews = r.vehicle_previews ? VehiclePreviewsId(r) : nullptr;
   if (taking) {
     ui::DrawRecordBadge(r.fonts, args.width, args.height, r.scale, record::Get().elapsed, StopKey());
   } else if (const uint32_t fault = director::Frame(r.fonts, args)) {
@@ -1579,26 +1762,41 @@ bool DrawFrame(IDXGISwapChain* swap) {
   if (!taking) native_cursor::Want(pointer == PointerMode::Flying ? ImGuiMouseCursor_None
                       : pointer == PointerMode::Away ? ImGuiMouseCursor_Arrow
                                                      : ImGui::GetMouseCursor());
+  if (r.path_frames.pending >= 0 && args.picture && args.path_sheet) {
+    auto* list = ImGui::GetForegroundDrawList();
+    list->AddCallback(BeginTile, &r);
+    list->PushClipRect(ImVec2(0,0), ImVec2(PathPreview::width * PathPreview::columns,
+                                           PathPreview::height * PathPreview::rows), false);
+    list->AddImage(args.picture, ImVec2(0,0), ImVec2(args.width, args.height));
+    list->PopClipRect();
+    list->AddCallback(EndTile, &r);
+    list->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+  }
   const int64_t rendering = Now();
   ImGui::Render();
   double render_ms = Milliseconds(rendering, Now());
 
   bool drawn = false;
   bool portrait = false;
+  bool vehicle_preview = false;
   if (SUCCEEDED(slot.allocator->Reset()) && SUCCEEDED(r.list->Reset(slot.allocator, nullptr))) {
     D3D12_CPU_DESCRIPTOR_HANDLE target = r.target_heap->GetCPUDescriptorHandleForHeapStart();
     target.ptr += static_cast<SIZE_T>(index) * r.target_size;
+    r.back_target = target;
     r.device->CreateRenderTargetView(buffer, nullptr, target);
-    // A soldier's portrait new to the sheet goes in first, one a frame.
+    // A soldier's portrait or vehicle preview new to its sheet goes in first, one each per frame.
     portrait = UploadPortrait(r);
+    vehicle_preview = UploadVehiclePreview(r);
     // A frame that is being presented is in the PRESENT state, and has to be again after.
     // The game's picture is copied out first, for the editor's monitor.
-    if (picture) {
+    if (picture && (!retain_picture || !r.picture_ready)) {
       Transition(r.list, buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
       r.list->CopyResource(r.picture, buffer);
+      r.picture_ready = true;
       Transition(r.list, r.picture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
       Transition(r.list, buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     } else {
+      if (picture) Transition(r.list, r.picture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
       Transition(r.list, buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
     }
     r.list->OMSetRenderTargets(1, &target, FALSE, nullptr);
@@ -1617,10 +1815,12 @@ bool DrawFrame(IDXGISwapChain* swap) {
       drawn = true;
     }
   }
-  if (portrait) {
-    // The buffer the portrait went through is used again for the next: the copy has to be done
-    // first. Commands that never ran leave the sheet without it, so every portrait goes in again.
-    if (!drawn || !WaitForFence(r, r.fence_value, 2000)) ForgetPortraitUploads();
+  if (portrait || vehicle_preview) {
+    // The upload buffer is reused for the next cell: the copy has to finish first.
+    if (!drawn || !WaitForFence(r, r.fence_value, 2000)) {
+      if (portrait) ForgetPortraitUploads();
+      if (vehicle_preview) ForgetVehiclePreviewUploads();
+    }
   }
   AddTime(Cost::Render, render_ms);
   if (after_editor) {
@@ -1953,6 +2153,41 @@ bool PackedPortraits(const uint8_t** data, size_t* size) {
   return true;
 }
 
+bool SetVehiclePreview(int cell, const std::vector<uint8_t>& rgba) {
+  if (cell < 0 || cell >= kVehiclePreviewCells ||
+      rgba.size() != static_cast<size_t>(kVehiclePreviewWidth) * kVehiclePreviewHeight * 4) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(g_vehicle_preview_mutex);
+  g_vehicle_preview_pixels[cell] = rgba;
+  if (!g_vehicle_preview_waiting[cell]) {
+    g_vehicle_preview_waiting[cell] = true;
+    g_vehicle_previews_waiting.fetch_add(1);
+  }
+  return true;
+}
+
+bool VehiclePreviewReady(int cell) {
+  if (cell < 0 || cell >= kVehiclePreviewCells) return false;
+  std::lock_guard<std::mutex> lock(g_vehicle_preview_mutex);
+  return !g_vehicle_preview_pixels[cell].empty() && !g_vehicle_preview_waiting[cell];
+}
+
+bool PackedVehiclePreviews(const uint8_t** data, size_t* size) {
+  HMODULE own = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(&PackedVehiclePreviews), &own)) {
+    return false;
+  }
+  const HRSRC found = FindResourceW(own, kVehiclePreviewPackResource, MAKEINTRESOURCEW(10));   // RT_RCDATA
+  const HGLOBAL loaded = found ? LoadResource(own, found) : nullptr;
+  const void* bytes = loaded ? LockResource(loaded) : nullptr;
+  if (!bytes) return false;
+  *data = static_cast<const uint8_t*>(bytes);
+  *size = SizeofResource(own, found);
+  return true;
+}
+
 void Portraits(size_t* kept, size_t* uploaded) {
   std::lock_guard<std::mutex> lock(g_portrait_mutex);
   *kept = 0;
@@ -1964,6 +2199,8 @@ void Portraits(size_t* kept, size_t* uploaded) {
   }
 }
 
+uint64_t PresentCount() { return g_presents.load(std::memory_order_relaxed); }
+
 State Get() {
   State state;
   state.hooked = g_hooked.load();
@@ -1972,7 +2209,7 @@ State Get() {
   state.queue = g_queue.load();
   state.visible = g_visible.load();
   state.recording = g_recording.load();
-  state.presents = g_presents.load();
+  state.presents = PresentCount();
   state.frames = g_frames.load();
   state.skipped = g_skipped.load();
   state.editor_faults = g_editor_faults.load();

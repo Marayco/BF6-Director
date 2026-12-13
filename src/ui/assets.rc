@@ -3,3 +3,4 @@
 // The catalog's pictures, one of each kind of soldier, packed by scripts/pack-portraits.ps1 from
 // assets/portraits into build/gen/portraits.bin (src/core/portrait_pack.h).
 PORTRAITS RCDATA "portraits.bin"
+VEHICLE_PREVIEWS RCDATA "vehicle_previews.bin"
