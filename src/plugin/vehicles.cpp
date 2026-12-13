@@ -20,8 +20,9 @@
 #include <utility>
 
 #include "core/drive_plan.h"
-#include "core/machine_params.h"
 #include "core/explosion_reconstruction.h"
+#include "core/fast_write.h"
+#include "core/machine_params.h"
 #include "core/vehicle_cue.h"
 #include "core/vehicle_engine.h"
 #include "core/vehicle_keeper.h"
@@ -832,9 +833,10 @@ SpawnerCallEnd CallSpawner(uint64_t (*function)(uint64_t, uint64_t, uint64_t, ui
   return SpawnerCallEndOf(called, ran, *error);
 }
 
-// The game's memory as core GiveBackPlainly writes it.
+// The game's memory as core GiveBackPlainly writes it. Uses WriteFast so hot 250 Hz motion
+// machine writes verify writable pages via K32QueryWorkingSetEx instead of VirtualQuery walks.
 bool WriteGame(uintptr_t address, const void* in, size_t size) {
-  return address >= 0x10000 && xhook::memory::WriteSafe(address, in, size);
+  return address >= 0x10000 && WriteFast(address, in, size);
 }
 
 bool ReadMachine(uintptr_t address, void* out, size_t size) {
@@ -1473,7 +1475,8 @@ void Hold(Record* record, double now, const Pose& pose) {
 // The glide: the record's vehicle put at `pose` at once, its motion machine's slot found again for each
 // write (the game may move it): the place (its fourth float kept), then the turn, and its track's velocity
 // so the game's physics rolls its wheels and tracks. False, with why in write_error, when it could not be.
-bool GlideWrite(Record* record, const Pose& pose, const VehicleClock& clock, double now, int64_t now_ns, bool frozen) {
+bool GlideWrite(Record* record, const Pose& pose, const VehicleClock& clock, double now, int64_t now_ns, bool frozen,
+                uintptr_t* out_slot = nullptr) {
   const uintptr_t vehicle = VehicleOf(record->handle);
   if (!vehicle) {
     record->write_error = "it is not made";
@@ -1485,6 +1488,7 @@ bool GlideWrite(Record* record, const Pose& pose, const VehicleClock& clock, dou
     record->write_error = "it cannot be held: " + (error.empty() ? std::string("its slot is not aligned") : error);
     return false;
   }
+  if (out_slot) *out_slot = slot;
   float place[4];
   if (!xhook::memory::ReadSafe(slot, place, sizeof(place))) {
     record->write_error = "its slot cannot be read";
@@ -1581,7 +1585,7 @@ float LagBehind(const DriveTrack& track, double frame, double rate, const float 
 // What the game has of a vehicle on a drive, read back against the pose it is held at (`pose`, at the
 // clock `clock`): where it stands, its motion machine's turn, whether that is the pose (posed_epoch then
 // the clock's epoch at least), and while the film plays, how far behind its track it is (every 50 ms).
-void Look(Record* record, const Pose& pose, const VehicleClock& clock, int64_t now_ns) {
+void Look(Record* record, const Pose& pose, const VehicleClock& clock, int64_t now_ns, uintptr_t known_slot = 0) {
   record->read = false;
   record->posed = false;
   const uintptr_t vehicle = VehicleOf(record->handle);
@@ -1589,7 +1593,7 @@ void Look(Record* record, const Pose& pose, const VehicleClock& clock, int64_t n
   float at[3];
   if (!PositionOf(vehicle, at)) return;
   std::string error;
-  const uintptr_t slot = stage::MachineSlot(vehicle, true, &error);   // as Hold finds it
+  const uintptr_t slot = known_slot ? known_slot : stage::MachineSlot(vehicle, true, &error);   // as Hold finds it
   float turn[4];
   if (!slot || !xhook::memory::ReadSafe(slot + 16, turn, sizeof(turn))) return;
   record->read = true;
@@ -1639,8 +1643,12 @@ void Uncrew(Record* record, double now) {
   }
 }
 
+double g_followers_held_at = -1.0;
+
 // Followers that took a vehicle of the film's anyway are paused too.
-void HoldFollowers() {
+void HoldFollowers(double now, bool force) {
+  if (!force && g_followers_held_at >= 0.0 && now - g_followers_held_at < 1.0) return;
+  g_followers_held_at = now;
   std::set<uintptr_t> bodies;
   for (const auto& [item, record] : g_records) {
     const uintptr_t vehicle = VehicleOf(record.handle);
@@ -1957,16 +1965,17 @@ bool Pass(const std::vector<Wish>& wishes, const VehicleClock& clock) {
       // or by this pass when the glide is off; none of the rules of a vehicle at rest. One settling on
       // the ground under its place in the air waits there first.
       record.placed_since = -1;
+      uintptr_t written_slot = 0;
       if (StillSettling(&record, now, pose.position[1])) {
         record.hold_note = "settling on the ground under its place; lifted in a moment";
       } else {
         if (!g_glide) {
           if (sim.frozen && now_ns - record.held_changed_ns < kSettlesAfterNs) world_time::Breathe(400);
-          GlideWrite(&record, pose, clock, now, now_ns, sim.frozen);
+          GlideWrite(&record, pose, clock, now, now_ns, sim.frozen, &written_slot);
         }
         record.hold_note = record.write_error;
       }
-      Look(&record, pose, clock, now_ns);
+      Look(&record, pose, clock, now_ns, written_slot);
       record.placed = record.posed;
     } else {
       static constexpr float kZero[3] = {0, 0, 0};
@@ -2014,7 +2023,7 @@ bool Pass(const std::vector<Wish>& wishes, const VehicleClock& clock) {
   else if (preview && settling) scale = flight_scale;
   g_seek_scale = scale;
   world_time::SetTimelineFreeze(hold && !recovering, recovering);
-  HoldFollowers();
+  HoldFollowers(now, made_one);
   const bool any_made = std::any_of(g_records.begin(), g_records.end(), [](const auto& r) { return r.second.handle != 0; });
   if (!any_made && !g_held_followers.empty() && wishes.empty()) ResumeFollowers();
   std::vector<Held> shown;
@@ -2100,6 +2109,7 @@ bool GlideRound(const VehicleClock& clock, bool* spinning, const std::vector<Wis
       continue;
     }
     const Pose pose = HeldPose(&record, clock, now_ns);
+    uintptr_t written_slot = 0;
     if (record.moving && !StillSettling(&record, now, pose.position[1])) {
       any = true;
       if (glide) {
@@ -2113,7 +2123,7 @@ bool GlideRound(const VehicleClock& clock, bool* spinning, const std::vector<Wis
           world_time::Breathe(400);
           g_breathed_ns = now_ns;
         }
-        GlideWrite(&record, pose, clock, now, now_ns, g_frozen);
+        GlideWrite(&record, pose, clock, now, now_ns, g_frozen, &written_slot);
       }
     } else {
       record.last_glide_ns = 0;
@@ -2125,7 +2135,7 @@ bool GlideRound(const VehicleClock& clock, bool* spinning, const std::vector<Wis
     // The regular keeper pass already reads back every vehicle. Between
     // passes give flight placement priority over redundant telemetry.
     if (clock.exporting || clock.epoch > record.posed_epoch || now_ns >= record.next_look_ns) {
-      Look(&record, pose, clock, now_ns);
+      Look(&record, pose, clock, now_ns, written_slot);
       record.next_look_ns = now_ns + 25'000'000;
     }
   }
@@ -2418,6 +2428,11 @@ bool HeldOf(int item, Held* out) {
     return true;
   }
   return false;
+}
+
+std::vector<Held> SnapshotHeld() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  return g_shown;
 }
 
 std::vector<Follower> Followers() {

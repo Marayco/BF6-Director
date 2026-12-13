@@ -1269,12 +1269,14 @@ void DirectorUi::DrawActorsInPicture() {
     *out = ImVec2(monitor_.x + u * monitor_.w, monitor_.y + v * monitor_.h);
     return true;
   };
-  // Heights are world-space. Reproject every frame but only resample stationary
-  // points periodically, so streamed terrain can replace the fallback floor.
+  // Heights are world-space. Reproject every frame, and resample stationary points only when
+  // the film changes or periodically while paused so playback never stalls on terrain raycasts.
   const double sample_time = ImGui::GetTime();
-  if (overlay_document_ != doc_->serial() || overlay_revision_ != doc_->revision() ||
-      overlay_shot_ != doc_->shot_index() || sample_time < overlay_sample_time_ ||
-      sample_time - overlay_sample_time_ >= 0.25) {
+  const bool doc_changed = overlay_document_ != doc_->serial() || overlay_revision_ != doc_->revision() ||
+                           overlay_shot_ != doc_->shot_index();
+  const bool periodic_refresh = !doc_->playing() &&
+                                (sample_time < overlay_sample_time_ || sample_time - overlay_sample_time_ >= 2.0);
+  if (doc_changed || periodic_refresh) {
     drive_shadow_heights_.clear();
     actor_ring_heights_.clear();
     overlay_document_ = doc_->serial();
@@ -1299,15 +1301,20 @@ void DirectorUi::DrawActorsInPicture() {
       feet[2] = stands[2];
     }
     const bool picked = picks_.count(item.id) > 0 || item.id == carrying_;   // the one carried is lit as a picked one is
-    // On the floor he stands on, whatever height his mark was given.
-    const WalkPoint mark{feet[0], feet[1], feet[2]};
-    float floor = 0;
-    const auto cached = actor_ring_heights_.find(mark);
-    if (cached != actor_ring_heights_.end()) {
-      feet[1] = cached->second;
-    } else if (FloorUnder(feet, &floor)) {
-      feet[1] = floor;
-      actor_ring_heights_.emplace(mark, floor);
+    // On the floor he stands on, whatever height his mark was given. While playing, use the
+    // already-grounded pose height instead of running live terrain raycasts on every Present.
+    if (doc_->playing()) {
+      if (taken) feet[1] = stands[1];
+    } else {
+      const WalkPoint mark{feet[0], feet[1], feet[2]};
+      float floor = 0;
+      const auto cached = actor_ring_heights_.find(mark);
+      if (cached != actor_ring_heights_.end()) {
+        feet[1] = cached->second;
+      } else if (FloorUnder(feet, &floor)) {
+        feet[1] = floor;
+        actor_ring_heights_.emplace(mark, floor);
+      }
     }
     const ImU32 colour = picked ? color::Accent() : IM_COL32(255, 255, 255, 120);
     // A circle lying on the ground, 0.45 m around his feet, as the camera sees it: it keeps to

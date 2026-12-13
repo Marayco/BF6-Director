@@ -107,6 +107,8 @@ State Get();
 // What the keeper holds of the film's `item`, as of its last pass; false when it has nothing of it.
 // Cheap, for the editor's every frame (Get reads the level too).
 bool HeldOf(int item, Held* out);
+// All held vehicles as of the keeper's last pass, copied under a single lock for frame snapshots.
+std::vector<Held> SnapshotHeld();
 
 // The level's spline followers (for `vehicle followers`): the state the game keeps (1 jumping onto
 // its spline, 2 running, 3 paused), the body of the vehicle it moves, and the film's item that is.

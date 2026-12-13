@@ -266,7 +266,10 @@ struct Keep {
   bool grounded_reaction = false;
   float reaction_floor = 0;
 };
-void KeepMarks(const std::vector<Keep>& marks);
+uint64_t KeepMarks(const std::vector<Keep>& marks);
+// Waits up to `ms` for the keeper thread to apply the marks from `KeepMarks` revision `revision`
+// (used by frame-by-frame video export so travelling actors move deterministically before capture).
+bool WaitMarks(uint64_t revision, int ms);
 // Every kept soldier is put on his mark once more, strayed or not (others may have pushed him).
 void PutBackAll();
 

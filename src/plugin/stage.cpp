@@ -22,6 +22,7 @@
 #include "core/anim_names.h"
 #include "core/cast.h"
 #include "core/clip_swap.h"
+#include "core/fast_write.h"
 #include "core/performance.h"
 #include "core/vehicle_spawner.h"
 #include "plugin/actors.h"
@@ -415,10 +416,10 @@ bool WriteClock(uintptr_t part, const CueClock& clock) {
   const int32_t length = clock.length, offset = clock.offset;
   const uint8_t loop = clock.loops ? 1 : 0;
   bool ok = true;
-  if (!clock.loops) ok = xhook::memory::WriteSafe(part + 0x78, &loop, sizeof(loop)) && ok;
-  ok = xhook::memory::WriteSafe(part + 0x70, &length, sizeof(length)) && ok;
-  ok = xhook::memory::WriteSafe(part + 0x74, &offset, sizeof(offset)) && ok;
-  if (clock.loops) ok = xhook::memory::WriteSafe(part + 0x78, &loop, sizeof(loop)) && ok;
+  if (!clock.loops) ok = WriteFast(part + 0x78, &loop, sizeof(loop)) && ok;
+  ok = WriteFast(part + 0x70, &length, sizeof(length)) && ok;
+  ok = WriteFast(part + 0x74, &offset, sizeof(offset)) && ok;
+  if (clock.loops) ok = WriteFast(part + 0x78, &loop, sizeof(loop)) && ok;
   return ok;
 }
 
@@ -442,7 +443,7 @@ bool CutClipAssetLocked(uintptr_t clip, int substeps) {
   const float want = own / static_cast<float>(std::clamp(substeps, 1, kMostPoseSubsteps));
   if (now == want) return true;
   if (kept == g_own_scales.end()) g_own_scales[clip] = now;
-  return xhook::memory::WriteSafe(clip + kClipScale, &want, sizeof(want));
+  return WriteFast(clip + kClipScale, &want, sizeof(want));
 }
 
 // Cuts a 60th of the clip the part plays into `substeps` parts (1: as the level made it). With
@@ -483,17 +484,17 @@ bool ApplyWrites(uintptr_t part, const std::vector<PartWrite>& writes) {
     switch (write.field) {
       case PartWrite::Field::Loop: {
         const uint8_t loop = write.value ? 1 : 0;
-        ok = xhook::memory::WriteSafe(part + 0x78, &loop, sizeof(loop));
+        ok = WriteFast(part + 0x78, &loop, sizeof(loop));
         break;
       }
       case PartWrite::Field::Offset: {
         const int32_t offset = static_cast<int32_t>(write.value);
-        ok = xhook::memory::WriteSafe(part + 0x74, &offset, sizeof(offset));
+        ok = WriteFast(part + 0x74, &offset, sizeof(offset));
         break;
       }
       case PartWrite::Field::Length: {
         const int32_t length = static_cast<int32_t>(write.value);
-        ok = xhook::memory::WriteSafe(part + 0x70, &length, sizeof(length));
+        ok = WriteFast(part + 0x70, &length, sizeof(length));
         break;
       }
       case PartWrite::Field::Clip: {
@@ -4391,7 +4392,9 @@ constexpr auto kRescan = std::chrono::seconds(15);
 
 std::mutex g_keep_mutex;
 std::condition_variable g_marks_changed;
+std::condition_variable g_marks_done;
 uint64_t g_marks_revision = 0;
+uint64_t g_marks_applied = 0;
 std::vector<Keep> g_marks;
 Kept g_kept;
 
@@ -4937,6 +4940,10 @@ void KeepLoop() {
     // New film samples wake the keeper immediately, including the first
     // frame after a stationary mark. Keep periodic readback for missed moves.
     std::unique_lock<std::mutex> lock(g_keep_mutex);
+    if (revision > g_marks_applied) {
+      g_marks_applied = revision;
+      g_marks_done.notify_all();
+    }
     g_marks_changed.wait_for(lock, travelling ? kTravelPass : std::chrono::milliseconds(busy ? 15 : 100),
                              [&] { return revision != g_marks_revision || g_keeper_stop.load(); });
   }
@@ -4957,16 +4964,26 @@ void StartKeeper() {
 
 }  // namespace
 
-void KeepMarks(const std::vector<Keep>& marks) {
-  if (!g_supported) return;
+uint64_t KeepMarks(const std::vector<Keep>& marks) {
+  if (!g_supported) return 0;
+  uint64_t revision = 0;
   {
     std::lock_guard<std::mutex> lock(g_keep_mutex);
     g_marks = marks;
-    ++g_marks_revision;
+    revision = ++g_marks_revision;
     g_kept.marks = marks.size();
   }
   g_marks_changed.notify_one();
   if (!marks.empty()) StartKeeper();
+  return revision;
+}
+
+bool WaitMarks(uint64_t revision, int ms) {
+  if (!g_supported || revision == 0) return true;
+  std::unique_lock<std::mutex> lock(g_keep_mutex);
+  if (!g_keeper.joinable()) return true;
+  return g_marks_done.wait_for(lock, std::chrono::milliseconds(std::max(0, ms)),
+                               [&] { return g_marks_applied >= revision || g_keeper_stop.load(); });
 }
 
 void PutBackAll() { ++g_put_back; }
@@ -4987,6 +5004,8 @@ bool Shutdown() {
     keeper = std::move(g_keeper);
     g_marks.clear();
   }
+  g_marks_changed.notify_all();
+  g_marks_done.notify_all();
   if (keeper.joinable()) keeper.join();
   std::thread script;
   {

@@ -415,6 +415,34 @@ void DirectorUi::DrawDrivesInPicture(ImDrawList* list, const CameraView& view, f
     boxes_[name] = Rect{middle.x - r, middle.y - r, r * 2, r * 2};
   };
   const int fps = std::max(1, doc_->film().fps);
+  if (drive_curve_doc_ != doc_->serial() || drive_curve_rev_ != doc_->revision() ||
+      drive_curve_shot_ != doc_->shot_index() || drive_curve_fps_ != fps) {
+    drive_curve_cache_.clear();
+    for (const Item& item : doc_->shot().items) {
+      if (item.kind != ItemKind::Vehicle || item.hidden || item.drives.empty()) continue;
+      const DriveTiming timing = DriveTimingOf(item.kit);
+      if (timing.mover == VehicleMover::Fixed) continue;
+      const float length = VehicleSizeOf(item.kit).length;
+      const std::vector<DriveBlock> blocks = DriveBlocks(item, fps);
+      for (size_t d = 0; d < item.drives.size() && d < blocks.size(); ++d) {
+        CachedDriveCurve entry;
+        entry.item = item.id;
+        entry.drive_index = d;
+        entry.start = blocks[d].start;
+        entry.frames = blocks[d].frames;
+        entry.from = blocks[d].from;
+        entry.path.push_back(blocks[d].from);
+        for (const WalkPoint& point : DrivePath(blocks[d].from, blocks[d].from_heading, item.drives[d], length, timing)) {
+          entry.path.push_back(point);
+        }
+        drive_curve_cache_.push_back(std::move(entry));
+      }
+    }
+    drive_curve_doc_ = doc_->serial();
+    drive_curve_rev_ = doc_->revision();
+    drive_curve_shot_ = doc_->shot_index();
+    drive_curve_fps_ = fps;
+  }
   const std::shared_ptr<const DriveTracks> tracks = host_->DriveTracksNow(*doc_);
   for (const Item& item : doc_->shot().items) {
     if (item.kind != ItemKind::Vehicle || item.hidden || item.drives.empty()) continue;
@@ -424,8 +452,6 @@ void DirectorUi::DrawDrivesInPicture(ImDrawList* list, const CameraView& view, f
     if (timing.mover == VehicleMover::Fixed) continue;
     const int first_vertex = list->VtxBuffer.Size;
     const bool air = timing.mover == VehicleMover::Air;
-    const float length = VehicleSizeOf(item.kit).length;
-    const std::vector<DriveBlock> blocks = DriveBlocks(item, fps);
     // Where it stops, if it does: it would run into something there (a clash of the bake), and holds.
     bool stops = false;
     DriveClash clash;
@@ -446,24 +472,23 @@ void DirectorUi::DrawDrivesInPicture(ImDrawList* list, const CameraView& view, f
         held[2] = pose.position[2];
       }
     }
-    for (size_t d = 0; d < item.drives.size() && d < blocks.size(); ++d) {
+    for (const CachedDriveCurve& cached : drive_curve_cache_) {
+      if (cached.item != item.id || cached.drive_index >= item.drives.size()) continue;
+      const size_t d = cached.drive_index;
       const Drive& drive = item.drives[d];
-      const DriveBlock& block = blocks[d];
       const bool picked = selected && item.id == drive_item_ && static_cast<int>(d) == drive_index_;
       const float width = px(2.5f);
       const ImU32 tint = selected ? color::Accent() : IM_COL32_WHITE;
       const ImU32 line = picked ? tint : WithAlpha(tint, 200);
-      std::vector<WalkPoint> path;
-      path.push_back(block.from);
-      for (const WalkPoint& point : DrivePath(block.from, block.from_heading, drive, length, timing)) path.push_back(point);
+      const std::vector<WalkPoint>& path = cached.path;
       // The part it gets to, and the part it never does: all of it when it stops before this drive (or at
       // once), none after it, else from the path's point nearest where it stops.
       std::vector<WalkPoint> done = path, never;
       if (stops) {
-        if (clash.still || clash.frame < block.start) {
+        if (clash.still || clash.frame < cached.start) {
           never = path;
           done.clear();
-        } else if (clash.frame < block.start + block.frames) {
+        } else if (clash.frame < cached.start + cached.frames) {
           size_t nearest = 0;
           float best = 1e30f;
           for (size_t i = 0; i < path.size(); ++i) {
@@ -482,13 +507,13 @@ void DirectorUi::DrawDrivesInPicture(ImDrawList* list, const CameraView& view, f
       }
       // A spin replaces the rest of the route. Draw the same descent that
       // playback samples, leaving the authored handles available for editing.
-      if (air && tracks && !stops && item.spin_out >= 0 && item.spin_out < block.start + block.frames) {
+      if (air && tracks && !stops && item.spin_out >= 0 && item.spin_out < cached.start + cached.frames) {
         if (const auto track = TrackOf(*tracks, item.id); track && !track->poses.empty()) {
           done.clear();
-          if (block.start <= item.spin_out) {
+          if (cached.start <= item.spin_out) {
             const int last = static_cast<int>(track->poses.size()) - 1;
-            const int stride = std::max(1, (last - block.start) / 300);
-            for (int f = block.start; f < last; f += stride) {
+            const int stride = std::max(1, (last - cached.start) / 300);
+            for (int f = cached.start; f < last; f += stride) {
               const auto& pos = track->poses[f].position;
               done.push_back({pos[0], pos[1], pos[2]});
             }
@@ -500,7 +525,7 @@ void DirectorUi::DrawDrivesInPicture(ImDrawList* list, const CameraView& view, f
       // A flight's shadow: a faint line on the ground under its points.
       if (air) {
         std::vector<WalkPoint> shadow;
-        shadow.push_back({block.from[0], shadow_height(item, block.from), block.from[2]});
+        shadow.push_back({cached.from[0], shadow_height(item, cached.from), cached.from[2]});
         for (const WalkPoint& point : drive.points) shadow.push_back({point[0], shadow_height(item, point), point[2]});
         for (const std::vector<ImVec2>& run : runs_of(shadow)) {
           if (run.size() >= 2) {

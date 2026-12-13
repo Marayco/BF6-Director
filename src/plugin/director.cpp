@@ -271,6 +271,7 @@ struct Snapshot {
   fly::State flight;
   sl_tap::Camera drawn;
   world_time::State time;
+  std::vector<vehicles::Held> vehicles;
 };
 Snapshot g_snap;
 // Film grain's colour as last given (core/grain_tint.h), for when the game's floats have none to
@@ -547,6 +548,7 @@ void ReadGame() {
   ReadFields();
   g_snap.flight = fly::Get();
   g_snap.time = world_time::Get();
+  g_snap.vehicles = vehicles::SnapshotHeld();
 }
 
 // While the editor's frame is drawn, the host answers from the frame's snapshot.
@@ -873,13 +875,15 @@ bool FloorAt(int id, const float at[3], float* height, bool moving = false) {
   const float reach = moving && !g_in_frame ? 0.35f : 0.01f;
   Floor& floor = g_floors[id];
   float found = 0;
-  if ((!moving || g_in_frame) && ground::Below(at, kFloorReach, kFloorDepth, &found)) {
+  const bool moving_needs_cast = !floor.known || std::fabs(floor.at[0] - at[0]) >= 0.20f ||
+                                 std::fabs(floor.at[2] - at[2]) >= 0.20f || std::fabs(floor.at[1] - at[1]) >= 0.25f;
+  if ((!moving || (g_in_frame && moving_needs_cast)) && ground::Below(at, kFloorReach, kFloorDepth, &found)) {
     for (int i = 0; i < 3; ++i) floor.at[i] = at[i];
     floor.height = found;
     floor.known = true;
   } else if (floor.known && (std::fabs(floor.at[0] - at[0]) > reach || std::fabs(floor.at[1] - at[1]) > 0.01f ||
                              std::fabs(floor.at[2] - at[2]) > reach)) {
-    floor.known = false;
+    if (!moving || !g_in_frame) floor.known = false;
   }
   if (floor.known) *height = floor.height;
   return floor.known;
@@ -1089,11 +1093,12 @@ SubjectPlan RigPlan(const Item& camera, RigFill fill) {
 
 // The film's actors that have a mark (Item::marked) are kept on it by the stage, while the free
 // camera flies; outside it the level is the person's, and every soldier is let go.
-void KeepMarks() {
+uint64_t KeepMarks() {
   std::vector<stage::Keep> marks;
   if (g_supported && KeepsActors(fly::Get().flying, g_taking)) {
     CheckLeases();
     const bool frozen = world_time::Get().stopped();
+    const bool exporting = g_exporting.load(std::memory_order_acquire);
     const auto now = std::chrono::steady_clock::now();
     for (const auto& [id, lease] : g_leases) {
       const Item* item = ActorItem(id);
@@ -1119,11 +1124,12 @@ void KeepMarks() {
         keep.faced = true;
         keep.heading = placed.heading;
         const auto last = g_placed.find(id);
-        keep.travels = last != g_placed.end() && now - last->second.changed < kStillTravelling;
+        keep.travels = exporting || (last != g_placed.end() && now - last->second.changed < kStillTravelling);
         // The game walks him: his mark is where this walk of his ends, and he is the game's till then.
         // Where it has no path for him (off the navmesh), the walk is the plan's: he is glided along it.
-        if (g_walk_follower.Walking(id) && walker::GaveUp(lease.soldier)) g_walk_follower.Refuse(id);
-        if (g_walk_follower.Walking(id)) {
+        // Frame-by-frame export always glides deterministically instead of handing control to AI navmesh.
+        if (!exporting && g_walk_follower.Walking(id) && walker::GaveUp(lease.soldier)) g_walk_follower.Refuse(id);
+        if (!exporting && g_walk_follower.Walking(id)) {
           const int fps = std::max(1, g_doc->film().fps);
           const std::vector<WalkBlock> blocks = WalkBlocksOf(*item, fps, MeasuredGaits());
           const int walk = WalkAt(blocks, g_travel_time);
@@ -1168,7 +1174,7 @@ void KeepMarks() {
       marks.push_back(keep);
     }
   }
-  stage::KeepMarks(marks);
+  return stage::KeepMarks(marks);
 }
 
 // What a cue by hand asks of his soldier now (HandCueDriver).
@@ -1269,8 +1275,8 @@ void FollowTravel(double seconds) {
 }
 
 // Sample the mark on the animation tick. Present can be several ticks behind.
-void FollowMarks() {
-  if (!g_supported || !g_doc || !fly::Get().flying) return;
+uint64_t FollowMarks() {
+  if (!g_supported || !g_doc || !fly::Get().flying) return 0;
   const auto now = std::chrono::steady_clock::now();
   bool changed = false;
   for (auto placed = g_placed.begin(); placed != g_placed.end();) {
@@ -1307,7 +1313,7 @@ void FollowMarks() {
       changed = true;   // he has stopped: the stage keeps him as any other again
     }
   }
-  if (changed) KeepMarks();
+  return changed ? KeepMarks() : 0;
 }
 
 // The Actor page's Perform, and `actor perform`: the soldier plays the level's cue `cue` (of
@@ -2771,7 +2777,19 @@ ui::FilmVehicleNow FilmVehicleOf(int item) {
                (wait->held ? ": it waits at its last clear place" : ": it is made once that place is clear");
   }
   vehicles::Held held;
-  if (!vehicles::HeldOf(item, &held)) return out;
+  bool found_held = false;
+  if (g_in_frame) {
+    for (const vehicles::Held& one : g_snap.vehicles) {
+      if (one.item == item) {
+        held = one;
+        found_held = true;
+        break;
+      }
+    }
+  } else {
+    found_held = vehicles::HeldOf(item, &held);
+  }
+  if (!found_held) return out;
   out.looked = true;
   out.made = held.vehicle != 0;
   out.placed = held.placed && out.waiting == 0;
@@ -2784,7 +2802,7 @@ ui::FilmVehicleNow FilmVehicleOf(int item) {
   out.wrecked = held.wrecked;
   out.rpm = held.rpm;
   out.lag_ms = held.lag_ms;
-  const fly::State camera = fly::Get();
+  const fly::State& camera = g_in_frame ? g_snap.flight : fly::Get();
   if (camera.flying) out.distance = DistanceBetween(camera.position, held.position);
   return out;
 }
@@ -3557,6 +3575,7 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
     std::string waited_for;
     while (!ready && !g_video_cancel.load()) {
       uint64_t epoch = 0;
+      uint64_t marks_asked = 0;
       bool movers = false, profiled = true;
       {
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -3564,9 +3583,12 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
         const std::shared_ptr<const DriveTracks> tracks = DriveTracksLocked();
         movers = g_supported && tracks && !tracks->by_item.empty();
         profiled = !ground_usable || !tracks || tracks->profiled;
+        FollowClips(plan.first, running ? RunningPace(world_time::Get()) : FilmPace::ThroughFrozen);
+        marks_asked = FollowMarks();
         FollowVehicles();
         epoch = vehicles::SetClockFrame(plan.first, true);
       }
+      stage::WaitMarks(marks_asked, 500);
       if (!movers) break;
       const bool posed = vehicles::WaitPosed(epoch, 500);
       ready = posed && profiled;
@@ -3600,6 +3622,7 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
     }
     const double frame = std::min(static_cast<double>(plan.last), plan.first + i * plan.step);
     const Clock::time_point placed = Clock::now();
+    uint64_t marks_asked = 0;
     uint64_t lights_asked = 0;
     uint64_t vehicle_epoch = 0;
     bool has_movers = false;
@@ -3629,9 +3652,10 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
       }
       g_doc->SetTime(frame);   // the editor's playhead shows how far it is
       Apply(false);
-      // The actors' clips, as when the film plays. The world runs slowed for a video (about 0.28 at
-      // 30 frames a second), too slow for the game's cues: they are posed frame by frame then.
+      // The actors' clips and travel marks (walks, root motion, blast reactions), posed frame by
+      // frame before capture so exported actors never run in place.
       FollowClips(frame, running ? RunningPace(world_time::Get()) : FilmPace::ThroughFrozen);
+      marks_asked = FollowMarks();
       // The lights as the film has them at this frame, switched at once: a frame shows what the film
       // says there, whatever came before.
       lights_asked = FollowLights(static_cast<int>(std::floor(frame + 1e-6)), false);
@@ -3642,6 +3666,7 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
       FollowVehicles();
       vehicle_epoch = vehicles::SetClockFrame(frame, true);
     }
+    stage::WaitMarks(marks_asked, 500);
     lights::WaitKept(lights_asked, 500);   // before the frames counted below: they show the switch
     if (has_movers) {
       // A frame taken before they are there counts against the video (`vehicle_lag`).

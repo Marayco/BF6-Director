@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "core/camera_path.h"
+#include "core/fast_write.h"
 #include "core/fly_camera.h"
 #include "core/flight_keys.h"
 #include "core/keymap.h"
@@ -491,7 +492,7 @@ bool Step(Session* session, float seconds) {
       if (asked != kNoRequest) wanted = StepFlyFov(asked, 0);
       if (wheel != 0) wanted = StepFlyFov(wanted, wheel);
     }
-    if (wanted != session->fov && xhook::memory::WriteSafe(session->fov_address, &wanted, sizeof(wanted))) {
+    if (wanted != session->fov && WriteFast(session->fov_address, &wanted, sizeof(wanted))) {
       session->fov = wanted;
     }
   }
@@ -506,7 +507,7 @@ bool Step(Session* session, float seconds) {
   float matrix[16];
   if (!xhook::memory::ReadSafe(session->matrix, matrix, sizeof(matrix))) return false;
   WriteFlyMatrix(session->pose, matrix);
-  return xhook::memory::WriteSafe(session->matrix, matrix, sizeof(matrix));
+  return WriteFast(session->matrix, matrix, sizeof(matrix));
 }
 
 void Run(uintptr_t matrix_address, uintptr_t fov_address, HANDLE ready, bool* started, std::string* error) {

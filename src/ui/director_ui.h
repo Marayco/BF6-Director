@@ -1000,6 +1000,20 @@ class DirectorUi {
   // Only for drawing overlays. Picking, dragging and baking still query live terrain.
   std::map<std::array<float, 4>, float> drive_shadow_heights_;
   std::map<WalkPoint, float> actor_ring_heights_;
+  // Cached drive spline polylines per (item_id, drive_index), rebuilt only when the film changes.
+  struct CachedDriveCurve {
+    int item = 0;
+    size_t drive_index = 0;
+    int start = 0;
+    int frames = 0;
+    WalkPoint from{};
+    std::vector<WalkPoint> path;
+  };
+  std::vector<CachedDriveCurve> drive_curve_cache_;
+  uint64_t drive_curve_doc_ = 0;
+  uint64_t drive_curve_rev_ = 0;
+  int drive_curve_shot_ = -1;
+  int drive_curve_fps_ = 0;
   uint64_t overlay_document_ = 0;
   uint64_t overlay_revision_ = 0;
   int overlay_shot_ = -1;
