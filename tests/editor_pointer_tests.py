@@ -2194,6 +2194,50 @@ def test_favourite_and_recent_clips() -> None:
     check("a click on Poses shows the poses", box(poses, "first_pose_at")[2] > 0 and box(shelf, "first_pose_at")[2] == 0)
 
 
+def test_workspace_handles() -> None:
+    r1 = lab("run workspace-in; wait")
+    boxes = r1.get("boxes") or {}
+    wi = boxes.get("workspace-in") or [0, 0, 0, 0]
+    wo = boxes.get("workspace-out") or [0, 0, 0, 0]
+    wb = boxes.get("workspace-bar") or [0, 0, 0, 0]
+    check("workspace-in shows draggable In, Out, and bar boxes", wi[2] > 0 and wo[2] > 0 and wb[2] > 0)
+    ix, iy = int(wi[0] + wi[2] / 2), int(wi[1] + wi[3] - 3)
+    ox, oy = int(wo[0] + wo[2] / 2), int(wo[1] + wo[3] / 2)
+    bx, by = int(wb[0] + wb[2] / 2), int(wb[1] + wb[3] / 2)
+
+    # Clicking the playhead cap at the top of the ruler still scrubs even when parked on Workspace In.
+    cap = lab(f"run workspace-in; wait; move {ix},{int(wi[1] + 5)}; down; move {ix + 80},{int(wi[1] + 5)}; up; wait")
+    check("playhead cap keeps scrub priority over Workspace In", cap.get("playhead", 0) > 250 and abs((cap.get("boxes") or {}).get("workspace-in", [0])[0] - wi[0]) < 1.0)
+
+    # Dragging the lower Workspace In bracket moves In without moving the playhead.
+    r2 = lab(f"run workspace-in; wait; move {ix},{iy}; down; move {ix - 100},{iy}; up; wait")
+    wi2 = (r2.get("boxes") or {}).get("workspace-in") or [0, 0, 0, 0]
+    check("dragging Workspace In moves the In handle", wi2[0] < wi[0] - 80 and r2.get("playhead") == 240)
+
+    # Dragging Workspace Out moves Out without moving the playhead.
+    r3 = lab(f"run workspace-in; wait; move {ox},{oy}; down; move {ox - 150},{oy}; up; wait")
+    wo3 = (r3.get("boxes") or {}).get("workspace-out") or [0, 0, 0, 0]
+    check("dragging Workspace Out moves the Out handle", wo3[0] < wo[0] - 120 and r3.get("playhead") == 240)
+
+    # Dragging the bottom workspace bar slides both In and Out together.
+    r4a = lab("run workspace-in; move 1000,648; down; up; wait; run workspace-out; wait")
+    b4 = r4a.get("boxes") or {}
+    wi4, wo4, wb4 = b4["workspace-in"], b4["workspace-out"], b4["workspace-bar"]
+    bx4, by4 = int(wb4[0] + wb4[2] / 2), int(wb4[1] + wb4[3] / 2)
+    r4b = lab(f"run workspace-in; move 1000,648; down; up; wait; run workspace-out; wait; move {bx4},{by4}; down; move {bx4 + 80},{by4}; up; wait")
+    b4b = r4b.get("boxes") or {}
+    check("dragging the workspace bar slides In and Out together",
+          b4b["workspace-in"][0] > wi4[0] + 60 and b4b["workspace-out"][0] > wo4[0] + 60)
+
+    # Scrubbing the upper half of the ruler inside the workspace still scrubs the playhead.
+    r5 = lab(f"run workspace-in; wait; move {bx},{int(wi[1] + 4)}; down; up; wait")
+    check("clicking the upper ruler inside the workspace still scrubs",
+          r5.get("playhead") != 240 and abs((r5.get("boxes") or {}).get("workspace-in", [0])[0] - wi[0]) < 1.0)
+
+    r6 = lab("run workspace-in; wait; run workspace-clear; wait")
+    check("workspace-clear removes the custom workspace bar", "workspace-bar" not in (r6.get("boxes") or {}))
+
+
 def main() -> int:
     if not os.path.exists(LAB):
         print("SKIP editor_pointer_tests: the UI lab is not built (bf6 build, or scripts/build.ps1 -Target ui)")
@@ -2212,7 +2256,7 @@ def main() -> int:
              test_favourite_and_recent_clips, test_vehicles_and_walks, test_turning_a_vehicle,
              test_dragging_a_vehicle, test_the_vehicle_pickers_list, test_vehicles_give_way, test_drawing_a_drive,
              test_drawing_a_flight, test_a_vehicle_on_its_drive, test_a_vehicles_explosions, test_drive_lanes, test_a_drive_running_into_something,
-             test_the_drive_tool_gives_way]
+             test_the_drive_tool_gives_way, test_workspace_handles]
     # The longest go first (drawing a drive runs the lab 24 times, the walk tool 21, the key list and the
     # timeline 13).
     first = [test_drawing_a_drive, test_the_walk_tool, test_gait_keys, test_drive_lanes, test_the_key_list, test_the_timeline]

@@ -111,6 +111,12 @@ void DirectorUi::BuildActions() {
     host_->ClearRamPreview();
     Notify("RAM preview cache cleared.");
   });
+  add("workspace-in", "Set workspace In at playhead", "Playback", ImGuiKey_I, 0, false,
+      [this] { SetWorkspaceIn(doc_->playhead()); });
+  add("workspace-out", "Set workspace Out at playhead", "Playback", ImGuiKey_O, 0, false,
+      [this] { SetWorkspaceOut(doc_->playhead()); });
+  add("workspace-clear", "Clear workspace loop range", "Playback", ImGuiKey_None, 0, false,
+      [this] { ClearWorkspace(); });
   // In the game the director's keys (F3 here, N for freeze) are the free camera watcher's: the
   // overlay never gives them to the editor, so a key shown beside an action does one thing.
   add("cinematic", "Play cinematic", "Playback", ImGuiKey_F3, 0, false, [this] {
@@ -1994,6 +2000,7 @@ void DirectorUi::Frame(const FrameInput& input) {
   }
   window_ = host_->HasWindow() ? host_->WindowState() : WindowNow{};
   FollowSettings();
+  SyncWorkspaceLoop();
   SetAccent(settings_.accent);
   Advance(input.dt);
   HandleShortcuts();
@@ -2357,6 +2364,59 @@ void DirectorUi::ToggleRamPreviewCache() {
   std::snprintf(msg, sizeof(msg), "Caching RAM preview %.1f s - %.1f s (%up, 30 fps)...",
                 static_cast<double>(start) / fps, static_cast<double>(end) / fps, kDefaultRamPreviewHeight);
   Notify(msg);
+}
+
+void DirectorUi::SyncWorkspaceLoop() {
+  if (!doc_) return;
+  if (settings_.video.range == ExportRange::Custom && settings_.video.out > settings_.video.in) {
+    doc_->SetLoopRange(settings_.video.in, settings_.video.out);
+  } else {
+    doc_->ClearLoopRange();
+  }
+}
+
+void DirectorUi::SetWorkspaceIn(int frame) {
+  const int max_frame = std::max(1, doc_->shot().length - 1);
+  Settings next = settings_;
+  const bool was_custom = next.video.range == ExportRange::Custom && next.video.out > next.video.in;
+  const int cur_out = was_custom ? std::clamp(next.video.out, 1, max_frame) : max_frame;
+  int in = std::clamp(frame, 0, max_frame - 1);
+  int out = cur_out;
+  if (in >= out) out = std::min(max_frame, std::max(in + 1, max_frame));
+  next.video.range = ExportRange::Custom;
+  next.video.in = in;
+  next.video.out = out;
+  ChangeSettings(next);
+  SyncWorkspaceLoop();
+  Notify("Workspace In: " + FormatTimecode(in, std::max(1, doc_->film().fps)) + " (auto-loops at Out)");
+}
+
+void DirectorUi::SetWorkspaceOut(int frame) {
+  const int max_frame = std::max(1, doc_->shot().length - 1);
+  Settings next = settings_;
+  const bool was_custom = next.video.range == ExportRange::Custom && next.video.out > next.video.in;
+  const int cur_in = was_custom ? std::clamp(next.video.in, 0, max_frame - 1) : 0;
+  int out = std::clamp(frame, 1, max_frame);
+  int in = cur_in;
+  if (out <= in) in = std::max(0, std::min(out - 1, 0));
+  next.video.range = ExportRange::Custom;
+  next.video.in = in;
+  next.video.out = out;
+  ChangeSettings(next);
+  SyncWorkspaceLoop();
+  Notify("Workspace Out: " + FormatTimecode(out, std::max(1, doc_->film().fps)) + " (auto-loops to In)");
+}
+
+void DirectorUi::ClearWorkspace() {
+  if (settings_.video.range != ExportRange::Custom) {
+    Notify("No custom workspace range set.");
+    return;
+  }
+  Settings next = settings_;
+  next.video.range = ExportRange::CameraKeys;
+  ChangeSettings(next);
+  SyncWorkspaceLoop();
+  Notify("Workspace loop range cleared.");
 }
 
 // --- top bar ---------------------------------------------------------------------------------

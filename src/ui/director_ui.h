@@ -853,6 +853,14 @@ class DirectorUi {
   void ToggleRamPreviewCache();
   uint64_t ram_preview_gen_ = 0;       // last completed RAM preview generation shown as a toast
   bool ram_preview_was_caching_ = false;
+  void SyncWorkspaceLoop();
+  void SetWorkspaceIn(int frame);
+  void SetWorkspaceOut(int frame);
+  void ClearWorkspace();
+  int workspace_drag_ = 0;             // 0 none, 1 left (In), 2 right (Out), 3 whole bar slide
+  int workspace_drag_grab_ = 0;        // frame where bar slide started
+  int workspace_drag_in_ = 0;          // initial In frame when drag began
+  int workspace_drag_out_ = 0;         // initial Out frame when drag began
 
   // An actor's performances on the timeline (core/performance.h): a cue put there is a clip of the
   // actor's track, played when the film's time reaches it. A clip is picked by a click, moved by a

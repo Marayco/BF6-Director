@@ -279,7 +279,14 @@ void Document::SetTime(double frames) {
 }
 
 void Document::Play() {
-  if (playhead_ >= shot().length - 1) playhead_ = 0;
+  const int end = std::max(0, shot().length - 1);
+  if (loop_in_ >= 0 && loop_out_ > loop_in_) {
+    const int lo = std::clamp(loop_in_, 0, end);
+    const int hi = std::clamp(loop_out_, lo, end);
+    if (hi > lo && (playhead_ == hi || playhead_ >= end)) playhead_ = lo;
+  } else if (playhead_ >= end) {
+    playhead_ = 0;
+  }
   fraction_ = 0;
   stop_at_ = -1;
   playing_ = true;
@@ -329,10 +336,42 @@ void Document::SetSpeed(float speed) {
   speed_ = std::max(kSlowest, std::min(kFastest, speed));
 }
 
+void Document::SetLoopRange(int first, int last) {
+  if (first < 0 || last <= first) {
+    ClearLoopRange();
+    return;
+  }
+  loop_in_ = first;
+  loop_out_ = last;
+}
+
+void Document::ClearLoopRange() {
+  loop_in_ = -1;
+  loop_out_ = -1;
+}
+
 void Document::Advance(float seconds) {
   if (!playing_ || !(seconds > 0.0f)) return;
   seconds *= speed_;
-  int last = shot().length - 1;
+  const int shot_end = std::max(0, shot().length - 1);
+  if (!cinematic_ && stop_at_ < 0 && loop_in_ >= 0 && loop_out_ > loop_in_) {
+    const int lo = std::clamp(loop_in_, 0, shot_end);
+    const int hi = std::clamp(loop_out_, lo, shot_end);
+    if (hi > lo && playhead_ <= hi) {
+      const double now = time() + static_cast<double>(seconds) * std::max(1, state_.film.fps);
+      if (now >= static_cast<double>(hi)) {
+        const double span = static_cast<double>(hi - lo);
+        const double wrapped = static_cast<double>(lo) + std::fmod(now - static_cast<double>(lo), span);
+        playhead_ = static_cast<int>(wrapped);
+        fraction_ = wrapped - static_cast<double>(playhead_);
+        return;
+      }
+      playhead_ = static_cast<int>(now);
+      fraction_ = now - static_cast<double>(playhead_);
+      return;
+    }
+  }
+  int last = shot_end;
   // A stretch ends on its own last frame, unless the playhead was moved on past it.
   if (stop_at_ >= 0 && playhead_ <= stop_at_) last = std::min(last, stop_at_);
   const double now = time() + static_cast<double>(seconds) * std::max(1, state_.film.fps);

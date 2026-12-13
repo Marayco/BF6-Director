@@ -291,6 +291,12 @@ class Document {
   void Stop();
   // Moves the film on by `seconds` of the clock, times the playback speed.
   void Advance(float seconds);
+  // Workspace loop range: when set (`first >= 0 && last > first`), plain playback reaching `last`
+  // automatically wraps back to `first` (wherever the workspace In marker sits on the timeline).
+  void SetLoopRange(int first, int last);
+  void ClearLoopRange();
+  int loop_in() const { return loop_in_; }
+  int loop_out() const { return loop_out_; }
   // The playback speed, as host_timescale is: the film's clock runs at it, and everything the film
   // carries with it (the camera's path, the actors, the world). Not an edit and not saved.
   static constexpr float kSlowest = 0.05f;
@@ -350,6 +356,8 @@ class Document {
   bool paused_ = false;      // stopped by TogglePlay: it goes on as it was
   bool cinematic_ = false;
   int stop_at_ = -1;         // PlayRange's last frame; -1: the shot's
+  int loop_in_ = -1;         // workspace In frame for auto-loop; -1: disabled
+  int loop_out_ = -1;        // workspace Out frame for auto-loop; -1: disabled
   float speed_ = 1.0f;
   bool looking_through_ = false;
   int next_id_ = 1;

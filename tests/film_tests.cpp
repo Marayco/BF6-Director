@@ -878,6 +878,38 @@ void TestAnItemAddedBesideTheSelection() {
   CHECK(doc.selected_id() == usual);
 }
 
+void TestWorkspaceAutoLoop() {
+  Document doc(TwoShots());  // 100 frames at 24 fps
+  doc.SetLoopRange(20, 50);
+  CHECK(doc.loop_in() == 20 && doc.loop_out() == 50);
+  doc.SetPlayhead(40);
+  doc.Play();
+  // Advance 12 frames (0.5 s at 24 fps): 40 + 12 = 52 -> wraps past 50 to 22 (span 30).
+  doc.Advance(0.5f);
+  CHECK(doc.playing() && doc.playhead() == 22);
+  // Advance another 30 frames (1.25 s): wraps cleanly right back to 22.
+  doc.Advance(1.25f);
+  CHECK(doc.playing() && doc.playhead() == 22);
+  // Starting parked right on Out jumps to In immediately.
+  doc.Stop();
+  doc.SetPlayhead(50);
+  doc.Play();
+  CHECK(doc.playing() && doc.playhead() == 20);
+  // Moving playhead past Out plays onward to the end of the shot and stops.
+  doc.Stop();
+  doc.SetPlayhead(60);
+  doc.Play();
+  doc.Advance(10.0f);
+  CHECK(!doc.playing() && doc.playhead() == 99);
+  // Clearing loop restores normal stop-at-end behavior.
+  doc.ClearLoopRange();
+  CHECK(doc.loop_in() == -1 && doc.loop_out() == -1);
+  doc.SetPlayhead(40);
+  doc.Play();
+  doc.Advance(1.0f);
+  CHECK(doc.playing() && doc.playhead() == 64);
+}
+
 }  // namespace
 
 int main() {
@@ -916,5 +948,6 @@ int main() {
   TestAGestureCutByAnUndoGivesNoneOfItBack();
   TestAGestureGivenUpAfterItsCutStartsAfresh();
   TestDrivesUndoAndRedo();
+  TestWorkspaceAutoLoop();
   return test::Finish("film_tests");
 }

@@ -4461,9 +4461,9 @@ void WriteRamPreview(RamPreviewRequest req) {
       FollowVehicles();
       vehicle_epoch = vehicles::SetClockFrame(frame, true);
     }
-    if (marks_asked > 0) stage::WaitMarksPosed(marks_asked, 250);
-    lights::WaitKept(lights_asked, 250);
-    if (has_movers) vehicles::WaitPosed(vehicle_epoch, 250);
+    if (marks_asked > 0) stage::WaitMarksPosed(marks_asked, 90);
+    lights::WaitKept(lights_asked, 90);
+    if (has_movers) vehicles::WaitPosed(vehicle_epoch, 90);
 
     const uint64_t placed_presents = overlay::Get().presents;
     if (Clock::now() > due + std::chrono::milliseconds(40)) due = Clock::now();
@@ -5568,6 +5568,24 @@ void Tick(float seconds) {
   if (!g_doc) return;
   // A video being written moves the film itself, frame by frame.
   if (g_exporting.load(std::memory_order_acquire)) return;
+  // Keep workspace auto-loop range synced with settings whenever settings or document change
+  // (without clobbering live ruler handle drags in the UI).
+  {
+    static uint64_t loop_settings_rev = ~uint64_t{0};
+    static uint64_t loop_doc_serial = 0;
+    const uint64_t rev = keys::Revision();
+    const uint64_t ser = g_doc->serial();
+    if (rev != loop_settings_rev || ser != loop_doc_serial) {
+      loop_settings_rev = rev;
+      loop_doc_serial = ser;
+      const ExportSettings& vid = keys::Get().video;
+      if (vid.range == ExportRange::Custom && vid.out > vid.in) {
+        g_doc->SetLoopRange(vid.in, vid.out);
+      } else {
+        g_doc->ClearLoopRange();
+      }
+    }
+  }
   // When playing or scrubbing inside a fresh RAM Preview cache in Camera view, serve frames
   // directly from RAM at locked 60 fps and keep Frostbite simulation quiet until leaving cache.
   static bool was_cached_tick = false;
@@ -5581,7 +5599,11 @@ void Tick(float seconds) {
         g_doc->Advance(seconds * ramp);
         const RamPreviewSnapshot snap = g_ram_preview.Snapshot(g_doc->revision(), cam_id);
         if (snap.has_frames() && g_doc->playhead() > snap.end_frame) {
-          g_doc->SetTime(static_cast<double>(snap.start_frame));
+          const int wrap_to = (g_doc->loop_in() >= 0 && g_doc->loop_in() >= snap.start_frame &&
+                               g_doc->loop_in() <= snap.end_frame)
+                                  ? g_doc->loop_in()
+                                  : snap.start_frame;
+          g_doc->SetTime(static_cast<double>(wrap_to));
         }
       }
       if (!world_time::TimelineFrozen()) world_time::SetTimelineFreeze(true);

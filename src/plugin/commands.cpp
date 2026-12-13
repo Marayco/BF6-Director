@@ -1835,6 +1835,34 @@ std::string FilmCommand(const Tokens& t) {
   if (t[1] == "light") return light_commands::Film(t);
   if (t[1] == "vehicle") return vehicle_commands::Film(t);
   if (t[1] == "drive") return drive_commands::Film(t);
+  if (t[1] == "workspace") {
+    const std::string ws_usage = "usage: film workspace [state | <in> <out> | clear]";
+    Settings cur = keys::Get();
+    std::string err;
+    if (t.size() == 3 && t[2] == "clear") {
+      cur.video.range = ExportRange::CameraKeys;
+      if (!keys::Set(cur, &err)) return protocol::Error(err);
+    } else if (t.size() == 4) {
+      int in_f = 0, out_f = 0;
+      if (!ParseFrame(t[2], &in_f) || !ParseFrame(t[3], &out_f) || out_f <= in_f) {
+        return protocol::Error("workspace requires <in> <out> with out > in");
+      }
+      cur.video.range = ExportRange::Custom;
+      cur.video.in = in_f;
+      cur.video.out = out_f;
+      if (!keys::Set(cur, &err)) return protocol::Error(err);
+    } else if (!(t.size() == 2 || (t.size() == 3 && t[2] == "state"))) {
+      return protocol::Error(ws_usage);
+    }
+    const ExportSettings& v = keys::Get().video;
+    return Reply()
+        .Bool("ok", true)
+        .Bool("custom", v.range == ExportRange::Custom)
+        .Str("range", ExportRangeName(v.range))
+        .Raw("in", std::to_string(v.in))
+        .Raw("out", std::to_string(v.out))
+        .Done();
+  }
   std::string error;
   bool done = true;
   int a = 0;

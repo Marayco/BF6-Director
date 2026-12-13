@@ -2347,27 +2347,138 @@ void DirectorUi::DrawTimeline() {
   VLine(list, area.x + header, body_top, area.bottom(), color::kSeam);
   VLine(list, area.x + header - Pixel(), body_top, area.bottom(), Hex(0xFFFFFF, 9));
 
-  // The stretch an export makes, as a band along the foot of the ruler with the rest of the ruler
-  // dimmed. Shown while the export window is open, and whenever the range is one's own.
+  // Moveable workspace In/Out bar along the foot of the ruler: defines the loop region (auto-loops
+  // at Out -> In), the RAM Preview work area, and the custom export stretch. Drag either end-cap
+  // to move In or Out, drag the bottom bar to slide the whole range, or press I / O at the playhead.
+  int workspace_guide_a = -1;
+  int workspace_guide_b = -1;
+  bool workspace_owned_mouse = false;
   {
     const bool custom = settings_.video.range == ExportRange::Custom;
-    if (export_open_ || custom) {
-      const ExportBand band =
-          BandOf(settings_.video, PlanExport(settings_.video, ExportSourceNow()), shot.length, export_open_);
-      if (band.shown) {
-        const float x0 = frame_x(band.first);
-        const float x1 = std::max(x0 + Pixel() * 2.0f, frame_x(band.last));
-        const float top = body_top + Pixel();
-        const float bottom = body_top + ruler;
-        const ImU32 shade = Hex(0x000000, 90);
-        if (x0 > lane_x) list->AddRectFilled(ImVec2(lane_x, top), ImVec2(x0, bottom), shade);
-        if (x1 < lane_x + lane_w) list->AddRectFilled(ImVec2(x1, top), ImVec2(lane_x + lane_w, bottom), shade);
-        const ImU32 accent = color::Accent();
-        list->AddRectFilled(ImVec2(x0, bottom - px(5)), ImVec2(x1, bottom - Pixel()), WithAlpha(accent, band.ok ? 150u : 70u));
-        const float cap = std::max(1.0f, px(2));
-        list->AddRectFilled(ImVec2(x0, top), ImVec2(x0 + cap, bottom), accent);
-        list->AddRectFilled(ImVec2(x1 - cap, top), ImVec2(x1, bottom), accent);
+    const ExportBand band =
+        BandOf(settings_.video, PlanExport(settings_.video, ExportSourceNow()), shot.length, export_open_);
+    const bool shown = band.shown && (export_open_ || custom);
+    const int max_frame = std::max(1, shot.length - 1);
+    const int cur_in = shown ? std::clamp(band.first, 0, max_frame - 1) : 0;
+    const int cur_out = shown ? std::clamp(band.last, cur_in + 1, max_frame) : max_frame;
+    const float x0 = frame_x(cur_in);
+    const float x1 = std::max(x0 + px(4), frame_x(cur_out));
+    const float top = body_top + Pixel();
+    const float bottom = body_top + ruler;
+    const float hit_half = px(6.5f);
+    const float bar_h = px(7.0f);
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const bool in_ruler_y = mouse.y >= body_top && mouse.y <= bottom;
+    const float cur_head_x = time_x(doc_->time());
+    const bool on_playhead_cap = in_ruler_y && mouse.y < bottom - bar_h && std::fabs(mouse.x - cur_head_x) <= px(6.0f);
+    const bool on_left = in_ruler_y && !on_playhead_cap && std::fabs(mouse.x - x0) <= hit_half;
+    const bool on_right = in_ruler_y && !on_playhead_cap && std::fabs(mouse.x - x1) <= hit_half && !on_left;
+    const bool on_bar = shown && mouse.y >= bottom - bar_h && mouse.y <= bottom &&
+                        mouse.x > x0 + hit_half && mouse.x < x1 - hit_half;
+
+    // Begin drag on left handle, right handle, or bar body (also allows pulling In/Out from timeline edges).
+    if (workspace_drag_ == 0 && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGui::IsAnyItemActive()) {
+      if (on_left) {
+        workspace_drag_ = 1;
+        workspace_drag_in_ = cur_in;
+        workspace_drag_out_ = cur_out;
+      } else if (on_right) {
+        workspace_drag_ = 2;
+        workspace_drag_in_ = cur_in;
+        workspace_drag_out_ = cur_out;
+      } else if (on_bar) {
+        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+          ClearWorkspace();
+          workspace_owned_mouse = true;
+        } else {
+          workspace_drag_ = 3;
+          workspace_drag_grab_ = x_frame(mouse.x);
+          workspace_drag_in_ = cur_in;
+          workspace_drag_out_ = cur_out;
+        }
       }
+    }
+
+    if (workspace_drag_ != 0) {
+      workspace_owned_mouse = true;
+      const int f = x_frame(mouse.x);
+      int next_in = settings_.video.range == ExportRange::Custom ? settings_.video.in : workspace_drag_in_;
+      int next_out = settings_.video.range == ExportRange::Custom ? settings_.video.out : workspace_drag_out_;
+      if (workspace_drag_ == 1) {
+        next_out = std::clamp(workspace_drag_out_, 1, max_frame);
+        next_in = std::clamp(f, 0, next_out - 1);
+        workspace_guide_a = next_in;
+      } else if (workspace_drag_ == 2) {
+        next_in = std::clamp(workspace_drag_in_, 0, max_frame - 1);
+        next_out = std::clamp(f, next_in + 1, max_frame);
+        workspace_guide_a = next_out;
+      } else if (workspace_drag_ == 3) {
+        const int span = std::max(1, workspace_drag_out_ - workspace_drag_in_);
+        const int delta = f - workspace_drag_grab_;
+        next_in = std::clamp(workspace_drag_in_ + delta, 0, std::max(0, max_frame - span));
+        next_out = std::min(max_frame, next_in + span);
+        workspace_guide_a = next_in;
+        workspace_guide_b = next_out;
+      }
+      settings_.video.range = ExportRange::Custom;
+      settings_.video.in = next_in;
+      settings_.video.out = next_out;
+      SyncWorkspaceLoop();
+      ImGui::SetMouseCursor(workspace_drag_ == 3 ? ImGuiMouseCursor_Hand : ImGuiMouseCursor_ResizeEW);
+      if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        workspace_drag_ = 0;
+        ChangeSettings(settings_);
+      }
+    } else if (on_left || on_right || on_bar) {
+      workspace_owned_mouse = true;
+      ImGui::SetMouseCursor(on_bar ? ImGuiMouseCursor_Hand : ImGuiMouseCursor_ResizeEW);
+    }
+
+    // Recompute drawn coordinates after any live drag update so the bar moves with 0-frame lag.
+    const bool draw_shown = settings_.video.range == ExportRange::Custom || (export_open_ && band.shown);
+    if (draw_shown) {
+      const int d_in = settings_.video.range == ExportRange::Custom
+                           ? std::clamp(settings_.video.in, 0, max_frame - 1)
+                           : cur_in;
+      const int d_out = settings_.video.range == ExportRange::Custom
+                            ? std::clamp(settings_.video.out, d_in + 1, max_frame)
+                            : cur_out;
+      const float dx0 = frame_x(d_in);
+      const float dx1 = std::max(dx0 + px(4), frame_x(d_out));
+      const ImU32 shade = Hex(0x000000, 90);
+      if (dx0 > lane_x) list->AddRectFilled(ImVec2(lane_x, top), ImVec2(dx0, bottom), shade);
+      if (dx1 < lane_x + lane_w) list->AddRectFilled(ImVec2(dx1, top), ImVec2(lane_x + lane_w, bottom), shade);
+      const ImU32 accent = color::Accent();
+      const bool bar_hot = workspace_drag_ == 3 || on_bar;
+      const bool left_hot = workspace_drag_ == 1 || on_left;
+      const bool right_hot = workspace_drag_ == 2 || on_right;
+      list->AddRectFilled(ImVec2(dx0, bottom - px(5.5f)), ImVec2(dx1, bottom - Pixel()),
+                          WithAlpha(accent, bar_hot ? 220u : (band.ok || settings_.video.range == ExportRange::Custom) ? 160u : 80u));
+      const float cap = std::max(2.0f, px(3));
+      const ImU32 left_col = left_hot ? Blend(accent, IM_COL32_WHITE, 0.45f) : accent;
+      const ImU32 right_col = right_hot ? Blend(accent, IM_COL32_WHITE, 0.45f) : accent;
+      list->AddRectFilled(ImVec2(dx0 - Pixel(), top), ImVec2(dx0 + cap, bottom), left_col, px(1.5f));
+      list->AddRectFilled(ImVec2(dx1 - cap, top), ImVec2(dx1 + Pixel(), bottom), right_col, px(1.5f));
+      // Subtle inward bracket tabs at the foot of each handle so users immediately recognize them as draggable.
+      list->AddRectFilled(ImVec2(dx0, bottom - px(9)), ImVec2(dx0 + px(6), bottom - Pixel()), left_col, px(1.5f));
+      list->AddRectFilled(ImVec2(dx1 - px(6), bottom - px(9)), ImVec2(dx1, bottom - Pixel()), right_col, px(1.5f));
+      boxes_["workspace-in"] = Rect{dx0 - hit_half, top, hit_half * 2.0f, bottom - top};
+      boxes_["workspace-out"] = Rect{dx1 - hit_half, top, hit_half * 2.0f, bottom - top};
+      boxes_["workspace-bar"] = Rect{dx0 + hit_half, bottom - bar_h, std::max(0.0f, dx1 - dx0 - hit_half * 2.0f), bar_h};
+      if (left_hot || right_hot || bar_hot) {
+        char tip[160];
+        const double dur = static_cast<double>(d_out - d_in) / static_cast<double>(fps);
+        std::snprintf(tip, sizeof(tip), "Workspace %s - %s (%.2f s · auto-loops). Drag handles, slide bar, or double-click to clear.",
+                      FormatTimecode(d_in, fps).c_str(), FormatTimecode(d_out, fps).c_str(), dur);
+        Tooltip(tip, left_hot ? "I" : right_hot ? "O" : "");
+      }
+    } else if (on_left || on_right) {
+      // Subtle hover hint at the timeline edges when no custom workspace is set yet.
+      const ImU32 accent = WithAlpha(color::Accent(), 200u);
+      const float hx = on_left ? lane_x : lane_x + lane_w;
+      list->AddRectFilled(ImVec2(hx - px(2), top), ImVec2(hx + px(2), bottom), accent, px(1.5f));
+      Tooltip(on_left ? "Drag to set workspace In (auto-loops at Out)" : "Drag to set workspace Out (auto-loops to In)",
+              on_left ? "I" : "O");
     }
   }
 
@@ -2421,15 +2532,17 @@ void DirectorUi::DrawTimeline() {
     }
     list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(area.x + px(14), body_top + px(5)), color::kTextFaint, "Tracks");
 
-    // Scrub by dragging in the ruler.
-    ImGui::SetCursorScreenPos(ImVec2(area.x + header, body_top));
-    ImGui::InvisibleButton("##ruler", ImVec2(area.w - header, ruler));
-    if (ImGui::IsItemActive()) {
-      scrubbing_ = true;
-      StopPlayback();
-      doc_->SetPlayhead(x_frame(ImGui::GetIO().MousePos.x));
+    // Scrub by dragging in the ruler (yields when a workspace In/Out handle or bar is grabbed).
+    if (!workspace_owned_mouse) {
+      ImGui::SetCursorScreenPos(ImVec2(area.x + header, body_top));
+      ImGui::InvisibleButton("##ruler", ImVec2(area.w - header, ruler));
+      if (ImGui::IsItemActive()) {
+        scrubbing_ = true;
+        StopPlayback();
+        doc_->SetPlayhead(x_frame(ImGui::GetIO().MousePos.x));
+      }
+      if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
     }
-    if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
   }
 
   // Rows scroll; the ruler does not.
@@ -3005,6 +3118,16 @@ void DirectorUi::DrawTimeline() {
   if (snap_line_ >= 0 && (clip_drag_ != 0 || walk_bar_item_ != 0 || drive_bar_item_ != 0 || cue_drag_item_ != 0)) {
     const float guide_x = frame_x(snap_line_);
     rows->AddLine(ImVec2(guide_x, clip_min.y), ImVec2(guide_x, clip_min.y + rows_height), WithAlpha(color::Accent(), 170),
+                  std::max(1.0f, Pixel()));
+  }
+  if (workspace_guide_a >= 0) {
+    const float gx = frame_x(workspace_guide_a);
+    rows->AddLine(ImVec2(gx, clip_min.y), ImVec2(gx, clip_min.y + rows_height), WithAlpha(color::Accent(), 190),
+                  std::max(1.0f, Pixel()));
+  }
+  if (workspace_guide_b >= 0) {
+    const float gx = frame_x(workspace_guide_b);
+    rows->AddLine(ImVec2(gx, clip_min.y), ImVec2(gx, clip_min.y + rows_height), WithAlpha(color::Accent(), 190),
                   std::max(1.0f, Pixel()));
   }
   rows->AddRectFilled(ImVec2(head_x - head_w * 2.5f, clip_min.y), ImVec2(head_x + head_w * 2.5f, clip_min.y + rows_height),
