@@ -1084,6 +1084,7 @@ std::string Time(const Context& context, const Tokens& t) {
       .Raw("game", Number(state.game))
       .Raw("value", Number(state.value))
       .Raw("timescale", Number(state.timescale))
+      .Raw("emitter_factor", Number(state.emitter_factor))
       .Done();
 }
 
@@ -1436,7 +1437,7 @@ std::string Rest(const Tokens& t, size_t from) {
 // into a video file: its size, rate and frames counted by decoding them; one of its frames as a
 // PNG beside it; how much two of its frames differ (the mean over every pixel and channel, 0 to 1).
 std::string VideoCommand(const Tokens& t) {
-  const std::string usage = "usage: video export [preset|range|in|out|fps|height|format|quality|interface|settle|supersample=<value> ...] [path] | video state | video cancel | video info <path> | "
+  const std::string usage = "usage: video export [preset|range|in|out|fps|height|format|quality|interface|settle|supersample|depth|matte=<value> ...] [path] | video state | video cancel | video info <path> | "
                             "video frame <n> <path> | video diff <a> <b> <path>";
   if (t.size() < 2) return protocol::Error(usage);
   std::string error;
@@ -1528,9 +1529,13 @@ std::string VideoCommand(const Tokens& t) {
       .Raw("ms_read", Number(static_cast<float>(video.ms_read)))
       .Raw("ms_resize", Number(static_cast<float>(video.ms_resize)))
       .Raw("ms_write", Number(static_cast<float>(video.ms_write)))
-      // Frames taken before every vehicle on a drive was in its place, of those that had any.
+      // Frames taken before every vehicle on a drive or actor was in its place.
       .U64("vehicle_lag", director::VideoVehicleLag())
       .U64("vehicle_frames", director::VideoVehicleFrames())
+      .U64("actor_lag", director::VideoActorLag())
+      .U64("actor_frames", director::VideoActorFrames())
+      .Bool("level_blasted", video.level_blasted)
+      .U64("blast_count", video.blast_count)
       .Done();
 }
 
@@ -1710,11 +1715,110 @@ std::string FilmActor(const Tokens& t) {
   return Reply().Bool("ok", true).U64("item", static_cast<uint64_t>(id)).Done();
 }
 
+// film look list | key <channel> <frame> <value> [ease] | unkey <channel> <frame> | clear [channel] | autofocus <actor|off>
+std::string FilmLook(const Tokens& t) {
+  const std::string usage = "usage: film look list | film look key <dof-focus|dof-blur|exposure|fade> <frame> <value> [ease] | "
+                            "film look unkey <channel> <frame> | film look clear [channel] | film look autofocus <actor|off>";
+  if (t.size() < 3) return protocol::Error(usage);
+  std::string error;
+  const std::string& sub = t[2];
+  if (sub == "key" && (t.size() == 6 || t.size() == 7)) {
+    LookChannel ch = LookChannel::DofFocus;
+    int frame = 0;
+    float value = 0;
+    KeyEase ease = KeyEase::Smooth;
+    if (!LookChannelFromName(t[3], &ch)) return protocol::Error("unknown look channel: " + t[3]);
+    if (!ParseFrame(t[4], &frame)) return protocol::Error("not a frame: " + t[4]);
+    if (!ParseNumber(t[5], &value)) return protocol::Error("not a number: " + t[5]);
+    if (t.size() == 7 && !KeyEaseFromName(t[6], &ease)) return protocol::Error("not an ease: " + t[6]);
+    if (!director::SetLookCurveKey(ch, frame, value, ease, &error)) return protocol::Error(error);
+  } else if (sub == "unkey" && t.size() == 5) {
+    LookChannel ch = LookChannel::DofFocus;
+    int frame = 0;
+    if (!LookChannelFromName(t[3], &ch)) return protocol::Error("unknown look channel: " + t[3]);
+    if (!ParseFrame(t[4], &frame)) return protocol::Error("not a frame: " + t[4]);
+    if (!director::RemoveLookCurveKey(ch, frame, &error)) return protocol::Error(error);
+  } else if (sub == "clear" && (t.size() == 3 || t.size() == 4)) {
+    LookChannel ch = LookChannel::DofFocus;
+    if (t.size() == 4 && !LookChannelFromName(t[3], &ch)) return protocol::Error("unknown look channel: " + t[3]);
+    if (!director::ClearLookCurve(t.size() == 3, ch, &error)) return protocol::Error(error);
+  } else if (sub == "autofocus" && t.size() == 4) {
+    int actor = 0;
+    if (t[3] != "off" && t[3] != "0") {
+      if (!ParseFrame(t[3], &actor) || actor <= 0) return protocol::Error("not an actor id or off: " + t[3]);
+    }
+    if (!director::SetLookAutoFocus(actor, &error)) return protocol::Error(error);
+  } else if (sub != "list" || t.size() != 3) {
+    return protocol::Error(usage);
+  }
+  const director::LookCurvesState state = director::LookCurves();
+  auto keys_json = [](const std::vector<LookKey>& keys) {
+    std::string out = "[";
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (i) out.push_back(',');
+      out += Reply()
+                 .U64("frame", static_cast<uint64_t>(keys[i].frame))
+                 .Raw("value", Number(keys[i].value))
+                 .Str("ease", KeyEaseName(keys[i].ease))
+                 .Done();
+    }
+    out.push_back(']');
+    return out;
+  };
+  return Reply()
+      .Bool("ok", true)
+      .U64("autofocus", static_cast<uint64_t>(std::max(0, state.dof_focus_actor)))
+      .Raw("dof_focus", keys_json(state.dof_focus))
+      .Raw("dof_blur", keys_json(state.dof_blur))
+      .Raw("exposure", keys_json(state.exposure))
+      .Raw("fade", keys_json(state.fade))
+      .Done();
+}
+
+// film ramp list | key <frame> <speed> [ease] | unkey <frame> | clear
+std::string FilmRamp(const Tokens& t) {
+  const std::string usage = "usage: film ramp list | film ramp key <frame> <0.05 to 4> [ease] | "
+                            "film ramp unkey <frame> | film ramp clear";
+  if (t.size() < 3) return protocol::Error(usage);
+  std::string error;
+  const std::string& sub = t[2];
+  if (sub == "key" && (t.size() == 5 || t.size() == 6)) {
+    int frame = 0;
+    float speed = 1.0f;
+    KeyEase ease = KeyEase::Smooth;
+    if (!ParseFrame(t[3], &frame)) return protocol::Error("not a frame: " + t[3]);
+    if (!ParseNumber(t[4], &speed)) return protocol::Error("not a speed: " + t[4]);
+    if (t.size() == 6 && !KeyEaseFromName(t[5], &ease)) return protocol::Error("not an ease: " + t[5]);
+    if (!director::SetSpeedRampKey(frame, speed, ease, &error)) return protocol::Error(error);
+  } else if (sub == "unkey" && t.size() == 4) {
+    int frame = 0;
+    if (!ParseFrame(t[3], &frame)) return protocol::Error("not a frame: " + t[3]);
+    if (!director::RemoveSpeedRampKey(frame, &error)) return protocol::Error(error);
+  } else if (sub == "clear" && t.size() == 3) {
+    if (!director::ClearSpeedRamp(&error)) return protocol::Error(error);
+  } else if (sub != "list" || t.size() != 3) {
+    return protocol::Error(usage);
+  }
+  const director::LookCurvesState state = director::LookCurves();
+  std::string list = "[";
+  for (size_t i = 0; i < state.speed.size(); ++i) {
+    if (i) list.push_back(',');
+    list += Reply()
+                .U64("frame", static_cast<uint64_t>(state.speed[i].frame))
+                .Raw("speed", Number(state.speed[i].speed))
+                .Str("ease", KeyEaseName(state.speed[i].ease))
+                .Done();
+  }
+  list.push_back(']');
+  return Reply().Bool("ok", true).Raw("active", Number(state.active_ramp)).Raw("keys", list).Done();
+}
+
 std::string FilmCommand(const Tokens& t) {
   const std::string usage = "usage: film state | film key | film unkey [frame] | film playhead <frame> | "
                             "film play [cinematic] | film stop | film pause | film clear | film length <frames> | "
                             "film move <from> <to> | film ease <frame> <smooth|ease|ease-in|ease-out|linear|hold> | "
-                            "film speed <0.05 to 4> | film view camera|free | film clip list|add|remove | "
+                            "film speed <0.05 to 4> | film view camera|free | film reset-stage | film clip list|add|remove | "
+                            "film look list|key|unkey|clear|autofocus | film ramp list|key|unkey|clear | "
                             "film walk ... | film light list|add|key|use|remove | "
                             "film vehicle list|add|move|turn|version|show|remove | "
                             "film drive list|add|points|speed|seconds|start|curve|rolling|lift|remove|at|clashes|take ... | "
@@ -1722,6 +1826,8 @@ std::string FilmCommand(const Tokens& t) {
                             "film actor <x> <y> <z> [degrees]";
   if (t.size() < 2) return protocol::Error(usage);
   if (t[1] == "clip") return FilmClips(t);
+  if (t[1] == "look") return FilmLook(t);
+  if (t[1] == "ramp") return FilmRamp(t);
   if (t[1] == "rig") return FilmRig(t);
   if (t[1] == "actor") return FilmActor(t);
   if (t[1] == "walk") return walk_commands::Film(t);
@@ -1761,6 +1867,15 @@ std::string FilmCommand(const Tokens& t) {
     director::TogglePlay();
   } else if (verb == "clear" && t.size() == 2) {
     director::Clear();
+  } else if (verb == "reset-stage" && t.size() == 2) {
+    const std::string note = director::ResetStage();
+    const ui::VideoNow v = director::VideoState();
+    return Reply()
+        .Bool("ok", true)
+        .Bool("level_blasted", v.level_blasted)
+        .U64("blast_count", v.blast_count)
+        .Str("note", note)
+        .Done();
   } else if (verb == "length" && t.size() == 3) {
     if (!ParseFrame(t[2], &a)) return protocol::Error("not a number of frames: " + t[2]);
     done = director::SetLength(a, &error);
@@ -2026,6 +2141,7 @@ std::string StageCommand(const Tokens& t) {
         .U64("spawners", s.spawners)
         .U64("cues", s.cues)
         .U64("warping", s.warping)
+        .U64("host_pool", s.host_pool)
         .Raw("seconds", Number(static_cast<float>(s.seconds)))
         .Str("error", s.error)
         .Raw("swaps", SwapList())
@@ -2389,7 +2505,7 @@ std::string GroundCommand(const Tokens& t) {
 std::string Actor(const Tokens& t) {
   const std::string usage =
       "usage: actor list | actor soldiers | actor frame <soldier id> | actor show <actor> | actor hide <actor> | "
-      "actor mark <actor> <x> <y> <z> | actor face <actor> <degrees> | actor free <actor> | "
+      "actor mark <actor> <x> <y> <z> | actor face <actor> <degrees> | actor aim <actor> <target|off|x y z> | actor free <actor> | "
       "actor perform <actor> <cue number | clip path> | actor where <actor> | actor duplicate <actor> | "
       "actor shift <actor> <frames, below 0 for earlier> | actor recast <actor> <kind number, stage kinds>";
   std::string error;
@@ -2450,6 +2566,26 @@ std::string Actor(const Tokens& t) {
       return protocol::Error(usage);
     }
     if (!director::FaceActor(static_cast<int>(item), degrees, &error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Done();
+  }
+  if ((t.size() == 4 || t.size() == 6) && t[1] == "aim") {
+    uint64_t item = 0;
+    if (!protocol::ParseU64(t[2], &item) || item > 0x7FFFFFFF) return protocol::Error(usage);
+    if (t.size() == 4) {
+      int target = 0;
+      if (t[3] != "off" && t[3] != "0") {
+        uint64_t tid = 0;
+        if (!protocol::ParseU64(t[3], &tid) || tid == 0 || tid > 0x7FFFFFFF) return protocol::Error(usage);
+        target = static_cast<int>(tid);
+      }
+      if (!director::AimActor(static_cast<int>(item), target, nullptr, &error)) return protocol::Error(error);
+    } else {
+      float pt[3] = {};
+      for (int i = 0; i < 3; ++i) {
+        if (!ParseNumber(t[3 + static_cast<size_t>(i)], &pt[i])) return protocol::Error(usage);
+      }
+      if (!director::AimActor(static_cast<int>(item), 0, pt, &error)) return protocol::Error(error);
+    }
     return Reply().Bool("ok", true).Done();
   }
   if (t.size() == 3 && t[1] == "free") {

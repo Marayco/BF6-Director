@@ -89,7 +89,8 @@ ExportSource DirectorUi::ExportSourceNow() const {
 
 void DirectorUi::DrawExportDialog() {
   if (!export_open_) return;
-  if (host_->VideoState().busy) {
+  const VideoNow video = host_->VideoState();
+  if (video.busy) {
     export_open_ = false;
     return;
   }
@@ -99,10 +100,12 @@ void DirectorUi::DrawExportDialog() {
   const bool mp4 = chosen.format == ExportFormat::Mp4;
   const bool custom = chosen.range == ExportRange::Custom;
   const bool larger = host_->StillState().supersample;   // drawing larger needs the game's settings
-  const int rows = 7 + (custom ? 2 : 0) + (mp4 ? 1 : 0);
+  const bool blasted = video.level_blasted;
+  const int rows = 9 + (custom ? 2 : 0) + (mp4 ? 1 : 0);
   const float strip = px(46);
   const float width = px(440);
-  const float height = strip + px(10) + px(34) * static_cast<float>(rows) + px(12) + px(40) + px(32) + px(18);
+  const float blast_extra = blasted ? px(34) : 0.0f;
+  const float height = strip + px(10) + px(34) * static_cast<float>(rows) + px(12) + blast_extra + px(40) + px(32) + px(18);
   // Beside the outliner, over the top of the picture, as the other small windows are.
   const ImVec2 anchor((layout_.left.w > 0 ? layout_.left.right() : 0.0f) + px(10) + width, layout_.picture.y + px(10));
   Rect content;
@@ -184,12 +187,21 @@ void DirectorUi::DrawExportDialog() {
     }
     row();
     ToggleField("Hide the HUD", &chosen.hide_interface);
+    row();
+    ToggleField("Depth pass (DLSS)", &chosen.pass_depth);
+    row();
+    ToggleField("Matte / clean pass", &chosen.pass_matte);
     row_width_ = page_width;
     label_share_ = page_share;
 
-    // What will be made, or why not; then Export.
+    // What will be made, or why not; blast warning when prior explosions damaged walls; then Export.
     ImDrawList* list = ImGui::GetWindowDrawList();
-    const float y = ImGui::GetCursorScreenPos().y + px(8);
+    float y = ImGui::GetCursorScreenPos().y + px(8);
+    if (blasted) {
+      list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(content.x, y), color::Accent(),
+                    "Level has blast damage: reload checkpoint for pristine walls before final export.", nullptr, content.w);
+      y += px(34);
+    }
     const std::string line = ExportSummary(plan);
     list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(content.x, y), plan.ok ? color::kTextDim : color::kRecord,
                   line.c_str(), nullptr, content.w);

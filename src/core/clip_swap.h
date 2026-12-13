@@ -73,6 +73,7 @@ struct HostChoice {
   bool mine = false;         // he is at it
   int others = 0;            // other soldiers of the film's at it: they would play the clip too
   bool level_plays = false;  // a soldier of the level plays it now: he would play the clip too
+  bool preferred = true;     // false for overflow single-part hosts used only when clean hosts fill up
 };
 // The host he is at, while nobody else of the film's is at it; else the first that nobody plays; else
 // the first only the level plays. Never one another of the film's is at, his own included: that one

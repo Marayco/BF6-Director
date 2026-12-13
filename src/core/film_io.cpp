@@ -202,6 +202,10 @@ Value ItemValue(const Item& item) {
   out.Set("marked", Value::Bool(item.marked));
   out.Set("heading", Value::Number(item.heading));
   out.Set("faced", Value::Bool(item.faced));
+  if (item.kind == ItemKind::Actor) {
+    if (item.aim_target > 0) out.Set("aim_target", Value::Number(item.aim_target));
+    if (item.aim_has_point) out.Set("aim_point", Numbers(item.aim_point, 3));
+  }
   out.Set("kit", Value::String(item.kit));
   // Only an item that has walks writes them: a film without any is written as before walks were.
   if (!item.walks.empty()) out.Set("walks", WalksValue(item.walks));
@@ -224,6 +228,30 @@ Value ItemValue(const Item& item) {
   return out;
 }
 
+Value LookKeysValue(const std::vector<LookKey>& keys) {
+  Value list = Value::Array();
+  for (const LookKey& k : keys) {
+    Value one = Value::Object();
+    one.Set("frame", Value::Number(k.frame));
+    one.Set("value", Value::Number(k.value));
+    if (k.ease != KeyEase::Smooth) one.Set("ease", Value::String(KeyEaseName(k.ease)));
+    list.Push(std::move(one));
+  }
+  return list;
+}
+
+Value SpeedKeysValue(const std::vector<SpeedKey>& keys) {
+  Value list = Value::Array();
+  for (const SpeedKey& k : keys) {
+    Value one = Value::Object();
+    one.Set("frame", Value::Number(k.frame));
+    one.Set("speed", Value::Number(k.speed));
+    if (k.ease != KeyEase::Smooth) one.Set("ease", Value::String(KeyEaseName(k.ease)));
+    list.Push(std::move(one));
+  }
+  return list;
+}
+
 Value ShotValue(const Shot& shot) {
   Value out = Value::Object();
   out.Set("id", Value::Number(shot.id));
@@ -233,6 +261,18 @@ Value ShotValue(const Shot& shot) {
   Value entries = Value::Array();
   for (const Item& item : shot.items) entries.Push(ItemValue(item));
   out.Set("items", std::move(entries));
+  const bool has_look = !shot.dof_focus_keys.empty() || !shot.dof_blur_keys.empty() ||
+                        !shot.exposure_keys.empty() || !shot.fade_keys.empty();
+  if (has_look) {
+    Value look = Value::Object();
+    if (!shot.dof_focus_keys.empty()) look.Set("dof-focus", LookKeysValue(shot.dof_focus_keys));
+    if (!shot.dof_blur_keys.empty()) look.Set("dof-blur", LookKeysValue(shot.dof_blur_keys));
+    if (!shot.exposure_keys.empty()) look.Set("exposure", LookKeysValue(shot.exposure_keys));
+    if (!shot.fade_keys.empty()) look.Set("fade", LookKeysValue(shot.fade_keys));
+    out.Set("look_keys", std::move(look));
+  }
+  if (!shot.speed_keys.empty()) out.Set("speed_keys", SpeedKeysValue(shot.speed_keys));
+  if (shot.dof_focus_actor > 0) out.Set("dof_focus_actor", Value::Number(shot.dof_focus_actor));
   return out;
 }
 
@@ -490,6 +530,14 @@ void ReadItem(const Value& object, Item* item) {
   item->marked = BoolField(object, "marked", defaults.marked);
   item->heading = FloatField(object, "heading", defaults.heading);
   item->faced = BoolField(object, "faced", defaults.faced);
+  if (item->kind == ItemKind::Actor) {
+    item->aim_target = std::max(0, IntField(object, "aim_target", 0));
+    const std::vector<Value>& aim_pt = ListField(object, "aim_point");
+    if (aim_pt.size() == 3 && std::all_of(aim_pt.begin(), aim_pt.end(), [](const Value& v) { return v.is_number(); })) {
+      item->aim_has_point = true;
+      for (int i = 0; i < 3; ++i) item->aim_point[i] = ToFloat(&aim_pt[static_cast<size_t>(i)], 0.0f);
+    }
+  }
   item->kit = TextField(object, "kit");
   ReadWalks(object, item);
   // Only a vehicle drives: drives on any other item are left out.
@@ -542,16 +590,26 @@ void GiveIds(Film* film) {
 }
 
 // A camera works with an actor of its own shot: one whose actor is not one is a camera of its own.
+// Likewise an actor's aim_target must reference another item of its own shot.
 void Rigs(Film* film) {
   for (Shot& shot : film->shots) {
-    for (Item& camera : shot.items) {
-      if (camera.kind != ItemKind::Camera || camera.subject == 0) continue;
-      const bool actor = std::any_of(shot.items.begin(), shot.items.end(), [&](const Item& item) {
-        return item.id == camera.subject && item.kind == ItemKind::Actor;
-      });
-      if (!actor) {
-        camera.subject = 0;
-        camera.rig = CameraRig::Own;
+    for (Item& item : shot.items) {
+      if (item.kind == ItemKind::Camera && item.subject != 0) {
+        const bool actor = std::any_of(shot.items.begin(), shot.items.end(), [&](const Item& other) {
+          return other.id == item.subject && other.kind == ItemKind::Actor;
+        });
+        if (!actor) {
+          item.subject = 0;
+          item.rig = CameraRig::Own;
+        }
+      } else if (item.kind == ItemKind::Actor && item.aim_target != 0) {
+        const bool valid = item.aim_target != item.id &&
+                           std::any_of(shot.items.begin(), shot.items.end(), [&](const Item& other) {
+                             return other.id == item.aim_target &&
+                                    (other.kind == ItemKind::Actor || other.kind == ItemKind::Vehicle ||
+                                     other.kind == ItemKind::Camera);
+                           });
+        if (!valid) item.aim_target = 0;
       }
     }
   }
@@ -637,6 +695,34 @@ bool FilmFromText(std::string_view text, Film* film, std::string* error, std::st
       if (!item.keys.empty() && item.keys.back() >= shot.length) shot.length = item.keys.back() + 1;
       shot.items.push_back(std::move(item));
     }
+    // Optional keyframeable Look & Speed-Ramp curves (backward-compatible).
+    const auto read_look_list = [&](const Value& obj, std::string_view key, LookChannel ch, std::vector<LookKey>* dst) {
+      for (const Value& entry : ListField(obj, key)) {
+        if (!entry.is_object()) continue;
+        const int f = std::max(0, IntField(entry, "frame", 0));
+        const float val = ClampLookValue(ch, FloatField(entry, "value", 0.0f));
+        KeyEase ease = KeyEase::Smooth;
+        if (const Value* e = entry.Find("ease"); e && e->is_string()) KeyEaseFromName(e->as_string(), &ease);
+        SetLookKey(dst, f, val, ease);
+        if (f >= shot.length) shot.length = f + 1;
+      }
+    };
+    if (const Value* look = shot_value.Find("look_keys"); look && look->is_object()) {
+      read_look_list(*look, "dof-focus", LookChannel::DofFocus, &shot.dof_focus_keys);
+      read_look_list(*look, "dof-blur", LookChannel::DofBlur, &shot.dof_blur_keys);
+      read_look_list(*look, "exposure", LookChannel::Exposure, &shot.exposure_keys);
+      read_look_list(*look, "fade", LookChannel::Fade, &shot.fade_keys);
+    }
+    for (const Value& entry : ListField(shot_value, "speed_keys")) {
+      if (!entry.is_object()) continue;
+      const int f = std::max(0, IntField(entry, "frame", 0));
+      const float spd = ClampRampSpeed(FloatField(entry, "speed", 1.0f));
+      KeyEase ease = KeyEase::Smooth;
+      if (const Value* e = entry.Find("ease"); e && e->is_string()) KeyEaseFromName(e->as_string(), &ease);
+      SetSpeedKey(&shot.speed_keys, f, spd, ease);
+      if (f >= shot.length) shot.length = f + 1;
+    }
+    shot.dof_focus_actor = std::max(0, IntField(shot_value, "dof_focus_actor", 0));
     result.shots.push_back(std::move(shot));
   }
   GiveIds(&result);

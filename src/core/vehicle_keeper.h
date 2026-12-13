@@ -55,6 +55,9 @@ inline constexpr float kMotionWorldScale = 0.28f;
 float MotionWorldScale(float world, float speed, bool needs_motion);
 // Keep distance rolled per frame unchanged when the solver runs faster than the film.
 double WheelRateFactor(float requested, float actual);
+// Keep explosion/fire/smoke emitters advancing at film time when SimulationTime is floored at
+// kMotionWorldScale (e.g. 0.25x slow-mo or 60 fps / supersampled exports where requested < 0.28).
+float EmitterRateFactor(float requested, float actual);
 
 // How the keeper holds a vehicle that has a track: Moving, placed at its track's pose every few
 // milliseconds and spared the rules of a vehicle at rest; Still, held as one on its mark is, at its
@@ -91,7 +94,9 @@ struct ExportPositionCorrection {
   float offset[3] = {};
   uint64_t epoch = 0;
   int64_t next_sample = 0;
+  int stale_misses = 0;
   void Begin(uint64_t frame_epoch, int64_t now_ns);
+  void Defer(int64_t now_ns);
   void Observe(const float wanted[3], const float actual[3], int64_t now_ns, bool flies = true);
 };
 bool VehiclePosedWithin(const float wanted[3], const float wanted_turn[4], const float place[3], const float turn[4],

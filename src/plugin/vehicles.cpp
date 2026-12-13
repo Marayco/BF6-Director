@@ -83,6 +83,10 @@ constexpr double kRescanSeconds = 30.0;       // a level without a vehicle spawn
 constexpr size_t kMostInCatalog = 4096;
 
 std::atomic<bool> g_supported{false};
+std::atomic<bool> g_level_blasted{false};
+std::atomic<uint64_t> g_blast_count{0};
+std::atomic<bool> g_level_reset{false};
+std::atomic<bool> g_clear_emitters{false};
 
 bool Plausible(uintptr_t pointer) { return pointer >= 0x10000 && pointer < 0x7FFFFFFF0000ull && (pointer & 7) == 0; }
 
@@ -1040,8 +1044,9 @@ void WriteSteering(Record* record, uintptr_t vehicle, float steer) {
 // Drives a rotorcraft's rotors directly through its motion machine's float "RPM" (core/vehicle_engine.h):
 // smoothly ramps up to kRotorRpm when on and down to 0 when off, both at rest and in flight, without
 // setting DriverOccupied (which wakes an airborne helicopter and latches its engine awake, live 2026-12-10).
-// Scaled by `sim_scale` so spin-up/down matches film time in slow-mo and frame-by-frame video export.
-void DriveEngine(Record* record, uintptr_t vehicle, double now, bool running, double sim_scale) {
+// Scaled by `sim_scale` so spin-up/down matches film time in slow-mo; during frame-stepped export
+// (`exporting`), snaps deterministically to governed RPM independent of wall-clock render speed.
+void DriveEngine(Record* record, uintptr_t vehicle, double now, bool running, double sim_scale, bool exporting = false) {
   if (!record->rotors || !vehicle || record->destroyed) return;
   const uintptr_t body = ResolveParams(record, vehicle);
   if (!body) return;
@@ -1049,7 +1054,7 @@ void DriveEngine(Record* record, uintptr_t vehicle, double now, bool running, do
   record->rpm_at = now;
   if (!record->params.rpm.found()) return;
   const float target = record->engine ? GovernedRpm(0.0f) : 0.0f;
-  record->rpm = EngineRpmAfter(record->rpm, target, dt);
+  record->rpm = exporting ? target : EngineRpmAfter(record->rpm, target, dt);
   const float drive = record->track ? record->track->RotorDrive(record->clock_frame) : 1.0f;
   const float visible = running ? record->rpm * drive : 0.0f;
   if (record->engine || visible > 0.0f || record->rotor_rpm > 0.0f) {
@@ -1600,8 +1605,13 @@ void Look(Record* record, const Pose& pose, const VehicleClock& clock, int64_t n
   for (int i = 0; i < 3; ++i) record->read_at[i] = at[i];
   for (int i = 0; i < 4; ++i) record->read_turn[i] = turn[i];
   record->posed = VehiclePosedWithin(pose.position, pose.turn, at, turn);
-  if (clock.exporting && record->track && record->export_position.epoch == clock.epoch && record->lift_at <= 0)
-    record->export_position.Observe(pose.position, at, now_ns, record->track->flies);
+  if (clock.exporting && record->track && record->export_position.epoch == clock.epoch && record->lift_at <= 0) {
+    if (world_time::Get().stopped()) {
+      record->export_position.Defer(now_ns);
+    } else {
+      record->export_position.Observe(pose.position, at, now_ns, record->track->flies);
+    }
+  }
   if (record->posed) record->posed_epoch = std::max(record->posed_epoch, clock.epoch);
   const double rate = now_ns - clock.wall_ns <= kClockReachNs ? clock.rate : 0.0;
   if (!record->moving || rate <= 0 || !record->track) {
@@ -1675,8 +1685,14 @@ bool Pass(const std::vector<Wish>& wishes, const VehicleClock& clock) {
   bool settling = false;
   float flight_scale = 0.0f;
   for (const Wish& w : wishes) {
-    if (!w.track || !w.track->flies || w.wrecked) continue;
     const auto it = g_records.find(w.item);
+    // Any non-wrecked vehicle still missing its live body (e.g. a ground vehicle respawning after
+    // an explosion when returning to frame 0) needs simulation running so spawners update.
+    if (!w.wrecked &&
+        (it == g_records.end() || (!it->second.failed && !it->second.stuck && (!it->second.handle || it->second.destroyed)))) {
+      settling = true;
+    }
+    if (!w.track || !w.track->flies || w.wrecked) continue;
     if (it == g_records.end() || !it->second.handle || it->second.destroyed || it->second.lift_at > 0) {
       settling = true;
       continue;
@@ -1710,7 +1726,8 @@ bool Pass(const std::vector<Wish>& wishes, const VehicleClock& clock) {
     if (!wt.stopped() && !wt.effects_only && r.blast_progress.last > 0) {
       const double dt = r.blast_progress.Step(now, presented, !wish.playing && !clock.exporting);
       const double scale = wt.found && std::isfinite(wt.value) ? std::clamp(static_cast<double>(wt.value), 0.0, 4.0) : 1.0;
-      r.blast_age += dt * scale;
+      const double ef = std::isfinite(wt.emitter_factor) ? std::clamp(static_cast<double>(wt.emitter_factor), 0.0, 1.0) : 1.0;
+      r.blast_age += dt * scale * ef;
     } else {
       r.blast_progress = {now, presented};
     }
@@ -1883,6 +1900,7 @@ bool Pass(const std::vector<Wish>& wishes, const VehicleClock& clock) {
         record.next_try = 0;
         record.note.clear();
         if (!made_one && current_request()) {
+          if (world_time::TimelineFrozen()) world_time::SetTimelineFreeze(false);
           made_one = true;
           log::Trace("spawn f=%.4f id=%d", clock.frame, record.item);
           Make(&record, now, pose);
@@ -1912,6 +1930,7 @@ bool Pass(const std::vector<Wish>& wishes, const VehicleClock& clock) {
                                   clock.frame >= wish.track->moves_from;
       if (g_clearing && !airborne_burst && !g_cleanup.tail.ReadyToRestore(cleanup_scale)) continue;
       if (!made_one && now >= record.next_try && current_request()) {
+        if (world_time::TimelineFrozen()) world_time::SetTimelineFreeze(false);
         made_one = true;   // one at a time: each waits on the game's server thread
         log::Trace("spawn f=%.4f id=%d", clock.frame, record.item);
         Make(&record, now, pose);
@@ -1928,6 +1947,8 @@ bool Pass(const std::vector<Wish>& wishes, const VehicleClock& clock) {
         std::string error;
         log::Trace("burst f=%.4f id=%d cue=%d age=%.4f", clock.frame, record.item, wish.burst_frame, wish.wreck_age);
         if (SendVehicleEvent(VehicleOf(record.handle), record.handle, kDestroyEvent, &error)) {
+          g_level_blasted.store(true, std::memory_order_relaxed);
+          g_blast_count.fetch_add(1, std::memory_order_relaxed);
           ReleaseRotorValue(record.rotor_client);
           record.destroyed = true;
           record.blast_age = 0.0;
@@ -1990,11 +2011,15 @@ bool Pass(const std::vector<Wish>& wishes, const VehicleClock& clock) {
       if (record.track) Look(&record, pose, clock, now_ns);
     }
     const bool rotor_clock = !sim.frozen && VehicleMotionRate(clock, 1, now_ns) > 0.0;
-    DriveEngine(&record, VehicleOf(record.handle), now, rotor_clock, sim.scale);
+    DriveEngine(&record, VehicleOf(record.handle), now, rotor_clock, sim.scale, clock.exporting);
     Uncrew(&record, now);
   }
-  const bool hold = (flight_hold || any_explosion_hold) && !any_explosion_seeking && !g_clearing &&
-                    (g_editor_clock.load() || clock.exporting);
+  // Never freeze SimulationTime during video export: actors and vehicles need the simulation clock
+  // running to pose each exported frame cleanly. If an explosion catches up to its target age early
+  // during a slow matte/supersample export frame, hold ONLY EmitterSystem.TimeScale via effects_only.
+  const bool export_hold_effects = clock.exporting && any_explosion_hold && !any_explosion_seeking && !g_clearing;
+  const bool hold = !clock.exporting && (flight_hold || any_explosion_hold) && !any_explosion_seeking && !g_clearing &&
+                    g_editor_clock.load();
   // A lost aircraft can be replaced halfway through a paused blast. The
   // particle clock can stop at its mark, but pinning the simulation as well
   // would leave the replacement on the road until another seek. Only a
@@ -2022,7 +2047,7 @@ bool Pass(const std::vector<Wish>& wishes, const VehicleClock& clock) {
   else if (preview && any_explosion_seeking) scale = group_ready ? preroll.SeekScale() : 1.0f;
   else if (preview && settling) scale = flight_scale;
   g_seek_scale = scale;
-  world_time::SetTimelineFreeze(hold && !recovering, recovering);
+  world_time::SetTimelineFreeze(hold && !recovering, recovering || export_hold_effects);
   HoldFollowers(now, made_one);
   const bool any_made = std::any_of(g_records.begin(), g_records.end(), [](const auto& r) { return r.second.handle != 0; });
   if (!any_made && !g_held_followers.empty() && wishes.empty()) ResumeFollowers();
@@ -2101,7 +2126,7 @@ bool GlideRound(const VehicleClock& clock, bool* spinning, const std::vector<Wis
       // While flying or spinning, keep the rotor input up to date between the slower keeper passes.
       const WorldSim sim = WorldSimLately(now_ns);
       const bool rotor_clock = !sim.frozen && VehicleMotionRate(clock, 1, now_ns) > 0.0;
-      DriveEngine(&record, vehicle, now, rotor_clock, sim.scale);
+      DriveEngine(&record, vehicle, now, rotor_clock, sim.scale, clock.exporting);
       *spinning = *spinning || rotor_clock;
     }
     if (!record.track || !record.wished || record.stuck || record.destroyed || !vehicle) {
@@ -2220,6 +2245,27 @@ void KeeperThread() {
       g_wake.wait(lock, woken);
     }
     if (g_stop) break;
+    if (g_level_reset.exchange(false)) {
+      lock.unlock();
+      for (auto& [_, record] : g_records) ReleaseRotorValue(record.rotor_client);
+      g_records.clear();
+      g_held_followers.clear();
+      g_crew_asked.clear();
+      g_cleanup = {};
+      g_followers_held_at = -1.0;
+      g_clearing.store(false);
+      g_explosion_seeking.store(false);
+      g_flight_settling.store(false);
+      g_seek_scale = 0.0f;
+      lock.lock();
+      g_shown.clear();
+      g_movers.clear();
+      g_busy = false;
+      g_gliding = false;
+      g_done.notify_all();
+      continue;
+    }
+    const bool do_clear_emitters = g_clear_emitters.exchange(false);
     const bool kicked = g_kicked;
     g_kicked = false;
     const uint64_t serial = g_serial;
@@ -2231,6 +2277,7 @@ void KeeperThread() {
     const VehicleClock pass_clock = g_clock;
     lock.unlock();
     EnsureRotorOverrides();
+    if (do_clear_emitters) ClearExplosionEmitters();
     if (pass_due) {
       log::Trace("pass f=%.4f rate=%.3f serial=%llu count=%zu", pass_clock.frame, pass_clock.rate, serial, wishes.size());
       const bool complete = Pass(wishes, pass_clock);
@@ -2385,6 +2432,32 @@ bool GiveBackAll(int ms) {
   }
 }
 
+bool ResetStage(int ms) {
+  world_time::SetTimelineFreeze(false);
+  world_time::SetPassFreeze(false);
+  const bool gave = GiveBackAll(ms);
+  g_clear_emitters.store(true);
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_kicked = true;
+    g_wake.notify_all();
+  }
+  return gave;
+}
+
+void OnLevelChanged() {
+  g_level_blasted.store(false, std::memory_order_relaxed);
+  g_blast_count.store(0, std::memory_order_relaxed);
+  g_level_reset.store(true);
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_wishes.clear();
+  g_kicked = true;
+  g_wake.notify_all();
+}
+
+bool LevelBlasted() { return g_level_blasted.load(std::memory_order_relaxed); }
+uint64_t BlastCount() { return g_blast_count.load(std::memory_order_relaxed); }
+
 State Get() {
   State state;
   state.supported = g_supported;
@@ -2492,6 +2565,10 @@ bool TellVehicle(int item, const std::string& what, uint32_t* sent, std::string*
     return false;
   }
   if (!SendVehicleEvent(held.vehicle, held.handle, event, error)) return false;
+  if (event == kDestroyEvent) {
+    g_level_blasted.store(true, std::memory_order_relaxed);
+    g_blast_count.fetch_add(1, std::memory_order_relaxed);
+  }
   *sent = event;
   log::Line("vehicles: item %d sent event 0x%08X (vehicle %p)", item, event, reinterpret_cast<void*>(held.vehicle));
   return true;

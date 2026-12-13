@@ -27,6 +27,7 @@ struct State {
   bool effects_only = false;      // a replacement aircraft is still lifting under a paused effect
   float timescale = 1.0f;          // what the scale is multiplied by when written (SetTimescale)
   bool effect_window = false;     // normal simulation under a fast timeline around a burst
+  float emitter_factor = 1.0f;    // EmitterSystem.TimeScale factor keeping particles at true film time
   // The requested clock still drives film poses and wheel travel if the solver needs extra time.
   float motion_scale() const { return held && !stopped() ? scale * timescale : value; }
   bool stopped() const { return frozen || timeline_frozen; }
@@ -77,6 +78,11 @@ void Settle(int milliseconds);
 // vehicle explosion or settled aircraft, without changing the user's World > Frozen setting. Off restores both cleanly.
 void SetTimelineFreeze(bool on, bool effects_only = false);
 bool TimelineFrozen();
+// Instantaneous freeze used exclusively by multi-pass export while capturing a companion matte frame
+// on the exact same film instant (never races with SetTimelineFreeze and never breathes).
+void SetPassFreeze(bool on);
+// Clears cached settings pointers and transient freeze latches when the level reloads or unloads.
+void InvalidateCaches();
 // How it stands. Cheap enough for every frame of the editor: the time scale is read where it
 // was found last, for up to a second and while it reads as one, rather than looked up again.
 State Get();

@@ -989,6 +989,72 @@ void TestARigWithoutItsActorIsItsOwn() {
   }
 }
 
+void TestLookAndSpeedCurvesRoundTrip() {
+  Film film = GameFilm();
+  Shot& shot = film.shots[0];
+  SetLookKey(&shot.dof_focus_keys, 0, 5.0f, KeyEase::Smooth);
+  SetLookKey(&shot.dof_focus_keys, 120, 22.5f, KeyEase::Ease);
+  SetLookKey(&shot.dof_blur_keys, 0, 0.8f, KeyEase::Linear);
+  SetLookKey(&shot.exposure_keys, 60, -1.25f, KeyEase::Hold);
+  SetLookKey(&shot.fade_keys, 0, 1.0f, KeyEase::EaseOut);
+  SetLookKey(&shot.fade_keys, 30, 0.0f, KeyEase::EaseIn);
+  SetSpeedKey(&shot.speed_keys, 0, 1.0f, KeyEase::Ease);
+  SetSpeedKey(&shot.speed_keys, 60, 0.25f, KeyEase::Ease);
+  SetSpeedKey(&shot.speed_keys, 120, 1.0f, KeyEase::Ease);
+  shot.dof_focus_actor = 3;
+
+  const std::string text = FilmToText(film);
+  CHECK(text.find("look_keys") != std::string::npos);
+  CHECK(text.find("speed_keys") != std::string::npos);
+  CHECK(text.find("dof_focus_actor") != std::string::npos);
+  const Film back = Opened(text);
+  CHECK(back.shots.size() == 1);
+  const Shot& out = back.shots[0];
+  CHECK(out.dof_focus_keys.size() == 2 && out.dof_focus_keys[1].frame == 120 && out.dof_focus_keys[1].ease == KeyEase::Ease);
+  CHECK(std::fabs(out.dof_focus_keys[1].value - 22.5f) < 1e-4f);
+  CHECK(out.dof_blur_keys.size() == 1 && out.dof_blur_keys[0].ease == KeyEase::Linear);
+  CHECK(out.exposure_keys.size() == 1 && out.exposure_keys[0].ease == KeyEase::Hold);
+  CHECK(out.fade_keys.size() == 2 && std::fabs(out.fade_keys[0].value - 1.0f) < 1e-4f);
+  CHECK(out.speed_keys.size() == 3 && std::fabs(out.speed_keys[1].speed - 0.25f) < 1e-4f);
+  CHECK(out.dof_focus_actor == 3);
+
+  // A film without curves omits the keys cleanly for backward compatibility.
+  const std::string plain = FilmToText(GameFilm());
+  CHECK(plain.find("look_keys") == std::string::npos);
+  CHECK(plain.find("speed_keys") == std::string::npos);
+  CHECK(plain.find("dof_focus_actor") == std::string::npos);
+}
+
+void TestActorAimTargetRoundTrip() {
+  Film film = GameFilm();
+  Shot& shot = film.shots[0];
+  const int cam_id = shot.items.front().id;
+  Item a = NewItem(3, ItemKind::Actor, "Actor 1");
+  a.aim_target = cam_id;  // Camera 1
+  Item b = NewItem(4, ItemKind::Actor, "Actor 2");
+  b.aim_has_point = true;
+  b.aim_point[0] = 10.0f;
+  b.aim_point[1] = 2.0f;
+  b.aim_point[2] = -5.0f;
+  Item stale = NewItem(5, ItemKind::Actor, "Actor 3");
+  stale.aim_target = 999;  // nonexistent target should clear on load
+  shot.items.push_back(a);
+  shot.items.push_back(b);
+  shot.items.push_back(stale);
+  const std::string text = FilmToText(film);
+  CHECK(text.find("aim_target") != std::string::npos);
+  CHECK(text.find("aim_point") != std::string::npos);
+  const Film back = Opened(text);
+  const auto find = [&](int id) -> const Item* {
+    for (const Item& one : back.shots[0].items)
+      if (one.id == id) return &one;
+    return nullptr;
+  };
+  CHECK(find(3) && find(3)->aim_target == cam_id && !find(3)->aim_has_point);
+  CHECK(find(4) && find(4)->aim_target == 0 && find(4)->aim_has_point && std::fabs(find(4)->aim_point[2] - (-5.0f)) < 1e-4f);
+  CHECK(find(5) && find(5)->aim_target == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -1041,5 +1107,7 @@ int main() {
   TestACamerasRigIsWrittenAndRead();
   TestAFilmFromBeforeRigsFliesItsOwnPaths();
   TestARigWithoutItsActorIsItsOwn();
+  TestLookAndSpeedCurvesRoundTrip();
+  TestActorAimTargetRoundTrip();
   return test::Finish("film_io_tests");
 }

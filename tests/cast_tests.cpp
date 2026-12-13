@@ -1568,5 +1568,18 @@ int main() {
   CHECK(!seek.Waiting(5.5, 30));
   seek.Start(6.0);
   CHECK(!seek.Waiting(6.01, 0));
+  // ActorPosedWithin: horizontal + wrapped yaw check for export readback barrier.
+  {
+    const float w[3] = {-1100.0f, 199.1f, 240.0f};
+    const float near[3] = {-1100.10f, 199.5f, 240.05f};
+    const float far[3] = {-1100.20f, 199.1f, 240.0f};
+    const float bad[3] = {std::nanf(""), 199.1f, 240.0f};
+    CHECK(ActorPosedWithin(w, 1.0f, true, near, 1.05f));
+    CHECK(!ActorPosedWithin(w, 1.0f, true, far, 1.0f));
+    CHECK(!ActorPosedWithin(w, 1.0f, true, near, 1.30f));
+    CHECK(ActorPosedWithin(w, 1.0f, false, near, 3.0f));       // unfaced ignores yaw
+    CHECK(ActorPosedWithin(w, 3.10f, true, near, -3.14f));     // wraps across +-pi (0.043 rad)
+    CHECK(!ActorPosedWithin(w, 1.0f, true, bad, 1.0f));
+  }
   return test::Finish("cast_tests");
 }

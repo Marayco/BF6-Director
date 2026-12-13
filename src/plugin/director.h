@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "core/look_track.h"
 #include "core/take.h"
 #include "core/walk_plan.h"
 #include "ui/director_ui.h"
@@ -188,6 +189,8 @@ bool MoveKey(int from, int to, std::string* error);
 bool EaseKey(int frame, KeyEase ease, std::string* error);
 bool SetLength(int frames, std::string* error);
 void Clear();
+// Clean-slate stage reset: clears wrecks & explosion emitters and returns actors/vehicles to frame 0.
+std::string ResetStage();
 
 // A camera that watches, rides or sees through the eyes of an actor (core/camera_rig.h), for commands:
 // the camera in use made to work with the actor item `subject` of the shot that way (0 keeps the one it
@@ -247,6 +250,9 @@ bool ShowActor(int item, bool visible, std::string* error);
 bool MarkActor(int item, const float* position, std::string* error);
 // Gives it a facing (degrees, Item::heading), kept with its mark (one undo step).
 bool FaceActor(int item, float degrees, std::string* error);
+// Aims/looks an actor continuously at another shot item (Actor, Vehicle, or Camera), at a fixed
+// 3D world point (when `point != nullptr`), or clears aim tracking (target_item == 0 && !point).
+bool AimActor(int item, int target_item, const float* point, std::string* error);
 // Plays the level's cue `cue` (of stage::Cues()) on the actor's soldier, as the Actor page's Perform
 // does: a cue that goes somewhere takes him along (core/root_motion.h), and his mark is where it
 // leaves him.
@@ -457,10 +463,32 @@ void ReadDriveGroundAgain();
 // and the drive picked (false: none).
 int DriveToolItem();
 bool PickedDrive(int* item, int* index);
+// Keyframeable Look & Speed-Ramp curves (core/look_track.h) on the current shot.
+struct LookCurvesState {
+  std::vector<LookKey> dof_focus;
+  std::vector<LookKey> dof_blur;
+  std::vector<LookKey> exposure;
+  std::vector<LookKey> fade;
+  std::vector<SpeedKey> speed;
+  int dof_focus_actor = 0;
+  float active_ramp = 1.0f;
+};
+LookCurvesState LookCurves();
+bool SetLookCurveKey(LookChannel channel, int frame, float value, KeyEase ease, std::string* error);
+bool RemoveLookCurveKey(LookChannel channel, int frame, std::string* error);
+bool ClearLookCurve(bool all, LookChannel channel, std::string* error);
+bool SetLookAutoFocus(int actor_item, std::string* error);
+bool SetSpeedRampKey(int frame, float speed, KeyEase ease, std::string* error);
+bool RemoveSpeedRampKey(int frame, std::string* error);
+bool ClearSpeedRamp(std::string* error);
+
 // The video export's frames that went out before every vehicle on a drive was read back at its pose
 // (vehicles::WaitPosed timed out), and those that had any such vehicle, of the last or running export.
 uint64_t VideoVehicleLag();
 uint64_t VideoVehicleFrames();
+// Same readback verification counts for film actors (stage::WaitMarksPosed timed out).
+uint64_t VideoActorLag();
+uint64_t VideoActorFrames();
 
 // A video of the film as `settings` say (ui::Host::ExportVideo; core/export_settings.h). With no path
 // it goes to Documents\BF6 Director\Videos under the time: an MP4, or a folder of PNG frames. False

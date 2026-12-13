@@ -40,6 +40,7 @@
 #include "core/image_file.h"
 #include "core/json.h"
 #include "core/light_track.h"
+#include "core/look_track.h"
 #include "core/night.h"
 #include "core/performance.h"
 #include "core/png_writer.h"
@@ -1091,6 +1092,70 @@ SubjectPlan RigPlan(const Item& camera, RigFill fill) {
   return PlanOf(g_doc->shot(), camera.subject, RigSource(fill));
 }
 
+bool ActorFeetAt(int item_id, double frame, float out[3]);
+
+// Computes dynamic horizontal aim heading for an actor tracking `aim_target` (Actor, Vehicle, or
+// Camera) or fixed `aim_point` at `frame`. Under g_mutex.
+bool ResolveAimHeading(const Item& actor, const float actor_pos[3], double frame, float* out_heading) {
+  if (!g_doc || !out_heading) return false;
+  float target_pos[3] = {};
+  bool has_target = false;
+  if (actor.aim_target > 0) {
+    const Item* target = nullptr;
+    for (const Item& one : g_doc->shot().items) {
+      if (one.id == actor.aim_target) {
+        target = &one;
+        break;
+      }
+    }
+    if (!target) return false;
+    if (target->kind == ItemKind::Actor) {
+      has_target = ActorFeetAt(target->id, frame, target_pos);
+    } else if (target->kind == ItemKind::Vehicle) {
+      const std::shared_ptr<const DriveTracks> tracks = DriveTracksLocked();
+      if (const auto track = tracks ? TrackOf(*tracks, target->id) : nullptr) {
+        const VehiclePose vp = TrackAt(*track, frame);
+        for (int i = 0; i < 3; ++i) target_pos[i] = vp.position[i];
+        has_target = true;
+      } else {
+        vehicles::Held held;
+        if (vehicles::HeldOf(target->id, &held) && held.vehicle) {
+          for (int i = 0; i < 3; ++i) target_pos[i] = held.position[i];
+          has_target = true;
+        } else if (target->marked) {
+          for (int i = 0; i < 3; ++i) target_pos[i] = target->position[i];
+          has_target = true;
+        }
+      }
+    } else if (target->kind == ItemKind::Camera) {
+      bool got_forced = false;
+      {
+        std::lock_guard<std::mutex> forced(g_forced_mutex);
+        if (g_forced.on) {
+          for (int i = 0; i < 3; ++i) target_pos[i] = g_forced.position[i];
+          got_forced = true;
+        }
+      }
+      if (!got_forced) {
+        const fly::State fl = fly::Get();
+        for (int i = 0; i < 3; ++i) target_pos[i] = fl.position[i];
+      }
+      has_target = true;
+    }
+  } else if (actor.aim_has_point) {
+    for (int i = 0; i < 3; ++i) target_pos[i] = actor.aim_point[i];
+    has_target = true;
+  }
+  if (!has_target) return false;
+  const double dx = static_cast<double>(target_pos[0]) - actor_pos[0];
+  const double dz = static_cast<double>(target_pos[2]) - actor_pos[2];
+  if (dx * dx + dz * dz < 0.01) return false;  // too close to define a direction
+  *out_heading = FacingToward(actor_pos, target_pos);
+  return std::isfinite(*out_heading);
+}
+
+std::map<int, float> g_aimed_heading;
+
 // The film's actors that have a mark (Item::marked) are kept on it by the stage, while the free
 // camera flies; outside it the level is the person's, and every soldier is let go.
 uint64_t KeepMarks() {
@@ -1154,6 +1219,14 @@ uint64_t KeepMarks() {
       float height = 0;
       const Clip* death = DeathAt(*item, g_travel_time);
       if (death) keep.travels = true;
+      if (!keep.walking && !death && (item->aim_target > 0 || item->aim_has_point)) {
+        float aim_heading = 0;
+        if (ResolveAimHeading(*item, keep.position, g_travel_time, &aim_heading)) {
+          keep.faced = true;
+          keep.heading = aim_heading;
+          keep.aiming = true;
+        }
+      }
       if (keep.travels) keep.lift = kFrozenLift;
       if (FloorAt(id, keep.position, &height, keep.travels)) {
         // A fall stays on its authored approach surface. Debris and gaps
@@ -1292,7 +1365,24 @@ uint64_t FollowMarks() {
     Placement at;
     if (!item || !item->marked || !PlacementOf(*item, lease.soldier, &at)) {
       if (g_placed.erase(id)) changed = true;
+      // Even a stationary actor tracking a dynamic aim target needs KeepMarks() when its heading shifts.
+      if (item && item->marked && (item->aim_target > 0 || item->aim_has_point)) {
+        float aim_heading = 0;
+        if (ResolveAimHeading(*item, item->position, g_doc->time(), &aim_heading)) {
+          const auto prev = g_aimed_heading.find(id);
+          if (prev == g_aimed_heading.end() || HeadingApart(aim_heading, prev->second) > kGlideTurned * 0.5f) {
+            g_aimed_heading[id] = aim_heading;
+            changed = true;
+          }
+        }
+      } else {
+        g_aimed_heading.erase(id);
+      }
       continue;
+    }
+    if (item->aim_target > 0 || item->aim_has_point) {
+      float aim_heading = 0;
+      if (ResolveAimHeading(*item, at.position, g_doc->time(), &aim_heading)) at.heading = aim_heading;
     }
     auto last = g_placed.find(id);
     const bool fresh = last == g_placed.end();
@@ -2482,6 +2572,7 @@ bool g_drive_level_ready = false;
 // A video's frames that went out before every vehicle on a drive was read back at its pose, and those
 // that had any (VideoVehicleLag); written by the video's thread.
 std::atomic<uint64_t> g_video_vehicle_lag{0}, g_video_vehicle_frames{0};
+std::atomic<uint64_t> g_video_actor_lag{0}, g_video_actor_frames{0};
 
 constexpr int kDriveCastsAFrame = 48;             // casts for the drives' ground in one of the editor's frames
 constexpr double kDriveCastMs = 1.5;              // and the time they may take of it
@@ -2639,14 +2730,112 @@ uint64_t FollowVehicles() {
   // Publish the clock together with the cue state. A seek must never run
   // a new flight against the previous time, or the previous wreck state.
   if (!g_doc || g_exporting.load()) return vehicles::Keep(std::move(wishes));
+  const double ramp = static_cast<double>(SampleSpeedRamp(g_doc->shot().speed_keys, g_doc->time()));
   const double rate = playing && !g_wait_for_marks && g_rebuilding.empty()
-                          ? static_cast<double>(g_doc->speed()) * std::max(1, g_doc->film().fps) : 0.0;
+                          ? static_cast<double>(g_doc->speed()) * ramp * std::max(1, g_doc->film().fps) : 0.0;
   return vehicles::Keep(std::move(wishes), g_doc->time(), rate, (!playing || !g_wait_for_marks) && !g_taking && fly::Get().flying);
+}
+
+// Evaluates keyframeable Look curves (DoF focus/auto-focus, DoF blur, exposure shift, fade) at
+// `frame`, writing only keyed/auto-focused channels and cleanly restoring any channel whose keys
+// were cleared so manual Look page sliders remain untouched when unkeyed. Under g_mutex.
+bool g_look_curve_held[5] = {};  // 0=DofEnable, 1=DofFocus, 2=DofBlur, 3=Exposure, 4=Fade
+
+bool ActorFeetAt(int item_id, double frame, float out[3]) {
+  if (!g_doc || item_id <= 0) return false;
+  const Item* actor = ActorItem(item_id);
+  if (!actor) return false;
+  // Prefer live soldier position when spawned; otherwise evaluate planned walk or mark.
+  if (const uintptr_t soldier = SoldierOf(item_id)) {
+    float heading = 0;
+    if (actors::Place(soldier, out, &heading)) return true;
+  }
+  if (!actor->marked) return false;
+  if (!actor->walks.empty()) {
+    const int fps = std::max(1, g_doc->film().fps);
+    const Stand stand = StandAt(actor->walks, MarkOf(*actor), MarkHeading(*actor), frame, fps, MeasuredGaits());
+    for (int i = 0; i < 3; ++i) out[i] = stand.position[i];
+    return true;
+  }
+  for (int i = 0; i < 3; ++i) out[i] = actor->position[i];
+  return true;
+}
+
+void FollowLookCurves(double frame, const float* camera_pos_override = nullptr) {
+  if (!g_supported || !g_doc) return;
+  const Shot& shot = g_doc->shot();
+  bool want[5] = {false, false, false, false, false};
+  float target[5] = {0.0f, kDofFocus, kDofBlur, 0.0f, 0.0f};
+  if (SampleLookCurve(shot.dof_focus_keys, frame, &target[1])) {
+    target[1] = ClampLookValue(LookChannel::DofFocus, target[1]);
+    want[1] = true;
+  } else if (shot.dof_focus_actor > 0) {
+    float feet[3] = {};
+    if (ActorFeetAt(shot.dof_focus_actor, frame, feet)) {
+      const fly::State fl = fly::Get();
+      const float* cam = camera_pos_override ? camera_pos_override : fl.position;
+      target[1] = AutoFocusDistance(cam, feet);
+      want[1] = true;
+    }
+  }
+  if (SampleLookCurve(shot.dof_blur_keys, frame, &target[2])) {
+    target[2] = ClampLookValue(LookChannel::DofBlur, target[2]);
+    want[2] = true;
+  }
+  if (SampleLookCurve(shot.exposure_keys, frame, &target[3])) {
+    target[3] = ClampLookValue(LookChannel::Exposure, target[3]);
+    want[3] = true;
+  }
+  if (SampleLookCurve(shot.fade_keys, frame, &target[4])) {
+    target[4] = ClampLookValue(LookChannel::Fade, target[4]);
+    want[4] = true;
+  }
+  if (want[1] || want[2]) {
+    want[0] = true;
+    target[0] = 1.0f;
+  }
+  static constexpr Knob kKnobs[5] = {
+      Knob::LookDof, Knob::LookDofFocus, Knob::LookDofBlur, Knob::LookExposureShift, Knob::LookFade};
+  for (int k = 0; k < 5; ++k) {
+    size_t idx = 0;
+    if (!FieldOf(kKnobs[k], &idx) || !g_instance[idx]) continue;
+    if (want[k]) {
+      float cur = 0.0f;
+      if (!g_look_curve_held[k] || !FieldValue(idx, &cur) || std::fabs(cur - target[k]) > 1e-4f) {
+        WriteField(idx, target[k]);
+        Reread(idx);
+      }
+      g_look_curve_held[k] = true;
+    } else if (g_look_curve_held[k]) {
+      RestoreField(idx);
+      Reread(idx);
+      g_look_curve_held[k] = false;
+    }
+  }
 }
 
 // Where the person's own soldier stands, to whole metres, for the drives to keep clear of (core/drive_plan.h
 // OwnSoldierSpot), read four times a second. Not while a take is recorded: a drive's track must not
 // change under the person as they walk.
+bool g_had_level = false;
+
+// Clears every cached level pointer, profile, wreck and blast flag when a mission or checkpoint reloads.
+void OnLevelChangedLocked() {
+  world_time::InvalidateCaches();
+  vehicles::OnLevelChanged();
+  g_cue_wrecks.clear();
+  g_rebuilding.clear();
+  g_placed.clear();
+  g_aimed_heading.clear();
+  g_vehicle_spots.clear();
+  g_turn_backs.clear();
+  g_hand_cues.clear();
+  g_drive_world.profiles.clear();
+  ++g_drive_world.serial;
+  for (bool& held : g_look_curve_held) held = false;
+  log::Line("director: level changed - invalidated cached addresses, drive profiles, and blast state");
+}
+
 void ReadOwnSoldier() {
   if (!g_supported || g_taking) return;
   const auto now = std::chrono::steady_clock::now();
@@ -2661,7 +2850,11 @@ void ReadOwnSoldier() {
   // Use the same stable-player test as spawning, even in a vehicle-only shot.
   bool changed = false;
   g_drive_level_ready = LevelStands(&g_drive_level, placed ? mine : 0, CastSeconds(), &changed);
-  if (changed) g_drive_reader.reset();
+  if (changed) {
+    g_drive_reader.reset();
+    if (g_had_level) OnLevelChangedLocked();
+    if (placed) g_had_level = true;
+  }
   if (!placed) {
     if (g_drive_world.has_own) {
       g_drive_world.has_own = false;
@@ -3407,9 +3600,10 @@ bool WriteVideoFrame16(VideoOut* out, const uint16_t* rgb, uint32_t stride, int 
                         error);
 }
 
-// `vehicle_lag`: frames that went out before every vehicle on a drive was read back at its pose.
-bool CloseVideoOut(VideoOut* out, const ExportPlan& plan, int written, double film_fps, double speed, uint64_t vehicle_lag,
-                   std::string* error) {
+// `vehicle_lag` / `actor_lag`: frames that went out before every vehicle or actor was read back at its pose.
+bool CloseVideoOut(VideoOut* out, const ExportPlan& plan, int written, double film_fps, double speed,
+                   uint64_t vehicle_lag, uint64_t actor_lag, std::string* error,
+                   const std::vector<std::string>* passes = nullptr) {
   if (!out->opened) return true;
   if (!out->png) return out->mp4.Close(error);
   // timing.json beside the frames, for an editing program (as MGSV Director writes one).
@@ -3424,9 +3618,65 @@ bool CloseVideoOut(VideoOut* out, const ExportPlan& plan, int written, double fi
   timing.Set("film_fps", json::Value::Number(film_fps));
   timing.Set("film_speed", json::Value::Number(speed));
   timing.Set("vehicle_lag", json::Value::Number(static_cast<double>(vehicle_lag)));
+  timing.Set("actor_lag", json::Value::Number(static_cast<double>(actor_lag)));
+  if (passes && !passes->empty()) {
+    json::Value list = json::Value::Array();
+    for (const std::string& p : *passes) list.Push(json::Value::String(p));
+    timing.Set("passes", std::move(list));
+  }
   timing.Set("names", json::Value::String(std::filesystem::u8path(out->stem).filename().u8string() + "000001.png"));
   return ui::WriteText(out->path + "\\timing.json", json::Write(timing), error);
 }
+
+// Temporarily switches ground, sky, particles and level soldiers off during a multi-pass matte capture
+// while restoring every knob and flag identically on Leave() or destruction.
+struct MattePassGuard {
+  struct Slot {
+    size_t field = 0;
+    bool valid = false;
+    bool was_held = false;
+    float prev_value = 1.0f;
+  };
+  Slot slots[3];
+  bool prev_level_hidden = false;
+  bool active = false;
+
+  void EnterLocked() {
+    if (active || !g_supported) return;
+    static constexpr Knob kMatteKnobs[3] = {Knob::WorldGround, Knob::WorldParticles, Knob::WorldSky};
+    for (int k = 0; k < 3; ++k) {
+      size_t idx = 0;
+      slots[k].valid = FieldOf(kMatteKnobs[k], &idx) && g_instance[idx] != 0;
+      if (!slots[k].valid) continue;
+      slots[k].field = idx;
+      slots[k].was_held = g_saved[idx].held;
+      float v = 1.0f;
+      FieldValue(idx, &v);
+      slots[k].prev_value = v;
+      WriteField(idx, 0.0f);
+      Reread(idx);
+    }
+    prev_level_hidden = g_cast.level_hidden;
+    if (!prev_level_hidden) SetLevelHidden(true);
+    active = true;
+  }
+
+  void LeaveLocked() {
+    if (!active) return;
+    for (int k = 0; k < 3; ++k) {
+      if (!slots[k].valid) continue;
+      const size_t idx = slots[k].field;
+      if (slots[k].was_held) {
+        WriteField(idx, slots[k].prev_value);
+      } else {
+        RestoreField(idx);
+      }
+      Reread(idx);
+    }
+    if (!prev_level_hidden) SetLevelHidden(false);
+    active = false;
+  }
+};
 
 void WriteVideo(const std::string& path, ExportSettings settings) {
   using Clock = std::chrono::steady_clock;
@@ -3534,6 +3784,16 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
     if (rate > 0) frame_seconds = std::max(frame_seconds, kExportFramesEach / rate * 1.15 + kVideoAfterSettle);
   }
   const double settle_seconds = std::clamp(settings.settle_ms, kExportSettleLeast, kExportSettleMost) / 1000.0;
+  std::vector<SpeedKey> speed_keys;
+  std::vector<double> ramped_frames;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    speed_keys = g_doc->shot().speed_keys;
+  }
+  if (!speed_keys.empty()) {
+    ramped_frames = BuildRampedFrames(plan.first, plan.last, film_fps, plan.fps, speed, speed_keys);
+    if (!ramped_frames.empty()) plan.frames = static_cast<int>(ramped_frames.size());
+  }
   {
     std::lock_guard<std::mutex> lock(g_video_mutex);
     g_video.frame = 0;
@@ -3555,11 +3815,13 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
   }
   const bool running = world.found && !world.frozen;
   const float speed_before = world.held ? world.scale : world.value;
+  bool export_motion = false;
   if (running) {
     std::lock_guard<std::mutex> lock(g_mutex);
     std::string ignored;
-    const bool motion = g_supported && NeedsMotionClock(g_doc->shot().items, DriveTracksLocked().get());
-    world_time::SetTimescale(g_doc->speed(), motion, &ignored);
+    export_motion = g_supported && NeedsMotionClock(g_doc->shot().items, DriveTracksLocked().get());
+    const float first_ramp = SampleSpeedRamp(speed_keys, plan.first);
+    world_time::SetTimescale(std::clamp(g_doc->speed() * first_ramp, kMinRampSpeed, kMaxRampSpeed), export_motion, &ignored);
     world_time::SetScale(static_cast<float>(speed_before / (plan.fps * frame_seconds)), &ignored);
   }
   // The film's vehicles on a drive (core/drive_plan.h), ready at the first frame before it is taken:
@@ -3567,6 +3829,8 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
   // their tracks have them; for kVehiclePreRoll at most. A video that goes on without them says so.
   g_video_vehicle_lag.store(0);
   g_video_vehicle_frames.store(0);
+  g_video_actor_lag.store(0);
+  g_video_actor_frames.store(0);
   std::string vehicle_note;
   {
     const bool ground_usable = g_supported && ground::Get().usable;
@@ -3584,15 +3848,18 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
         movers = g_supported && tracks && !tracks->by_item.empty();
         profiled = !ground_usable || !tracks || tracks->profiled;
         FollowClips(plan.first, running ? RunningPace(world_time::Get()) : FilmPace::ThroughFrozen);
+        FollowLookCurves(plan.first);
         marks_asked = FollowMarks();
         FollowVehicles();
         epoch = vehicles::SetClockFrame(plan.first, true);
       }
-      stage::WaitMarks(marks_asked, 500);
-      if (!movers) break;
-      const bool posed = vehicles::WaitPosed(epoch, 500);
-      ready = posed && profiled;
-      waited_for = !profiled ? "the ground under a drive was still being read" : "a vehicle on a drive was not in its place yet";
+      const bool actors_posed = stage::WaitMarksPosed(marks_asked, 500);
+      if (!movers && actors_posed) break;
+      const bool posed = !movers || vehicles::WaitPosed(epoch, 500);
+      ready = posed && profiled && actors_posed;
+      waited_for = !profiled ? "the ground under a drive was still being read"
+                 : !posed    ? "a vehicle on a drive was not in its place yet"
+                             : "an actor was not on his mark yet";
       if (!ready && Clock::now() >= until) {
         vehicle_note = " It began before every vehicle on a drive was ready (" + waited_for + ").";
         log::Line("video: began after %d s without every vehicle on a drive ready: %s",
@@ -3606,12 +3873,30 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
   out.png = settings.format != ExportFormat::Mp4;
   out.deep = settings.format == ExportFormat::Png16Sequence;
   out.path = path;
+  bool want_depth = settings.pass_depth && g_supported;
+  bool want_matte = settings.pass_matte && g_supported;
+  if (want_depth && !sl_tap::Get().on) {
+    std::string ignored;
+    sl_tap::Start(&ignored);
+  }
+  VideoOut depth_out;
+  depth_out.png = out.png;
+  depth_out.deep = false;   // MeasureDepth outputs 8-bit grayscale RGB
+  depth_out.path = ExportPassPath(path, out.png, "depth");
+  VideoOut matte_out;
+  matte_out.png = out.png;
+  matte_out.deep = out.deep;
+  matte_out.path = ExportPassPath(path, out.png, "matte");
+  std::string pass_note;
   uint32_t picture_width = 0, picture_height = 0;
   int written = 0;
   bool cancelled = false;
   double sum_wait = 0, sum_read = 0, sum_resize = 0, sum_write = 0;
   std::vector<uint8_t> smaller;
   std::vector<uint16_t> smaller_deep;
+  std::vector<uint8_t> depth_smaller;
+  std::vector<uint8_t> matte_smaller;
+  std::vector<uint16_t> matte_smaller_deep;
   const auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
   const Clock::time_point began = Clock::now();
   Clock::time_point due = began;
@@ -3620,18 +3905,28 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
       cancelled = true;
       break;
     }
-    const double frame = std::min(static_cast<double>(plan.last), plan.first + i * plan.step);
+    const double frame = !ramped_frames.empty()
+                             ? ramped_frames[static_cast<size_t>(i)]
+                             : std::min(static_cast<double>(plan.last), plan.first + i * plan.step);
     const Clock::time_point placed = Clock::now();
     uint64_t marks_asked = 0;
     uint64_t lights_asked = 0;
     uint64_t vehicle_epoch = 0;
     bool has_movers = false;
+    if (running && !ramped_frames.empty()) {
+      std::string ignored;
+      const float ramp_now = SampleSpeedRamp(speed_keys, frame);
+      world_time::SetTimescale(std::clamp(static_cast<float>(speed) * ramp_now, kMinRampSpeed, kMaxRampSpeed),
+                               export_motion, &ignored);
+    }
     {
       std::lock_guard<std::mutex> lock(g_mutex);
       if (!fly::Get().flying) {
         error = "the free camera was left";
         break;
       }
+      float cam_pos[3] = {};
+      bool has_cam_pos = false;
       if (rigged) {
         CameraView view;
         if (!CameraViewAt(rig_camera, frame, film_fps, rig_plan, &view)) {
@@ -3640,6 +3935,8 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
         }
         const float angles[3] = {view.yaw, view.pitch, view.roll};
         Force(view.position, angles, view.fov);
+        for (int c = 0; c < 3; ++c) cam_pos[c] = view.position[c];
+        has_cam_pos = true;
       } else if (on_path) {
         FlyPose pose;
         float fov = 0;
@@ -3649,9 +3946,12 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
         }
         const float angles[3] = {pose.yaw, pose.pitch, pose.roll};
         Force(pose.position, angles, fov);
+        for (int c = 0; c < 3; ++c) cam_pos[c] = pose.position[c];
+        has_cam_pos = true;
       }
       g_doc->SetTime(frame);   // the editor's playhead shows how far it is
       Apply(false);
+      FollowLookCurves(frame, has_cam_pos ? cam_pos : nullptr);
       // The actors' clips and travel marks (walks, root motion, blast reactions), posed frame by
       // frame before capture so exported actors never run in place.
       FollowClips(frame, running ? RunningPace(world_time::Get()) : FilmPace::ThroughFrozen);
@@ -3666,7 +3966,12 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
       FollowVehicles();
       vehicle_epoch = vehicles::SetClockFrame(frame, true);
     }
-    stage::WaitMarks(marks_asked, 500);
+    if (marks_asked > 0) {
+      g_video_actor_frames.fetch_add(1);
+      if (!stage::WaitMarksPosed(marks_asked, 500)) {
+        g_video_actor_lag.fetch_add(1);
+      }
+    }
     lights::WaitKept(lights_asked, 500);   // before the frames counted below: they show the switch
     if (has_movers) {
       // A frame taken before they are there counts against the video (`vehicle_lag`).
@@ -3740,6 +4045,101 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
       error = "a frame could not be written (" + why + ")";
       break;
     }
+    // Companion Depth pass: captured from Streamline's depth buffer on the same rendered frame.
+    if (want_depth) {
+      overlay::DepthStats dstats;
+      std::vector<uint8_t> dpixels;
+      std::string dwhy;
+      if (!overlay::MeasureDepth(&dstats, &dwhy, &dpixels)) {
+        if (!depth_out.opened) {
+          want_depth = false;
+          pass_note += " Depth pass skipped (enable DLSS or DLAA in BF6 Graphics settings).";
+          log::Line("video: depth pass skipped: %s", dwhy.c_str());
+        } else {
+          error = "the depth frame could not be read (" + dwhy + ")";
+          break;
+        }
+      } else {
+        if (!depth_out.opened) {
+          if (!OpenVideoOut(&depth_out, out.width, out.height, plan, settings, &dwhy)) {
+            error = "the depth file could not be started (" + dwhy + ")";
+            break;
+          }
+        }
+        const uint8_t* dp = dpixels.data();
+        uint32_t dstride = dstats.width;
+        if (dstats.width != depth_out.width || dstats.height != depth_out.height) {
+          ShrinkRgb(dpixels.data(), dstats.width, dstats.height, dstats.width, depth_out.width, depth_out.height, &depth_smaller);
+          dp = depth_smaller.data();
+          dstride = depth_out.width;
+        }
+        if (!WriteVideoFrame(&depth_out, dp, dstride, written, &dwhy)) {
+          error = "a depth frame could not be written (" + dwhy + ")";
+          break;
+        }
+      }
+    }
+    // Companion Matte / Clean-Plate pass: freeze simulation & emitters instantaneously on this exact
+    // film instant, hide ground/sky/particles/level soldiers, wait 2 fresh presents, capture, restore.
+    if (want_matte) {
+      const Clock::time_point matte_began = Clock::now();
+      MattePassGuard matte_guard;
+      world_time::SetPassFreeze(true);
+      {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        matte_guard.EnterLocked();
+      }
+      const uint64_t matte_presents = overlay::Get().presents;
+      const bool matte_ready = WaitForPresents(matte_presents, 2, 5.0);
+      overlay::Stats mstats;
+      std::vector<uint8_t> mpixels;
+      std::vector<uint16_t> mdeep;
+      std::string mwhy;
+      const bool matte_ok = matte_ready &&
+          (matte_out.deep ? overlay::MeasureDeep(&mstats, &mwhy, &mdeep)
+                          : overlay::Measure(&mstats, &mwhy, &mpixels, false));
+      {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        matte_guard.LeaveLocked();
+      }
+      world_time::SetPassFreeze(false);
+      // Do not let the frozen matte capture steal simulation ticks from the next frame's budget.
+      due += Clock::now() - matte_began;
+      if (!matte_ready) {
+        error = "no fresh matte picture for export frame " + std::to_string(i);
+        break;
+      }
+      if (!matte_ok) {
+        error = "the matte frame could not be read (" + mwhy + ")";
+        break;
+      }
+      if (!matte_out.opened) {
+        if (!OpenVideoOut(&matte_out, out.width, out.height, plan, settings, &mwhy)) {
+          error = "the matte file could not be started (" + mwhy + ")";
+          break;
+        }
+      }
+      const uint8_t* mp = mpixels.data();
+      const uint16_t* mdp = mdeep.data();
+      uint32_t mstride = mstats.width;
+      const bool mresized = matte_out.height < (mstats.height & ~1u) || matte_out.width < (mstats.width & ~1u);
+      if (mresized && matte_out.deep) {
+        ShrinkRgb16(mdeep.data(), mstats.width, mstats.height, mstats.width, matte_out.width, matte_out.height,
+                    &matte_smaller_deep);
+        mdp = matte_smaller_deep.data();
+        mstride = matte_out.width;
+      } else if (mresized) {
+        ShrinkRgb(mpixels.data(), mstats.width, mstats.height, mstats.width, matte_out.width, matte_out.height,
+                  &matte_smaller);
+        mp = matte_smaller.data();
+        mstride = matte_out.width;
+      }
+      if (!(matte_out.deep ? WriteVideoFrame16(&matte_out, mdp, mstride, written, &mwhy)
+                           : WriteVideoFrame(&matte_out, mp, mstride, written, &mwhy))) {
+        error = "a matte frame could not be written (" + mwhy + ")";
+        break;
+      }
+    }
     const Clock::time_point wrote = Clock::now();
     ++written;
     sum_wait += ms(placed, settled);
@@ -3761,12 +4161,39 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
   }
   std::string closing;
   const uint64_t vehicle_lag = g_video_vehicle_lag.load();
-  const bool closed = CloseVideoOut(&out, plan, written, film_fps, speed, vehicle_lag, &closing);
+  const uint64_t actor_lag = g_video_actor_lag.load();
+  std::vector<std::string> passes_done;
+  if (out.opened) passes_done.push_back("beauty");
+  if (depth_out.opened) passes_done.push_back("depth");
+  if (matte_out.opened) passes_done.push_back("matte");
+  bool closed = CloseVideoOut(&out, plan, written, film_fps, speed, vehicle_lag, actor_lag, &closing, &passes_done);
+  std::string extra_close;
+  if (depth_out.opened && !CloseVideoOut(&depth_out, plan, written, film_fps, speed, vehicle_lag, actor_lag, &extra_close)) {
+    closed = false;
+    if (closing.empty()) closing = "depth: " + extra_close;
+  }
+  if (matte_out.opened && !CloseVideoOut(&matte_out, plan, written, film_fps, speed, vehicle_lag, actor_lag, &extra_close)) {
+    closed = false;
+    if (closing.empty()) closing = "matte: " + extra_close;
+  }
+  if (depth_out.opened || matte_out.opened) {
+    pass_note += " Passes: beauty";
+    if (depth_out.opened) pass_note += " + depth";
+    if (matte_out.opened) pass_note += " + matte";
+    pass_note += ".";
+  }
+  world_time::SetPassFreeze(false);
   if (vehicle_lag > 0) {
     vehicle_note += " " + std::to_string(vehicle_lag) + (vehicle_lag == 1 ? " frame was" : " frames were") +
                     " taken before a vehicle on a drive was in its place.";
     log::Line("video: %llu of %llu frames with vehicles on a drive went out before they were in place",
               static_cast<unsigned long long>(vehicle_lag), static_cast<unsigned long long>(g_video_vehicle_frames.load()));
+  }
+  if (actor_lag > 0) {
+    vehicle_note += " " + std::to_string(actor_lag) + (actor_lag == 1 ? " frame was" : " frames were") +
+                    " taken before every actor was on his mark.";
+    log::Line("video: %llu of %llu frames with actors went out before they were on their marks",
+              static_cast<unsigned long long>(actor_lag), static_cast<unsigned long long>(g_video_actor_frames.load()));
   }
   if (!closed && error.empty()) error = "the file could not be finished (" + closing + ")";
   // Everything back as it was: the world's speed, the interface, the camera, the playhead.
@@ -3797,6 +4224,7 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
       g_doc->SetTime(time_before);
       g_placed_time = -1;
       Apply();
+      FollowLookCurves(time_before);
       vehicles::SetClock(time_before, 0.0);
       if (own.kept && fly::Get().flying) fly::Place(own.position, own.angles, own.fov);
     }
@@ -3820,7 +4248,7 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
                   plan.fps, static_cast<double>(written) / plan.fps, out.deep ? ", 16 bits a channel" : "",
                   scaled ? (supersample >= 2.0f ? ", drawn at 2x" : ", drawn at 1.5x") : "", took);
     VideoDone(true, (out.png ? "Saved the frames in " : "Saved the video ") + file + " " + where + text + "." + rig_note +
-                        vehicle_note);
+                        pass_note + vehicle_note);
   }
 }
 
@@ -4445,10 +4873,34 @@ class GameHost : public ui::Host {
     listed_once_ = false;
   }
 
+  std::string ResetStage() override {
+    if (!g_doc) return {};
+    g_doc->Stop();
+    g_doc->SetTime(0);
+    g_placed_time = -1;
+    g_cue_wrecks.clear();
+    g_rebuilding.clear();
+    g_placed.clear();
+    g_aimed_heading.clear();
+    g_turn_backs.clear();
+    DropHandCues();
+    vehicles::ResetStage(0);  // non-blocking on the UI render thread
+    stage::PutBackAll();
+    Apply();
+    FollowLookCurves(0.0);
+    KeepMarks();
+    FollowVehicles();
+    return vehicles::LevelBlasted()
+               ? "Stage reset to frame 0 (reload checkpoint for pristine level walls before final export)."
+               : "Stage reset cleanly to frame 0.";
+  }
+
   ui::VideoNow VideoState() const override {
     std::lock_guard<std::mutex> lock(g_video_mutex);
     ui::VideoNow out = g_video;
     out.can = true;
+    out.level_blasted = vehicles::LevelBlasted();
+    out.blast_count = vehicles::BlastCount();
     return out;
   }
   void ExportVideo(const std::string& path, const ExportSettings& settings) override { StartVideo(path, settings); }
@@ -4747,7 +5199,9 @@ void Tick(float seconds) {
   const bool pending = rolling && g_blast_resume.NeedsCheck(sought) && ExplosionPending(false);
   const bool reconstructing = g_blast_resume.Hold(rolling, sought, pending, SteadySeconds());
   const float seek_scale = (!g_doc->playing() || clearing || reconstructing) && !g_taking ? vehicles::SeekScale() : 0.0f;
-  const float scale = seek_scale > 0 ? seek_scale : g_doc->speed();
+  const float ramp = SampleSpeedRamp(g_doc->shot().speed_keys, g_doc->time());
+  const float effective_speed = std::clamp(g_doc->speed() * ramp, kMinRampSpeed, kMaxRampSpeed);
+  const float scale = seek_scale > 0 ? seek_scale : effective_speed;
   const auto& items = g_doc->shot().items;
   const bool effect_window = scale > 1 && rolling && !clearing && !reconstructing &&
       std::any_of(items.begin(), items.end(), [&](const Item& item) {
@@ -4759,16 +5213,17 @@ void Tick(float seconds) {
   if (sought) g_seek_settle.Start(SteadySeconds());
   const bool rebuilding = AwaitingRewind();
   g_wait_for_marks = sought || clearing || rebuilding || reconstructing || AwaitingActorMarks();
-  if (g_doc->playing() && !g_wait_for_marks) g_doc->Advance(seconds);
+  if (g_doc->playing() && !g_wait_for_marks) g_doc->Advance(seconds * ramp);
   const auto begin_pose = log::Tracing() ? overlay::Now() : 0;
   log::Trace("tick f=%.4f present=%llu dt=%.6f owed=%.6f speed=%.3f playing=%d seek=%d clear=%d rewind=%d reconstruct=%d wait=%d scale=%.3f",
-             g_doc->time(), overlay::PresentCount(), seconds, owed_seconds, g_doc->speed(), rolling, sought, clearing,
+             g_doc->time(), overlay::PresentCount(), seconds, owed_seconds, effective_speed, rolling, sought, clearing,
              rebuilding, reconstructing, g_wait_for_marks, scale);
   FollowClips(g_doc->time(), g_wait_for_marks ? FilmPace::Standing : PaceNow());
   const auto clips = begin_pose ? overlay::Now() : 0;
   FollowMarks();
   const auto marks = begin_pose ? overlay::Now() : 0;
   Apply();
+  FollowLookCurves(g_doc->time());
   FollowLights(g_doc->playhead(), g_doc->playing());
   const auto view = begin_pose ? overlay::Now() : 0;
   FollowVehicles();
@@ -4866,6 +5321,7 @@ void RestoreLook() {
   // before giving the level back, even if the last frame held a blast.
   if (g_doc) vehicles::SetClock(g_doc->time(), 0.0);
   for (size_t i = 0; i < kFieldCount; ++i) RestoreField(i);
+  for (bool& held : g_look_curve_held) held = false;
   PutRenderScaleBackLocked();   // an export drawn larger ends drawn at the game's own size
   // The grain's colour goes with the grain: the game's own is grey.
   g_grain_saturation = 0;
@@ -5573,7 +6029,40 @@ void Clear() {
   }
   g_path = CameraPath();
   g_path_camera = 0;
+  g_cue_wrecks.clear();
+  g_rebuilding.clear();
+  g_placed.clear();
+  g_aimed_heading.clear();
   Apply(false);
+}
+
+std::string ResetStage() {
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    Ensure();
+    g_doc->Stop();
+    g_doc->SetTime(0);
+    g_placed_time = -1;
+    g_cue_wrecks.clear();
+    g_rebuilding.clear();
+    g_placed.clear();
+    g_aimed_heading.clear();
+    g_turn_backs.clear();
+    DropHandCues();
+  }
+  // Wait cleanly outside g_mutex for wrecks to unspawn and explosion emitters to flush.
+  vehicles::ResetStage(3000);
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    stage::PutBackAll();
+    Apply();
+    FollowLookCurves(0.0);
+    KeepMarks();
+    FollowVehicles();
+  }
+  return vehicles::LevelBlasted()
+             ? "Stage reset to frame 0 (vehicles & actors restored; reload checkpoint to restore blown-up level walls)."
+             : "Stage reset cleanly to frame 0.";
 }
 
 bool SetRig(CameraRig rig, int subject, std::string* error) {
@@ -5801,6 +6290,40 @@ bool FaceActor(int item, float degrees, std::string* error) {
   Item* edited = g_doc->EditItem(item, "Turn actor");
   edited->heading = degrees;
   edited->faced = true;
+  edited->aim_target = 0;
+  edited->aim_has_point = false;
+  KeepMarks();
+  return true;
+}
+
+bool AimActor(int item, int target_item, const float* point, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  if (!ActorItem(item)) {
+    if (error) *error = "no actor " + std::to_string(item) + " in the film";
+    return false;
+  }
+  if (target_item > 0) {
+    if (target_item == item) {
+      if (error) *error = "an actor cannot aim at himself";
+      return false;
+    }
+    const bool exists = std::any_of(g_doc->shot().items.begin(), g_doc->shot().items.end(), [&](const Item& one) {
+      return one.id == target_item &&
+             (one.kind == ItemKind::Actor || one.kind == ItemKind::Vehicle || one.kind == ItemKind::Camera);
+    });
+    if (!exists) {
+      if (error) *error = "no target item " + std::to_string(target_item) + " in the film";
+      return false;
+    }
+  }
+  Item* edited = g_doc->EditItem(item, (target_item > 0 || point) ? "Aim actor" : "Clear actor aim");
+  edited->aim_target = std::max(0, target_item);
+  edited->aim_has_point = point != nullptr;
+  if (point) {
+    for (int i = 0; i < 3; ++i) edited->aim_point[i] = point[i];
+  }
+  g_aimed_heading.erase(item);
   KeepMarks();
   return true;
 }
@@ -6987,6 +7510,144 @@ bool PickedDrive(int* item, int* index) {
 
 uint64_t VideoVehicleLag() { return g_video_vehicle_lag.load(); }
 uint64_t VideoVehicleFrames() { return g_video_vehicle_frames.load(); }
+uint64_t VideoActorLag() { return g_video_actor_lag.load(); }
+uint64_t VideoActorFrames() { return g_video_actor_frames.load(); }
+
+namespace {
+
+std::vector<LookKey>* LookChannelKeys(Shot* shot, LookChannel channel) {
+  if (!shot) return nullptr;
+  switch (channel) {
+    case LookChannel::DofFocus: return &shot->dof_focus_keys;
+    case LookChannel::DofBlur: return &shot->dof_blur_keys;
+    case LookChannel::Exposure: return &shot->exposure_keys;
+    case LookChannel::Fade: return &shot->fade_keys;
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+LookCurvesState LookCurves() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  LookCurvesState out;
+  const Shot& shot = g_doc->shot();
+  out.dof_focus = shot.dof_focus_keys;
+  out.dof_blur = shot.dof_blur_keys;
+  out.exposure = shot.exposure_keys;
+  out.fade = shot.fade_keys;
+  out.speed = shot.speed_keys;
+  out.dof_focus_actor = shot.dof_focus_actor;
+  out.active_ramp = SampleSpeedRamp(shot.speed_keys, g_doc->time());
+  return out;
+}
+
+bool SetLookCurveKey(LookChannel channel, int frame, float value, KeyEase ease, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  if (frame < 0) {
+    if (error) *error = "frame must be 0 or above";
+    return false;
+  }
+  Shot* shot = g_doc->EditShot("Key " + std::string(LookChannelName(channel)));
+  if (frame >= shot->length) shot->length = frame + 1;
+  SetLookKey(LookChannelKeys(shot, channel), frame, ClampLookValue(channel, value), ease);
+  FollowLookCurves(g_doc->time());
+  return true;
+}
+
+bool RemoveLookCurveKey(LookChannel channel, int frame, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Shot& cur = g_doc->shot();
+  const std::vector<LookKey>* existing = nullptr;
+  switch (channel) {
+    case LookChannel::DofFocus: existing = &cur.dof_focus_keys; break;
+    case LookChannel::DofBlur: existing = &cur.dof_blur_keys; break;
+    case LookChannel::Exposure: existing = &cur.exposure_keys; break;
+    case LookChannel::Fade: existing = &cur.fade_keys; break;
+  }
+  const bool found = existing && std::any_of(existing->begin(), existing->end(), [frame](const LookKey& k) { return k.frame == frame; });
+  if (!found) {
+    if (error) *error = "no " + std::string(LookChannelName(channel)) + " key at frame " + std::to_string(frame);
+    return false;
+  }
+  Shot* shot = g_doc->EditShot("Remove " + std::string(LookChannelName(channel)) + " key");
+  RemoveLookKey(LookChannelKeys(shot, channel), frame);
+  FollowLookCurves(g_doc->time());
+  return true;
+}
+
+bool ClearLookCurve(bool all, LookChannel channel, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  (void)error;
+  Shot* shot = g_doc->EditShot(all ? "Clear look curves" : "Clear " + std::string(LookChannelName(channel)) + " keys");
+  if (all) {
+    shot->dof_focus_keys.clear();
+    shot->dof_blur_keys.clear();
+    shot->exposure_keys.clear();
+    shot->fade_keys.clear();
+    shot->dof_focus_actor = 0;
+  } else {
+    LookChannelKeys(shot, channel)->clear();
+  }
+  FollowLookCurves(g_doc->time());
+  return true;
+}
+
+bool SetLookAutoFocus(int actor_item, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  if (actor_item > 0 && !ActorItem(actor_item)) {
+    if (error) *error = "no actor " + std::to_string(actor_item) + " in the film";
+    return false;
+  }
+  Shot* shot = g_doc->EditShot(actor_item > 0 ? "Set DoF auto-focus" : "Clear DoF auto-focus");
+  shot->dof_focus_actor = std::max(0, actor_item);
+  FollowLookCurves(g_doc->time());
+  return true;
+}
+
+bool SetSpeedRampKey(int frame, float speed, KeyEase ease, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  if (frame < 0) {
+    if (error) *error = "frame must be 0 or above";
+    return false;
+  }
+  if (!std::isfinite(speed) || speed < kMinRampSpeed || speed > kMaxRampSpeed) {
+    if (error) *error = "speed must be 0.05 to 4";
+    return false;
+  }
+  Shot* shot = g_doc->EditShot("Key speed ramp");
+  if (frame >= shot->length) shot->length = frame + 1;
+  SetSpeedKey(&shot->speed_keys, frame, speed, ease);
+  return true;
+}
+
+bool RemoveSpeedRampKey(int frame, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const auto& existing = g_doc->shot().speed_keys;
+  const bool found = std::any_of(existing.begin(), existing.end(), [frame](const SpeedKey& k) { return k.frame == frame; });
+  if (!found) {
+    if (error) *error = "no speed ramp key at frame " + std::to_string(frame);
+    return false;
+  }
+  Shot* shot = g_doc->EditShot("Remove speed ramp key");
+  RemoveSpeedKey(&shot->speed_keys, frame);
+  return true;
+}
+
+bool ClearSpeedRamp(std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  (void)error;
+  g_doc->EditShot("Clear speed ramp")->speed_keys.clear();
+  return true;
+}
 
 bool ExportVideo(const std::string& path, const ExportSettings& settings, std::string* error) {
   std::string to = path;

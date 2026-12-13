@@ -931,8 +931,100 @@ void DirectorUi::DrawPage(Page page) {
          page == Page::Look ? "None of the game's picture settings can be reached yet."
                             : "None of the world's settings can be reached yet.");
   }
-  // The world page ends with what no switch puts back: the level's soldiers taken away.
-  if (page == Page::World) DrawClearLevel();
+  // The look page ends with timeline keyframes & DoF auto-focus; the world page keeps Calm stage
+  // above the fold and places Speed ramp right below it.
+  if (page == Page::Look && any) DrawLookCurves();
+  if (page == Page::World) {
+    DrawClearLevel();
+    DrawSpeedRamp();
+  }
+}
+
+void DirectorUi::DrawLookCurves() {
+  const Shot& shot = doc_->shot();
+  const int f = doc_->playhead();
+  Section("Keyframes", false);
+  const auto key_row = [&](const char* id, const char* label, LookChannel ch, Knob knob,
+                           const std::vector<LookKey>& keys) {
+    if (!host_->Has(knob)) return;
+    const auto it = std::find_if(keys.begin(), keys.end(), [f](const LookKey& k) { return k.frame == f; });
+    const bool keyed = it != keys.end();
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    const float h = px(28);
+    char text[96];
+    std::snprintf(text, sizeof(text), "%s (%zu)  %s", label, keys.size(), keyed ? "Remove key" : "Key here");
+    if (TextButton(id, text, ImVec2(at.x, at.y + px(2)), ImVec2(at.x + row_width_, at.y + h),
+                   "Key or unkey this look value at the current playhead frame")) {
+      Shot* edit = doc_->EditShot(keyed ? "Remove look key" : "Key look");
+      std::vector<LookKey>* dst = ch == LookChannel::DofFocus   ? &edit->dof_focus_keys
+                                  : ch == LookChannel::DofBlur  ? &edit->dof_blur_keys
+                                  : ch == LookChannel::Exposure ? &edit->exposure_keys
+                                                                : &edit->fade_keys;
+      if (keyed) {
+        RemoveLookKey(dst, f);
+      } else {
+        SetLookKey(dst, f, ClampLookValue(ch, host_->Get(knob)), KeyEase::Smooth);
+      }
+    }
+    ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + h + px(4)));
+    ImGui::Dummy(ImVec2(row_width_, 0));
+  };
+  key_row("##key-dof-focus", "DoF focus", LookChannel::DofFocus, Knob::LookDofFocus, shot.dof_focus_keys);
+  key_row("##key-dof-blur", "DoF blur", LookChannel::DofBlur, Knob::LookDofBlur, shot.dof_blur_keys);
+  key_row("##key-exposure", "Exposure", LookChannel::Exposure, Knob::LookExposureShift, shot.exposure_keys);
+  key_row("##key-fade", "Fade", LookChannel::Fade, Knob::LookFade, shot.fade_keys);
+  // Auto-focus onto an actor's chest.
+  std::vector<Choice> targets{{0.0f, "Manual", "Use manual or keyed focus distance"}};
+  for (const Item& item : shot.items) {
+    if (item.kind == ItemKind::Actor) {
+      targets.push_back({static_cast<float>(item.id), item.name.c_str(), "Rack-focus DoF automatically onto this actor"});
+    }
+  }
+  if (targets.size() > 1 && host_->Has(Knob::LookDofFocus)) {
+    const int picked = ChoiceField("Auto-focus", targets.data(), static_cast<int>(targets.size()),
+                                   static_cast<float>(shot.dof_focus_actor));
+    if (picked >= 0) {
+      doc_->EditShot("DoF auto-focus")->dof_focus_actor = static_cast<int>(targets[static_cast<size_t>(picked)].value);
+    }
+  }
+}
+
+void DirectorUi::DrawSpeedRamp() {
+  const Shot& shot = doc_->shot();
+  const int f = doc_->playhead();
+  const float now_ramp = SampleSpeedRamp(shot.speed_keys, doc_->time());
+  Section("Speed ramp", false);
+  const auto it = std::find_if(shot.speed_keys.begin(), shot.speed_keys.end(), [f](const SpeedKey& k) { return k.frame == f; });
+  const bool keyed = it != shot.speed_keys.end();
+  static constexpr Choice kRampSpeeds[] = {
+      {0.25f, "0.25x", "Key quarter-speed bullet time at this frame"},
+      {0.5f, "0.5x", "Key half-speed slow motion at this frame"},
+      {1.0f, "1x", "Key normal speed at this frame"},
+      {2.0f, "2x", "Key double-speed ramp at this frame"},
+  };
+  const int picked = ChoiceField("Key speed", kRampSpeeds, 4, keyed ? it->speed : NAN);
+  if (picked >= 0) {
+    Shot* edit = doc_->EditShot("Key speed ramp");
+    SetSpeedKey(&edit->speed_keys, f, kRampSpeeds[picked].value, KeyEase::Ease);
+  }
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  char info[96];
+  std::snprintf(info, sizeof(info), "Now %.2fx  (%zu keys)", now_ramp, shot.speed_keys.size());
+  if (!shot.speed_keys.empty()) {
+    const float half = (row_width_ - px(6)) * 0.5f;
+    if (keyed && TextButton("##unkey-ramp", "Remove key", ImVec2(at.x, at.y + px(2)), ImVec2(at.x + half, at.y + px(28)),
+                            "Remove the speed ramp key at this frame")) {
+      RemoveSpeedKey(&doc_->EditShot("Remove speed ramp key")->speed_keys, f);
+    }
+    if (TextButton("##clear-ramp", "Clear ramp", ImVec2(at.x + (keyed ? half + px(6) : 0.0f), at.y + px(2)),
+                   ImVec2(at.x + row_width_, at.y + px(28)), "Remove all speed ramp keys from this shot")) {
+      doc_->EditShot("Clear speed ramp")->speed_keys.clear();
+    }
+    ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(34)));
+  }
+  Note(fonts_.caption, at.x, ImGui::GetCursorScreenPos().y, row_width_, info);
+  ImGui::SetCursorScreenPos(ImVec2(at.x, ImGui::GetCursorScreenPos().y + px(4)));
+  ImGui::Dummy(ImVec2(row_width_, 0));
 }
 
 // Calm stage: the level's own soldiers taken away for good, and again whenever the mission brings
@@ -1011,6 +1103,16 @@ void DirectorUi::DrawClearLevel() {
     clear_armed_ = false;
   }
   ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(42)));
+  ImGui::Dummy(ImVec2(row_width_, 0));
+  // 1-click clean-slate Reset Stage button: clears wrecks & emitters and resets actors/vehicles to frame 0.
+  const ImVec2 reset_at = ImGui::GetCursorScreenPos();
+  if (TextButton("##reset-stage", "Reset stage to frame 0", ImVec2(reset_at.x, reset_at.y + px(2)),
+                 ImVec2(reset_at.x + row_width_, reset_at.y + px(30)),
+                 "Clears wrecks and smoke emitters and resets actors and vehicles cleanly to frame 0")) {
+    const std::string note = host_->ResetStage();
+    if (!note.empty()) Notify(note, 1);
+  }
+  ImGui::SetCursorScreenPos(ImVec2(reset_at.x, reset_at.y + px(38)));
   ImGui::Dummy(ImVec2(row_width_, 0));
 }
 
@@ -1533,6 +1635,30 @@ void DirectorUi::DrawActorPage() {
   DrawClipTiming(id, name);   // clip_timing.cpp
   if (here) DrawStage(shown.id, name);
   DrawWalkSection(id, name);   // walk_tool.cpp
+  // Dynamic aim / look-at target (tracks moving vehicles, actors, or the active camera).
+  const Item* aim_item = nullptr;
+  for (const Item& one : doc_->shot().items) {
+    if (one.id == id) aim_item = &one;
+  }
+  if (aim_item && aim_item->marked) {
+    std::vector<Choice> aim_choices{{0.0f, "None", "Use static facing or walk direction"}};
+    for (const Item& other : doc_->shot().items) {
+      if (other.id == id) continue;
+      if (other.kind == ItemKind::Actor || other.kind == ItemKind::Vehicle || other.kind == ItemKind::Camera) {
+        aim_choices.push_back({static_cast<float>(other.id), other.name.c_str(), "Turn continuously to aim at this target"});
+      }
+    }
+    if (aim_choices.size() > 1) {
+      const int aim_picked = ChoiceField("Aim at", aim_choices.data(), static_cast<int>(aim_choices.size()),
+                                         static_cast<float>(aim_item->aim_target));
+      if (aim_picked >= 0) {
+        Item* edit = doc_->EditItem(id, "Aim actor");
+        edit->aim_target = static_cast<int>(aim_choices[static_cast<size_t>(aim_picked)].value);
+        edit->aim_has_point = false;
+        host_->MarksChanged();
+      }
+    }
+  }
   DrawAnimations();
 }
 

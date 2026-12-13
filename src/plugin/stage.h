@@ -64,6 +64,7 @@ struct Status {
   size_t spawners = 0;       // the level's spawners of AI soldiers
   size_t cues = 0;
   size_t warping = 0;        // cues left out: they warp the soldier away (core/cast CueStaysInPlace)
+  size_t host_pool = 0;      // unique ClipPlayer parts usable as custom clip hosts (g_cues + single-part overflow)
   double seconds = 0;        // the last scan took
   double age = -1;           // seconds since the last scan finished; -1 before the first
   std::string error;
@@ -265,11 +266,17 @@ struct Keep {
   bool walking = false;
   bool grounded_reaction = false;
   float reaction_floor = 0;
+  // Dynamic look-at / aim target tracking: updates facing via non-blocking FaceNow at travel cadence.
+  bool aiming = false;
 };
 uint64_t KeepMarks(const std::vector<Keep>& marks);
 // Waits up to `ms` for the keeper thread to apply the marks from `KeepMarks` revision `revision`
 // (used by frame-by-frame video export so travelling actors move deterministically before capture).
 bool WaitMarks(uint64_t revision, int ms);
+// Waits up to `ms` for `revision` to be applied AND verifies every marked non-walking soldier has
+// arrived on its authored pose via live client readback (core/cast.h ActorPosedWithin), retrying
+// dropped glides once before timing out. Matches vehicles::WaitPosed for WYSIWYG export parity.
+bool WaitMarksPosed(uint64_t revision, int ms);
 // Every kept soldier is put on his mark once more, strayed or not (others may have pushed him).
 void PutBackAll();
 

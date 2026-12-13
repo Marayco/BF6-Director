@@ -106,6 +106,7 @@ std::vector<uintptr_t> g_soldiers;   // server soldiers of the last scan
 // him, so that a soldier whose two halves drift apart (a warp) is still found.
 std::map<uintptr_t, uintptr_t> g_pairs;
 std::vector<Cue> g_cues;
+std::vector<Cue> g_extra_hosts;   // single-part ClipPlayer states from filtered level cues, usable as overflow clip hosts
 Status g_status;
 std::chrono::steady_clock::time_point g_scanned_at{};   // when the last scan finished, under g_mutex
 std::thread g_worker;
@@ -777,6 +778,7 @@ void Scan() {
   std::vector<uintptr_t> vehicle_spawners;
   std::vector<uintptr_t> followers;
   std::vector<Cue> cues;
+  std::vector<Cue> extra_hosts;
   size_t warping = 0;
   for (size_t v = 0; v < values.size(); ++v) {
     std::vector<uintptr_t> hits;
@@ -812,6 +814,14 @@ void Scan() {
       StateLength(state, &cue.seconds, &cue.loops);
       if (!CueStaysInPlace(cue.name)) {
         ++warping;
+        // A filtered cue whose state contains ONLY a single ClipPlayer part (no WarpPart) can
+        // safely host custom browser clips as an overflow host without warping the soldier.
+        const uintptr_t parts_arr = Word(state + 0x80);
+        uint32_t part_count = 0;
+        if (parts_arr && Read(parts_arr - 4, &part_count) && part_count == 1 && ClipPartOf(state) != 0 &&
+            std::none_of(extra_hosts.begin(), extra_hosts.end(), [&](const Cue& c) { return c.state == state; })) {
+          extra_hosts.push_back(cue);
+        }
         continue;
       }
       cues.push_back(cue);
@@ -880,6 +890,14 @@ void Scan() {
     it = std::binary_search(g_spawners.begin(), g_spawners.end(), *it) ? std::next(it) : g_walks.erase(it);
   }
   g_cues = std::move(cues);
+  g_extra_hosts = std::move(extra_hosts);
+  std::set<uintptr_t> unique_parts;
+  for (const Cue& c : g_cues) {
+    if (const uintptr_t p = ClipPartOf(c.state)) unique_parts.insert(p);
+  }
+  for (const Cue& c : g_extra_hosts) {
+    if (const uintptr_t p = ClipPartOf(c.state)) unique_parts.insert(p);
+  }
   g_vehicle_spawners = MergeScanned(std::move(vehicle_spawners), kept_spawners);
   g_followers = MergeScanned(std::move(followers), kept_followers);
   g_status.ready = true;
@@ -887,11 +905,12 @@ void Scan() {
   g_status.soldiers = g_soldiers.size();
   g_status.cues = g_cues.size();
   g_status.warping = warping;
+  g_status.host_pool = unique_parts.size();
   g_status.seconds = seconds;
   g_status.error.clear();
   g_status.spawners = g_spawners.size();
-  log::Line("stage: %zu server soldiers, %zu spawners, %zu cues in %.1f s", g_status.soldiers, g_spawners.size(),
-            g_status.cues, seconds);
+  log::Line("stage: %zu server soldiers, %zu spawners, %zu cues (%zu clip hosts) in %.1f s", g_status.soldiers,
+            g_spawners.size(), g_status.cues, g_status.host_pool, seconds);
   }
   Learn();
   // The scan is over only now. Refresh joins the thread before it under g_mutex, and Learn takes
@@ -2113,23 +2132,35 @@ bool ClipOfPath(const std::string& path, PathClip* out, std::string* error) {
 // his clip too). `self`: his server soldier.
 bool HostFor(uintptr_t client_soldier, uintptr_t self, uintptr_t machine, Cue* cue_out, uintptr_t* part_out,
              std::string* error, uintptr_t stride_clip = 0) {
-  std::vector<Cue> cues;
-  std::map<uintptr_t, int> others;   // state -> soldiers of the film's at it, he left out
+  std::vector<std::pair<Cue, bool>> cues;  // (cue, preferred)
+  std::map<uintptr_t, int> others_part;    // ClipPlayer part -> other film soldiers using that part
+  std::map<uintptr_t, int> others_state;   // state -> other film soldiers at it
   uintptr_t mine = 0;
+  uintptr_t mine_part = 0;
   uintptr_t outgoing = 0;
   std::vector<uintptr_t> soldiers;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     for (const Cue& cue : g_cues) {
       if (Word(cue.state + 0x78) != machine) continue;
-      if (std::none_of(cues.begin(), cues.end(), [&](const Cue& c) { return c.state == cue.state; })) cues.push_back(cue);
+      if (std::none_of(cues.begin(), cues.end(), [&](const auto& c) { return c.first.state == cue.state; })) {
+        cues.push_back({cue, true});
+      }
+    }
+    for (const Cue& cue : g_extra_hosts) {
+      if (Word(cue.state + 0x78) != machine) continue;
+      if (std::none_of(cues.begin(), cues.end(), [&](const auto& c) { return c.first.state == cue.state; })) {
+        cues.push_back({cue, false});
+      }
     }
     for (const auto& [soldier, role] : g_roles) {
       if (soldier == client_soldier) {
         mine = role.state;
+        mine_part = role.part;
         if (stride_clip && role.stride && ClipControllerOf(role.part) != stride_clip) outgoing = role.part;
       } else {
-        ++others[role.state];
+        ++others_state[role.state];
+        if (role.part) ++others_part[role.part];
       }
     }
     soldiers = g_soldiers;
@@ -2137,25 +2168,31 @@ bool HostFor(uintptr_t client_soldier, uintptr_t self, uintptr_t machine, Cue* c
   struct Candidate {
     Cue cue;
     uintptr_t part = 0;
-    bool alone = false;   // the clip player is the state's only part
+    bool alone = false;      // the clip player is the state's only part
+    bool preferred = true;   // clean in-place cue vs single-part overflow host
   };
   std::vector<Candidate> candidates;
-  for (const Cue& cue : cues) {
+  std::set<uintptr_t> seen_parts;
+  for (const auto& [cue, preferred] : cues) {
     const uintptr_t part = ClipPartOf(cue.state);
     const uintptr_t clip = part ? Word(part + 0x28) : 0;
     CueClock level;
     if (!clip || vtable_probe::TableOf(clip) != kClipController || !LevelClock(part, &level) || level.offset != 0) continue;
+    // Deduplicate by ClipPlayer part so two actors never grab distinct states sharing the same part.
+    if (!seen_parts.insert(part).second) continue;
     const uintptr_t parts = Word(cue.state + 0x80);
     uint32_t count = 0;
-    candidates.push_back(Candidate{cue, part, parts && Read(parts - 4, &count) && count == 1});
+    candidates.push_back(Candidate{cue, part, parts && Read(parts - 4, &count) && count == 1, preferred});
   }
   std::stable_partition(candidates.begin(), candidates.end(), [](const Candidate& c) { return c.alone; });
   std::vector<HostChoice> choices(candidates.size());
   bool his = false;
   for (size_t i = 0; i < candidates.size(); ++i) {
-    const auto other = others.find(candidates[i].cue.state);
-    choices[i].others = other == others.end() ? 0 : other->second;
-    choices[i].mine = candidates[i].cue.state == mine;
+    const auto os = others_state.find(candidates[i].cue.state);
+    const auto op = others_part.find(candidates[i].part);
+    choices[i].others = std::max(os == others_state.end() ? 0 : os->second, op == others_part.end() ? 0 : op->second);
+    choices[i].mine = candidates[i].cue.state == mine || (mine_part != 0 && candidates[i].part == mine_part);
+    choices[i].preferred = candidates[i].preferred;
     his = his || (choices[i].mine && choices[i].others == 0);
   }
   if (!his || outgoing) {
@@ -4395,6 +4432,7 @@ std::condition_variable g_marks_changed;
 std::condition_variable g_marks_done;
 uint64_t g_marks_revision = 0;
 uint64_t g_marks_applied = 0;
+std::atomic<bool> g_marks_retry{false};
 std::vector<Keep> g_marks;
 Kept g_kept;
 
@@ -4597,7 +4635,8 @@ bool Glide(const Keep& mark, Held* h, std::string* error) {
 }
 
 // One pass over a travelling mark: glided, teleported or left (core/cast CarryTravel).
-void FollowTravelling(const Keep& mark, float lift, Held* h, std::chrono::steady_clock::time_point now) {
+void FollowTravelling(const Keep& mark, float lift, Held* h, std::chrono::steady_clock::time_point now,
+                      bool force_retry = false) {
   TravelStep step;
   step.moved = Apart(mark.position, h->sent);
   if (mark.lift > 0) step.moved = std::max(step.moved, std::fabs(mark.lift - h->lift));
@@ -4608,7 +4647,7 @@ void FollowTravelling(const Keep& mark, float lift, Held* h, std::chrono::steady
   // in eleven).
   const auto shown = h->jump_pending || (mark.lift > 0 && mark.lift <= 0.02f)
                          ? std::chrono::milliseconds(85) : kTravelShown;
-  const bool settled = now - h->at > shown && now - h->turned_at > shown;
+  const bool settled = force_retry || (now - h->at > shown && now - h->turned_at > shown);
   // Each glide restarts the normal pose check. A slow-motion roll can glide
   // on every tick while the simulation pulls the actor through the road.
   // Check the floor separately, never the airborne part of the intended arc.
@@ -4753,6 +4792,7 @@ void KeepLoop() {
       revision = g_marks_revision;
       marks = g_marks;
     }
+    const bool force_retry = g_marks_retry.exchange(false);
     for (auto it = held.begin(); it != held.end();) {
       const bool kept = std::any_of(marks.begin(), marks.end(), [&](const Keep& k) { return k.client_soldier == it->first; });
       it = kept ? std::next(it) : held.erase(it);
@@ -4807,7 +4847,7 @@ void KeepLoop() {
         if (mark.travels && h.ever) {
           busy = travelling = true;   // looked at again soon: the mark goes on
           h.was_travelling = true;
-          FollowTravelling(mark, lift, &h, now);
+          FollowTravelling(mark, lift, &h, now, force_retry);
           continue;
         }
         const bool just_finished_travel = h.was_travelling;
@@ -4840,7 +4880,28 @@ void KeepLoop() {
           }
         }
         if (!move) {
-          if (mark.faced && Turn(mark, &h, now, performing)) busy = true;
+          if (mark.aiming && mark.faced) {
+            if (!h.ever_turned || HeadingApart(mark.heading, h.turned) > kTurned ||
+                (now - h.turned_at > std::chrono::milliseconds(120) &&
+                 [&]() {
+                   actors::Actor actor;
+                   return actors::Find(mark.client_soldier, &actor) &&
+                          HeadingApart(actor.heading, mark.heading) > kTurnedAway;
+                 }())) {
+              if (world_time::Get().stopped()) world_time::Breathe(400);
+              std::string aim_err;
+              if (FaceNow(mark.client_soldier, mark.heading, &aim_err)) {
+                h.turned = mark.heading;
+                h.ever_turned = true;
+                h.turned_at = now;
+                busy = travelling = true;
+                std::lock_guard<std::mutex> lock(g_keep_mutex);
+                ++g_kept.turns;
+              }
+            }
+          } else if (mark.faced && Turn(mark, &h, now, performing)) {
+            busy = true;
+          }
           continue;
         }
         const float lifted[3] = {mark.position[0], mark.position[1] + lift, mark.position[2]};
@@ -4945,7 +5006,7 @@ void KeepLoop() {
       g_marks_done.notify_all();
     }
     g_marks_changed.wait_for(lock, travelling ? kTravelPass : std::chrono::milliseconds(busy ? 15 : 100),
-                             [&] { return revision != g_marks_revision || g_keeper_stop.load(); });
+                             [&] { return revision != g_marks_revision || g_marks_retry.load() || g_keeper_stop.load(); });
   }
 }
 
@@ -4984,6 +5045,74 @@ bool WaitMarks(uint64_t revision, int ms) {
   if (!g_keeper.joinable()) return true;
   return g_marks_done.wait_for(lock, std::chrono::milliseconds(std::max(0, ms)),
                                [&] { return g_marks_applied >= revision || g_keeper_stop.load(); });
+}
+
+bool WaitMarksPosed(uint64_t revision, int ms) {
+  if (!g_supported || revision == 0) return true;
+  using Clock = std::chrono::steady_clock;
+  const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(std::max(0, ms));
+  std::vector<Keep> marks;
+  {
+    std::unique_lock<std::mutex> lock(g_keep_mutex);
+    if (!g_keeper.joinable()) return true;
+    const bool applied = g_marks_done.wait_until(
+        lock, deadline, [&] { return g_marks_applied >= revision || g_keeper_stop.load(); });
+    if (!applied || g_keeper_stop.load()) return false;
+    marks = g_marks;
+  }
+  std::vector<Keep> live_marks;
+  live_marks.reserve(marks.size());
+  for (const Keep& m : marks) {
+    if (m.walking || !m.client_soldier) continue;
+    Cast cast;
+    std::string ignored;
+    // Skip dead/unresolvable soldiers (e.g. killed by a vehicle blast mid-shot) so export never
+    // stalls 500 ms per frame waiting on a corpse with no server half.
+    if (!Resolve(m.client_soldier, &cast, &ignored)) continue;
+    live_marks.push_back(m);
+  }
+  if (live_marks.empty()) return true;
+  Clock::time_point next_retry = Clock::now() + std::chrono::milliseconds(60);
+  while (true) {
+    bool all_ok = true;
+    for (const Keep& m : live_marks) {
+      float actual[3] = {};
+      float actual_heading = 0;
+      if (!actors::Place(m.client_soldier, actual, &actual_heading)) continue;
+      const float dist_tol = m.travels ? 0.35f : 0.50f;
+      const bool check_face = (m.travels || m.aiming) && m.faced;
+      if (!ActorPosedWithin(m.position, m.heading, check_face, actual, actual_heading, dist_tol, 0.25f)) {
+        all_ok = false;
+        break;
+      }
+    }
+    if (all_ok) return true;
+    const Clock::time_point now = Clock::now();
+    if (now >= deadline || g_keeper_stop.load()) {
+      if (log::Tracing()) {
+        for (const Keep& m : live_marks) {
+          float actual[3] = {};
+          float actual_heading = 0;
+          if (!actors::Place(m.client_soldier, actual, &actual_heading)) continue;
+          const float dist_tol = m.travels ? 0.35f : 0.50f;
+          const bool check_face = (m.travels || m.aiming) && m.faced;
+          if (!ActorPosedWithin(m.position, m.heading, check_face, actual, actual_heading, dist_tol, 0.25f)) {
+            log::Trace("export_actor_late soldier=%p travels=%d target=%.3f,%.3f,%.3f at=%.3f,%.3f,%.3f h=%.3f ah=%.3f",
+                       reinterpret_cast<void*>(m.client_soldier), m.travels ? 1 : 0,
+                       m.position[0], m.position[1], m.position[2], actual[0], actual[1], actual[2],
+                       m.heading, actual_heading);
+          }
+        }
+      }
+      return false;
+    }
+    if (now >= next_retry) {
+      g_marks_retry.store(true);
+      g_marks_changed.notify_one();
+      next_retry = now + std::chrono::milliseconds(60);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(4));
+  }
 }
 
 void PutBackAll() { ++g_put_back; }

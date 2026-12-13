@@ -113,17 +113,26 @@ std::vector<uint64_t> SwapLedger::Parts() const {
 }
 
 int ChooseHost(const std::vector<HostChoice>& hosts) {
-  int level = -1;
   for (size_t i = 0; i < hosts.size(); ++i) {
     if (hosts[i].usable && hosts[i].mine && hosts[i].others == 0) return static_cast<int>(i);
   }
+  int free_overflow = -1;
+  int level_pref = -1;
+  int level_overflow = -1;
   for (size_t i = 0; i < hosts.size(); ++i) {
     const HostChoice& host = hosts[i];
     if (!host.usable || host.others > 0) continue;
-    if (!host.level_plays) return static_cast<int>(i);
-    if (level < 0) level = static_cast<int>(i);
+    if (!host.level_plays) {
+      if (host.preferred) return static_cast<int>(i);
+      if (free_overflow < 0) free_overflow = static_cast<int>(i);
+    } else if (host.preferred) {
+      if (level_pref < 0) level_pref = static_cast<int>(i);
+    } else if (level_overflow < 0) {
+      level_overflow = static_cast<int>(i);
+    }
   }
-  return level;
+  if (free_overflow >= 0) return free_overflow;
+  return level_pref >= 0 ? level_pref : level_overflow;
 }
 
 double LingerSeconds(float world_scale, bool frozen) {

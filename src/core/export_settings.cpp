@@ -265,7 +265,9 @@ ExportPlan PlanExport(const ExportSettings& settings, const ExportSource& source
   // game draws far fewer frames a second, and it first takes a while to make its buffers again.
   const float supersample = NearestSupersample(settings.supersample);
   const double rate = ExpectedPresentRate(supersample);
-  const double each = std::max({0.12, settle + 0.045, kExportFramesEach / rate + 0.045});
+  const double extra_pass = (settings.pass_matte ? std::max(0.055, 2.0 / rate + 0.03) : 0.0) +
+                            (settings.pass_depth ? 0.015 : 0.0);
+  const double each = std::max({0.12, settle + 0.045, kExportFramesEach / rate + 0.045}) + extra_pass;
   plan.estimate = plan.frames * each + (supersample > 1.0f ? 2.0 + kSupersampleSettleFrames / rate : 0.0);
   plan.ok = true;
   return plan;
@@ -370,9 +372,31 @@ bool ApplyExportOption(std::string_view key, std::string_view value, ExportSetti
     settings->settle_ms = number;
     return true;
   }
+  if (key == "depth" || key == "matte") {
+    bool on = false;
+    if (value == "on" || value == "true" || value == "1") on = true;
+    else if (value == "off" || value == "false" || value == "0") on = false;
+    else return wrong("on or off");
+    (key == "depth" ? settings->pass_depth : settings->pass_matte) = on;
+    return true;
+  }
   *error = "no option " + std::string(key) +
-           " (preset, range, in, out, fps, height, format, quality, interface, settle, supersample)";
+           " (preset, range, in, out, fps, height, format, quality, interface, settle, supersample, depth, matte)";
   return false;
+}
+
+std::string ExportPassPath(const std::string& beauty_path, bool png_folder, std::string_view pass_name) {
+  if (png_folder) {
+    std::string base = beauty_path;
+    while (!base.empty() && (base.back() == '\\' || base.back() == '/')) base.pop_back();
+    return base + "\\" + std::string(pass_name);
+  }
+  const size_t slash = beauty_path.find_last_of("\\/");
+  const size_t dot = beauty_path.find_last_of('.');
+  if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
+    return beauty_path.substr(0, dot) + "_" + std::string(pass_name) + beauty_path.substr(dot);
+  }
+  return beauty_path + "_" + std::string(pass_name);
 }
 
 json::Value ExportSettingsValue(const ExportSettings& settings) {
@@ -387,6 +411,8 @@ json::Value ExportSettingsValue(const ExportSettings& settings) {
   value.Set("interface", json::Value::String(settings.hide_interface ? "hide" : "show"));
   value.Set("settle", json::Value::Number(settings.settle_ms));
   value.Set("supersample", json::Value::Number(settings.supersample));
+  value.Set("depth", json::Value::Bool(settings.pass_depth));
+  value.Set("matte", json::Value::Bool(settings.pass_matte));
   return value;
 }
 
@@ -395,7 +421,9 @@ void ReadExportSettings(const json::Value& value, ExportSettings* settings) {
   std::string ignored;
   for (const auto& [key, member] : value.members()) {
     if (key == "preset") continue;
-    if (member.is_string()) {
+    if (member.is_bool()) {
+      ApplyExportOption(key, member.as_bool() ? "on" : "off", settings, &ignored);
+    } else if (member.is_string()) {
       ApplyExportOption(key, member.as_string(), settings, &ignored);
     } else if (member.is_number()) {
       const double n = member.as_number();

@@ -543,4 +543,12 @@ inline constexpr float kSlotNear = 2.0f;
 inline constexpr float kSlotReachWriting = 50.0f;
 bool SlotNearEnough(const float slot[3], const float he[3], bool writing);
 
+// Whether a live soldier read back at `actual` / `actual_heading` matches the actor mark exported
+// for this frame (`wanted` / `wanted_heading` when `faced`): checked horizontally within `metres`
+// and yaw within `radians` (wrapping across +-pi). Used by ExportVideo's actor pose barrier.
+inline constexpr float kActorPosedMetres = 0.15f;
+inline constexpr float kActorPosedRadians = 0.15f;
+bool ActorPosedWithin(const float wanted[3], float wanted_heading, bool faced, const float actual[3],
+                      float actual_heading, float metres = kActorPosedMetres, float radians = kActorPosedRadians);
+
 }  // namespace bf6d

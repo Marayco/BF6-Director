@@ -193,6 +193,25 @@ void TestABlendOutTakesTheWorldsTime() {
   CHECK(LingerSeconds(0.005f, true) == 2.0);
 }
 
+void TestOverflowHostsAreUsedOnlyAfterPreferredHosts() {
+  std::vector<HostChoice> hosts(4);
+  hosts[0].preferred = false;  // free overflow
+  hosts[1].preferred = true;   // free preferred
+  hosts[2].preferred = true;
+  hosts[2].level_plays = true;
+  hosts[3].preferred = false;
+  hosts[3].level_plays = true;
+  CHECK(ChooseHost(hosts) == 1);
+  hosts[1].others = 1;
+  CHECK(ChooseHost(hosts) == 0);  // free overflow beats level-played preferred
+  hosts[0].others = 1;
+  CHECK(ChooseHost(hosts) == 2);  // level-played preferred beats level-played overflow
+  hosts[2].others = 1;
+  CHECK(ChooseHost(hosts) == 3);  // last resort: level-played overflow
+  hosts[3].others = 1;
+  CHECK(ChooseHost(hosts) == -1);
+}
+
 }  // namespace
 
 int main() {
@@ -209,5 +228,6 @@ int main() {
   TestTheHostHeSharesWithAnotherActorIsLeft();
   TestAPartLeftKeepsItsClipWhileHeBlendsOut();
   TestABlendOutTakesTheWorldsTime();
+  TestOverflowHostsAreUsedOnlyAfterPreferredHosts();
   return test::Finish("clip_swap_tests");
 }

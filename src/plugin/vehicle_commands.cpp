@@ -259,6 +259,8 @@ std::string Vehicle(const Tokens& t) {
         .Bool("quiet", state.quiet)
         .U64("quiet_makes", state.quiet_makes)
         .Str("last_cut", vehicles::CutNames(state.last_cut))
+        .Bool("level_blasted", vehicles::LevelBlasted())
+        .U64("blast_count", vehicles::BlastCount())
         .Str("error", state.error)
         .Raw("held", held)
         .Done();

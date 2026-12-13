@@ -256,6 +256,8 @@ struct VideoNow {
   // How a frame's time went, in milliseconds on average: waiting for the game to draw it, reading
   // it, making it smaller, writing it.
   double ms_wait = 0, ms_read = 0, ms_resize = 0, ms_write = 0;
+  bool level_blasted = false;       // true once a vehicle exploded in this level session
+  uint64_t blast_count = 0;
 };
 
 // How the last new soldier went (Host::NewSoldierState).
@@ -383,6 +385,8 @@ class Host {
     *error = "The level's soldiers cannot be taken away here";
     return false;
   }
+  // Clean-slate reset: removes wrecks, clears smoke/fire emitters, and returns stage to frame 0.
+  virtual std::string ResetStage() { return {}; }
   // Calm stage: switched on, the level's soldiers are taken away at once (a ClearLevel request,
   // told of by ClearState) and again whenever the mission brings new ones, until it is switched
   // off; the game's interface is hidden. Off brings nobody back. False, with the reason as a
@@ -1123,6 +1127,8 @@ class DirectorUi {
   void EndVehicleFollowing(bool keep);
 
   // The World page's last row: the level's soldiers taken away, asked twice.
+  void DrawLookCurves();
+  void DrawSpeedRamp();
   void DrawClearLevel();
   Rect clear_rect_;                    // the button in the last frame; empty when it was not drawn
   bool clear_armed_ = false;           // clicked once: the next click on it takes them away

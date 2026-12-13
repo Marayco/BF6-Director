@@ -10,6 +10,7 @@
 
 #include "core/drive.h"
 #include "core/key_ease.h"
+#include "core/look_track.h"
 #include "core/vehicle_cue.h"
 #include "core/walk.h"
 
@@ -108,6 +109,11 @@ struct Item {
   bool marked = false;
   float heading = 0;         // degrees; an actor's facing, kept by the host once `faced`, as its mark is
   bool faced = false;
+  // Dynamic look-at / aim target for an actor (0 = none; >0 = item id of another Actor, Vehicle,
+  // or Camera in the shot). Or a fixed world spot when `aim_has_point` is true.
+  int aim_target = 0;
+  bool aim_has_point = false;
+  float aim_point[3] = {0, 0, 0};
   // The kind of soldier an actor is: the path of the kit the game dresses and arms him by
   // ("Game/GlacierSP/Kits/Mission01/Gameplay/PDAISC_Squad_Assault_M01"). The host makes a soldier
   // of that kind for an actor that has none (core/cast.h PlanCast), so a film brings its actors.
@@ -156,6 +162,13 @@ struct Shot {
   int length = 240;          // frames
   std::string note;
   std::vector<Item> items;
+  // Keyframeable Look & Speed-Ramp curves (core/look_track.h).
+  std::vector<LookKey> dof_focus_keys;
+  std::vector<LookKey> dof_blur_keys;
+  std::vector<LookKey> exposure_keys;
+  std::vector<LookKey> fade_keys;
+  std::vector<SpeedKey> speed_keys;
+  int dof_focus_actor = 0;   // >0: live auto-focus onto this actor item's chest
 };
 
 struct Film {

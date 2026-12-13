@@ -814,4 +814,19 @@ bool SlotNearEnough(const float slot[3], const float he[3], bool writing) {
   return apart <= (writing ? kSlotReachWriting : kSlotNear);
 }
 
+bool ActorPosedWithin(const float wanted[3], float wanted_heading, bool faced, const float actual[3],
+                      float actual_heading, float metres, float radians) {
+  if (!std::isfinite(wanted[0]) || !std::isfinite(wanted[2]) || !std::isfinite(actual[0]) || !std::isfinite(actual[2])) {
+    return false;
+  }
+  const double dx = static_cast<double>(actual[0]) - wanted[0];
+  const double dz = static_cast<double>(actual[2]) - wanted[2];
+  if (dx * dx + dz * dz > static_cast<double>(metres) * metres) return false;
+  if (!faced) return true;
+  if (!std::isfinite(wanted_heading) || !std::isfinite(actual_heading)) return false;
+  constexpr double kTwoPi = 6.28318530717958647692;
+  const double diff = std::fabs(std::remainder(static_cast<double>(actual_heading) - wanted_heading, kTwoPi));
+  return diff <= static_cast<double>(radians);
+}
+
 }  // namespace bf6d

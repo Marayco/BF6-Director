@@ -385,6 +385,35 @@ void TheNoteNamesTheFolderItWentTo() {
   CHECK_EQ(SavedWhere("D:\\Renders\\shot.png", "", shown), "in D:\\Renders");
 }
 
+void MultiPassOptionsAndPaths() {
+  ExportSettings settings;
+  std::string error;
+  CHECK(!settings.pass_depth && !settings.pass_matte);
+  CHECK(ApplyExportOption("depth", "on", &settings, &error) && settings.pass_depth);
+  CHECK(ApplyExportOption("matte", "on", &settings, &error) && settings.pass_matte);
+  CHECK(!ApplyExportOption("depth", "maybe", &settings, &error));
+  CHECK(settings.pass_depth);
+  ExportSettings back;
+  ReadExportSettings(ExportSettingsValue(settings), &back);
+  CHECK(back.pass_depth && back.pass_matte);
+  CHECK(ApplyExportOption("depth", "off", &settings, &error) && !settings.pass_depth);
+  CHECK(ApplyExportOption("matte", "off", &settings, &error) && !settings.pass_matte);
+  CHECK_EQ(ExportPassPath("C:\\Videos\\Shot.mp4", false, "matte"), "C:\\Videos\\Shot_matte.mp4");
+  CHECK_EQ(ExportPassPath("C:\\Videos\\Shot.mp4", false, "depth"), "C:\\Videos\\Shot_depth.mp4");
+  CHECK_EQ(ExportPassPath("C:\\Videos\\Shot", true, "matte"), "C:\\Videos\\Shot\\matte");
+  CHECK_EQ(ExportPassPath("C:\\Videos\\Shot\\", true, "depth"), "C:\\Videos\\Shot\\depth");
+  ExportSettings plain;
+  ExportSettings with_matte;
+  with_matte.pass_matte = true;
+  CHECK(PlanExport(with_matte, Source()).estimate > PlanExport(plain, Source()).estimate);
+  // Upscaling a lower-res DLSS depth buffer to output resolution preserves flat values cleanly.
+  std::vector<uint8_t> small(2 * 2 * 3, 180);
+  std::vector<uint8_t> up;
+  ShrinkRgb(small.data(), 2, 2, 2, 4, 4, &up);
+  CHECK_EQ(up.size(), size_t{4 * 4 * 3});
+  for (const uint8_t v : up) CHECK(std::abs(static_cast<int>(v) - 180) <= 1);
+}
+
 }  // namespace
 
 int main() {
@@ -401,5 +430,6 @@ int main() {
   TheBestIsDrawnLargerAndKeepsEveryShade();
   TenBitsWidenedLoseNothing();
   ADeepFrameMadeSmaller();
+  MultiPassOptionsAndPaths();
   return test::Finish("export_settings_tests");
 }

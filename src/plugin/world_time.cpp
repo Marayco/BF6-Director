@@ -48,7 +48,9 @@ float SimulationScale(float world) {
 bool g_emitter_held = false; // the plugin has changed EmitterSystem.TimeScale
 uintptr_t g_emitter_address = 0;
 float g_game_emitter = 1.0f; // host's EmitterSystem.TimeScale before our first write
+float g_emitter_factor = 1.0f; // active multiplier applied to EmitterSystem.TimeScale
 bool g_timeline_freeze = false;   // paused on a vehicle explosion or settled flight: holds sim + emitters at 0
+bool g_pass_freeze = false;       // multi-pass export capturing companion matte on the same instant
 bool g_effects_only = false;
 // Where the time scale was found last, and when, for Get. It is read there again until a read
 // fails or kLookAgain has gone by. Writes look it up afresh (Locate): an address kept from
@@ -107,9 +109,10 @@ uintptr_t LocateEmitter() {
   return g_emitter_kept;
 }
 
-bool EffectivelyFrozenLocked() { return IsFrozen(g_time) || g_timeline_freeze; }
+bool EffectivelyFrozenLocked() { return IsFrozen(g_time) || g_timeline_freeze || g_pass_freeze; }
 
 void WriteEmitterLocked(float scale) {
+  if (scale <= 0.0f) g_emitter_factor = 0.0f;
   const uintptr_t address = LocateEmitter();
   if (!address) return;
   float now = 1.0f;
@@ -123,6 +126,7 @@ void WriteEmitterLocked(float scale) {
 }
 
 void RestoreEmitterLocked() {
+  g_emitter_factor = 1.0f;
   if (!g_emitter_held) return;
   g_emitter_held = false;
   if (LocateEmitter() == g_emitter_address) {
@@ -132,10 +136,34 @@ void RestoreEmitterLocked() {
 
 void SyncEmitterLocked() {
   if (EffectivelyFrozenLocked() || g_effects_only) {
+    g_emitter_factor = 0.0f;
     WriteEmitterLocked(0.0f);
-  } else {
-    RestoreEmitterLocked();
+    return;
   }
+  // When MotionWorldScale floors SimulationTime.TimeScale above the requested rate
+  // (e.g. 0.28 during 0.25x slow-mo or 60 fps video export), scale EmitterSystem.TimeScale
+  // down proportionally so fireballs, smoke, and debris run at true 1:1 film time.
+  if (g_held && !g_cleaning && !g_effect_window && g_needs_motion) {
+    const float requested = g_time.scale * g_timescale;
+    const float actual = SimulationScale(g_time.scale);
+    const float factor = EmitterRateFactor(requested, actual);
+    if (factor < 0.999f) {
+      const uintptr_t address = LocateEmitter();
+      float now = 1.0f;
+      if (address && ReadScale(address, &now)) {
+        if (!g_emitter_held || g_emitter_address != address) {
+          g_game_emitter = now;
+          g_emitter_address = address;
+          g_emitter_held = true;
+        }
+        const float target = g_game_emitter * factor;
+        if (std::fabs(now - target) > 1e-4f) WriteFast(address, &target, sizeof(target));
+        g_emitter_factor = factor;
+        return;
+      }
+    }
+  }
+  RestoreEmitterLocked();
 }
 
 // Where the time scale is, for reading it, and what is there now: where it was found last
@@ -159,7 +187,7 @@ void BreathLoop();
 
 // Breathe with g_mutex held.
 void BreatheLocked(int milliseconds) {
-  if (g_breather_stop || !g_held || !EffectivelyFrozenLocked() || Locate(nullptr) != g_address) return;
+  if (g_breather_stop || g_pass_freeze || !g_held || !EffectivelyFrozenLocked() || Locate(nullptr) != g_address) return;
   const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, milliseconds));
   if (!g_breathing) {
     if (!WriteFast(g_address, &g_breath_scale, sizeof(g_breath_scale))) return;
@@ -191,7 +219,7 @@ bool Apply(Change change, std::string* error) {
     game = now;
   }
   const TimeControl next = change(time);
-  const bool eff_frozen = IsFrozen(next) || g_timeline_freeze;
+  const bool eff_frozen = IsFrozen(next) || g_timeline_freeze || g_pass_freeze;
   // A world frozen in the middle of a breath stays in it until the breath is over.
   if (!eff_frozen) g_breathing = false;
   const float written = g_breathing ? g_breath_scale : (eff_frozen ? 0.0f : SimulationScale(next.scale));
@@ -222,6 +250,7 @@ bool Apply(Change change, std::string* error) {
 bool RestoreLocked(std::string* error) {
   g_breathing = false;
   g_timeline_freeze = false;
+  g_pass_freeze = false;
   g_effects_only = false;
   RestoreEmitterLocked();
   if (!g_held) return true;
@@ -347,7 +376,7 @@ bool Pass(float seconds, float pace) {
   const auto wait = std::chrono::milliseconds(static_cast<int>(std::min(5.0f, seconds / pace) * 1000.0f));
   {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_breather_stop || !g_held || !EffectivelyFrozenLocked() || Locate(nullptr) != g_address) return false;
+    if (g_breather_stop || g_pass_freeze || !g_held || !EffectivelyFrozenLocked() || Locate(nullptr) != g_address) return false;
     if (!WriteFast(g_address, &pace, sizeof(pace))) return false;
     g_breath_scale = pace;
     g_breathing = true;
@@ -412,7 +441,7 @@ void SetTimelineFreeze(bool on, bool effects_only) {
     WriteEmitterLocked(0.0f);
     log::Line("time: timeline freeze on");
   } else {
-    if (!IsFrozen(g_time)) {
+    if (!IsFrozen(g_time) && !g_pass_freeze) {
       g_breathing = false;
       if (g_held && Locate(nullptr) == g_address) {
         const float written = SimulationScale(g_time.scale);
@@ -422,6 +451,56 @@ void SetTimelineFreeze(bool on, bool effects_only) {
     }
     log::Line("time: timeline freeze off");
   }
+}
+
+void SetPassFreeze(bool on) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (g_pass_freeze == on) return;
+  g_pass_freeze = on;
+  if (on) {
+    g_breathing = false;
+    const uintptr_t address = Locate(nullptr);
+    if (address) {
+      float now = 1.0f;
+      if (ReadScale(address, &now)) {
+        if (!g_held || g_address != address) {
+          g_time = FromHost(now);
+          g_game = now;
+          g_address = address;
+          g_held = true;
+          g_kept = address;
+          g_kept_at = std::chrono::steady_clock::now();
+        }
+        const float still = 0.0f;
+        if (now != still) WriteFast(address, &still, sizeof(still));
+      }
+    }
+    WriteEmitterLocked(0.0f);
+  } else if (!IsFrozen(g_time) && !g_timeline_freeze) {
+    g_breathing = false;
+    if (g_held && Locate(nullptr) == g_address) {
+      const float written = SimulationScale(g_time.scale);
+      WriteFast(g_address, &written, sizeof(written));
+    }
+    SyncEmitterLocked();
+  }
+}
+
+void InvalidateCaches() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_kept = 0;
+  g_kept_at = {};
+  g_emitter_kept = 0;
+  g_emitter_kept_at = {};
+  g_address = 0;
+  g_held = false;
+  g_emitter_address = 0;
+  g_emitter_held = false;
+  g_emitter_factor = 1.0f;
+  g_timeline_freeze = false;
+  g_pass_freeze = false;
+  g_effects_only = false;
+  g_breathing = false;
 }
 
 bool TimelineFrozen() {
@@ -444,10 +523,11 @@ State Get() {
   state.resume = time.resume;
   state.game = held ? g_game : state.value;
   state.breathing = g_breathing;
-  state.timeline_frozen = g_timeline_freeze;
+  state.timeline_frozen = g_timeline_freeze || g_pass_freeze;
   state.effects_only = g_effects_only;
   state.timescale = g_timescale;
   state.effect_window = held && g_effect_window;
+  state.emitter_factor = g_emitter_factor;
   return state;
 }
 

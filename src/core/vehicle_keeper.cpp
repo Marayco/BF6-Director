@@ -11,12 +11,32 @@ void ExportPositionCorrection::Begin(uint64_t frame_epoch, int64_t now_ns) {
   next_sample = now_ns + 45'000'000;  // allow the previous frame's pose to propagate
 }
 
+void ExportPositionCorrection::Defer(int64_t now_ns) {
+  if (!next_sample) return;
+  next_sample = std::max(next_sample, now_ns + 60'000'000);
+}
+
 void ExportPositionCorrection::Observe(const float wanted[3], const float actual[3], int64_t now_ns, bool flies) {
   if (!next_sample || now_ns < next_sample) return;
   const float dx = wanted[0] - actual[0], dy = wanted[1] - actual[1], dz = wanted[2] - actual[2];
   const float miss = std::sqrt(dx * dx + dy * dy + dz * dz);
+  const float max_miss = flies ? 2.0f : 0.30f;
   // Never chase a teleport, a missing read or a flight that is still lifting.
-  if (!std::isfinite(miss) || miss > (flies ? 2.0f : 0.30f) || miss < 0.02f) return;
+  // If a sustained overshoot outlasts several samples while an offset is active, decay the offset
+  // so a wound-up correction can never wedge the aircraft off-target for the rest of the export.
+  if (!std::isfinite(miss) || miss < 0.02f) {
+    if (std::isfinite(miss)) stale_misses = 0;
+    return;
+  }
+  if (miss > max_miss) {
+    next_sample = now_ns + 45'000'000;
+    const float offset_len2 = offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2];
+    if (offset_len2 > 1e-6f && ++stale_misses >= 4) {
+      for (float& value : offset) value *= 0.5f;
+    }
+    return;
+  }
+  stale_misses = 0;
   next_sample = now_ns + 45'000'000;
   const float gain = std::min(0.8f, 0.40f / miss);
   float length2 = 0;
@@ -84,6 +104,11 @@ float MotionWorldScale(float world, float speed, bool needs_motion) {
 
 double WheelRateFactor(float requested, float actual) {
   return requested > 0 && actual > requested ? static_cast<double>(requested) / actual : 1.0;
+}
+
+float EmitterRateFactor(float requested, float actual) {
+  if (!(requested > 0.0f) || !(actual > requested) || !std::isfinite(requested) || !std::isfinite(actual)) return 1.0f;
+  return std::clamp(requested / actual, 0.01f, 1.0f);
 }
 
 HoldWay HoldWayOf(bool has_track, double rate, int64_t ns_since_pose_change, bool flies, bool exporting) {

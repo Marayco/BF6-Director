@@ -69,6 +69,29 @@ void ExportCorrectsPersistentFlightDrift() {
   CHECK(std::hypot(trim.offset[0], trim.offset[2]) <= 0.151f);
 }
 
+void ExportCorrectionDefersWhileFrozenAndSelfHeals() {
+  ExportPositionCorrection trim;
+  const float target[3] = {-960.0f, 238.08f, 194.0f};
+  float actual[3] = {-960.0f, 237.5f, 194.0f};
+  trim.Begin(1, 0);
+  // Deferring during a matte pass freeze keeps Observe from winding up on stale samples.
+  trim.Defer(50'000'000ll);
+  trim.Observe(target, actual, 100'000'000ll, true);
+  CHECK(trim.offset[1] == 0.0f);
+  // Once unfrozen past the defer window, normal correction resumes.
+  trim.Observe(target, actual, 120'000'000ll, true);
+  CHECK(trim.offset[1] > 0.2f);
+  // Simulate a wedged offset pushing the aircraft > 2 m off target.
+  trim.offset[1] = -2.0f;
+  actual[1] = target[1] - 2.49f;
+  // First 3 transient outliers preserve the held offset (ignore one-off glitches).
+  for (int i = 0; i < 3; ++i) trim.Observe(target, actual, 200'000'000ll + i * 50'000'000ll, true);
+  CHECK(trim.offset[1] == -2.0f);
+  // Sustained overshoot (>= 4 samples) decays the stale offset back toward 0 so it never deadlocks.
+  for (int i = 3; i < 10; ++i) trim.Observe(target, actual, 200'000'000ll + i * 50'000'000ll, true);
+  CHECK(std::fabs(trim.offset[1]) < 0.05f);
+}
+
 // Found in review (2026-12-09), not seen live: a vehicle made again after the one before it was destroyed
 // or taken by the level kept that one's count of puts: it would at once have been left where the game held
 // it, or taken away as thrown off after three puts, and while it was too young to go the stuck rule wrote
@@ -286,6 +309,7 @@ void RemovingAFlightRespawnsCleanlyInsteadOfSlamming() {
 
 int main() {
   ExportCorrectsPersistentFlightDrift();
+  ExportCorrectionDefersWhileFrozenAndSelfHeals();
   VehicleClock idle;
   CHECK(FlightSeekScale(false, 0, 800'000'000) == 0);
   CHECK(FlightSeekScale(true, 0, 800'000'000) == 2);
@@ -304,6 +328,12 @@ int main() {
   idle.exporting = false;
   idle.rate = 6;
   CHECK(!HoldFlightFrame(idle, true, false, true, kSettlesAfterNs));
+  CHECK(std::fabs(EmitterRateFactor(0.14f, 0.28f) - 0.5f) < 1e-4f);
+  CHECK(std::fabs(EmitterRateFactor(0.25f, 0.28f) - (0.25f / 0.28f)) < 1e-4f);
+  CHECK(EmitterRateFactor(0.50f, 0.50f) == 1.0f);
+  CHECK(EmitterRateFactor(1.00f, 0.50f) == 1.0f);
+  CHECK(EmitterRateFactor(0.0f, 0.28f) == 1.0f);
+  CHECK(EmitterRateFactor(0.0001f, 0.28f) == 0.01f);   // clamped floor
   RemovingAFlightRespawnsCleanlyInsteadOfSlamming();
   TheClockRunsOnBetweenTicksButNotFar();
   AMoverSettlesAMomentAfterItsPoseStops();

@@ -57,6 +57,14 @@ bool WaitKept(uint64_t serial, int ms);
 // Every vehicle made taken away, the spawners and followers as the level had them, waiting up to
 // `ms` for it.
 bool GiveBackAll(int ms);
+// Clean-slate reset: removes all vehicles/wrecks and pulses explosion emitters cleanly.
+bool ResetStage(int ms);
+// Invalidates cached records and blast state when a level/checkpoint reloads.
+void OnLevelChanged();
+// True once any vehicle detonation has occurred in the current level session (walls/terrain stay
+// damaged in Frostbite until checkpoint reload).
+bool LevelBlasted();
+uint64_t BlastCount();
 
 // What the keeper holds, by the film's items.
 struct Held {

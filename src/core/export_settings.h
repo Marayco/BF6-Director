@@ -37,11 +37,14 @@ struct ExportSettings {
   bool hide_interface = true;   // the game's HUD off while it is made, put back after
   int settle_ms = 75;           // how long the game has to draw a frame once it is placed
   float supersample = 1.0f;     // the game draws at this many times the picture's size: 1, 1.5 or 2
+  bool pass_depth = false;      // synchronized Z-buffer depth pass (requires DLSS/DLAA)
+  bool pass_matte = false;      // synchronized matte/clean-plate pass (ground, sky, particles off)
 
   bool operator==(const ExportSettings& other) const {
     return range == other.range && in == other.in && out == other.out && fps == other.fps && height == other.height &&
            format == other.format && quality == other.quality && hide_interface == other.hide_interface &&
-           settle_ms == other.settle_ms && supersample == other.supersample;
+           settle_ms == other.settle_ms && supersample == other.supersample && pass_depth == other.pass_depth &&
+           pass_matte == other.pass_matte;
   }
   bool operator!=(const ExportSettings& other) const { return !(*this == other); }
 };
@@ -126,10 +129,14 @@ std::string ExportSummary(const ExportPlan& plan);
 
 // One option of `video export key=value ...`: range=camera|film|custom, in=<frame>, out=<frame>,
 // fps=<1-240|film>, height=<pixels|picture>, format=mp4|png|png16, quality=good|high|best,
-// interface=hide|show, settle=<ms>, supersample=1|1.5|2, preset=quick|best|editing (sets them all,
-// so it comes first).
+// interface=hide|show, settle=<ms>, supersample=1|1.5|2, depth=on|off, matte=on|off,
+// preset=quick|best|editing (sets them all, so it comes first).
 // False with a reason when the key or the value is not one.
 bool ApplyExportOption(std::string_view key, std::string_view value, ExportSettings* settings, std::string* error);
+
+// Companion pass output path beside the beauty export: for an MP4 (`foo.mp4`) returns `foo_<pass>.mp4`;
+// for a PNG sequence folder (`foo`) returns `foo\<pass>`.
+std::string ExportPassPath(const std::string& beauty_path, bool png_folder, std::string_view pass_name);
 
 // The settings as the editor keeps them in settings.json ("export"), and read back: what the value
 // does not say, or says wrongly, stays as it was.
