@@ -265,10 +265,10 @@ ExportPlan PlanExport(const ExportSettings& settings, const ExportSource& source
   // game draws far fewer frames a second, and it first takes a while to make its buffers again.
   const float supersample = NearestSupersample(settings.supersample);
   const double rate = ExpectedPresentRate(supersample);
-  const double extra_pass = (settings.pass_matte ? std::max(0.055, 2.0 / rate + 0.03) : 0.0) +
-                            (settings.pass_depth ? 0.015 : 0.0);
-  const double each = std::max({0.12, settle + 0.045, kExportFramesEach / rate + 0.045}) + extra_pass;
-  plan.estimate = plan.frames * each + (supersample > 1.0f ? 2.0 + kSupersampleSettleFrames / rate : 0.0);
+  const double each = std::max({0.12, settle + 0.045, kExportFramesEach / rate + 0.045}) +
+                      (settings.pass_depth ? 0.015 : 0.0);
+  const double passes = settings.pass_matte ? 2.0 : 1.0;
+  plan.estimate = plan.frames * each * passes + (supersample > 1.0f ? 2.0 + kSupersampleSettleFrames / rate : 0.0);
   plan.ok = true;
   return plan;
 }
@@ -372,7 +372,7 @@ bool ApplyExportOption(std::string_view key, std::string_view value, ExportSetti
     settings->settle_ms = number;
     return true;
   }
-  if (key == "depth" || key == "matte") {
+  if (key == "depth" || key == "matte" || key == "clean") {
     bool on = false;
     if (value == "on" || value == "true" || value == "1") on = true;
     else if (value == "off" || value == "false" || value == "0") on = false;
@@ -381,7 +381,7 @@ bool ApplyExportOption(std::string_view key, std::string_view value, ExportSetti
     return true;
   }
   *error = "no option " + std::string(key) +
-           " (preset, range, in, out, fps, height, format, quality, interface, settle, supersample, depth, matte)";
+           " (preset, range, in, out, fps, height, format, quality, interface, settle, supersample, depth, matte, clean)";
   return false;
 }
 

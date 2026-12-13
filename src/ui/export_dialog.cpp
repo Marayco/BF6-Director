@@ -190,7 +190,7 @@ void DirectorUi::DrawExportDialog() {
     row();
     ToggleField("Depth pass (DLSS)", &chosen.pass_depth);
     row();
-    ToggleField("Matte / clean pass", &chosen.pass_matte);
+    ToggleField("Clean plate pass", &chosen.pass_matte);
     row_width_ = page_width;
     label_share_ = page_share;
 

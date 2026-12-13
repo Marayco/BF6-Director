@@ -473,10 +473,18 @@ void SpinOut(Vehicle* v, int fps) {
   for (const Plan& plan : v->plans) if (plan.block.start <= start) active = &plan;
   float ground = v->mark.position[1];
   if (active->profile && !active->take) {
-    const double t = static_cast<double>(start - active->block.start) / fps;
-    const float y = ProfileHeight(*active->profile, DriveDistanceAt(t, active->way.total, active->run));
-    if (std::isfinite(y)) ground = y + kVehicleRest;
+    const double t0 = static_cast<double>(start - active->block.start) / fps;
+    const double s0 = DriveDistanceAt(t0, active->way.total, active->run);
+    const float y0 = ProfileHeight(*active->profile, s0);
+    // Also sample terrain slightly ahead along the coast direction so a spin-out gliding uphill
+    // never clips beneath rising ground.
+    const double coast_est = DriveSpeedAt(t0, active->way.total, active->run) / 1.35;
+    const float y1 = ProfileHeight(*active->profile, std::min(active->way.total, s0 + coast_est));
+    float surface = y0;
+    if (std::isfinite(y1) && (!std::isfinite(surface) || y1 > surface)) surface = y1;
+    if (std::isfinite(surface)) ground = surface + kVehicleRest;
   }
+  ground += kSpinOutClearance;
   const double drop = entry.position[1] - ground;
   if (drop <= 0) return;
   const double duration = std::clamp(std::sqrt(2.0 * drop / kGravity), 1.0, 6.0);

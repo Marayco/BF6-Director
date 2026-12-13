@@ -125,7 +125,8 @@ void SpinAndBlastFollowTheFilm() {
   CHECK(WreckWanted(impactCues, 1452, false, false, kCueRestNs));
   CHECK(!WreckWanted(impactCues, hit - 1, false, true, kCueRestNs));
   CHECK_NEAR(ExplosionAgeSeconds(impactCues, hit + 60, 60), 1, 1e-6);
-  CHECK_NEAR(TrackAt(*spin, hit).position[1], kVehicleRest, 1e-4);
+  CHECK_NEAR(TrackAt(*spin, hit).position[1], kVehicleRest + kSpinOutClearance, 1e-4);
+  CHECK(TrackAt(*spin, hit).position[1] > kVehicleRest + 0.5f);
   CHECK(TrackAt(*spin, hit - 1).position[1] > rest.position[1]);
   Item manual = heli;
   manual.cues = {{hit - 8, VehicleCueKind::Explode}};
@@ -133,7 +134,7 @@ void SpinAndBlastFollowTheFilm() {
   manual.cues.front().frame = hit + 5;
   CHECK(FirstExplodeFrame(PlaybackCues(manual, spin.get())) == hit);
   CHECK(manual.cues.front().frame == hit + 5);
-  CHECK_NEAR(rest.position[1], kVehicleRest, 1e-4);
+  CHECK_NEAR(rest.position[1], kVehicleRest + kSpinOutClearance, 1e-4);
   CHECK(spin->RotorDrive(hit) == 0);
   for (int f = 1452; f >= 0; --f) {
     const auto sample = TrackAt(*spin,f);

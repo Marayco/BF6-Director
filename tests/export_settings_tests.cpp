@@ -398,6 +398,8 @@ void MultiPassOptionsAndPaths() {
   CHECK(back.pass_depth && back.pass_matte);
   CHECK(ApplyExportOption("depth", "off", &settings, &error) && !settings.pass_depth);
   CHECK(ApplyExportOption("matte", "off", &settings, &error) && !settings.pass_matte);
+  CHECK(ApplyExportOption("clean", "on", &settings, &error) && settings.pass_matte);
+  CHECK(ApplyExportOption("clean", "off", &settings, &error) && !settings.pass_matte);
   CHECK_EQ(ExportPassPath("C:\\Videos\\Shot.mp4", false, "matte"), "C:\\Videos\\Shot_matte.mp4");
   CHECK_EQ(ExportPassPath("C:\\Videos\\Shot.mp4", false, "depth"), "C:\\Videos\\Shot_depth.mp4");
   CHECK_EQ(ExportPassPath("C:\\Videos\\Shot", true, "matte"), "C:\\Videos\\Shot\\matte");

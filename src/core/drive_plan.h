@@ -88,6 +88,10 @@ float SpeedForSeconds(double metres, double seconds, const Drive& drive, const D
 // over: the line from its back wheels to its front ones, both on the path. So it turns into a corner as
 // a car does, never on the spot (over kCornerTurn at least, for the smallest).
 inline constexpr double kDriveWheelbase = 0.6;
+// Extra height above flat kVehicleRest at the end of a helicopter spin-out so a banked/pitched
+// fuselage touches down on top of the terrain without dipping its lower skid or cabin underground
+// before native wreck physics takes over at touchdown.
+inline constexpr float kSpinOutClearance = 0.65f;
 // The lead-in: a vehicle sets off along the way it faces, min(length / 2, the first leg / 2) ahead, then
 // turns for the first point; none when that is under kDriveLeadIn.
 inline constexpr double kDriveLeadIn = 0.02;

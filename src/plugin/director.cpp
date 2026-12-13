@@ -321,6 +321,9 @@ float g_monitor[4] = {};
 // otherwise; the level's soldiers are drawn until the World page hides them; the film's actors
 // are drawn unless hidden on their page.
 Cast g_cast;
+// True during Pass 2 (Clean Plate) of a multi-pass video export: hides all actors and level
+// soldiers cleanly via 1-byte visibility without disturbing marks, leases, or track eye toggles.
+bool g_clean_plate_pass = false;
 // The soldier each actor of the film was given, by the actor's item id. A lease outlives its
 // item, so that an undo that brings the actor back brings its soldier too, and goes with the
 // document it was made for: a new film, or one opened from a file, starts with none.
@@ -834,7 +837,7 @@ bool ApplyCast(const std::vector<actors::Actor>& all) {
   for (const actors::Actor& soldier : all) {
     bool hidden = false;
     const Role role = RoleOf(soldier, &hidden);
-    bool want = WantDrawn(g_cast, role, hidden);
+    bool want = g_clean_plate_pass ? false : WantDrawn(g_cast, role, hidden);
     if (g_booth.open) {
       want = soldier.entity == g_booth.soldier;
     } else if (role == Role::Level && std::any_of(made.begin(), made.end(), [&](const stage::Made& one) {
@@ -2832,6 +2835,7 @@ void OnLevelChangedLocked() {
   g_hand_cues.clear();
   g_drive_world.profiles.clear();
   ++g_drive_world.serial;
+  g_clean_plate_pass = false;
   for (bool& held : g_look_curve_held) held = false;
   log::Line("director: level changed - invalidated cached addresses, drive profiles, and blast state");
 }
@@ -3628,52 +3632,44 @@ bool CloseVideoOut(VideoOut* out, const ExportPlan& plan, int written, double fi
   return ui::WriteText(out->path + "\\timing.json", json::Write(timing), error);
 }
 
-// Temporarily switches ground, sky, particles and level soldiers off during a multi-pass matte capture
-// while restoring every knob and flag identically on Leave() or destruction.
-struct MattePassGuard {
-  struct Slot {
-    size_t field = 0;
-    bool valid = false;
-    bool was_held = false;
-    float prev_value = 1.0f;
-  };
-  Slot slots[3];
-  bool prev_level_hidden = false;
+// Temporarily switches particles off and hides all soldiers (actors + level) for the entire
+// sequential Clean Plate pass while keeping terrain floor (WorldGround) and sky (WorldSky) 100%
+// intact and restoring every knob and actor visibility cleanly on LeaveLocked().
+struct CleanPlateGuard {
+  size_t particles_field = 0;
+  bool particles_valid = false;
+  bool particles_was_held = false;
+  float particles_prev = 1.0f;
   bool active = false;
 
   void EnterLocked() {
     if (active || !g_supported) return;
-    static constexpr Knob kMatteKnobs[3] = {Knob::WorldGround, Knob::WorldParticles, Knob::WorldSky};
-    for (int k = 0; k < 3; ++k) {
-      size_t idx = 0;
-      slots[k].valid = FieldOf(kMatteKnobs[k], &idx) && g_instance[idx] != 0;
-      if (!slots[k].valid) continue;
-      slots[k].field = idx;
-      slots[k].was_held = g_saved[idx].held;
+    particles_valid = FieldOf(Knob::WorldParticles, &particles_field) && g_instance[particles_field] != 0;
+    if (particles_valid) {
+      particles_was_held = g_saved[particles_field].held;
       float v = 1.0f;
-      FieldValue(idx, &v);
-      slots[k].prev_value = v;
-      WriteField(idx, 0.0f);
-      Reread(idx);
+      FieldValue(particles_field, &v);
+      particles_prev = v;
+      WriteField(particles_field, 0.0f);
+      Reread(particles_field);
     }
-    prev_level_hidden = g_cast.level_hidden;
-    if (!prev_level_hidden) SetLevelHidden(true);
+    g_clean_plate_pass = true;
+    ApplyCast(actors::List());
     active = true;
   }
 
   void LeaveLocked() {
     if (!active) return;
-    for (int k = 0; k < 3; ++k) {
-      if (!slots[k].valid) continue;
-      const size_t idx = slots[k].field;
-      if (slots[k].was_held) {
-        WriteField(idx, slots[k].prev_value);
+    if (particles_valid) {
+      if (particles_was_held) {
+        WriteField(particles_field, particles_prev);
       } else {
-        RestoreField(idx);
+        RestoreField(particles_field);
       }
-      Reread(idx);
+      Reread(particles_field);
     }
-    if (!prev_level_hidden) SetLevelHidden(false);
+    g_clean_plate_pass = false;
+    ApplyCast(actors::List());
     active = false;
   }
 };
@@ -3794,10 +3790,12 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
     ramped_frames = BuildRampedFrames(plan.first, plan.last, film_fps, plan.fps, speed, speed_keys);
     if (!ramped_frames.empty()) plan.frames = static_cast<int>(ramped_frames.size());
   }
+  const bool want_matte = settings.pass_matte && g_supported;
+  const int total_frames = want_matte ? plan.frames * 2 : plan.frames;
   {
     std::lock_guard<std::mutex> lock(g_video_mutex);
     g_video.frame = 0;
-    g_video.frames = plan.frames;
+    g_video.frames = total_frames;
     g_video.fps = plan.fps;
     g_video.png = settings.format != ExportFormat::Mp4;
     g_video.seconds_left = plan.estimate;
@@ -3832,11 +3830,17 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
   g_video_actor_lag.store(0);
   g_video_actor_frames.store(0);
   std::string vehicle_note;
-  {
+  auto preroll_to_start = [&](bool clean_plate) {
     const bool ground_usable = g_supported && ground::Get().usable;
     const Clock::time_point until = Clock::now() + kVehiclePreRoll;
     bool ready = false;
     std::string waited_for;
+    if (running) {
+      std::string ignored;
+      const float first_ramp = SampleSpeedRamp(speed_keys, plan.first);
+      world_time::SetTimescale(std::clamp(static_cast<float>(speed) * first_ramp, kMinRampSpeed, kMaxRampSpeed),
+                               export_motion, &ignored);
+    }
     while (!ready && !g_video_cancel.load()) {
       uint64_t epoch = 0;
       uint64_t marks_asked = 0;
@@ -3847,13 +3851,15 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
         const std::shared_ptr<const DriveTracks> tracks = DriveTracksLocked();
         movers = g_supported && tracks && !tracks->by_item.empty();
         profiled = !ground_usable || !tracks || tracks->profiled;
-        FollowClips(plan.first, running ? RunningPace(world_time::Get()) : FilmPace::ThroughFrozen);
+        if (!clean_plate) {
+          FollowClips(plan.first, running ? RunningPace(world_time::Get()) : FilmPace::ThroughFrozen);
+          marks_asked = FollowMarks();
+        }
         FollowLookCurves(plan.first);
-        marks_asked = FollowMarks();
         FollowVehicles();
         epoch = vehicles::SetClockFrame(plan.first, true);
       }
-      const bool actors_posed = stage::WaitMarksPosed(marks_asked, 500);
+      const bool actors_posed = clean_plate || stage::WaitMarksPosed(marks_asked, 500);
       if (!movers && actors_posed) break;
       const bool posed = !movers || vehicles::WaitPosed(epoch, 500);
       ready = posed && profiled && actors_posed;
@@ -3868,13 +3874,13 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
       }
       if (!ready) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-  }
+  };
+  preroll_to_start(false);
   VideoOut out;
   out.png = settings.format != ExportFormat::Mp4;
   out.deep = settings.format == ExportFormat::Png16Sequence;
   out.path = path;
   bool want_depth = settings.pass_depth && g_supported;
-  bool want_matte = settings.pass_matte && g_supported;
   if (want_depth && !sl_tap::Get().on) {
     std::string ignored;
     sl_tap::Start(&ignored);
@@ -3890,274 +3896,241 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
   std::string pass_note;
   uint32_t picture_width = 0, picture_height = 0;
   int written = 0;
+  int matte_written = 0;
+  int progress_written = 0;
   bool cancelled = false;
   double sum_wait = 0, sum_read = 0, sum_resize = 0, sum_write = 0;
   std::vector<uint8_t> smaller;
   std::vector<uint16_t> smaller_deep;
   std::vector<uint8_t> depth_smaller;
-  std::vector<uint8_t> matte_smaller;
-  std::vector<uint16_t> matte_smaller_deep;
   const auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
   const Clock::time_point began = Clock::now();
-  Clock::time_point due = began;
-  for (int i = 0; i < plan.frames && error.empty(); ++i) {
-    if (g_video_cancel.load()) {
-      cancelled = true;
-      break;
-    }
-    const double frame = !ramped_frames.empty()
-                             ? ramped_frames[static_cast<size_t>(i)]
-                             : std::min(static_cast<double>(plan.last), plan.first + i * plan.step);
-    const Clock::time_point placed = Clock::now();
-    uint64_t marks_asked = 0;
-    uint64_t lights_asked = 0;
-    uint64_t vehicle_epoch = 0;
-    bool has_movers = false;
-    if (running && !ramped_frames.empty()) {
-      std::string ignored;
-      const float ramp_now = SampleSpeedRamp(speed_keys, frame);
-      world_time::SetTimescale(std::clamp(static_cast<float>(speed) * ramp_now, kMinRampSpeed, kMaxRampSpeed),
-                               export_motion, &ignored);
-    }
-    {
-      std::lock_guard<std::mutex> lock(g_mutex);
-      if (!fly::Get().flying) {
-        error = "the free camera was left";
+  auto run_pass = [&](VideoOut* target, bool capture_depth, bool is_clean_plate, int* pass_written) {
+    Clock::time_point due = Clock::now();
+    for (int i = 0; i < plan.frames && error.empty(); ++i) {
+      if (g_video_cancel.load()) {
+        cancelled = true;
         break;
       }
-      float cam_pos[3] = {};
-      bool has_cam_pos = false;
-      if (rigged) {
-        CameraView view;
-        if (!CameraViewAt(rig_camera, frame, film_fps, rig_plan, &view)) {
-          error = "the camera's view of its actor could not be read";
+      const double frame = !ramped_frames.empty()
+                               ? ramped_frames[static_cast<size_t>(i)]
+                               : std::min(static_cast<double>(plan.last), plan.first + i * plan.step);
+      const Clock::time_point placed = Clock::now();
+      uint64_t marks_asked = 0;
+      uint64_t lights_asked = 0;
+      uint64_t vehicle_epoch = 0;
+      bool has_movers = false;
+      if (running && !ramped_frames.empty()) {
+        std::string ignored;
+        const float ramp_now = SampleSpeedRamp(speed_keys, frame);
+        world_time::SetTimescale(std::clamp(static_cast<float>(speed) * ramp_now, kMinRampSpeed, kMaxRampSpeed),
+                                 export_motion, &ignored);
+      }
+      {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (!fly::Get().flying) {
+          error = "the free camera was left";
           break;
         }
-        const float angles[3] = {view.yaw, view.pitch, view.roll};
-        Force(view.position, angles, view.fov);
-        for (int c = 0; c < 3; ++c) cam_pos[c] = view.position[c];
-        has_cam_pos = true;
-      } else if (on_path) {
-        FlyPose pose;
-        float fov = 0;
-        if (!g_path.Sample(static_cast<float>(frame / film_fps), &pose, &fov)) {
-          error = "the camera's path could not be read";
-          break;
+        float cam_pos[3] = {};
+        bool has_cam_pos = false;
+        if (rigged) {
+          CameraView view;
+          if (!CameraViewAt(rig_camera, frame, film_fps, rig_plan, &view)) {
+            error = "the camera's view of its actor could not be read";
+            break;
+          }
+          const float angles[3] = {view.yaw, view.pitch, view.roll};
+          Force(view.position, angles, view.fov);
+          for (int c = 0; c < 3; ++c) cam_pos[c] = view.position[c];
+          has_cam_pos = true;
+        } else if (on_path) {
+          FlyPose pose;
+          float fov = 0;
+          if (!g_path.Sample(static_cast<float>(frame / film_fps), &pose, &fov)) {
+            error = "the camera's path could not be read";
+            break;
+          }
+          const float angles[3] = {pose.yaw, pose.pitch, pose.roll};
+          Force(pose.position, angles, fov);
+          for (int c = 0; c < 3; ++c) cam_pos[c] = pose.position[c];
+          has_cam_pos = true;
         }
-        const float angles[3] = {pose.yaw, pose.pitch, pose.roll};
-        Force(pose.position, angles, fov);
-        for (int c = 0; c < 3; ++c) cam_pos[c] = pose.position[c];
-        has_cam_pos = true;
+        g_doc->SetTime(frame);   // the editor's playhead shows how far it is
+        Apply(false);
+        FollowLookCurves(frame, has_cam_pos ? cam_pos : nullptr);
+        if (!is_clean_plate) {
+          // The actors' clips and travel marks (walks, root motion, blast reactions), posed frame by
+          // frame before capture so exported actors never run in place.
+          FollowClips(frame, running ? RunningPace(world_time::Get()) : FilmPace::ThroughFrozen);
+          marks_asked = FollowMarks();
+        }
+        // The lights as the film has them at this frame, switched at once: a frame shows what the film
+        // says there, whatever came before.
+        lights_asked = FollowLights(static_cast<int>(std::floor(frame + 1e-6)), false);
+        // The vehicles on a drive where their tracks have them at this frame (the film's clock stands
+        // there: SetClockFrame), the same poses as the editor showed at that playhead.
+        const std::shared_ptr<const DriveTracks> tracks = DriveTracksLocked();
+        has_movers = g_supported && tracks && !tracks->by_item.empty();
+        FollowVehicles();
+        vehicle_epoch = vehicles::SetClockFrame(frame, true);
       }
-      g_doc->SetTime(frame);   // the editor's playhead shows how far it is
-      Apply(false);
-      FollowLookCurves(frame, has_cam_pos ? cam_pos : nullptr);
-      // The actors' clips and travel marks (walks, root motion, blast reactions), posed frame by
-      // frame before capture so exported actors never run in place.
-      FollowClips(frame, running ? RunningPace(world_time::Get()) : FilmPace::ThroughFrozen);
-      marks_asked = FollowMarks();
-      // The lights as the film has them at this frame, switched at once: a frame shows what the film
-      // says there, whatever came before.
-      lights_asked = FollowLights(static_cast<int>(std::floor(frame + 1e-6)), false);
-      // The vehicles on a drive where their tracks have them at this frame (the film's clock stands
-      // there: SetClockFrame), the same poses as the editor showed at that playhead.
-      const std::shared_ptr<const DriveTracks> tracks = DriveTracksLocked();
-      has_movers = g_supported && tracks && !tracks->by_item.empty();
-      FollowVehicles();
-      vehicle_epoch = vehicles::SetClockFrame(frame, true);
-    }
-    if (marks_asked > 0) {
-      g_video_actor_frames.fetch_add(1);
-      if (!stage::WaitMarksPosed(marks_asked, 500)) {
-        g_video_actor_lag.fetch_add(1);
+      if (!is_clean_plate && marks_asked > 0) {
+        g_video_actor_frames.fetch_add(1);
+        if (!stage::WaitMarksPosed(marks_asked, 500)) {
+          g_video_actor_lag.fetch_add(1);
+        }
       }
-    }
-    lights::WaitKept(lights_asked, 500);   // before the frames counted below: they show the switch
-    if (has_movers) {
-      // A frame taken before they are there counts against the video (`vehicle_lag`).
-      g_video_vehicle_frames.fetch_add(1);
-      if (!vehicles::WaitPosed(vehicle_epoch, 500)) {
-        g_video_vehicle_lag.fetch_add(1);
-        if (log::Tracing()) {
-          for (const auto& m : vehicles::GetDrives().movers) {
-            if (!m.waited || m.posed_epoch >= vehicle_epoch) continue;
-            log::Trace("export_late f=%.4f id=%d epoch=%llu posed=%llu target=%.3f,%.3f,%.3f at=%.3f,%.3f,%.3f stalls=%llu",
-                       frame, m.item, vehicle_epoch, m.posed_epoch, m.wanted[0], m.wanted[1], m.wanted[2],
-                       m.at[0], m.at[1], m.at[2], static_cast<unsigned long long>(m.stalls));
+      lights::WaitKept(lights_asked, 500);   // before the frames counted below: they show the switch
+      if (has_movers) {
+        // A frame taken before they are there counts against the video (`vehicle_lag`).
+        g_video_vehicle_frames.fetch_add(1);
+        if (!vehicles::WaitPosed(vehicle_epoch, 500)) {
+          g_video_vehicle_lag.fetch_add(1);
+          if (log::Tracing()) {
+            for (const auto& m : vehicles::GetDrives().movers) {
+              if (!m.waited || m.posed_epoch >= vehicle_epoch) continue;
+              log::Trace("export_late f=%.4f id=%d epoch=%llu posed=%llu target=%.3f,%.3f,%.3f at=%.3f,%.3f,%.3f stalls=%llu",
+                         frame, m.item, vehicle_epoch, m.posed_epoch, m.wanted[0], m.wanted[1], m.wanted[2],
+                         m.at[0], m.at[1], m.at[2], static_cast<unsigned long long>(m.stalls));
+            }
           }
         }
       }
-    }
-    const uint64_t placed_presents = overlay::Get().presents;
-    // A frame that took longer than its share starts the clock again from here.
-    if (Clock::now() > due + std::chrono::milliseconds(40)) due = Clock::now();
-    std::this_thread::sleep_until(due + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(settle_seconds)));
-    // And the game has drawn the new place a few times: at 2x it draws about five frames a second.
-    if (!WaitForPresents(placed_presents, kExportFramesEach, 5.0)) {
-      error = "no fresh picture for export frame " + std::to_string(i);
-      break;
-    }
-    log::Trace("export f=%.4f index=%d epoch=%llu presents=%llu wait_ms=%.3f", frame, i, vehicle_epoch,
-               overlay::PresentCount() - placed_presents, ms(placed, Clock::now()));
-    const Clock::time_point settled = Clock::now();
-    overlay::Stats stats;
-    std::vector<uint8_t> pixels;
-    std::vector<uint16_t> deep;
-    std::string why;
-    if (!(out.deep ? overlay::MeasureDeep(&stats, &why, &deep) : overlay::Measure(&stats, &why, &pixels, false))) {
-      error = "the game's frame could not be read (" + why + ")";
-      break;
-    }
-    const Clock::time_point read = Clock::now();
-    if (!out.opened) {
-      picture_width = stats.width;
-      picture_height = stats.height;
-      uint32_t w = 0, h = 0;
-      ExportSize(stats.width, stats.height, settings.height, !out.png, &w, &h);
-      if (!OpenVideoOut(&out, w, h, plan, settings, &why)) {
-        error = "the file could not be started (" + why + ")";
+      const uint64_t placed_presents = overlay::Get().presents;
+      // A frame that took longer than its share starts the clock again from here.
+      if (Clock::now() > due + std::chrono::milliseconds(40)) due = Clock::now();
+      std::this_thread::sleep_until(due + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(settle_seconds)));
+      // And the game has drawn the new place a few times: at 2x it draws about five frames a second.
+      if (!WaitForPresents(placed_presents, kExportFramesEach, 5.0)) {
+        error = "no fresh picture for export frame " + std::to_string(i);
         break;
       }
-      std::lock_guard<std::mutex> lock(g_video_mutex);
-      g_video.hardware = !out.png && out.mp4.hardware();
-    } else if (stats.width != picture_width || stats.height != picture_height) {
-      error = "the picture changed its size";
-      break;
-    }
-    // Smaller than the picture: made so in linear light. An MP4 of the picture's size takes it as it
-    // is (the writer leaves an odd column or row out).
-    const uint8_t* frame_pixels = pixels.data();
-    const uint16_t* frame_deep = deep.data();
-    uint32_t stride = stats.width;
-    const bool resized = out.height < (stats.height & ~1u) || out.width < (stats.width & ~1u);
-    if (resized && out.deep) {
-      ShrinkRgb16(deep.data(), stats.width, stats.height, stats.width, out.width, out.height, &smaller_deep);
-      frame_deep = smaller_deep.data();
-      stride = out.width;
-    } else if (resized) {
-      ShrinkRgb(pixels.data(), stats.width, stats.height, stats.width, out.width, out.height, &smaller);
-      frame_pixels = smaller.data();
-      stride = out.width;
-    }
-    const Clock::time_point shrunk = Clock::now();
-    if (!(out.deep ? WriteVideoFrame16(&out, frame_deep, stride, written, &why)
-                   : WriteVideoFrame(&out, frame_pixels, stride, written, &why))) {
-      error = "a frame could not be written (" + why + ")";
-      break;
-    }
-    // Companion Depth pass: captured from Streamline's depth buffer on the same rendered frame.
-    if (want_depth) {
-      overlay::DepthStats dstats;
-      std::vector<uint8_t> dpixels;
-      std::string dwhy;
-      if (!overlay::MeasureDepth(&dstats, &dwhy, &dpixels)) {
-        if (!depth_out.opened) {
-          want_depth = false;
-          pass_note += " Depth pass skipped (enable DLSS or DLAA in BF6 Graphics settings).";
-          log::Line("video: depth pass skipped: %s", dwhy.c_str());
-        } else {
-          error = "the depth frame could not be read (" + dwhy + ")";
+      log::Trace("export f=%.4f index=%d pass=%d epoch=%llu presents=%llu wait_ms=%.3f", frame, i,
+                 is_clean_plate ? 2 : 1, vehicle_epoch, overlay::PresentCount() - placed_presents,
+                 ms(placed, Clock::now()));
+      const Clock::time_point settled = Clock::now();
+      overlay::Stats stats;
+      std::vector<uint8_t> pixels;
+      std::vector<uint16_t> deep;
+      std::string why;
+      if (!(target->deep ? overlay::MeasureDeep(&stats, &why, &deep) : overlay::Measure(&stats, &why, &pixels, false))) {
+        error = "the game's frame could not be read (" + why + ")";
+        break;
+      }
+      const Clock::time_point read = Clock::now();
+      if (!target->opened) {
+        if (picture_width == 0) {
+          picture_width = stats.width;
+          picture_height = stats.height;
+        }
+        uint32_t w = 0, h = 0;
+        ExportSize(stats.width, stats.height, settings.height, !target->png, &w, &h);
+        if (!OpenVideoOut(target, w, h, plan, settings, &why)) {
+          error = "the file could not be started (" + why + ")";
           break;
         }
-      } else {
-        if (!depth_out.opened) {
-          if (!OpenVideoOut(&depth_out, out.width, out.height, plan, settings, &dwhy)) {
-            error = "the depth file could not be started (" + dwhy + ")";
+        if (!is_clean_plate) {
+          std::lock_guard<std::mutex> lock(g_video_mutex);
+          g_video.hardware = !target->png && target->mp4.hardware();
+        }
+      } else if (stats.width != picture_width || stats.height != picture_height) {
+        error = "the picture changed its size";
+        break;
+      }
+      // Smaller than the picture: made so in linear light. An MP4 of the picture's size takes it as it
+      // is (the writer leaves an odd column or row out).
+      const uint8_t* frame_pixels = pixels.data();
+      const uint16_t* frame_deep = deep.data();
+      uint32_t stride = stats.width;
+      const bool resized = target->height < (stats.height & ~1u) || target->width < (stats.width & ~1u);
+      if (resized && target->deep) {
+        ShrinkRgb16(deep.data(), stats.width, stats.height, stats.width, target->width, target->height, &smaller_deep);
+        frame_deep = smaller_deep.data();
+        stride = target->width;
+      } else if (resized) {
+        ShrinkRgb(pixels.data(), stats.width, stats.height, stats.width, target->width, target->height, &smaller);
+        frame_pixels = smaller.data();
+        stride = target->width;
+      }
+      const Clock::time_point shrunk = Clock::now();
+      if (!(target->deep ? WriteVideoFrame16(target, frame_deep, stride, *pass_written, &why)
+                         : WriteVideoFrame(target, frame_pixels, stride, *pass_written, &why))) {
+        error = "a frame could not be written (" + why + ")";
+        break;
+      }
+      // Companion Depth pass: captured from Streamline's depth buffer on the same rendered frame.
+      if (capture_depth && want_depth) {
+        overlay::DepthStats dstats;
+        std::vector<uint8_t> dpixels;
+        std::string dwhy;
+        if (!overlay::MeasureDepth(&dstats, &dwhy, &dpixels)) {
+          if (!depth_out.opened) {
+            want_depth = false;
+            pass_note += " Depth pass skipped (enable DLSS or DLAA in BF6 Graphics settings).";
+            log::Line("video: depth pass skipped: %s", dwhy.c_str());
+          } else {
+            error = "the depth frame could not be read (" + dwhy + ")";
+            break;
+          }
+        } else {
+          if (!depth_out.opened) {
+            if (!OpenVideoOut(&depth_out, target->width, target->height, plan, settings, &dwhy)) {
+              error = "the depth file could not be started (" + dwhy + ")";
+              break;
+            }
+          }
+          const uint8_t* dp = dpixels.data();
+          uint32_t dstride = dstats.width;
+          if (dstats.width != depth_out.width || dstats.height != depth_out.height) {
+            ShrinkRgb(dpixels.data(), dstats.width, dstats.height, dstats.width, depth_out.width, depth_out.height, &depth_smaller);
+            dp = depth_smaller.data();
+            dstride = depth_out.width;
+          }
+          if (!WriteVideoFrame(&depth_out, dp, dstride, *pass_written, &dwhy)) {
+            error = "a depth frame could not be written (" + dwhy + ")";
             break;
           }
         }
-        const uint8_t* dp = dpixels.data();
-        uint32_t dstride = dstats.width;
-        if (dstats.width != depth_out.width || dstats.height != depth_out.height) {
-          ShrinkRgb(dpixels.data(), dstats.width, dstats.height, dstats.width, depth_out.width, depth_out.height, &depth_smaller);
-          dp = depth_smaller.data();
-          dstride = depth_out.width;
-        }
-        if (!WriteVideoFrame(&depth_out, dp, dstride, written, &dwhy)) {
-          error = "a depth frame could not be written (" + dwhy + ")";
-          break;
-        }
       }
-    }
-    // Companion Matte / Clean-Plate pass: freeze simulation & emitters instantaneously on this exact
-    // film instant, hide ground/sky/particles/level soldiers, wait 2 fresh presents, capture, restore.
-    if (want_matte) {
-      const Clock::time_point matte_began = Clock::now();
-      MattePassGuard matte_guard;
-      world_time::SetPassFreeze(true);
+      const Clock::time_point wrote = Clock::now();
+      ++(*pass_written);
+      ++progress_written;
+      sum_wait += ms(placed, settled);
+      sum_read += ms(settled, read);
+      sum_resize += ms(read, shrunk);
+      sum_write += ms(shrunk, wrote);
       {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        matte_guard.EnterLocked();
+        std::lock_guard<std::mutex> lock(g_video_mutex);
+        g_video.frame = progress_written;
+        g_video.ms_wait = sum_wait / progress_written;
+        g_video.ms_read = sum_read / progress_written;
+        g_video.ms_resize = sum_resize / progress_written;
+        g_video.ms_write = sum_write / progress_written;
+        const double each = std::chrono::duration<double>(wrote - began).count() / progress_written;
+        g_video.seconds_left = each * (total_frames - progress_written);
       }
-      const uint64_t matte_presents = overlay::Get().presents;
-      const bool matte_ready = WaitForPresents(matte_presents, 2, 5.0);
-      overlay::Stats mstats;
-      std::vector<uint8_t> mpixels;
-      std::vector<uint16_t> mdeep;
-      std::string mwhy;
-      const bool matte_ok = matte_ready &&
-          (matte_out.deep ? overlay::MeasureDeep(&mstats, &mwhy, &mdeep)
-                          : overlay::Measure(&mstats, &mwhy, &mpixels, false));
-      {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        matte_guard.LeaveLocked();
-      }
-      world_time::SetPassFreeze(false);
-      // Do not let the frozen matte capture steal simulation ticks from the next frame's budget.
-      due += Clock::now() - matte_began;
-      if (!matte_ready) {
-        error = "no fresh matte picture for export frame " + std::to_string(i);
-        break;
-      }
-      if (!matte_ok) {
-        error = "the matte frame could not be read (" + mwhy + ")";
-        break;
-      }
-      if (!matte_out.opened) {
-        if (!OpenVideoOut(&matte_out, out.width, out.height, plan, settings, &mwhy)) {
-          error = "the matte file could not be started (" + mwhy + ")";
-          break;
-        }
-      }
-      const uint8_t* mp = mpixels.data();
-      const uint16_t* mdp = mdeep.data();
-      uint32_t mstride = mstats.width;
-      const bool mresized = matte_out.height < (mstats.height & ~1u) || matte_out.width < (mstats.width & ~1u);
-      if (mresized && matte_out.deep) {
-        ShrinkRgb16(mdeep.data(), mstats.width, mstats.height, mstats.width, matte_out.width, matte_out.height,
-                    &matte_smaller_deep);
-        mdp = matte_smaller_deep.data();
-        mstride = matte_out.width;
-      } else if (mresized) {
-        ShrinkRgb(mpixels.data(), mstats.width, mstats.height, mstats.width, matte_out.width, matte_out.height,
-                  &matte_smaller);
-        mp = matte_smaller.data();
-        mstride = matte_out.width;
-      }
-      if (!(matte_out.deep ? WriteVideoFrame16(&matte_out, mdp, mstride, written, &mwhy)
-                           : WriteVideoFrame(&matte_out, mp, mstride, written, &mwhy))) {
-        error = "a matte frame could not be written (" + mwhy + ")";
-        break;
-      }
+      due += std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(frame_seconds));
+      std::this_thread::sleep_until(due);
     }
-    const Clock::time_point wrote = Clock::now();
-    ++written;
-    sum_wait += ms(placed, settled);
-    sum_read += ms(settled, read);
-    sum_resize += ms(read, shrunk);
-    sum_write += ms(shrunk, wrote);
+  };
+  // Pass 1: Beauty (and Streamline Depth on the same rendered frame when enabled).
+  run_pass(&out, true, false, &written);
+  // Pass 2: Sequential Clean Plate (particles off + all soldiers hidden, floor & sky 100% intact).
+  // Running sequentially avoids per-frame SetPassFreeze(true/false) toggles that wake airborne client physics.
+  if (want_matte && error.empty() && !cancelled) {
+    CleanPlateGuard clean_guard;
     {
-      std::lock_guard<std::mutex> lock(g_video_mutex);
-      g_video.frame = written;
-      g_video.ms_wait = sum_wait / written;
-      g_video.ms_read = sum_read / written;
-      g_video.ms_resize = sum_resize / written;
-      g_video.ms_write = sum_write / written;
-      const double each = std::chrono::duration<double>(wrote - began).count() / written;
-      g_video.seconds_left = each * (plan.frames - written);
+      std::lock_guard<std::mutex> lock(g_mutex);
+      clean_guard.EnterLocked();
     }
-    due += std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(frame_seconds));
-    std::this_thread::sleep_until(due);
+    WaitForPresents(overlay::Get().presents, 4, 5.0);
+    preroll_to_start(true);
+    run_pass(&matte_out, false, true, &matte_written);
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      clean_guard.LeaveLocked();
+    }
   }
   std::string closing;
   const uint64_t vehicle_lag = g_video_vehicle_lag.load();
@@ -4172,14 +4145,14 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
     closed = false;
     if (closing.empty()) closing = "depth: " + extra_close;
   }
-  if (matte_out.opened && !CloseVideoOut(&matte_out, plan, written, film_fps, speed, vehicle_lag, actor_lag, &extra_close)) {
+  if (matte_out.opened && !CloseVideoOut(&matte_out, plan, matte_written, film_fps, speed, vehicle_lag, actor_lag, &extra_close)) {
     closed = false;
-    if (closing.empty()) closing = "matte: " + extra_close;
+    if (closing.empty()) closing = "clean plate: " + extra_close;
   }
   if (depth_out.opened || matte_out.opened) {
     pass_note += " Passes: beauty";
     if (depth_out.opened) pass_note += " + depth";
-    if (matte_out.opened) pass_note += " + matte";
+    if (matte_out.opened) pass_note += " + clean plate";
     pass_note += ".";
   }
   world_time::SetPassFreeze(false);
@@ -5321,6 +5294,7 @@ void RestoreLook() {
   // before giving the level back, even if the last frame held a blast.
   if (g_doc) vehicles::SetClock(g_doc->time(), 0.0);
   for (size_t i = 0; i < kFieldCount; ++i) RestoreField(i);
+  g_clean_plate_pass = false;
   for (bool& held : g_look_curve_held) held = false;
   PutRenderScaleBackLocked();   // an export drawn larger ends drawn at the game's own size
   // The grain's colour goes with the grain: the game's own is grey.
