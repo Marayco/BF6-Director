@@ -181,7 +181,7 @@ void DirectorUi::DrawCueSection(int item_id) {
   }
   const float row = px(28);
   const float button = px(24);
-  const float here_w = px(46);
+  const float here_w = std::ceil(TextWidth(fonts_.body, "Here") + px(18));
   for (size_t i = 0; i < vehicle.cues.size(); ++i) {
     const VehicleCue& cue = vehicle.cues[i];
     ImGui::PushID(static_cast<int>(i));

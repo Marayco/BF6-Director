@@ -106,6 +106,13 @@ struct Choice {
   const char* tip;
 };
 
+// One option in a popup dropdown field (Aim at, Auto-focus).
+struct DropdownOption {
+  int value = 0;
+  std::string label;
+  std::string detail;
+};
+
 // What the top bar does to the host's window when it is the window's title bar.
 enum class WindowAct {
   Grab,       // the bar was pressed where there is no control
@@ -1251,6 +1258,10 @@ class DirectorUi {
   // A row of buttons, one lit: the choice whose value `value` is. The choice clicked, or -1.
   // `well`, when given, is where its buttons were drawn.
   int ChoiceField(const char* label, const Choice* choices, int count, float value, Rect* well = nullptr);
+  // A recessed dropdown box matching Played by: shows the chosen option's full label and opens a
+  // popup menu on click so long or variable-length item lists (Aim at, Auto-focus) never clip.
+  bool DropdownField(const char* id, const char* label, const std::vector<DropdownOption>& options, int current,
+                     const std::string& tip, int* out_value);
   void PushWellField();   // a drag field over a well drawn first (Mark, Facing)
   void PopWellField();
   // settings_window.cpp: the accent (core/accent.h). A swatch for each colour offered, set in one

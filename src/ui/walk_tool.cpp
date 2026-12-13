@@ -439,7 +439,8 @@ void DirectorUi::DrawWalkSection(int item_id, const std::string& name) {
     const bool picked = walk_item_ == item_id && walk_index_ == static_cast<int>(i);
     const bool open = picked || actor->walks.size() == 1;
     const float button = px(24);
-    const float ext_w = IsTake(walk) ? 0.0f : px(52);
+    const float ext_w =
+        IsTake(walk) ? 0.0f : std::ceil(std::max(TextWidth(fonts_.body, "Extend"), TextWidth(fonts_.body, "Done")) + px(18));
     const float right = at.x + row_width_;
     const float actions_w = button + (ext_w > 0.0f ? ext_w + px(4) : 0.0f);
     // Each walk a row of its own as wide as the page, its name and what it covers, Extend and X at its end.
@@ -464,7 +465,7 @@ void DirectorUi::DrawWalkSection(int item_id, const std::string& name) {
     std::snprintf(text, sizeof(text), "%.1f m, %.1f s, from %d", blocks[i].metres, blocks[i].seconds, walk.start);
     DrawTextFit(list, fonts_.caption,
                 ImVec2(at.x + px(8) + title_w + px(8), at.y + std::round((row - px(2) - fonts_.caption->FontSize) * 0.5f)),
-                right - actions_w - (at.x + px(8) + title_w + px(8)) - px(6), color::kTextFaint, text);
+                std::max(0.0f, right - actions_w - (at.x + px(8) + title_w + px(8)) - px(6)), color::kTextFaint, text);
     const float btn_top = at.y + std::round((row - px(2) - button) * 0.5f);
     if (!IsTake(walk)) {
       const bool extending_this = walk_actor_ == item_id && walk_drawn_ == static_cast<int>(i);

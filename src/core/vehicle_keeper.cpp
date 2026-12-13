@@ -55,6 +55,11 @@ void ExportPositionCorrection::Observe(const float wanted[3], const float actual
   }
 }
 
+bool ShouldCalmVelocityForBlast(double frame, int burst_frame, bool flies) {
+  return !flies && burst_frame >= 0 && std::isfinite(frame) &&
+         frame >= static_cast<double>(burst_frame) - kPreBlastCalmFrames;
+}
+
 double ClockFrame(const VehicleClock& clock, int64_t now_ns) {
   const int64_t since = std::clamp<int64_t>(now_ns - clock.wall_ns, 0, kClockReachNs);
   return clock.frame + clock.rate * static_cast<double>(since) / 1e9;

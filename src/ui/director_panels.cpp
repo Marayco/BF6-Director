@@ -846,6 +846,66 @@ int DirectorUi::ChoiceField(const char* label, const Choice* choices, int count,
   return clicked;
 }
 
+bool DirectorUi::DropdownField(const char* id, const char* label, const std::vector<DropdownOption>& options,
+                               int current, const std::string& tip, int* out_value) {
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  RowLabel(label);
+  const ImVec2 box_min = ImGui::GetCursorScreenPos();
+  const ImVec2 box_max(at.x + row_width_, box_min.y + px(28));
+  ImGui::PushID(id);
+  const bool clicked = ImGui::InvisibleButton("##box", ImVec2(std::max(1.0f, box_max.x - box_min.x), px(28)));
+  const bool hovered = ImGui::IsItemHovered();
+  NoteBox(id);
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  const bool open = ImGui::IsPopupOpen("##dropdown-list");
+  Recessed(list, box_min, box_max, px(5), hovered || open ? color::kInsetHover : color::kInset);
+  std::string shown = options.empty() ? std::string("None") : options.front().label;
+  bool active = false;
+  for (const DropdownOption& opt : options) {
+    if (opt.value == current) {
+      shown = opt.label;
+      active = current != 0;
+      break;
+    }
+  }
+  DrawTextFit(list, fonts_.body,
+              ImVec2(box_min.x + px(8), box_min.y + std::round((px(28) - fonts_.body->FontSize) * 0.5f)),
+              std::max(0.0f, box_max.x - box_min.x - px(30)), active ? color::kText : color::kTextDim, shown);
+  const ImVec2 chevron(box_max.x - px(13), box_min.y + px(14));
+  list->AddTriangleFilled(ImVec2(chevron.x - px(4), chevron.y - px(2)), ImVec2(chevron.x + px(4), chevron.y - px(2)),
+                          ImVec2(chevron.x, chevron.y + px(3)), hovered || open ? color::kText : color::kTextDim);
+  if (hovered && !open && !tip.empty()) Tooltip(tip, {});
+  if (clicked) ImGui::OpenPopup("##dropdown-list");
+  bool changed = false;
+  ImGui::SetNextWindowPos(ImVec2(box_min.x, box_max.y + px(4)));
+  ImGui::SetNextWindowSizeConstraints(ImVec2(box_max.x - box_min.x, 0), ImVec2(px(360), px(340)));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(6), px(6)));
+  ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, px(7));
+  const bool popup = ImGui::BeginPopup("##dropdown-list");
+  ImGui::PopStyleVar(2);
+  if (popup) {
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(px(18), px(8)));
+    ImGui::PushFont(fonts_.body);
+    for (size_t i = 0; i < options.size(); ++i) {
+      const DropdownOption& opt = options[i];
+      ImGui::PushID(static_cast<int>(i));
+      const bool chosen = opt.value == current;
+      if (MenuRow(opt.label.c_str(), opt.detail.empty() ? nullptr : opt.detail.c_str(), chosen, true) && !chosen) {
+        if (out_value) *out_value = opt.value;
+        changed = true;
+      }
+      ImGui::PopID();
+    }
+    ImGui::PopFont();
+    ImGui::PopStyleVar();
+    ImGui::EndPopup();
+  }
+  ImGui::PopID();
+  ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(34)));
+  ImGui::Dummy(ImVec2(row_width_, 0));
+  return changed;
+}
+
 void DirectorUi::DrawPage(Page page) {
   ImDrawList* list = ImGui::GetWindowDrawList();
 
@@ -974,17 +1034,17 @@ void DirectorUi::DrawLookCurves() {
   key_row("##key-exposure", "Exposure", LookChannel::Exposure, Knob::LookExposureShift, shot.exposure_keys);
   key_row("##key-fade", "Fade", LookChannel::Fade, Knob::LookFade, shot.fade_keys);
   // Auto-focus onto an actor's chest.
-  std::vector<Choice> targets{{0.0f, "Manual", "Use manual or keyed focus distance"}};
+  std::vector<DropdownOption> targets{{0, "Manual", "Keyed / fixed"}};
   for (const Item& item : shot.items) {
     if (item.kind == ItemKind::Actor) {
-      targets.push_back({static_cast<float>(item.id), item.name.c_str(), "Rack-focus DoF automatically onto this actor"});
+      targets.push_back({item.id, item.name, "Actor"});
     }
   }
   if (targets.size() > 1 && host_->Has(Knob::LookDofFocus)) {
-    const int picked = ChoiceField("Auto-focus", targets.data(), static_cast<int>(targets.size()),
-                                   static_cast<float>(shot.dof_focus_actor));
-    if (picked >= 0) {
-      doc_->EditShot("DoF auto-focus")->dof_focus_actor = static_cast<int>(targets[static_cast<size_t>(picked)].value);
+    int chosen_actor = shot.dof_focus_actor;
+    if (DropdownField("auto-focus", "Auto-focus", targets, shot.dof_focus_actor,
+                      "Rack-focus Depth of Field automatically onto an actor, or use manual focus", &chosen_actor)) {
+      doc_->EditShot("DoF auto-focus")->dof_focus_actor = chosen_actor;
     }
   }
 }
@@ -1641,19 +1701,23 @@ void DirectorUi::DrawActorPage() {
     if (one.id == id) aim_item = &one;
   }
   if (aim_item && aim_item->marked) {
-    std::vector<Choice> aim_choices{{0.0f, "None", "Use static facing or walk direction"}};
+    std::vector<DropdownOption> aim_options{{0, "None", "Static facing"}};
     for (const Item& other : doc_->shot().items) {
       if (other.id == id) continue;
-      if (other.kind == ItemKind::Actor || other.kind == ItemKind::Vehicle || other.kind == ItemKind::Camera) {
-        aim_choices.push_back({static_cast<float>(other.id), other.name.c_str(), "Turn continuously to aim at this target"});
+      if (other.kind == ItemKind::Camera) {
+        aim_options.push_back({other.id, other.name, "Camera"});
+      } else if (other.kind == ItemKind::Vehicle) {
+        aim_options.push_back({other.id, other.name, "Vehicle"});
+      } else if (other.kind == ItemKind::Actor) {
+        aim_options.push_back({other.id, other.name, "Actor"});
       }
     }
-    if (aim_choices.size() > 1) {
-      const int aim_picked = ChoiceField("Aim at", aim_choices.data(), static_cast<int>(aim_choices.size()),
-                                         static_cast<float>(aim_item->aim_target));
-      if (aim_picked >= 0) {
+    if (aim_options.size() > 1) {
+      int chosen_target = aim_item->aim_target;
+      if (DropdownField("aim-at", "Aim at", aim_options, aim_item->aim_target,
+                        "Turn " + name + " continuously to face the chosen camera, vehicle, or actor", &chosen_target)) {
         Item* edit = doc_->EditItem(id, "Aim actor");
-        edit->aim_target = static_cast<int>(aim_choices[static_cast<size_t>(aim_picked)].value);
+        edit->aim_target = chosen_target;
         edit->aim_has_point = false;
         host_->MarksChanged();
       }

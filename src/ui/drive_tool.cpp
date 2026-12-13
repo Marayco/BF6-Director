@@ -890,7 +890,8 @@ void DirectorUi::DrawDriveSection(int item_id) {
     const bool picked = static_cast<int>(i) == shown;
     const bool editable = vehicle.drives[i].take.empty();
     const float button = px(24);
-    const float ext_w = editable ? px(52) : 0.0f;
+    const float ext_w =
+        editable ? std::ceil(std::max(TextWidth(fonts_.body, "Extend"), TextWidth(fonts_.body, "Done")) + px(18)) : 0.0f;
     const float actions_w = button + (ext_w > 0.0f ? ext_w + px(4) : 0.0f);
     const float right = at.x + row_width_;
     ImGui::SetCursorScreenPos(at);
@@ -907,7 +908,7 @@ void DirectorUi::DrawDriveSection(int item_id) {
     std::snprintf(text, sizeof(text), "%s  from %s", DriveText(vehicle.drives[i], blocks[i], air).c_str(),
                   ClockOf(blocks[i].start, fps).c_str());
     DrawTextFit(list, fonts_.caption, ImVec2(at.x + px(4), at.y + std::round((row - px(2) - fonts_.caption->FontSize) * 0.5f)),
-                right - actions_w - at.x - px(10), picked ? color::Accent() : hovered ? color::kText : color::kTextDim, text);
+                std::max(0.0f, right - actions_w - at.x - px(10)), picked ? color::Accent() : hovered ? color::kText : color::kTextDim, text);
     const float btn_top = at.y + std::round((row - px(2) - button) * 0.5f);
     if (editable) {
       const bool extending_this = drive_vehicle_ == item_id && drive_drawn_ == static_cast<int>(i);

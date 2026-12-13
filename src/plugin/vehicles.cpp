@@ -530,8 +530,9 @@ struct Record : VehicleFight {
   float rotor_rpm = 0;     // RPM presented by the rotor animation
   double rpm_at = 0;       // Now() when rpm was last stepped
   float steer = 0;         // last written "SteeringAngle" [-1, 1]
-  bool velocity_live = false;   // non-zero velocity was written to this body's motion machine
-  double stop_until = 0;        // keep zeroing velocity until this time after stopping
+  bool velocity_live = false;      // non-zero velocity was written to this body's motion machine
+  double velocity_zeroed_at = 0;   // Now() when live drive/scrub velocity was last zeroed
+  double stop_until = 0;           // keep zeroing velocity until this time after stopping
   ScrubMotion scrub;            // tracks playhead motion during scrubbing so wheels roll with the scrub
   VehicleParams params;
   RotorClient rotor_client;
@@ -992,6 +993,15 @@ bool WriteParamVector(uintptr_t body, const MachineParam& param, const float vec
   return wrote;
 }
 
+void ZeroVehicleVelocity(Record* record, uintptr_t vehicle) {
+  if (!record || !vehicle || record->rotors || (record->track && record->track->flies)) return;
+  const uintptr_t body = ResolveParams(record, vehicle);
+  if (!body) return;
+  static constexpr float kZero[3] = {0, 0, 0};
+  WriteParamVector(body, record->params.linear, kZero);
+  WriteParamVector(body, record->params.angular, kZero);
+}
+
 // Writes the track's linear and angular velocity while a ground vehicle moves along a drive so its physics
 // rolls its wheels and tracks (core/drive_plan.h TrackMotion), and zeroes them cleanly for half a second
 // after it stops so the client never drifts by extrapolating stale velocity. Airborne flights and rotorcraft
@@ -1009,20 +1019,17 @@ void WriteVelocity(Record* record, uintptr_t vehicle, const float velocity[3], c
     WriteParamVector(body, record->params.linear, velocity);
     WriteParamVector(body, record->params.angular, spin);
     record->velocity_live = true;
+    record->velocity_zeroed_at = 0.0;
     record->stop_until = 0.0;
     return;
   }
   if (record->velocity_live) {
     record->velocity_live = false;
+    record->velocity_zeroed_at = now;
     record->stop_until = now + 0.5;
   }
   if (record->stop_until > 0.0) {
-    const uintptr_t body = ResolveParams(record, vehicle);
-    if (body) {
-      static constexpr float kZero[3] = {0, 0, 0};
-      WriteParamVector(body, record->params.linear, kZero);
-      WriteParamVector(body, record->params.angular, kZero);
-    }
+    ZeroVehicleVelocity(record, vehicle);
     if (now >= record->stop_until) record->stop_until = 0.0;
   }
 }
@@ -1210,6 +1217,7 @@ void Make(Record* record, double now, const Pose& pose) {
   record->rotor_client = RotorClient{};
   record->steer = 0.0f;
   record->velocity_live = false;
+  record->velocity_zeroed_at = 0.0;
   record->stop_until = 0.0;
   record->was_flying = false;
   record->respawn_pending = false;
@@ -1510,8 +1518,12 @@ bool GlideWrite(Record* record, const Pose& pose, const VehicleClock& clock, dou
   }
   const double frame = record->clock_frame;
   const int track_fps = record->track ? record->track->fps : 0;
-  double motion_rate = frozen ? 0.0 : VehicleMotionRate(clock, track_fps, now_ns);
-  if (g_clearing.load() && !clock.exporting) {
+  const bool calm_for_blast =
+      ShouldCalmVelocityForBlast(frame, record->burst_frame, record->track && record->track->flies);
+  double motion_rate = (frozen || calm_for_blast) ? 0.0 : VehicleMotionRate(clock, track_fps, now_ns);
+  if (calm_for_blast) {
+    ResetScrubMotion(&record->scrub);
+  } else if (g_clearing.load() && !clock.exporting) {
     motion_rate = 0;
     ResetScrubMotion(&record->scrub);
     if (record->track && !record->track->flies) record->stop_until = now + 0.12;
@@ -1525,13 +1537,14 @@ bool GlideWrite(Record* record, const Pose& pose, const VehicleClock& clock, dou
   }
   float world_vel[3] = {0, 0, 0}, world_spin[3] = {0, 0, 0};
   float velocity[3] = {0, 0, 0}, spin[3] = {0, 0, 0};
-  const bool has_motion = std::fabs(motion_rate) > 1e-4;
+  const bool has_motion = !calm_for_blast && std::fabs(motion_rate) > 1e-4;
   if (record->track && !record->track->flies && has_motion) {
     TrackMotion(*record->track, frame, motion_rate, world_vel, world_spin);
     WorldToVehicleLocal(pose.turn, world_vel, velocity);
     WorldToVehicleLocal(pose.turn, world_spin, spin);
   }
   WriteVelocity(record, vehicle, velocity, spin, has_motion, now);
+  if (calm_for_blast && record->stop_until <= 0.0) ZeroVehicleVelocity(record, vehicle);
   const float steer = (record->track && !record->rotors && !record->track->flies)
                           ? TrackSteering(*record->track, frame, record->wheelbase)
                           : 0.0f;
@@ -1943,26 +1956,50 @@ bool Pass(const std::vector<Wish>& wishes, const VehicleClock& clock) {
       if (!g_clearing && (wish.playing || (group_ready && preroll.Due(wish.wreck_age))) && VehicleMayGo(now - record.made_at)) {
         if (!current_request()) continue;
         // An Explode cue the film has passed: the game's own Destroy, once, when the game has set the vehicle up.
+        // Calm ground-vehicle synthetic velocity to zero first so Havok's Destroy impulse never combines with
+        // drive/scrub momentum to pitch heavy trucks (e.g. Marauder) vertically onto their front bumper/engine.
         // From then on it is the game's wreck and is not held.
+        const uintptr_t vehicle = VehicleOf(record.handle);
+        const bool ground_vehicle = vehicle && !record.rotors && !(record.track && record.track->flies);
+        bool calm_ready = true;
+        if (ground_vehicle) {
+          if (record.velocity_live) {
+            ZeroVehicleVelocity(&record, vehicle);
+            record.velocity_live = false;
+            record.velocity_zeroed_at = now;
+            record.stop_until = now + 0.5;
+            calm_ready = false;
+          } else if (record.velocity_zeroed_at > 0.0 && now - record.velocity_zeroed_at < kBlastCalmWaitSeconds) {
+            ZeroVehicleVelocity(&record, vehicle);
+            calm_ready = false;
+          } else {
+            ZeroVehicleVelocity(&record, vehicle);
+          }
+        }
         std::string error;
-        log::Trace("burst f=%.4f id=%d cue=%d age=%.4f", clock.frame, record.item, wish.burst_frame, wish.wreck_age);
-        if (SendVehicleEvent(VehicleOf(record.handle), record.handle, kDestroyEvent, &error)) {
-          g_level_blasted.store(true, std::memory_order_relaxed);
-          g_blast_count.fetch_add(1, std::memory_order_relaxed);
-          ReleaseRotorValue(record.rotor_client);
-          record.destroyed = true;
-          record.blast_age = 0.0;
-          record.blast_progress = {Now(), overlay::PresentCount()};
-          record.moving = false;
-          record.velocity_live = false;
-          record.stop_until = 0.0;
-          record.rpm = 0.0f;
-          record.rotor_rpm = 0.0f;
-          log::Line("vehicles: item %d: wrecked (an Explode cue; vehicle %p)", record.item,
-                    reinterpret_cast<void*>(VehicleOf(record.handle)));
-        } else if (error != record.note) {
-          record.note = error;
-          log::Line("vehicles: item %d: could not be wrecked: %s", record.item, error.c_str());
+        if (!calm_ready) {
+          if (!wish.playing) any_explosion_seeking = true;
+        } else {
+          log::Trace("burst f=%.4f id=%d cue=%d age=%.4f", clock.frame, record.item, wish.burst_frame, wish.wreck_age);
+          if (SendVehicleEvent(vehicle, record.handle, kDestroyEvent, &error)) {
+            g_level_blasted.store(true, std::memory_order_relaxed);
+            g_blast_count.fetch_add(1, std::memory_order_relaxed);
+            ReleaseRotorValue(record.rotor_client);
+            record.destroyed = true;
+            record.blast_age = 0.0;
+            record.blast_progress = {Now(), overlay::PresentCount()};
+            record.moving = false;
+            record.velocity_live = false;
+            record.velocity_zeroed_at = 0.0;
+            record.stop_until = 0.0;
+            record.rpm = 0.0f;
+            record.rotor_rpm = 0.0f;
+            log::Line("vehicles: item %d: wrecked (an Explode cue; vehicle %p)", record.item,
+                      reinterpret_cast<void*>(vehicle));
+          } else if (error != record.note) {
+            record.note = error;
+            log::Line("vehicles: item %d: could not be wrecked: %s", record.item, error.c_str());
+          }
         }
       }
     }

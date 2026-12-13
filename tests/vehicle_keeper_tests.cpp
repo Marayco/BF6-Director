@@ -307,6 +307,17 @@ void RemovingAFlightRespawnsCleanlyInsteadOfSlamming() {
   CHECK(!ShouldRespawnOnTrackDrop(false, true, false));
 }
 
+void GroundVehiclesCalmVelocityBeforeExplosion() {
+  CHECK(!ShouldCalmVelocityForBlast(580.0, 589, false));
+  CHECK(!ShouldCalmVelocityForBlast(582.9, 589, false));
+  CHECK(ShouldCalmVelocityForBlast(583.0, 589, false));
+  CHECK(ShouldCalmVelocityForBlast(589.0, 589, false));
+  CHECK(ShouldCalmVelocityForBlast(650.0, 589, false));
+  CHECK(!ShouldCalmVelocityForBlast(589.0, 589, true));   // airborne aircraft skip ground calm
+  CHECK(!ShouldCalmVelocityForBlast(589.0, -1, false));   // no explode cue
+  CHECK(!ShouldCalmVelocityForBlast(std::nan(""), 589, false));
+}
+
 int main() {
   ExportCorrectsPersistentFlightDrift();
   ExportCorrectionDefersWhileFrozenAndSelfHeals();
@@ -335,6 +346,7 @@ int main() {
   CHECK(EmitterRateFactor(0.0f, 0.28f) == 1.0f);
   CHECK(EmitterRateFactor(0.0001f, 0.28f) == 0.01f);   // clamped floor
   RemovingAFlightRespawnsCleanlyInsteadOfSlamming();
+  GroundVehiclesCalmVelocityBeforeExplosion();
   TheClockRunsOnBetweenTicksButNotFar();
   AMoverSettlesAMomentAfterItsPoseStops();
   AFlightOnItsDriveIsHeldWhileTheFilmStands();

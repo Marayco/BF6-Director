@@ -29,6 +29,12 @@ struct VehicleClock {
 inline constexpr int64_t kClockReachNs = 250'000'000;
 // Stop following the route once the explosion frame is reached, including on direct seeks.
 inline double VehiclePathFrame(double frame, int burst) { return burst >= 0 && frame > burst ? burst : frame; }
+// Frames before a ground vehicle's Explode cue to calm synthetic LinearVelocity/AngularVelocity back to
+// zero so Frostbite's Destroy impulse never combines with drive/scrub momentum to pitch heavy hulls
+// (e.g. Marauder) vertically onto their front bumper/engine.
+inline constexpr double kPreBlastCalmFrames = 6.0;
+inline constexpr double kBlastCalmWaitSeconds = 0.06;
+bool ShouldCalmVelocityForBlast(double frame, int burst_frame, bool flies);
 double ClockFrame(const VehicleClock& clock, int64_t now_ns);
 // The film frames per simulation second to pass to TrackMotion for wheel/track physics: `track_fps` while
 // playing (the game's own world_time already scales simulation speed for slow-mo/fast-mo) or while exporting
