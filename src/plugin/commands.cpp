@@ -18,6 +18,7 @@
 #include "core/pose_shelf.h"
 #include "core/pointer_census.h"
 #include "core/portrait.h"
+#include "core/ram_preview.h"
 #include "core/video_writer.h"
 #include "core/protocol.h"
 #include "plugin/actors.h"
@@ -3564,6 +3565,84 @@ std::string Load(const Context& context, const Tokens& t) {
   return Reply().Bool("ok", true).Str("module", Narrow(other)).Done();
 }
 
+// preview state | preview cache [in=<frame>] [out=<frame>] [step=<n>] [fps=<30|60>] [height=<px>] |
+// preview cancel | preview clear | preview show on|off
+std::string PreviewCommand(const Tokens& t) {
+  const std::string usage =
+      "usage: preview state | preview cache [in=<frame>] [out=<frame>] [step=<1|2|3|4>] [fps=<30|60>] [height=<px>] | "
+      "preview cancel | preview clear | preview show on|off";
+  if (t.size() < 2) return protocol::Error(usage);
+  std::string error;
+  if (t[1] == "cache") {
+    const director::State film = director::Get();
+    int start = 0;
+    int end = std::max(0, film.length - 1);
+    int step = 2;
+    uint32_t height = kDefaultRamPreviewHeight;
+    for (size_t i = 2; i < t.size(); ++i) {
+      const size_t eq = t[i].find('=');
+      if (eq == std::string::npos) return protocol::Error(usage);
+      const std::string key = t[i].substr(0, eq);
+      const std::string val = t[i].substr(eq + 1);
+      uint64_t n = 0;
+      if (!protocol::ParseU64(val, &n)) return protocol::Error("bad number for " + key + ": " + val);
+      if (key == "in") {
+        start = static_cast<int>(std::min<uint64_t>(n, 0x7FFFFFFF));
+      } else if (key == "out") {
+        end = static_cast<int>(std::min<uint64_t>(n, 0x7FFFFFFF));
+      } else if (key == "step") {
+        step = static_cast<int>(std::clamp<uint64_t>(n, 1, 16));
+      } else if (key == "fps") {
+        const int fps = std::max(1, film.fps);
+        step = std::max(1, static_cast<int>(std::lround(static_cast<double>(fps) / std::max<double>(1.0, static_cast<double>(n)))));
+      } else if (key == "height") {
+        height = static_cast<uint32_t>(std::clamp<uint64_t>(n, 180, 2160));
+      } else {
+        return protocol::Error("unknown option: " + key);
+      }
+    }
+    if (!director::StartRamPreview(start, end, step, height, &error)) return protocol::Error(error);
+  } else if (t[1] == "cancel" && t.size() == 2) {
+    director::CancelRamPreview();
+  } else if (t[1] == "clear" && t.size() == 2) {
+    director::ClearRamPreview();
+  } else if (t[1] == "show" && t.size() == 3) {
+    if (t[2] != "on" && t[2] != "off") return protocol::Error(usage);
+    director::SetRamPreviewEnabled(t[2] == "on");
+  } else if (t[1] != "state" || t.size() != 2) {
+    return protocol::Error(usage);
+  }
+  const ui::RamPreviewNow now = director::RamPreviewState();
+  std::string ranges = "[";
+  for (size_t i = 0; i < now.snap.ranges.size(); ++i) {
+    if (i) ranges.push_back(',');
+    ranges += "[" + std::to_string(now.snap.ranges[i].first) + "," + std::to_string(now.snap.ranges[i].last) + "]";
+  }
+  ranges.push_back(']');
+  return Reply()
+      .Bool("ok", true)
+      .Bool("can", now.can)
+      .Bool("enabled", now.enabled)
+      .Bool("showing", now.showing)
+      .Raw("shown_frame", std::to_string(now.shown_frame))
+      .Bool("caching", now.snap.caching)
+      .Bool("stale", now.snap.stale)
+      .U64("generation", now.snap.generation)
+      .Raw("start_frame", std::to_string(now.snap.start_frame))
+      .Raw("end_frame", std::to_string(now.snap.end_frame))
+      .Raw("step", std::to_string(now.snap.step))
+      .U64("width", now.snap.width)
+      .U64("height", now.snap.height)
+      .Raw("cached_frames", std::to_string(now.snap.cached_frames))
+      .Raw("total_frames", std::to_string(now.snap.total_frames))
+      .Raw("frontier_frame", std::to_string(now.snap.frontier_frame))
+      .U64("bytes_used", now.snap.bytes_used)
+      .U64("budget_bytes", now.snap.budget_bytes)
+      .Raw("ranges", ranges)
+      .Str("note", now.note)
+      .Done();
+}
+
 }  // namespace
 
 std::string Execute(const Context& context, const std::string& line, bool* unload) {
@@ -3602,6 +3681,7 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "window") return WindowCommand(t);
   if (name == "film") return FilmCommand(t);
   if (name == "video") return VideoCommand(t);
+  if (name == "preview") return PreviewCommand(t);
   if (name == "still") return StillCommand(t);
   if (name == "booth") return BoothCommand(t);
   if (name == "cast") return CastCommand(t);

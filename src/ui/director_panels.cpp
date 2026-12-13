@@ -2215,6 +2215,112 @@ void DirectorUi::DrawTimeline() {
     if (x + cell * kCount < area.right() - px(10)) x += ButtonGroup(ImVec2(x, by), cell, button, speeds, kCount) + px(14);
   }
 
+  // AE-style RAM Preview controls: Cache / Stop, Cached toggle pill, and Clear button.
+  const RamPreviewNow ram = host_->RamPreviewState();
+  if (ram.can) {
+    char cache_label[48];
+    if (ram.snap.caching) {
+      const int pct = ram.snap.total_frames > 0
+                          ? static_cast<int>(std::lround(100.0 * static_cast<double>(ram.snap.cached_frames) /
+                                                         static_cast<double>(ram.snap.total_frames)))
+                          : 0;
+      std::snprintf(cache_label, sizeof(cache_label), "Stop %d%%", std::clamp(pct, 0, 100));
+    } else if (ram.snap.has_frames() && ram.snap.stale) {
+      std::snprintf(cache_label, sizeof(cache_label), "Recache");
+    } else {
+      std::snprintf(cache_label, sizeof(cache_label), "Cache");
+    }
+    const float cache_w = px(28) + TextWidth(fonts_.caption, cache_label);
+    if (x + cache_w < area.right() - px(10)) {
+      const ImVec2 cmin(x, by);
+      const ImVec2 cmax(x + cache_w, by + button);
+      ImGui::SetCursorScreenPos(cmin);
+      const bool clicked = ImGui::InvisibleButton("##ram-cache", ImVec2(cache_w, button));
+      const bool hovered = ImGui::IsItemHovered();
+      const bool held = ImGui::IsItemActive();
+      SoftShadow(list, cmin, cmax, px(5), px(2), 100u);
+      ButtonFace(list, cmin, cmax, px(5),
+                 held ? Face::Held : ram.snap.caching ? Face::On : hovered ? Face::Hover : Face::Rest);
+      const float nudge = held ? Pixel() : 0.0f;
+      const ImVec2 icon_c(cmin.x + px(13), cmin.y + button * 0.5f + nudge);
+      if (ram.snap.caching) {
+        DrawIcon(list, Icon::Stop, icon_c, px(10), color::kText);
+      } else {
+        list->AddCircleFilled(icon_c, px(3.8f),
+                              ram.snap.stale ? IM_COL32(235, 175, 60, 255) : IM_COL32(52, 199, 89, 255), 14);
+      }
+      list->AddText(fonts_.caption, fonts_.caption->FontSize,
+                    ImVec2(cmin.x + px(22), cmin.y + std::round((button - fonts_.caption->FontSize) * 0.5f) + nudge),
+                    color::kText, cache_label);
+      if (hovered) {
+        const Action* act = FindAction("ram-preview");
+        Tooltip(ram.snap.caching ? "Stop caching RAM preview"
+                                 : "Cache RAM preview for instant locked-FPS scrubbing and playback",
+                act ? ShortcutText(*act) : std::string("Shift+Space"));
+      }
+      NoteBox("ram-cache");
+      if (clicked) ToggleRamPreviewCache();
+      x += cache_w + px(6);
+    }
+
+    if (ram.snap.has_frames() && !ram.snap.caching) {
+      const char* mode_label = ram.snap.stale ? "Stale" : ram.enabled ? "Cached" : "Live";
+      const float mode_w = px(28) + TextWidth(fonts_.caption, mode_label);
+      if (x + mode_w + px(32) < area.right() - px(10)) {
+        const ImVec2 mmin(x, by);
+        const ImVec2 mmax(x + mode_w, by + button);
+        ImGui::SetCursorScreenPos(mmin);
+        const bool clicked = ImGui::InvisibleButton("##ram-mode", ImVec2(mode_w, button));
+        const bool hovered = ImGui::IsItemHovered();
+        const bool held = ImGui::IsItemActive();
+        SoftShadow(list, mmin, mmax, px(5), px(2), 90u);
+        ButtonFace(list, mmin, mmax, px(5),
+                   held ? Face::Held : (ram.enabled && !ram.snap.stale) ? Face::On : hovered ? Face::Hover : Face::Rest);
+        const float nudge = held ? Pixel() : 0.0f;
+        const ImU32 dot = ram.snap.stale ? IM_COL32(235, 175, 60, 235)
+                                         : ram.enabled ? IM_COL32(52, 199, 89, 255) : color::kTextFaint;
+        list->AddCircleFilled(ImVec2(mmin.x + px(12), mmin.y + button * 0.5f + nudge), px(3.5f), dot, 14);
+        list->AddText(fonts_.caption, fonts_.caption->FontSize,
+                      ImVec2(mmin.x + px(21), mmin.y + std::round((button - fonts_.caption->FontSize) * 0.5f) + nudge),
+                      ram.enabled && !ram.snap.stale ? color::kText : color::kTextDim, mode_label);
+        if (hovered) {
+          char tip[160];
+          const double mb = static_cast<double>(ram.snap.bytes_used) / (1024.0 * 1024.0);
+          std::snprintf(tip, sizeof(tip), "%s (%d frames, %ux%u, %.0f MB). Click to toggle cached vs live game view.",
+                        ram.snap.stale ? "Cache is out of date after film edits" : "RAM preview ready",
+                        ram.snap.cached_frames, ram.snap.width, ram.snap.height, mb);
+          Tooltip(tip, {});
+        }
+        NoteBox("ram-mode");
+        if (clicked) host_->SetRamPreviewEnabled(!ram.enabled);
+        x += mode_w + px(4);
+
+        const float clear_w = px(26);
+        const ImVec2 xmin(x, by);
+        const ImVec2 xmax(x + clear_w, by + button);
+        ImGui::SetCursorScreenPos(xmin);
+        const bool clear_clicked = ImGui::InvisibleButton("##ram-clear", ImVec2(clear_w, button));
+        const bool clear_hov = ImGui::IsItemHovered();
+        const bool clear_held = ImGui::IsItemActive();
+        SoftShadow(list, xmin, xmax, px(5), px(2), 80u);
+        ButtonFace(list, xmin, xmax, px(5), clear_held ? Face::Held : clear_hov ? Face::Hover : Face::Rest);
+        const float cx = (xmin.x + xmax.x) * 0.5f;
+        const float cy = (xmin.y + xmax.y) * 0.5f + (clear_held ? Pixel() : 0.0f);
+        const float arm = px(3.5f);
+        const ImU32 xcol = clear_hov ? color::kText : color::kTextDim;
+        list->AddLine(ImVec2(cx - arm, cy - arm), ImVec2(cx + arm, cy + arm), xcol, px(1.3f));
+        list->AddLine(ImVec2(cx - arm, cy + arm), ImVec2(cx + arm, cy - arm), xcol, px(1.3f));
+        if (clear_hov) Tooltip("Clear RAM preview cache", {});
+        NoteBox("ram-clear");
+        if (clear_clicked) {
+          host_->ClearRamPreview();
+          Notify("RAM preview cache cleared.");
+        }
+        x += clear_w + px(10);
+      }
+    }
+  }
+
   const float body_top = area.y + strip;
   const float body_height = area.h - strip;
   if (body_height < px(40)) return;
@@ -2262,6 +2368,25 @@ void DirectorUi::DrawTimeline() {
         list->AddRectFilled(ImVec2(x0, top), ImVec2(x0 + cap, bottom), accent);
         list->AddRectFilled(ImVec2(x1 - cap, top), ImVec2(x1, bottom), accent);
       }
+    }
+  }
+
+  // AE-style green/amber RAM preview cache bar along the top edge of the timeline ruler.
+  if (ram.can && (ram.snap.has_frames() || ram.snap.caching)) {
+    const float bar_top = body_top + Pixel();
+    const float bar_bottom = body_top + px(4.5f);
+    const ImU32 bar_col = ram.snap.stale
+                              ? IM_COL32(235, 175, 60, 180)
+                              : ram.enabled ? IM_COL32(52, 199, 89, 240) : IM_COL32(52, 199, 89, 130);
+    for (const FrameRange& r : ram.snap.ranges) {
+      const float rx0 = std::max(lane_x, frame_x(r.first));
+      const float rx1 = std::min(lane_x + lane_w, std::max(rx0 + px(2.5f), frame_x(r.last)));
+      list->AddRectFilled(ImVec2(rx0, bar_top), ImVec2(rx1, bar_bottom), bar_col);
+    }
+    if (ram.snap.caching && ram.snap.frontier_frame >= 0) {
+      const float fx = std::clamp(frame_x(ram.snap.frontier_frame), lane_x, lane_x + lane_w);
+      list->AddRectFilled(ImVec2(fx - Pixel(), bar_top), ImVec2(fx + px(2), body_top + px(8)),
+                          IM_COL32(160, 255, 185, 255));
     }
   }
 

@@ -56,6 +56,7 @@ constexpr size_t kPresent1Slot = 22;   // IDXGISwapChain1::Present1
 constexpr UINT kMaxBuffers = 8;
 constexpr UINT kTextures = 8;          // room in the texture heap; the font takes the first
 constexpr UINT kPathSlot = 4;
+constexpr UINT kRamPreviewSlot = 5;       // cached RAM Preview frame for instant 60 fps scrubbing
 constexpr UINT kPictureSlot = 1;          // the copy of the game's frame
 constexpr UINT kPortraitSlot = 2;         // the sheet of the soldiers' portraits (core/portrait.h)
 constexpr UINT kVehiclePreviewSlot = 3;   // the sheet of the vehicles' studio previews (core/portrait.h)
@@ -96,6 +97,7 @@ float WantedScale(UINT width, UINT height, UINT dpi) {
 // running on the graphics card when the buffer comes round again, hence the fence value.
 struct FrameSlot {
   ID3D12CommandAllocator* allocator = nullptr;
+  ID3D12Resource* ram_preview_upload = nullptr;
   UINT64 fence_value = 0;
 };
 
@@ -143,6 +145,11 @@ struct Renderer {
   ID3D12Resource* vehicle_preview_upload = nullptr;
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT vehicle_preview_footprint{};
   bool vehicle_previews_failed = false;
+  ID3D12Resource* ram_preview = nullptr;
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT ram_preview_footprint{};
+  UINT ram_preview_width = 0;
+  UINT ram_preview_height = 0;
+  uint64_t ram_preview_tag = 0;
   ui::Fonts fonts;
   float scale = 0;
   // The picture's size and the window's DPI as FollowScale saw them last, and since when they
@@ -497,6 +504,16 @@ void ForgetVehiclePreviewUploads() {
   g_vehicle_previews_waiting.store(waiting);
 }
 
+// Staged RAM Preview frame shared zero-copy from director's RamPreviewStore.
+struct PendingRamPreview {
+  std::shared_ptr<const std::vector<uint8_t>> pixels;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint64_t tag = 0;
+};
+std::mutex g_ram_preview_mutex;
+PendingRamPreview g_ram_preview_pending;
+
 bool WaitForFence(Renderer& r, UINT64 value, DWORD timeout_ms) {
   if (r.fence->GetCompletedValue() >= value) return true;
   if (FAILED(r.fence->SetEventOnCompletion(value, r.event))) return false;
@@ -515,7 +532,13 @@ void ReleaseRenderer() {
     ImGui_ImplDX12_Shutdown();
     ImGui::DestroyContext();
   }
-  for (FrameSlot& slot : r.slots) Release(slot.allocator);
+  for (FrameSlot& slot : r.slots) {
+    Release(slot.allocator);
+    Release(slot.ram_preview_upload);
+  }
+  Release(r.ram_preview);
+  r.ram_preview_width = r.ram_preview_height = 0;
+  r.ram_preview_tag = 0;
   Release(r.path_sheet);
   Release(r.picture);
   r.picture_ready = false;
@@ -942,6 +965,114 @@ ImTextureID VehiclePreviewsId(const Renderer& r) {
   D3D12_GPU_DESCRIPTOR_HANDLE handle = r.texture_heap->GetGPUDescriptorHandleForHeapStart();
   handle.ptr += static_cast<UINT64>(kVehiclePreviewSlot) * r.texture_size;
   return reinterpret_cast<ImTextureID>(handle.ptr);
+}
+
+ImTextureID RamPreviewId(const Renderer& r) {
+  D3D12_GPU_DESCRIPTOR_HANDLE handle = r.texture_heap->GetGPUDescriptorHandleForHeapStart();
+  handle.ptr += static_cast<UINT64>(kRamPreviewSlot) * r.texture_size;
+  return reinterpret_cast<ImTextureID>(handle.ptr);
+}
+
+bool EnsureRamPreview(Renderer& r, UINT width, UINT height) {
+  if (width == 0 || height == 0) return false;
+  if (r.ram_preview && r.ram_preview_width == width && r.ram_preview_height == height) return true;
+  if (r.ram_preview) {
+    if (r.queue && r.fence && r.event) {
+      ++r.fence_value;
+      if (SUCCEEDED(r.queue->Signal(r.fence, r.fence_value))) WaitForFence(r, r.fence_value, 2000);
+    }
+    Release(r.ram_preview);
+    for (FrameSlot& slot : r.slots) Release(slot.ram_preview_upload);
+    r.ram_preview_width = r.ram_preview_height = 0;
+    r.ram_preview_tag = 0;
+  }
+  D3D12_HEAP_PROPERTIES def_heap{};
+  def_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+  D3D12_RESOURCE_DESC tex{};
+  tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  tex.Width = width;
+  tex.Height = height;
+  tex.DepthOrArraySize = 1;
+  tex.MipLevels = 1;
+  tex.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  tex.SampleDesc.Count = 1;
+  tex.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+  if (FAILED(r.device->CreateCommittedResource(&def_heap, D3D12_HEAP_FLAG_NONE, &tex,
+                                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                               IID_PPV_ARGS(&r.ram_preview)))) {
+    return false;
+  }
+  UINT64 upload_bytes = 0;
+  r.device->GetCopyableFootprints(&tex, 0, 1, 0, &r.ram_preview_footprint, nullptr, nullptr, &upload_bytes);
+  D3D12_HEAP_PROPERTIES up_heap{};
+  up_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+  D3D12_RESOURCE_DESC buf{};
+  buf.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  buf.Width = upload_bytes;
+  buf.Height = 1;
+  buf.DepthOrArraySize = 1;
+  buf.MipLevels = 1;
+  buf.Format = DXGI_FORMAT_UNKNOWN;
+  buf.SampleDesc.Count = 1;
+  buf.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  for (UINT i = 0; i < r.buffers && i < kMaxBuffers; ++i) {
+    if (FAILED(r.device->CreateCommittedResource(&up_heap, D3D12_HEAP_FLAG_NONE, &buf,
+                                                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                 IID_PPV_ARGS(&r.slots[i].ram_preview_upload)))) {
+      Release(r.ram_preview);
+      for (FrameSlot& slot : r.slots) Release(slot.ram_preview_upload);
+      return false;
+    }
+  }
+  D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+  srv.Format = tex.Format;
+  srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  srv.Texture2D.MipLevels = 1;
+  D3D12_CPU_DESCRIPTOR_HANDLE slot_cpu = r.texture_heap->GetCPUDescriptorHandleForHeapStart();
+  slot_cpu.ptr += static_cast<SIZE_T>(kRamPreviewSlot) * r.texture_size;
+  r.device->CreateShaderResourceView(r.ram_preview, &srv, slot_cpu);
+  r.ram_preview_width = width;
+  r.ram_preview_height = height;
+  r.ram_preview_tag = 0;
+  return true;
+}
+
+void UploadRamPreview(Renderer& r, FrameSlot& slot) {
+  PendingRamPreview pending;
+  {
+    std::lock_guard<std::mutex> lock(g_ram_preview_mutex);
+    pending = g_ram_preview_pending;
+  }
+  if (!pending.pixels || pending.width == 0 || pending.height == 0 || pending.tag == 0) return;
+  if (pending.pixels->size() < static_cast<size_t>(pending.width) * static_cast<size_t>(pending.height) * 4u) return;
+  if (!EnsureRamPreview(r, pending.width, pending.height) || !slot.ram_preview_upload) return;
+  if (pending.tag == r.ram_preview_tag) return;
+
+  void* mapped = nullptr;
+  const D3D12_RANGE none{0, 0};
+  if (FAILED(slot.ram_preview_upload->Map(0, &none, &mapped)) || !mapped) return;
+  const size_t src_row = static_cast<size_t>(pending.width) * 4u;
+  const uint8_t* from = pending.pixels->data();
+  uint8_t* to = static_cast<uint8_t*>(mapped) + r.ram_preview_footprint.Offset;
+  const size_t dst_pitch = r.ram_preview_footprint.Footprint.RowPitch;
+  for (uint32_t y = 0; y < pending.height; ++y) {
+    std::memcpy(to + static_cast<size_t>(y) * dst_pitch, from + static_cast<size_t>(y) * src_row, src_row);
+  }
+  slot.ram_preview_upload->Unmap(0, nullptr);
+
+  Transition(r.list, r.ram_preview, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+  D3D12_TEXTURE_COPY_LOCATION dst_loc{};
+  dst_loc.pResource = r.ram_preview;
+  dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  dst_loc.SubresourceIndex = 0;
+  D3D12_TEXTURE_COPY_LOCATION src_loc{};
+  src_loc.pResource = slot.ram_preview_upload;
+  src_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  src_loc.PlacedFootprint = r.ram_preview_footprint;
+  r.list->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, nullptr);
+  Transition(r.list, r.ram_preview, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+  r.ram_preview_tag = pending.tag;
 }
 
 bool UploadVehiclePreview(Renderer& r) {
@@ -1746,6 +1877,7 @@ bool DrawFrame(IDXGISwapChain* swap) {
   args.picture_aspect = r.height ? static_cast<float>(r.width) / static_cast<float>(r.height) : 16.0f / 9.0f;
   args.portraits = r.portraits ? PortraitsId(r) : nullptr;
   args.vehicle_previews = r.vehicle_previews ? VehiclePreviewsId(r) : nullptr;
+  args.ram_preview = r.texture_heap ? RamPreviewId(r) : nullptr;
   if (taking) {
     ui::DrawRecordBadge(r.fonts, args.width, args.height, r.scale, record::Get().elapsed, StopKey());
   } else if (const uint32_t fault = director::Frame(r.fonts, args)) {
@@ -1787,6 +1919,7 @@ bool DrawFrame(IDXGISwapChain* swap) {
     // A soldier's portrait or vehicle preview new to its sheet goes in first, one each per frame.
     portrait = UploadPortrait(r);
     vehicle_preview = UploadVehiclePreview(r);
+    UploadRamPreview(r, slot);
     // A frame that is being presented is in the PRESENT state, and has to be again after.
     // The game's picture is copied out first, for the editor's monitor.
     if (picture && (!retain_picture || !r.picture_ready)) {
@@ -2186,6 +2319,17 @@ bool PackedVehiclePreviews(const uint8_t** data, size_t* size) {
   *data = static_cast<const uint8_t*>(bytes);
   *size = SizeofResource(own, found);
   return true;
+}
+
+void SetRamPreviewFrame(std::shared_ptr<const std::vector<uint8_t>> rgba, uint32_t width, uint32_t height,
+                        uint64_t tag) {
+  std::lock_guard<std::mutex> lock(g_ram_preview_mutex);
+  g_ram_preview_pending = PendingRamPreview{std::move(rgba), width, height, tag};
+}
+
+void ClearRamPreviewFrame() {
+  std::lock_guard<std::mutex> lock(g_ram_preview_mutex);
+  g_ram_preview_pending = PendingRamPreview{};
 }
 
 void Portraits(size_t* kept, size_t* uploaded) {

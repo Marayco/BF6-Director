@@ -40,6 +40,7 @@
 #include "core/key_picks.h"
 #include "core/keymap.h"
 #include "core/motion.h"
+#include "core/ram_preview.h"
 #include "core/settings_io.h"
 #include "core/ui_layout.h"
 #include "core/vehicle_kinds.h"
@@ -245,6 +246,16 @@ struct BoothNow {
   float feet[3] = {};         // where
   bool failed = false;        // he could not be brought; note says why
   std::string note;
+};
+
+// Status of the AE-style RAM Preview frame cache (Host::RamPreviewState).
+struct RamPreviewNow {
+  bool can = false;        // host supports RAM Preview caching
+  bool enabled = true;     // user wants cached playback when available
+  bool showing = false;    // current monitor frame is being served directly from RAM cache
+  int shown_frame = -1;    // film frame of the displayed cached image
+  RamPreviewSnapshot snap;
+  std::string note;        // brief status or last error
 };
 
 // How the last video went (Host::VideoState).
@@ -467,6 +478,13 @@ class Host {
   virtual VideoNow VideoState() const { return {}; }
   virtual void ExportVideo(const std::string& path, const ExportSettings& settings) {}
   virtual void CancelVideo() {}
+  // AE-style RAM Preview cache: deterministic forward render into RAM for locked-FPS scrubbing & playback.
+  virtual RamPreviewNow RamPreviewState() const { return {}; }
+  virtual void StartRamPreview(int start_frame, int end_frame, int step = 2,
+                               uint32_t max_height = kDefaultRamPreviewHeight) {}
+  virtual void CancelRamPreview() {}
+  virtual void ClearRamPreview() {}
+  virtual void SetRamPreviewEnabled(bool enabled) {}
   // The catalog's booth: OpenBooth brings the camera to a spot in front of where it is; ShowInBooth
   // stands a soldier of that kind there, facing the camera (a request: BoothNow says when he
   // stands); CloseBooth puts the camera back where it was. A soldier shown is given again when one
@@ -525,6 +543,8 @@ struct FrameInput {
   ImTextureID portraits = nullptr;
   // The sheet of the vehicles' studio previews (core/portrait.h), for the vehicle picker; null with none.
   ImTextureID vehicle_previews = nullptr;
+  // Non-null when the current monitor frame should be drawn from the cached RAM Preview GPU texture.
+  ImTextureID ram_preview = nullptr;
   bool connected = false;             // true when the picture comes from the game
   std::string link;                    // one line for the status bar
   bool own_clock = true;               // the editor moves a playing film on; false: the host does
@@ -829,6 +849,10 @@ class DirectorUi {
   void StartExport();                  // as the window's choices (settings_.video) say
   ExportSource ExportSourceNow() const;
   uint64_t video_serial_ = 0;          // the last video whose outcome has been shown
+  void DefaultRamPreviewRange(int* start, int* end) const;
+  void ToggleRamPreviewCache();
+  uint64_t ram_preview_gen_ = 0;       // last completed RAM preview generation shown as a toast
+  bool ram_preview_was_caching_ = false;
 
   // An actor's performances on the timeline (core/performance.h): a cue put there is a clip of the
   // actor's track, played when the film's time reaches it. A clip is picked by a click, moved by a

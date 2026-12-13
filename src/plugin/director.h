@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "core/look_track.h"
+#include "core/ram_preview.h"
 #include "core/take.h"
 #include "core/walk_plan.h"
 #include "ui/director_ui.h"
@@ -53,6 +54,7 @@ struct FrameArgs {
   float picture_aspect = 16.0f / 9.0f;
   ImTextureID portraits = nullptr;          // the sheet of the soldiers' portraits (overlay::SetPortrait)
   ImTextureID vehicle_previews = nullptr;   // the sheet of the vehicles' studio previews (overlay::SetVehiclePreview)
+  ImTextureID ram_preview = nullptr;        // cached RAM Preview frame texture (overlay::SetRamPreviewFrame)
 };
 // A fault inside the editor (an access violation: a bug of its own) is caught below the
 // director's lock, so the lock is let go (2026-12-08: one held after the walk tool faulted on
@@ -496,6 +498,13 @@ uint64_t VideoActorFrames();
 bool ExportVideo(const std::string& path, const ExportSettings& settings, std::string* error);
 ui::VideoNow VideoState();
 void CancelVideo();
+
+// AE-style RAM Preview cache: deterministic forward render into RAM for locked-FPS scrubbing & playback.
+bool StartRamPreview(int start_frame, int end_frame, int step, uint32_t max_height, std::string* error);
+ui::RamPreviewNow RamPreviewState();
+void CancelRamPreview();
+void ClearRamPreview();
+void SetRamPreviewEnabled(bool enabled);
 
 // A still as `settings` say (ui::Host::ExportStill; core/still_settings.h). With no path it goes to
 // Documents\BF6 Director\Stills under the time. False when one is being taken; how it went is the

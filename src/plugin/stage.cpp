@@ -2437,11 +2437,31 @@ bool PoseAt(const Asked& asked, std::string* error) {
   PathClip path_clip;
   const bool is_path = IsClipPath(asked.cue);
   if (is_path) {
-    // Let the outgoing stride blend into the hit instead of overwriting
-    // the walk's pose with the first frame of a standing fall.
-    const bool from_stride = asked.stride || asked.cue.find("Stand_Death_Right_Explosion_02") != std::string::npos;
-    if (!ClipOfPath(asked.cue, &path_clip, error) ||
-        !HostFor(asked.client_soldier, cast.soldier, machine, &cue, &part, error,
+    if (!ClipOfPath(asked.cue, &path_clip, error)) return EndRole(asked.client_soldier);
+    // Let the outgoing stride blend into the hit during normal playback/export, but during rapid
+    // scrubbing (< 220 ms between clip changes) reuse the actor's active host in-place via SwapIn
+    // so dragging fast across gait/clip boundaries never spams dozens of PlayState RPCs or blocks
+    // the animation graph on unfinished crossfades.
+    static std::mutex switch_mutex;
+    static std::map<uintptr_t, std::chrono::steady_clock::time_point> last_switch;
+    const auto now = std::chrono::steady_clock::now();
+    uintptr_t current_part = 0;
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      const auto found = g_roles.find(asked.client_soldier);
+      if (found != g_roles.end()) current_part = found->second.part;
+    }
+    bool rapid_scrub = false;
+    if (current_part && ClipControllerOf(current_part) != path_clip.clip.asset) {
+      std::lock_guard<std::mutex> sw(switch_mutex);
+      auto& prev = last_switch[asked.client_soldier];
+      rapid_scrub = prev != std::chrono::steady_clock::time_point{} &&
+                    now - prev < std::chrono::milliseconds(220);
+      prev = now;
+    }
+    const bool from_stride =
+        !rapid_scrub && (asked.stride || asked.cue.find("Stand_Death_Right_Explosion_02") != std::string::npos);
+    if (!HostFor(asked.client_soldier, cast.soldier, machine, &cue, &part, error,
                  from_stride ? path_clip.clip.asset : 0)) {
       return EndRole(asked.client_soldier);
     }
@@ -2493,7 +2513,12 @@ bool PoseAt(const Asked& asked, std::string* error) {
     g_roles[asked.client_soldier] = Role{cue.state, part, true, asked.stride, fading};
     if (at_it) g_performing[asked.client_soldier] = Act{};
   }
-  if (at_it) return false;
+  if (at_it) {
+    // Updating a held stride/clip clock (or in-place SwapIn during fast scrubbing) only evaluates
+    // visibly in Frostbite's ANT solver once the simulation ticks briefly.
+    if (world_time::Get().stopped()) world_time::Breathe(120);
+    return false;
+  }
   if (before.part && before.part != part) TidyClocks();
   if (!PlayState(cast, player, cue, error)) {
     DropRole(asked.client_soldier);
@@ -2647,7 +2672,19 @@ void ScriptLoop() {
       LetRunOn(begun);
     }
     // A frozen world lets the poses blend: they do so only in its own time. Nothing in one that runs.
-    if (blends) world_time::Pass(kBlendSeconds, kBlendPace);
+    // If newer scrub requests are already queued, take a short breath instead of blocking 600 ms.
+    if (blends) {
+      bool more_queued = false;
+      {
+        std::lock_guard<std::mutex> lock(g_script_mutex);
+        more_queued = !g_script.empty();
+      }
+      if (more_queued) {
+        world_time::Breathe(120);
+      } else {
+        world_time::Pass(kBlendSeconds, kBlendPace);
+      }
+    }
   }
 }
 
@@ -4570,7 +4607,10 @@ void TravelOn(const Keep& mark, float lift, Held* h) {
   } else {
     ok = MarkAt(mark.client_soldier, lifted, &error, false);
   }
-  if (ok) PlaceMachineToo(mark.client_soldier, mark.position);
+  const float machine_pos[3] = {mark.position[0], mark.position[1] + std::min(std::max(0.0f, lift), 0.02f),
+                                mark.position[2]};
+  if (ok) PlaceMachineToo(mark.client_soldier, machine_pos);
+  if (world_time::Get().stopped()) world_time::Breathe(120);
   for (int i = 0; i < 3; ++i) h->sent[i] = mark.position[i];
   h->lift = lift;
   h->at = std::chrono::steady_clock::now();
@@ -4607,9 +4647,9 @@ bool Glide(const Keep& mark, Held* h, std::string* error) {
     return false;
   }
   place[0] = mark.position[0];
-  // Anchor directly to the ground height + lift when known so initial spawn/ground offsets never leave boots
-  // hovering 5-10 cm above the tarmac throughout a glided walk (captured live 2026-12-10).
-  place[1] = mark.lift > 0.0f ? mark.position[1] + mark.lift : place[1] + (mark.position[1] - h->sent[1]);
+  // Always anchor directly to ground height + non-negative lift (never a relative delta against
+  // h->sent[1], which could carry a prior airborne RollHeight offset below terrain on fast scrubs).
+  place[1] = mark.position[1] + std::max(0.0f, mark.lift);
   place[2] = mark.position[2];
   if (mark.faced) StoreAim(cast.soldier, mark.heading);
   if (!StoreTurn(rotation - 16, place)) {
@@ -4943,7 +4983,10 @@ void KeepLoop() {
         }
         std::string error;
         const bool ok = MarkAt(mark.client_soldier, lifted, &error, false);
-        if (ok) PlaceMachineToo(mark.client_soldier, mark.position);
+        const float machine_pos[3] = {mark.position[0], mark.position[1] + std::min(std::max(0.0f, lift), 0.02f),
+                                      mark.position[2]};
+        if (ok) PlaceMachineToo(mark.client_soldier, machine_pos);
+        if (world_time::Get().stopped()) world_time::Breathe(120);
         for (int i = 0; i < 3; ++i) h.sent[i] = mark.position[i];
         h.lift = lift;
         h.ever = true;

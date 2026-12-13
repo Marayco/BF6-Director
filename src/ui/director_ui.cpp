@@ -94,6 +94,23 @@ void DirectorUi::BuildActions() {
   // The button is the pause key (N): a playing film pauses where it is, a paused one goes on, a
   // stopped one plays from the playhead.
   add("play", "Play or pause", "Playback", ImGuiKey_Space, 0, false, [this] { doc_->TogglePlay(); });
+  add("ram-preview", "Cache RAM preview (After Effects style)", "Playback", ImGuiKey_Space, 2, false,
+      [this] { ToggleRamPreviewCache(); });
+  add("ram-preview-toggle", "Switch between cached RAM preview and live game view", "Playback", ImGuiKey_None, 0, false,
+      [this] {
+        const RamPreviewNow ram = host_->RamPreviewState();
+        if (!ram.can) {
+          Notify("RAM preview works in the game.", 2);
+          return;
+        }
+        host_->SetRamPreviewEnabled(!ram.enabled);
+        Notify(!ram.enabled ? "RAM preview on: scrubbing and playback use cached frames."
+                            : "Live game view on: showing Frostbite directly.");
+      });
+  add("ram-preview-clear", "Clear RAM preview cache", "Playback", ImGuiKey_None, 0, false, [this] {
+    host_->ClearRamPreview();
+    Notify("RAM preview cache cleared.");
+  });
   // In the game the director's keys (F3 here, N for freeze) are the free camera watcher's: the
   // overlay never gives them to the editor, so a key shown beside an action does one thing.
   add("cinematic", "Play cinematic", "Playback", ImGuiKey_F3, 0, false, [this] {
@@ -2102,7 +2119,18 @@ void DirectorUi::DrawPicture() {
     VLine(list, monitor_.right(), monitor_.y, monitor_.bottom(), IM_COL32_BLACK);
   }
 
-  if (seek_preview_ >= 0) {
+  const RamPreviewNow ram = host_->RamPreviewState();
+  if (ram.snap.caching) {
+    ram_preview_was_caching_ = true;
+  } else if (ram_preview_was_caching_ && ram.snap.generation != ram_preview_gen_) {
+    ram_preview_was_caching_ = false;
+    ram_preview_gen_ = ram.snap.generation;
+    if (!ram.note.empty()) Notify(ram.note, ram.snap.has_frames() ? 1 : 2);
+  }
+
+  if (in_->ram_preview) {
+    list->AddImage(in_->ram_preview, Min(monitor_), Max(monitor_), ImVec2(0, 0), ImVec2(1, 1));
+  } else if (seek_preview_ >= 0) {
     const float x = static_cast<float>(seek_preview_ % PathPreview::columns);
     const float y = static_cast<float>(seek_preview_ / PathPreview::columns);
     const auto uv = [](float u, float v) { return ImVec2(u / PathPreview::columns, v / PathPreview::rows); };
@@ -2118,7 +2146,7 @@ void DirectorUi::DrawPicture() {
                   color::kTextFaint, text.c_str());
   }
 
-  if (in_->effects_pending && !panels_.clean) {
+  if (!in_->ram_preview && in_->effects_pending && !panels_.clean) {
     const std::string label = seek_preview_ >= 0
         ? "Preview   " + FormatTimecode(in_->path_frames->samples[seek_preview_].frame, doc_->film().fps)
         : in_->clearing_effects ? "Clearing previous take..." : "Preparing explosion...";
@@ -2196,15 +2224,45 @@ void DirectorUi::DrawPicture() {
   }
 
   // The world's clock, when it is stopped: centred at the top, where it cannot be missed.
+  float center_chip_y = monitor_.y + px(10);
   if (host_->Has(Knob::WorldFrozen) && host_->Get(Knob::WorldFrozen) > 0.5f) {
     const std::string label = doc_->playing() ? "World frozen, the actors posed by the film" : "World frozen";
     const float width = TextWidth(fonts_.caption, label) + px(34);
-    const ImVec2 chip_min(std::round(monitor_.x + (monitor_.w - width) * 0.5f), monitor_.y + px(10));
+    const ImVec2 chip_min(std::round(monitor_.x + (monitor_.w - width) * 0.5f), center_chip_y);
     const ImVec2 chip_max(chip_min.x + width, chip_min.y + chip_height);
     Glass(list, chip_min, chip_max, px(5), 220);
     DrawIcon(list, Icon::Pause, ImVec2(chip_min.x + px(14), (chip_min.y + chip_max.y) * 0.5f), px(11), color::Accent());
     list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(chip_min.x + px(25), chip_min.y + px(5)),
                   color::kText, label.c_str());
+    center_chip_y = chip_max.y + px(6);
+  }
+
+  // AE-style RAM Preview indicator pill (caching progress or active zero-latency cached frame).
+  if (ram.snap.caching || (in_->ram_preview && ram.showing)) {
+    char label[96];
+    const float pct = ram.snap.total_frames > 0
+                          ? std::clamp(static_cast<float>(ram.snap.cached_frames) / static_cast<float>(ram.snap.total_frames), 0.0f, 1.0f)
+                          : 0.0f;
+    if (ram.snap.caching) {
+      std::snprintf(label, sizeof(label), "Caching RAM preview   %d%%  (%d/%d)",
+                    static_cast<int>(std::lround(pct * 100.0f)), ram.snap.cached_frames, ram.snap.total_frames);
+    } else {
+      const int preview_fps = std::max(1, doc_->film().fps / std::max(1, ram.snap.step));
+      std::snprintf(label, sizeof(label), "RAM Preview  \xC2\xB7  %up  \xC2\xB7  %d fps", ram.snap.height, preview_fps);
+    }
+    const float width = TextWidth(fonts_.caption, label) + px(30);
+    const ImVec2 chip_min(std::round(monitor_.x + (monitor_.w - width) * 0.5f), center_chip_y);
+    const ImVec2 chip_max(chip_min.x + width, chip_min.y + chip_height);
+    Glass(list, chip_min, chip_max, px(5), 225);
+    const ImU32 green = IM_COL32(52, 199, 89, 255);
+    list->AddCircleFilled(ImVec2(chip_min.x + px(12), (chip_min.y + chip_max.y) * 0.5f), px(3.5f), green, 14);
+    list->AddText(fonts_.caption, fonts_.caption->FontSize, ImVec2(chip_min.x + px(21), chip_min.y + px(5)),
+                  color::kText, label);
+    if (ram.snap.caching && pct > 0.0f) {
+      const float bar_y = chip_max.y - px(2.5f);
+      list->AddRectFilled(ImVec2(chip_min.x + px(4), bar_y),
+                          ImVec2(chip_min.x + px(4) + (width - px(8)) * pct, chip_max.y - Pixel()), green, px(1));
+    }
   }
 
   // While a side of the window is dragged: the size the picture is being given, in the middle.
@@ -2240,9 +2298,65 @@ void DirectorUi::DrawPicture() {
   // While the catalog is open the picture is the booth's: the one chosen, and no actor to pick.
   if (catalog_open_) {
     DrawBoothInPicture();
-  } else {
+  } else if (!in_->ram_preview) {
     DrawActorsInPicture();
   }
+}
+
+void DirectorUi::DefaultRamPreviewRange(int* start, int* end) const {
+  const Shot& shot = doc_->shot();
+  const int fps = std::max(1, doc_->film().fps);
+  const int max_frame = std::max(0, shot.length - 1);
+  if (settings_.video.range == ExportRange::Custom && settings_.video.out > settings_.video.in) {
+    *start = std::clamp(settings_.video.in, 0, max_frame);
+    *end = std::clamp(settings_.video.out, *start, max_frame);
+    return;
+  }
+  int active_end = 0;
+  for (const Item& item : shot.items) {
+    if (item.hidden) continue;
+    if (!item.keys.empty()) active_end = std::max(active_end, item.keys.back());
+    for (const Clip& clip : item.clips) {
+      active_end = std::max(active_end, clip.start + std::max(1, clip.length));
+    }
+    if (!item.walks.empty()) {
+      for (const WalkBlock& block : WalkBlocksOf(item, fps, MeasuredGaits())) {
+        active_end = std::max(active_end, block.start + std::max(1, block.frames));
+      }
+    }
+    if (!item.drives.empty()) {
+      for (const DriveBlock& block : DriveBlocks(item, fps)) {
+        active_end = std::max(active_end, block.start + std::max(1, block.frames));
+      }
+    }
+    for (const VehicleCue& cue : item.cues) {
+      active_end = std::max(active_end, cue.frame + fps * 2);
+    }
+  }
+  *start = 0;
+  *end = active_end > 0 ? std::min(max_frame, active_end + fps) : max_frame;
+}
+
+void DirectorUi::ToggleRamPreviewCache() {
+  const RamPreviewNow ram = host_->RamPreviewState();
+  if (!ram.can) {
+    Notify("RAM preview works in the game.", 2);
+    return;
+  }
+  if (ram.snap.caching) {
+    host_->CancelRamPreview();
+    Notify("Stopping RAM preview cache...");
+    return;
+  }
+  int start = 0, end = 0;
+  DefaultRamPreviewRange(&start, &end);
+  StopPlayback();
+  host_->StartRamPreview(start, end, 2, kDefaultRamPreviewHeight);
+  char msg[128];
+  const int fps = std::max(1, doc_->film().fps);
+  std::snprintf(msg, sizeof(msg), "Caching RAM preview %.1f s - %.1f s (%up, 30 fps)...",
+                static_cast<double>(start) / fps, static_cast<double>(end) / fps, kDefaultRamPreviewHeight);
+  Notify(msg);
 }
 
 // --- top bar ---------------------------------------------------------------------------------

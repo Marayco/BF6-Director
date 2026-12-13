@@ -366,6 +366,17 @@ std::thread g_video_thread;
 std::atomic<bool> g_video_cancel{false};
 std::atomic<bool> g_exporting{false};
 
+// AE-style RAM Preview cache: deterministic forward capture into RAM + instant GPU presentation.
+RamPreviewStore g_ram_preview;
+std::mutex g_ram_preview_ctrl_mutex;
+std::thread g_ram_preview_thread;
+std::atomic<bool> g_ram_preview_busy{false};
+std::atomic<bool> g_ram_preview_cancel{false};
+std::atomic<bool> g_ram_preview_enabled{true};
+std::atomic<bool> g_ram_preview_showing{false};
+std::atomic<int> g_ram_preview_shown_frame{-1};
+std::string g_ram_preview_note;
+
 // The actors' clips (core/performance.h): what each actor's soldier was last asked for, tick by tick.
 ClipFollower g_follower;
 // Orders the stage refused before it had read the level, asked again once it has (core AskAgain).
@@ -1232,9 +1243,12 @@ uint64_t KeepMarks() {
       }
       if (keep.travels) keep.lift = kFrozenLift;
       if (FloorAt(id, keep.position, &height, keep.travels)) {
-        // A fall stays on its authored approach surface. Debris and gaps
-        // in the road can return a lower storey for one ray in the roll.
-        if (!death || std::fabs(height - keep.position[1]) <= 0.35f) keep.position[1] = height;
+        // A fall stays on its authored approach surface; a walking/scrubbed actor also rejects
+        // freak downward ray hits (debris gaps / lower storeys) so fast scrubbing never drops him
+        // under the world while still following normal terrain slopes upward.
+        const bool floor_ok = death ? (std::fabs(height - keep.position[1]) <= 0.35f)
+                                    : (height >= keep.position[1] - 0.35f && height <= keep.position[1] + 2.5f);
+        if (floor_ok) keep.position[1] = height;
         // In a frozen world he does not fall the last centimetres (he would hang over the floor), nor
         // while a cue takes him along (moved many times a second, he would hop).
         // A rewind can still be rebuilding wrecks when the walk settles.
@@ -4227,6 +4241,7 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
 
 // Starts a video on its thread; false when one is being written.
 bool StartVideo(const std::string& path, const ExportSettings& settings) {
+  if (g_ram_preview_busy.load(std::memory_order_acquire)) return false;
   std::lock_guard<std::mutex> lock(g_video_mutex);
   if (g_video.busy) return false;
   if (g_video_thread.joinable()) g_video_thread.join();
@@ -4235,6 +4250,355 @@ bool StartVideo(const std::string& path, const ExportSettings& settings) {
   g_video.frames = 0;
   g_video_cancel.store(false);
   g_video_thread = std::thread([path, settings]() { WriteVideo(path, settings); });
+  return true;
+}
+
+void SetRamPreviewNote(const std::string& note) {
+  std::lock_guard<std::mutex> lock(g_ram_preview_ctrl_mutex);
+  g_ram_preview_note = note;
+}
+
+// Deterministic forward capture pass directly into g_ram_preview (no disk encode, no supersample).
+void WriteRamPreview(RamPreviewRequest req) {
+  using Clock = std::chrono::steady_clock;
+  std::string error;
+  RamPreviewPlan plan;
+  uint64_t doc_revision = 0;
+  int camera_id = 0;
+  int film_fps = 60;
+  float speed = 1.0f;
+  bool on_path = false;
+  bool rigged = false;
+  Item rig_camera;
+  std::function<SubjectAt(double)> rig_plan;
+  double time_before = 0.0;
+  bool looking_before = true;
+  bool interface_hidden = false;
+  std::vector<SpeedKey> speed_keys;
+  bool still_busy = false;
+  {
+    std::lock_guard<std::mutex> lock(g_still_mutex);
+    still_busy = g_still.busy;
+  }
+  const overlay::State ov = overlay::Get();
+  const uint32_t src_w = ov.width >= 2 ? ov.width : 1920u;
+  const uint32_t src_h = ov.height >= 2 ? ov.height : 1080u;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    Ensure();
+    const Item* camera = CameraInUse();
+    if (!fly::Get().flying) {
+      error = "the free camera is off";
+    } else if (g_booth.open) {
+      error = "the catalog is open";
+    } else if (still_busy) {
+      error = "a still is being taken";
+    } else if (!camera) {
+      error = "there is no camera in the film";
+    } else {
+      const int max_frame = std::max(0, g_doc->shot().length - 1);
+      req.start_frame = std::clamp(req.start_frame, 0, max_frame);
+      if (req.end_frame <= req.start_frame) req.end_frame = max_frame;
+      req.end_frame = std::clamp(req.end_frame, req.start_frame, max_frame);
+      plan = PlanRamPreview(req, src_w, src_h);
+      if (plan.total_frames <= 0) {
+        error = "invalid preview range";
+      } else {
+        g_exporting.store(true, std::memory_order_release);
+        overlay::ClearRamPreviewFrame();
+        g_ram_preview_showing.store(false, std::memory_order_relaxed);
+        g_ram_preview_shown_frame.store(-1, std::memory_order_relaxed);
+        doc_revision = g_doc->revision();
+        camera_id = camera->id;
+        film_fps = std::max(1, g_doc->film().fps);
+        speed = g_doc->speed();
+        speed_keys = g_doc->shot().speed_keys;
+        on_path = !camera->keys.empty();
+        if (RigsSubject(*camera)) {
+          PlanSource rig_source = RigSource(RigFill::Video);
+          float facing = 0;
+          const bool faces = rig_source.facing(camera->subject, &facing);
+          const int subject = camera->subject;
+          rig_source.facing = [subject, faces, facing](int item, float* heading) {
+            if (!faces || item != subject) return false;
+            *heading = facing;
+            return true;
+          };
+          rig_camera = *camera;
+          rig_plan = PlanOf(g_doc->shot(), subject, rig_source);
+          rigged = rig_plan && rig_plan(plan.start_frame).known && CameraHasView(rig_camera, film_fps, rig_plan);
+          if (rigged) on_path = true;
+        }
+        time_before = g_doc->time();
+        looking_before = g_doc->looking_through();
+        g_doc->Stop();
+        g_doc->SetLookingThrough(true);
+        Apply(false);
+        size_t field = 0;
+        if (g_supported && g_interface_shown && FieldOf(Knob::WorldInterface, &field)) {
+          WriteField(field, 0.0f);
+          Reread(field);
+          interface_hidden = true;
+        }
+        g_ram_preview.Begin(plan, doc_revision, camera_id);
+      }
+    }
+  }
+  if (!error.empty()) {
+    SetRamPreviewNote("No RAM preview: " + error + ".");
+    g_ram_preview_busy.store(false, std::memory_order_release);
+    return;
+  }
+
+  // Pace world simulation so `plan.step` film frames elapse per captured preview sample.
+  constexpr double kPreviewSlotSeconds = 0.055;
+  constexpr double kPreviewSettleSeconds = 0.018;
+  world_time::State world = world_time::Get();
+  const bool was_frozen = world.found && world.frozen;
+  if (was_frozen) {
+    std::string ignored;
+    if (world_time::Resume(&ignored)) world = world_time::Get();
+  }
+  const bool running = world.found && !world.frozen;
+  const float speed_before = world.held ? world.scale : world.value;
+  bool preview_motion = false;
+  if (running) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    std::string ignored;
+    preview_motion = g_supported && NeedsMotionClock(g_doc->shot().items, DriveTracksLocked().get());
+    const float first_ramp = SampleSpeedRamp(speed_keys, plan.start_frame);
+    world_time::SetTimescale(std::clamp(speed * first_ramp, kMinRampSpeed, kMaxRampSpeed), preview_motion, &ignored);
+    const double sim_rate = (static_cast<double>(plan.step) / static_cast<double>(film_fps)) / kPreviewSlotSeconds;
+    world_time::SetScale(static_cast<float>(speed_before * sim_rate), &ignored);
+  }
+
+  // Preroll cleanly to start_frame so vehicles/actors settle (and any prior blast clears) before sample 0.
+  {
+    const bool ground_usable = g_supported && ground::Get().usable;
+    const Clock::time_point until = Clock::now() + std::chrono::seconds(8);
+    while (!g_ram_preview_cancel.load(std::memory_order_acquire)) {
+      uint64_t epoch = 0;
+      uint64_t marks_asked = 0;
+      bool movers = false, profiled = true;
+      {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_doc->SetTime(plan.start_frame);
+        const std::shared_ptr<const DriveTracks> tracks = DriveTracksLocked();
+        movers = g_supported && tracks && !tracks->by_item.empty();
+        profiled = !ground_usable || !tracks || tracks->profiled;
+        FollowClips(plan.start_frame, running ? RunningPace(world_time::Get()) : FilmPace::ThroughFrozen);
+        marks_asked = FollowMarks();
+        FollowLookCurves(plan.start_frame);
+        FollowVehicles();
+        epoch = vehicles::SetClockFrame(plan.start_frame, true);
+      }
+      const bool actors_posed = stage::WaitMarksPosed(marks_asked, 350);
+      const bool posed = !movers || vehicles::WaitPosed(epoch, 350);
+      const bool effects_clear = !vehicles::ClearingEffects();
+      if (actors_posed && posed && profiled && effects_clear) break;
+      if (Clock::now() >= until) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    }
+  }
+
+  bool cancelled = false;
+  int stored = 0;
+  const Clock::time_point began = Clock::now();
+  Clock::time_point due = began;
+  for (int i = 0; i < plan.total_frames && error.empty(); ++i) {
+    if (g_ram_preview_cancel.load(std::memory_order_acquire)) {
+      cancelled = true;
+      break;
+    }
+    const int frame = plan.start_frame + i * plan.step;
+    uint64_t marks_asked = 0;
+    uint64_t lights_asked = 0;
+    uint64_t vehicle_epoch = 0;
+    bool has_movers = false;
+    if (running && !speed_keys.empty()) {
+      std::string ignored;
+      const float ramp_now = SampleSpeedRamp(speed_keys, frame);
+      world_time::SetTimescale(std::clamp(speed * ramp_now, kMinRampSpeed, kMaxRampSpeed), preview_motion, &ignored);
+    }
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      if (!fly::Get().flying) {
+        error = "the free camera was left";
+        break;
+      }
+      if (g_doc->revision() != doc_revision) {
+        cancelled = true;
+        break;
+      }
+      float cam_pos[3] = {};
+      bool has_cam_pos = false;
+      if (rigged) {
+        CameraView view;
+        if (CameraViewAt(rig_camera, frame, film_fps, rig_plan, &view)) {
+          const float angles[3] = {view.yaw, view.pitch, view.roll};
+          Force(view.position, angles, view.fov);
+          for (int c = 0; c < 3; ++c) cam_pos[c] = view.position[c];
+          has_cam_pos = true;
+        }
+      } else if (on_path) {
+        FlyPose pose;
+        float fov = 0;
+        if (g_path.Sample(static_cast<float>(static_cast<double>(frame) / film_fps), &pose, &fov)) {
+          const float angles[3] = {pose.yaw, pose.pitch, pose.roll};
+          Force(pose.position, angles, fov);
+          for (int c = 0; c < 3; ++c) cam_pos[c] = pose.position[c];
+          has_cam_pos = true;
+        }
+      }
+      g_doc->SetTime(frame);
+      Apply(false);
+      FollowLookCurves(frame, has_cam_pos ? cam_pos : nullptr);
+      FollowClips(frame, running ? RunningPace(world_time::Get()) : FilmPace::ThroughFrozen);
+      marks_asked = FollowMarks();
+      lights_asked = FollowLights(frame, false);
+      const std::shared_ptr<const DriveTracks> tracks = DriveTracksLocked();
+      has_movers = g_supported && tracks && !tracks->by_item.empty();
+      FollowVehicles();
+      vehicle_epoch = vehicles::SetClockFrame(frame, true);
+    }
+    if (marks_asked > 0) stage::WaitMarksPosed(marks_asked, 250);
+    lights::WaitKept(lights_asked, 250);
+    if (has_movers) vehicles::WaitPosed(vehicle_epoch, 250);
+
+    const uint64_t placed_presents = overlay::Get().presents;
+    if (Clock::now() > due + std::chrono::milliseconds(40)) due = Clock::now();
+    std::this_thread::sleep_until(
+        due + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(kPreviewSettleSeconds)));
+    if (!WaitForPresents(placed_presents, 2, 3.0)) {
+      error = "no fresh picture for preview frame " + std::to_string(frame);
+      break;
+    }
+    overlay::Stats stats;
+    std::vector<uint8_t> pixels;
+    std::string why;
+    if (!overlay::Measure(&stats, &why, &pixels, false)) {
+      error = "frame readback failed (" + why + ")";
+      break;
+    }
+    auto rgba = std::make_shared<std::vector<uint8_t>>();
+    if (DownsampleRgbToRgba(pixels.data(), stats.width, stats.height, plan.width, plan.height, rgba.get())) {
+      if (g_ram_preview.Store(frame, std::move(rgba))) ++stored;
+    }
+    due += std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(kPreviewSlotSeconds));
+    std::this_thread::sleep_until(due);
+  }
+
+  g_ram_preview.Finish(cancelled);
+  if (running) {
+    std::string ignored;
+    if (world.held) {
+      world_time::SetScale(speed_before, &ignored);
+    } else {
+      world_time::Restore(&ignored);
+    }
+  }
+  if (was_frozen) {
+    std::string ignored;
+    world_time::Freeze(&ignored);
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_exporting.store(false, std::memory_order_release);
+    Unforce();
+    size_t field = 0;
+    if (interface_hidden && g_interface_shown && FieldOf(Knob::WorldInterface, &field)) {
+      RestoreField(field);
+      Reread(field);
+    }
+    if (g_doc) {
+      if (!cancelled && error.empty() && stored > 0) {
+        // Just like After Effects RAM Preview: start looping silky-smooth cached playback immediately.
+        g_ram_preview_enabled.store(true, std::memory_order_release);
+        g_doc->SetLookingThrough(true);
+        g_doc->SetTime(plan.start_frame);
+        g_doc->Play();
+      } else {
+        g_doc->SetLookingThrough(looking_before);
+        g_doc->SetTime(time_before);
+        g_placed_time = -1;
+        Apply();
+        FollowLookCurves(time_before);
+        vehicles::SetClock(time_before, 0.0);
+      }
+    }
+  }
+  const double elapsed = std::chrono::duration<double>(Clock::now() - began).count();
+  char buf[192];
+  if (!error.empty()) {
+    std::snprintf(buf, sizeof(buf), "RAM preview stopped: %s (%d/%d frames cached).", error.c_str(), stored,
+                  plan.total_frames);
+  } else if (cancelled) {
+    std::snprintf(buf, sizeof(buf), "RAM preview cancelled (%d/%d frames kept in RAM).", stored, plan.total_frames);
+  } else {
+    const double mb = static_cast<double>(stored) * plan.frame_bytes / (1024.0 * 1024.0);
+    std::snprintf(buf, sizeof(buf), "Cached %d frames (%ux%u, %.0f MB) in %.1f s.", stored, plan.width, plan.height, mb,
+                  elapsed);
+  }
+  SetRamPreviewNote(buf);
+  log::Line("preview: %s", buf);
+  g_ram_preview_busy.store(false, std::memory_order_release);
+}
+
+bool LaunchRamPreview(int start_frame, int end_frame, int step, uint32_t max_height, std::string* error) {
+  {
+    std::lock_guard<std::mutex> lock(g_video_mutex);
+    if (g_video.busy) {
+      if (error) *error = "a video export is running";
+      return false;
+    }
+  }
+  std::thread finished;
+  {
+    std::lock_guard<std::mutex> lock(g_ram_preview_ctrl_mutex);
+    if (g_ram_preview_busy.load(std::memory_order_acquire)) {
+      if (error) *error = "RAM preview is already caching";
+      return false;
+    }
+    finished = std::move(g_ram_preview_thread);
+    g_ram_preview_busy.store(true, std::memory_order_release);
+    g_ram_preview_cancel.store(false, std::memory_order_release);
+    g_ram_preview_note.clear();
+  }
+  if (finished.joinable()) finished.join();
+  RamPreviewRequest req;
+  req.start_frame = start_frame;
+  req.end_frame = end_frame;
+  req.step = step;
+  req.max_height = max_height;
+  {
+    std::lock_guard<std::mutex> lock(g_ram_preview_ctrl_mutex);
+    g_ram_preview_thread = std::thread([req]() { WriteRamPreview(req); });
+  }
+  return true;
+}
+
+bool SyncRamPreviewFrameLocked(ImTextureID preview_tex, ImTextureID* out_tex) {
+  if (out_tex) *out_tex = nullptr;
+  if (!g_doc || g_taking || g_exporting.load(std::memory_order_acquire) ||
+      !g_ram_preview_enabled.load(std::memory_order_acquire) || !g_doc->looking_through() || !preview_tex) {
+    overlay::ClearRamPreviewFrame();
+    g_ram_preview_showing.store(false, std::memory_order_relaxed);
+    g_ram_preview_shown_frame.store(-1, std::memory_order_relaxed);
+    return false;
+  }
+  const Item* cam = CameraInUse();
+  const int cam_id = cam ? cam->id : 0;
+  CachedFrame cached;
+  if (!g_ram_preview.Lookup(g_doc->playhead(), g_doc->revision(), cam_id, false, &cached)) {
+    overlay::ClearRamPreviewFrame();
+    g_ram_preview_showing.store(false, std::memory_order_relaxed);
+    g_ram_preview_shown_frame.store(-1, std::memory_order_relaxed);
+    return false;
+  }
+  overlay::SetRamPreviewFrame(std::move(cached.pixels), cached.width, cached.height, cached.tag);
+  g_ram_preview_showing.store(true, std::memory_order_relaxed);
+  g_ram_preview_shown_frame.store(cached.frame, std::memory_order_relaxed);
+  if (out_tex) *out_tex = preview_tex;
   return true;
 }
 // The camera the game drew its last frame with (sl_tap::DrawnCamera), as the editor's view. Not
@@ -4879,6 +5243,47 @@ class GameHost : public ui::Host {
   void ExportVideo(const std::string& path, const ExportSettings& settings) override { StartVideo(path, settings); }
   void CancelVideo() override { g_video_cancel.store(true); }
 
+  ui::RamPreviewNow RamPreviewState() const override {
+    ui::RamPreviewNow out;
+    out.can = true;
+    out.enabled = g_ram_preview_enabled.load(std::memory_order_relaxed);
+    out.showing = g_ram_preview_showing.load(std::memory_order_relaxed);
+    out.shown_frame = g_ram_preview_shown_frame.load(std::memory_order_relaxed);
+    const uint64_t rev = g_doc ? g_doc->revision() : 0;
+    const Item* cam = g_doc ? CameraInUse() : nullptr;
+    out.snap = g_ram_preview.Snapshot(rev, cam ? cam->id : 0);
+    {
+      std::lock_guard<std::mutex> lock(g_ram_preview_ctrl_mutex);
+      out.note = g_ram_preview_note;
+    }
+    return out;
+  }
+
+  void StartRamPreview(int start_frame, int end_frame, int step, uint32_t max_height) override {
+    std::string ignored;
+    LaunchRamPreview(start_frame, end_frame, step, max_height, &ignored);
+  }
+
+  void CancelRamPreview() override { g_ram_preview_cancel.store(true, std::memory_order_release); }
+
+  void ClearRamPreview() override {
+    g_ram_preview_cancel.store(true, std::memory_order_release);
+    g_ram_preview.Clear();
+    overlay::ClearRamPreviewFrame();
+    g_ram_preview_showing.store(false, std::memory_order_relaxed);
+    g_ram_preview_shown_frame.store(-1, std::memory_order_relaxed);
+    SetRamPreviewNote("");
+  }
+
+  void SetRamPreviewEnabled(bool enabled) override {
+    g_ram_preview_enabled.store(enabled, std::memory_order_release);
+    if (!enabled) {
+      overlay::ClearRamPreviewFrame();
+      g_ram_preview_showing.store(false, std::memory_order_relaxed);
+      g_ram_preview_shown_frame.store(-1, std::memory_order_relaxed);
+    }
+  }
+
   bool FrameActor(uint64_t id) override {
     actors::Actor actor;
     const fly::State camera = fly::Get();
@@ -5163,6 +5568,31 @@ void Tick(float seconds) {
   if (!g_doc) return;
   // A video being written moves the film itself, frame by frame.
   if (g_exporting.load(std::memory_order_acquire)) return;
+  // When playing or scrubbing inside a fresh RAM Preview cache in Camera view, serve frames
+  // directly from RAM at locked 60 fps and keep Frostbite simulation quiet until leaving cache.
+  static bool was_cached_tick = false;
+  if (g_ram_preview_enabled.load(std::memory_order_acquire) && !g_taking && g_doc->looking_through()) {
+    const Item* cam = CameraInUse();
+    const int cam_id = cam ? cam->id : 0;
+    CachedFrame cached;
+    if (g_ram_preview.Lookup(g_doc->playhead(), g_doc->revision(), cam_id, false, &cached)) {
+      if (g_doc->playing()) {
+        const float ramp = SampleSpeedRamp(g_doc->shot().speed_keys, g_doc->time());
+        g_doc->Advance(seconds * ramp);
+        const RamPreviewSnapshot snap = g_ram_preview.Snapshot(g_doc->revision(), cam_id);
+        if (snap.has_frames() && g_doc->playhead() > snap.end_frame) {
+          g_doc->SetTime(static_cast<double>(snap.start_frame));
+        }
+      }
+      if (!world_time::TimelineFrozen()) world_time::SetTimelineFreeze(true);
+      was_cached_tick = true;
+      return;
+    }
+  }
+  if (was_cached_tick) {
+    was_cached_tick = false;
+    if (world_time::TimelineFrozen()) world_time::SetTimelineFreeze(false);
+  }
   // A held walk or a ground drive can stall at quarter speed, even while the film advances.
   const bool motion = g_supported && NeedsMotionClock(g_doc->shot().items, DriveTracksLocked().get());
   std::string error;
@@ -5261,6 +5691,15 @@ void Shutdown() {
       video = std::move(g_video_thread);
     }
     if (video.joinable()) video.join();
+    g_ram_preview_cancel.store(true, std::memory_order_release);
+    std::thread preview;
+    {
+      std::lock_guard<std::mutex> lock(g_ram_preview_ctrl_mutex);
+      preview = std::move(g_ram_preview_thread);
+    }
+    if (preview.joinable()) preview.join();
+    g_ram_preview.Clear();
+    overlay::ClearRamPreviewFrame();
     std::thread portrait;
     {
       std::lock_guard<std::mutex> lock(g_mutex);
@@ -5458,6 +5897,7 @@ void EditorFrame(void* context) {
   input.picture_aspect = args.picture_aspect;
   input.portraits = args.portraits;
   input.vehicle_previews = args.vehicle_previews;
+  SyncRamPreviewFrameLocked(args.ram_preview, &input.ram_preview);
   if (std::isfinite(args.picture_aspect) && args.picture_aspect > 0.1f) g_picture_aspect = args.picture_aspect;
   input.connected = true;
   input.link = g_snap.flight.flying ? "In the game: hold the right mouse button to fly" : "In the game";
@@ -5480,6 +5920,9 @@ void EditorFrame(void* context) {
     *nowhere = 1;
   }
   g_ui->Frame(input);
+  // Re-sync cached frame immediately after UI input so ruler drags upload and display the exact
+  // new playhead frame on THIS very present (0-frame scrub latency).
+  const bool cached_now = SyncRamPreviewFrameLocked(args.ram_preview, nullptr);
   // The editor, and with it the top bar that stands in for the window's caption, is on the
   // screen: the window may go without its own frame now.
   game_window::Drawn();
@@ -5489,20 +5932,22 @@ void EditorFrame(void* context) {
   g_monitor[1] = monitor.y;
   g_monitor[2] = monitor.w;
   g_monitor[3] = monitor.h;
-  FollowTravel(args.dt);
-  if (!g_doc->playing() || !g_hand_cues.empty()) FollowMarks();
-  // Terrain casts are available on the editor thread only. Refresh the
-  // sampled ground without advancing a mark or resending the previous pose.
-  if (g_doc->playing()) {
-    for (const auto& [id, placed] : g_placed) {
-      const Item* actor = ActorItem(id);
-      if (!actor || actor->walks.empty()) continue;
-      float point[3] = {placed.at.position[0], placed.at.position[1], placed.at.position[2]};
-      float height = 0;
-      FloorAt(id, point, &height, true);
+  if (!cached_now) {
+    FollowTravel(args.dt);
+    if (!g_doc->playing() || !g_hand_cues.empty()) FollowMarks();
+    // Terrain casts are available on the editor thread only. Refresh the
+    // sampled ground without advancing a mark or resending the previous pose.
+    if (g_doc->playing()) {
+      for (const auto& [id, placed] : g_placed) {
+        const Item* actor = ActorItem(id);
+        if (!actor || actor->walks.empty()) continue;
+        float point[3] = {placed.at.position[0], placed.at.position[1], placed.at.position[2]};
+        float height = 0;
+        FloorAt(id, point, &height, true);
+      }
     }
+    Apply();
   }
-  Apply();
 }
 
 }  // namespace
@@ -7664,6 +8109,21 @@ bool ExportStill(const std::string& path, const StillSettings& settings, std::st
 ui::StillNow StillState() { return g_host.StillState(); }
 
 void CancelVideo() { g_video_cancel.store(true); }
+
+bool StartRamPreview(int start_frame, int end_frame, int step, uint32_t max_height, std::string* error) {
+  return LaunchRamPreview(start_frame, end_frame, step, max_height, error);
+}
+
+ui::RamPreviewNow RamPreviewState() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  return g_host.RamPreviewState();
+}
+
+void CancelRamPreview() { g_host.CancelRamPreview(); }
+
+void ClearRamPreview() { g_host.ClearRamPreview(); }
+
+void SetRamPreviewEnabled(bool enabled) { g_host.SetRamPreviewEnabled(enabled); }
 
 ui::BoothNow BoothState() {
   std::lock_guard<std::mutex> lock(g_mutex);

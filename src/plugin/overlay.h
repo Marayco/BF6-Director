@@ -13,6 +13,7 @@
 // Everything Dear ImGui is touched on one thread only, the one that presents.
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -158,6 +159,11 @@ bool PackedPortraits(const uint8_t** data, size_t* size);
 bool SetVehiclePreview(int cell, const std::vector<uint8_t>& rgba);
 bool VehiclePreviewReady(int cell);
 bool PackedVehiclePreviews(const uint8_t** data, size_t* size);
+
+// AE-style RAM Preview frame presented directly into the editor monitor via a dedicated D3D12
+// texture slot with per-backbuffer upload buffers (zero GPU stalls, 0-frame scrub latency).
+void SetRamPreviewFrame(std::shared_ptr<const std::vector<uint8_t>> rgba, uint32_t width, uint32_t height, uint64_t tag);
+void ClearRamPreviewFrame();
 
 // Takes the detour out and lets go of everything. False when it could not be taken out
 // cleanly: the plugin must then stay mapped.
