@@ -3174,14 +3174,13 @@ std::string SlTap(const Tokens& t) {
 // take of the tap's, put back onto the running world (plugin/replay_player.h). `play` shows the
 // take from its playhead on (a rate below 0 runs backwards), `pause` holds the moment, `seek`
 // shows a tick, `stop` gives every object its own transform back. `dry on`: the player looks and
-// counts and writes nothing. `inplace on`: a state the game wrote in the tick takes the take's
-// transform where it lies. `reader on`: objects at rest go through the game's reader (never for
-// an object the game writes: that ends the game). Both start off, so a take is looked at, not
-// shown, until one is switched on. `load all` keeps the objects that never change too.
+// counts and writes nothing. `swap off`: the game's own writes of a shown object keep the game's
+// transform (the player then sets it again at the end of each tick): for measuring.
+// `load all` keeps the objects that never change too.
 // `player` (and every other word) answers with the player's state.
 std::string ReplayPlayer(const Tokens& t) {
   static const char kUsage[] =
-      "usage: replay load [all] | play [rate] | pause | seek <tick> | dry on|off | inplace on|off | reader on|off | stop | unload | player  (or: replay tap ...)";
+      "usage: replay load [all] | play [rate] | pause | seek <tick> | dry on|off | swap on|off | stop | unload | player  (or: replay tap ...)";
   const std::string& verb = t[1];
   std::string error;
   if (verb == "load" && (t.size() == 2 || (t.size() == 3 && t[2] == "all"))) {
@@ -3200,10 +3199,8 @@ std::string ReplayPlayer(const Tokens& t) {
     if (!replay_player::Seek(tick, &error)) return protocol::Error(error);
   } else if (verb == "dry" && t.size() == 3 && (t[2] == "on" || t[2] == "off")) {
     replay_player::SetDry(t[2] == "on");
-  } else if (verb == "inplace" && t.size() == 3 && (t[2] == "on" || t[2] == "off")) {
-    replay_player::SetInPlace(t[2] == "on");
-  } else if (verb == "reader" && t.size() == 3 && (t[2] == "on" || t[2] == "off")) {
-    replay_player::SetReader(t[2] == "on");
+  } else if (verb == "swap" && t.size() == 3 && (t[2] == "on" || t[2] == "off")) {
+    replay_player::SetSwap(t[2] == "on");
   } else if (verb == "stop" && t.size() == 2) {
     if (!replay_player::Stop(&error)) return protocol::Error(error);
   } else if (verb == "unload" && t.size() == 2) {
@@ -3219,8 +3216,7 @@ std::string ReplayPlayer(const Tokens& t) {
       .Bool("installed", s.installed)
       .Bool("playing", s.playing)
       .Bool("dry", s.dry)
-      .Bool("in_place", s.in_place)
-      .Bool("reader", s.reader)
+      .Bool("swap", s.swap)
       .Bool("at_end", s.at_end)
       .Bool("failed", s.failed)
       .Str("failure", s.failure)
@@ -3236,21 +3232,17 @@ std::string ReplayPlayer(const Tokens& t) {
       .U64("game_ticks", s.game_ticks)
       .U64("no_frame", s.no_frame)
       .U64("busy", s.busy)
-      .U64("fed", s.fed)
-      .U64("feeds", s.feeds)
-      .U64("odd_returns", s.odd_returns)
-      .U64("written", s.written)
+      .U64("set", s.set)
+      .U64("swapped", s.swapped)
       .U64("touched", s.touched)
       .U64("wanted", s.wanted)
       .U64("not_there", s.not_there)
       .U64("other", s.other)
       .U64("gone", s.gone)
-      .U64("orphans", s.orphans)
       .U64("game_wrote", s.game_wrote)
-      .U64("last_fed", s.last_fed)
-      .U64("last_written", s.last_written)
+      .U64("differ", s.differ)
+      .U64("last_set", s.last_set)
       .U64("waiting", s.waiting)
-      .U64("resting", s.resting)
       .U64("frame_version", s.frame_version)
       .Raw("ms_last", Number(s.ms_last))
       .Raw("ms_worst", Number(s.ms_worst))

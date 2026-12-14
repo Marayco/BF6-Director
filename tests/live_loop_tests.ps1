@@ -1864,19 +1864,17 @@ try {
     $r = Tool cmd --pid $g.id replay player
     Check 'replay player: nothing loaded or installed in another program' ($r.code -eq 0 -and
       $r.json.supported -eq $false -and $r.json.loaded -eq $false -and $r.json.installed -eq $false -and
-      $r.json.playing -eq $false -and $r.json.fed -eq 0 -and $r.json.written -eq 0)
-    # Regression (2026-12-14, the game died): a take's objects were handed to the game's reader by
-    # default. Both ways of writing start off; a take is only looked at until one is asked for.
-    Check 'replay player: neither way of writing is on by itself' ($r.code -eq 0 -and $r.json.reader -eq $false -and
-      $r.json.in_place -eq $false)
+      $r.json.playing -eq $false -and $r.json.set -eq 0 -and $r.json.swapped -eq 0)
+    # Regression (2026-12-14, the game died twice): a take's objects were handed to the game's replay
+    # reader. The player writes through the game's own setter only; the reader cannot be asked for.
     $r = Tool cmd --pid $g.id replay reader on
-    Check 'replay reader on: the reader is only used when asked for' ($r.code -eq 0 -and $r.json.reader -eq $true)
-    $r = Tool cmd --pid $g.id replay reader off
-    Check 'replay reader off: and no longer' ($r.code -eq 0 -and $r.json.reader -eq $false)
+    Check 'replay reader: the game''s reader cannot be switched on' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage: replay load')
     $r = Tool cmd --pid $g.id replay inplace on
-    Check 'replay inplace on: fresh states take the take''s transform' ($r.code -eq 0 -and $r.json.in_place -eq $true)
-    $r = Tool cmd --pid $g.id replay inplace off
-    Check 'replay inplace off: and no longer' ($r.code -eq 0 -and $r.json.in_place -eq $false)
+    Check 'replay inplace: nor writing states where they lie' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage: replay load')
+    $r = Tool cmd --pid $g.id replay swap off
+    Check 'replay swap off: the game''s own writes keep the game''s transform' ($r.code -eq 0 -and $r.json.swap -eq $false)
+    $r = Tool cmd --pid $g.id replay swap on
+    Check 'replay swap on: and carry the take''s again' ($r.code -eq 0 -and $r.json.swap -eq $true)
     $r = Tool cmd --pid $g.id replay play
     Check 'replay play: refused outside the supported build' ($r.code -ne 0 -and "$($r.json.error)" -match '1\.0\.387\.51411')
     $r = Tool cmd --pid $g.id replay seek 3

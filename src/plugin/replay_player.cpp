@@ -27,11 +27,10 @@ constexpr uintptr_t kEndOfTick = 0x1450F4B10;            // (manager, view, 0)
 constexpr uintptr_t kReplay = kManager + 0x20;           // -> a holder -> the recorder
 constexpr uintptr_t kStreams = kManager + 4264;          // the first stream of the list
 constexpr size_t kStreamNext = 16;
-constexpr size_t kReaderSlot = 15;                       // a stream's Deserialize
+constexpr size_t kReaderSlot = 15;                       // a stream's reader: tells the transform stream
 constexpr uintptr_t kTransformReader = 0x145100C40;
 // The recorder.
 constexpr size_t kCreatedMap = 1408;                     // replay id -> handle + 2
-constexpr size_t kCompartmentMap = 1416;
 // An id map: its body at +8.
 constexpr size_t kMapBody = 8;
 constexpr size_t kMapMask = 200;
@@ -49,30 +48,35 @@ constexpr uint32_t kPageStates = 2048;
 constexpr size_t kOpenFrame = 0x400;
 constexpr size_t kFrameVersion = 0x428;
 constexpr size_t kStateFrom = 0x80;                      // the frame version it was made in
-constexpr size_t kParentAt = 4;                          // in a payload: the parent's replay id
+// The stream's main interface starts 16 bytes before the stream the manager lists. Its slot 7 is the
+// game's own setter of a transform: (interface, handle + 2, four rows of 16 bytes). It begins a
+// write the way every writer of the game does: an object already written in this tick keeps its
+// state, another gets a new one, and the tick's list of changes hears of it.
+constexpr size_t kMainBefore = 0x10;
+constexpr uintptr_t kMainTable = 0x1489B6210;
+constexpr uint32_t kSetSlot = 7;
+constexpr uintptr_t kSet = 0x1450E7FD0;
 
-constexpr size_t kMostSays = 4096;                       // handed over in one tick; the rest wait a tick
-constexpr int32_t kNothing = -2;                         // an object that was given no state yet
-constexpr int32_t kItsOwn = -3;                          // given back what it had before
-
+constexpr size_t kMostSets = 4096;                       // set in one tick; the rest wait a tick
+constexpr uint32_t kHandles = kPages * kPageStates;
 using TickFn = int64_t (*)(int64_t, int64_t, int64_t, int64_t);
-using ReaderFn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t);
+using SetFn = int64_t (*)(int64_t, int64_t, int64_t, int64_t);
 
 enum class Mode { Off, Showing, Restoring, Failed };
 
 struct Row {
-  int32_t given = kNothing;
   uint32_t handle = 0;
   bool known = false;      // the handle was found and checked
+  bool mapped = false;     // g_object_of[handle] names this row
   bool saved = false;      // `own` holds what it had before the player touched it
   float own[kMatrixFloats] = {};
 };
 
 struct Counts {
-  uint64_t game_ticks = 0, no_frame = 0, fed = 0, feeds = 0, odd_returns = 0, written = 0;
+  uint64_t game_ticks = 0, no_frame = 0, set = 0;
   uint32_t touched = 0;
-  uint32_t wanted = 0, not_there = 0, other = 0, gone = 0, orphans = 0, game_wrote = 0;
-  uint32_t last_fed = 0, last_written = 0, waiting = 0, resting = 0, frame_version = 0;
+  uint32_t wanted = 0, not_there = 0, other = 0, gone = 0, game_wrote = 0;
+  uint32_t differ = 0, last_set = 0, waiting = 0, frame_version = 0;
   double ms_last = 0, ms_worst = 0;
 };
 
@@ -81,17 +85,17 @@ std::mutex g_control;                 // the commands, one at a time
 std::mutex g_mutex;                   // everything below; a tick only tries it
 bool g_installed = false;             // under g_control
 bool g_own_probe = false;
+bool g_own_main_probe = false;
 std::atomic<bool> g_active{false};    // the redirected call looks at the player at all
 std::atomic<uint64_t> g_busy{0};
-replay_track::Track g_track;
+replay_track::Track g_track;          // not changed while installed: the setter reads it without the lock
 bool g_loaded = false;
 double g_load_ms = 0;
 std::vector<Row> g_rows;
 replay_track::Playhead g_head;
 Mode g_mode = Mode::Off;
 bool g_dry = false;
-bool g_in_place = false;              // a state the game wrote in the tick takes the take's transform where it lies
-bool g_reader = false;                // objects at rest are handed to the game's reader (never one the game writes)
+bool g_swap = true;                   // the game's own writes of a shown object carry the take's transform
 bool g_restored = true;
 std::string g_failure;
 Counts g_counts;
@@ -99,12 +103,18 @@ uintptr_t g_stream = 0;
 uintptr_t g_stream_table = 0;
 LARGE_INTEGER g_last_tick{};
 bool g_clock_runs = false;
-// A tick's work, kept between ticks so that no tick allocates once they have grown.
-std::vector<replay_track::Say> g_says;
-std::vector<uint32_t> g_said;         // the objects of g_says
-std::vector<uint8_t> g_scratch;       // payloads made up for the stop
-std::vector<uint8_t> g_feed;
+// For the game's own calls of the setter, which come on its threads at any moment of a tick: which
+// object of the track a handle is (-1: none), the tick that is shown, and whether to swap at all.
+// The table is made once and kept.
+std::atomic<int32_t>* g_object_of = nullptr;
+std::atomic<int32_t> g_shown_tick{-1};
+std::atomic<bool> g_swapping{false};
+std::atomic<uint64_t> g_swapped{0};
 
+// Under g_mutex.
+void Publish() {
+  g_swapping.store(g_mode == Mode::Showing && !g_dry && g_swap, std::memory_order_release);
+}
 // --- the game's memory, read and written guarded ----------------------------------------------------
 
 bool ReadGuarded(uint64_t address, void* out, size_t size) {
@@ -123,27 +133,15 @@ uint64_t Word(uint64_t address) {
 
 bool Half(uint64_t address, uint32_t* out) { return ReadGuarded(address, out, sizeof(*out)); }
 
-// The twelve floats of a transform into a state's four rows; the gaps keep what they held.
-bool WriteRows(uint64_t state, const float in[kMatrixFloats]) {
+bool CallSet(uint64_t main, uint32_t handle, const uint8_t* rows) {
   __try {
-    for (size_t row = 0; row < 4; ++row) {
-      std::memcpy(reinterpret_cast<void*>(state + row * 16), in + row * 3, 3 * sizeof(float));
-    }
+    reinterpret_cast<SetFn>(kSet)(static_cast<int64_t>(main), static_cast<int64_t>(handle) + 2,
+                                  reinterpret_cast<int64_t>(rows), 0);
     return true;
   } __except (EXCEPTION_EXECUTE_HANDLER) {
     return false;
   }
 }
-
-bool CallReader(uintptr_t reader, uint64_t stream, uint64_t context, uint64_t* result) {
-  __try {
-    *result = reinterpret_cast<ReaderFn>(reader)(stream, context, 0, 0);
-    return true;
-  } __except (EXCEPTION_EXECUTE_HANDLER) {
-    return false;
-  }
-}
-
 double Milliseconds(const LARGE_INTEGER& from, const LARGE_INTEGER& to) {
   static const double per_ms = [] {
     LARGE_INTEGER frequency;
@@ -157,7 +155,6 @@ double Milliseconds(const LARGE_INTEGER& from, const LARGE_INTEGER& to) {
 
 struct Game {
   uint64_t id_map = 0;
-  uint64_t compartment_map = 0;
   uint64_t keys = 0;
   uint64_t values = 0;
   uint64_t added = 0;
@@ -176,9 +173,8 @@ bool Resolve(Game* game, const char** problem) {
     return false;
   }
   game->id_map = Word(recorder + kCreatedMap);
-  game->compartment_map = Word(recorder + kCompartmentMap);
   const uint64_t body = game->id_map ? Word(game->id_map + kMapBody) : 0;
-  if (!body || !game->compartment_map) {
+  if (!body) {
     *problem = "the recorder's maps are not there";
     return false;
   }
@@ -229,30 +225,40 @@ bool IsRecordOf(uint32_t handle, uint64_t id) {
          ReadGuarded(record + kRecordView, &view, sizeof(view)) && view == 0;
 }
 
+// Which handle the game's own calls of the setter find this row under. Under g_mutex.
+void Map(Row* row, size_t index, bool on) {
+  if (row->mapped) g_object_of[row->handle].store(-1, std::memory_order_relaxed);
+  row->mapped = on;
+  if (on) g_object_of[row->handle].store(static_cast<int32_t>(index), std::memory_order_relaxed);
+}
+
 // The object's state in the live view, now. False when it is not in the game any more.
-bool Find(const Game& game, uint64_t id, Row* row, uint64_t* state) {
-  if (row->known && !IsRecordOf(row->handle, id)) row->known = false;
+bool Find(const Game& game, uint64_t id, size_t index, Row* row, uint64_t* state) {
+  if (row->known && !IsRecordOf(row->handle, id)) {
+    Map(row, index, false);
+    row->known = false;
+  }
   if (!row->known) {
     uint64_t value = 0;
     if (!Lookup(game, id, &value)) return false;
     const uint32_t low = static_cast<uint32_t>(value);
-    if (low < 2 || low - 2 >= kPages * kPageStates || !IsRecordOf(low - 2, id)) return false;
+    if (low < 2 || low - 2 >= kHandles || !IsRecordOf(low - 2, id)) return false;
     row->handle = low - 2;
     row->known = true;
   }
+  if (!row->mapped) Map(row, index, true);
   const uint64_t page = Word(game.slot + 8 * uint64_t{row->handle / kPageStates});
   if (!page) return false;
   *state = Word(page + 8 * uint64_t{row->handle % kPageStates});
   return *state != 0;
 }
-
 void Fail(const char* problem) {
   g_mode = Mode::Failed;
   g_failure = problem;
   g_head.Pause();
+  Publish();
   log::Line("replay player: stopped working: %s", problem);
 }
-
 // --- a tick, on the game's thread --------------------------------------------------------------------
 
 // One end of tick of the live view, its frame still open. Under g_mutex.
@@ -278,153 +284,74 @@ void Work() {
     g_clock_runs = true;
   }
   const uint32_t tick = g_head.tick();
+  g_shown_tick.store(static_cast<int32_t>(tick), std::memory_order_relaxed);
+  const uint64_t main = g_stream - kMainBefore;
 
-  uint32_t wanted = 0, not_there = 0, other = 0, gone = 0, orphans = 0, game_wrote = 0, written = 0, waiting = 0;
-  uint32_t resting = 0;
-  g_says.clear();
-  g_said.clear();
-  size_t scratch_used = 0;
-  if (restoring && g_scratch.size() < g_rows.size() * kRecordSize) {
-    // Room for every payload made up below: the says point into it, so it must not move.
-    try {
-      g_scratch.resize(g_rows.size() * kRecordSize);
-    } catch (const std::bad_alloc&) {
-      Fail("no memory to put the world back");
-      return;
-    }
-  }
-
+  uint32_t wanted = 0, not_there = 0, other = 0, gone = 0, game_wrote = 0, differ = 0, set = 0, waiting = 0;
   for (size_t i = 0; i < g_rows.size(); ++i) {
     Row& row = g_rows[i];
-    int32_t want = kItsOwn;
-    const uint8_t* payload = nullptr;
-    uint32_t size = 0;
-    bool plain = true;
+    float want[kMatrixFloats];
     if (restoring) {
-      if (!row.saved || row.given == kItsOwn) continue;
-      // What it was last given, with the transform it had before in it.
-      const uint8_t* last = g_track.PayloadOf(row.given, &size);
-      if (!last || size > kRecordSize || !replay_track::Plain(last, size)) continue;
-      uint8_t* made = g_scratch.data() + scratch_used;
-      std::memcpy(made, last, size);
-      replay_track::PutTransform(made, size, row.own);
-      payload = made;
+      if (!row.saved) continue;
+      std::memcpy(want, row.own, sizeof(want));
     } else {
-      want = g_track.StateAt(i, tick);
-      if (want < 0) {
+      const int32_t state_at = g_track.StateAt(i, tick);
+      if (state_at < 0) {
         ++not_there;
         continue;
       }
-      payload = g_track.PayloadOf(want, &size);
-      plain = replay_track::Plain(payload, size);
+      uint32_t size = 0;
+      const uint8_t* payload = g_track.PayloadOf(state_at, &size);
+      if (!payload || !replay_track::TransformOf(payload, size, want)) {
+        ++other;   // a state of a kind that is not played
+        continue;
+      }
     }
-    const uint64_t id = g_track.id(i);
     uint64_t state = 0;
     uint32_t from = 0;
-    if (!Find(game, id, &row, &state) || !Half(state + kStateFrom, &from)) {
+    uint8_t rows[replay_track::kLinearSize];
+    if (!Find(game, g_track.id(i), i, &row, &state) || !Half(state + kStateFrom, &from) ||
+        !ReadGuarded(state, rows, sizeof(rows))) {
       ++gone;
       continue;
     }
-    // Written in this tick (by the game, or by a second end-of-tick call after ours)?
-    const bool fresh = from == game.version;
-    if (fresh) ++game_wrote;
-    if (!plain) {
-      ++other;   // a state of a kind that is not played
-      continue;
-    }
+    if (from == game.version) ++game_wrote;   // written in this tick, by the game or by the player
     ++wanted;
-
-    if (fresh) {
-      // The reader must not be handed it again. Its fresh state can take the transform where it lies.
-      if (restoring) {
-        row.given = kItsOwn;   // the game's own state stands
-        continue;
-      }
-      if (dry || !g_in_place) continue;
-      float matrix[kMatrixFloats];
-      if (replay_track::TransformOf(payload, size, matrix) && WriteRows(state, matrix)) {
-        ++written;
-        row.given = want;
-      }
+    float have[kMatrixFloats];
+    replay_track::FromLinear(rows, have);
+    if (std::memcmp(have, want, sizeof(want)) == 0) {
+      if (restoring) row.saved = false;
       continue;
     }
-
-    if (row.given == want) continue;
-
-    // Due: the take wants another state for it than the one it has, and the game did not write it
-    // in this tick, so there is no fresh state to take it. Only the game's reader could make one,
-    // and an object the game ever writes itself must never go through the reader (it wrote the
-    // object again a tick later, and died). So this happens only when the reader was asked for.
-    if (!g_reader && !restoring) {
-      ++resting;
-      continue;
-    }
-    if (g_says.size() >= kMostSays) {
+    ++differ;
+    if (dry) continue;
+    if (set >= kMostSets) {
       ++waiting;
       continue;
     }
-    uint64_t parent = 0, parent_value = 0;
-    std::memcpy(&parent, payload + kParentAt, sizeof(parent));
-    if (parent && !Lookup(game, parent, &parent_value)) {
-      ++orphans;
-      continue;
-    }
-    if (dry) {
-      g_said.push_back(static_cast<uint32_t>(i));   // counted, not handed over
-      row.given = want;
-      continue;
-    }
-    if (!row.saved) {
-      uint8_t linear[replay_track::kLinearSize];
-      if (!ReadGuarded(state, linear, sizeof(linear))) {
-        ++gone;
-        continue;
-      }
-      replay_track::FromLinear(linear, row.own);
+    if (!restoring && !row.saved) {
+      std::memcpy(row.own, have, sizeof(have));
       row.saved = true;
       ++g_counts.touched;
     }
-    if (restoring) scratch_used += kRecordSize;
-    replay_track::Say say;
-    say.id = id;
-    say.payload = payload;
-    say.size = size;
-    g_says.push_back(say);
-    g_said.push_back(static_cast<uint32_t>(i));
-    row.given = want;
-  }
-
-  uint32_t fed = dry ? static_cast<uint32_t>(g_said.size()) : 0;
-  if (!g_says.empty()) {
-    replay_track::FeedMaps maps;
-    maps.compartment_map = game.compartment_map;
-    maps.id_map = game.id_map;
-    maps.any_stream = g_stream;
-    maps.view = 0;
-    g_feed.resize(replay_track::FeedSize(g_says.data(), g_says.size()));
-    const uint64_t address = reinterpret_cast<uint64_t>(g_feed.data());
-    const uint64_t end = replay_track::BuildFeed(g_says.data(), g_says.size(), maps, address, g_feed.data());
-    uint64_t result = 0;
-    if (!CallReader(kTransformReader, g_stream, address, &result)) {
-      Fail("the game's reader faulted on what it was handed");
+    replay_track::ToLinear(want, rows);   // the gaps between the rows keep what the state held
+    if (!CallSet(main, row.handle, rows)) {
+      Fail("the game's setter of a transform faulted");
       return;
     }
-    ++g_counts.feeds;
-    if (result != end) ++g_counts.odd_returns;
-    fed = static_cast<uint32_t>(g_says.size());
-    g_counts.fed += fed;
+    ++set;
+    if (restoring) row.saved = false;
   }
-  g_counts.written += written;
+
+  g_counts.set += set;
   g_counts.wanted = wanted;
   g_counts.not_there = not_there;
   g_counts.other = other;
   g_counts.gone = gone;
-  g_counts.orphans = orphans;
   g_counts.game_wrote = game_wrote;
-  g_counts.last_fed = fed;
-  g_counts.last_written = written;
+  g_counts.differ = differ;
+  g_counts.last_set = set;
   g_counts.waiting = waiting;
-  g_counts.resting = resting;
   g_counts.frame_version = game.version;
   if (restoring && waiting == 0) {
     g_mode = Mode::Off;
@@ -434,7 +361,6 @@ void Work() {
   g_counts.ms_last = Milliseconds(began, ended);
   if (g_counts.ms_last > g_counts.ms_worst) g_counts.ms_worst = g_counts.ms_last;
 }
-
 void Tick() {
   std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
   if (!lock.owns_lock()) {
@@ -456,6 +382,32 @@ int64_t EndOfTick(int64_t manager, int64_t view, int64_t a3, int64_t a4) {
   return reinterpret_cast<TickFn>(kEndOfTick)(manager, view, a3, a4);
 }
 
+// What the transform stream's setter leads to while the player is installed: the game's own writers,
+// on their threads. A write of an object the take is showing carries the take's transform instead of
+// the game's, so the two do not take turns. Everything else passes as it came. No lock: the track
+// does not change while installed, and the rest is read whole.
+int64_t OnSet(int64_t main, int64_t value, int64_t data, int64_t a4) {
+  vtable_probe::Inside inside;
+  if (data && g_swapping.load(std::memory_order_acquire)) {
+    const uint32_t handle = static_cast<uint32_t>(value) - 2;
+    const int32_t tick = g_shown_tick.load(std::memory_order_relaxed);
+    const int32_t object = handle < kHandles ? g_object_of[handle].load(std::memory_order_relaxed) : -1;
+    if (object >= 0 && tick >= 0) {
+      uint32_t size = 0;
+      const int32_t state_at = g_track.StateAt(static_cast<size_t>(object), static_cast<uint32_t>(tick));
+      const uint8_t* payload = state_at >= 0 ? g_track.PayloadOf(state_at, &size) : nullptr;
+      float want[kMatrixFloats];
+      if (payload && replay_track::TransformOf(payload, size, want)) {
+        alignas(16) uint8_t rows[replay_track::kLinearSize];
+        std::memcpy(rows, reinterpret_cast<const void*>(data), sizeof(rows));
+        replay_track::ToLinear(want, rows);
+        g_swapped.fetch_add(1, std::memory_order_relaxed);
+        return reinterpret_cast<SetFn>(kSet)(main, value, reinterpret_cast<int64_t>(rows), a4);
+      }
+    }
+  }
+  return reinterpret_cast<SetFn>(kSet)(main, value, data, a4);
+}
 // --- the commands' side -------------------------------------------------------------------------------
 
 struct Loading {
@@ -544,11 +496,36 @@ bool Install(std::string* error) {
     return false;
   }
   if (!FindStream(error)) return false;
+  const uintptr_t main = g_stream - kMainBefore;
+  if (vtable_probe::TableOf(main) != kMainTable || Word(kMainTable + kSetSlot * 8) != kSet) {
+    *error = "the transform stream's setter is not where it is expected";
+    return false;
+  }
+  if (!g_object_of) {
+    g_object_of = new (std::nothrow) std::atomic<int32_t>[kHandles];
+    if (!g_object_of) {
+      *error = "no memory for the player's table of handles";
+      return false;
+    }
+  }
+  for (uint32_t i = 0; i < kHandles; ++i) g_object_of[i].store(-1, std::memory_order_relaxed);
+  g_shown_tick.store(-1, std::memory_order_relaxed);
+  g_swapped.store(0, std::memory_order_relaxed);
   g_own_probe = false;
+  g_own_main_probe = false;
+  std::string ignored;
   if (!vtable_probe::Has(kManager)) {
     uint32_t watched = 0;
     if (!vtable_probe::Add(kManager, 0, error, &watched)) return false;
     g_own_probe = true;
+  }
+  if (!vtable_probe::Has(main)) {
+    uint32_t watched = 0;
+    if (!vtable_probe::Add(main, 0, error, &watched)) {
+      if (g_own_probe) vtable_probe::Remove(kManager, &ignored);
+      return false;
+    }
+    g_own_main_probe = true;
   }
   {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -559,20 +536,25 @@ bool Install(std::string* error) {
     g_restored = true;
     g_clock_runs = false;
     g_mode = Mode::Showing;
+    Publish();
   }
   g_active.store(true, std::memory_order_release);
-  if (!vtable_probe::Redirect(kManager, kEndOfTickSlot, reinterpret_cast<uintptr_t>(&EndOfTick), error)) {
+  bool tick_in = vtable_probe::Redirect(kManager, kEndOfTickSlot, reinterpret_cast<uintptr_t>(&EndOfTick), error);
+  bool set_in = tick_in && vtable_probe::Redirect(main, kSetSlot, reinterpret_cast<uintptr_t>(&OnSet), error);
+  if (!tick_in || !set_in) {
     g_active.store(false, std::memory_order_release);
     {
       std::lock_guard<std::mutex> lock(g_mutex);
       g_mode = Mode::Off;
+      Publish();
     }
-    std::string ignored;
+    if (tick_in) vtable_probe::Restore(kManager, kEndOfTickSlot, &ignored);
+    if (g_own_main_probe) vtable_probe::Remove(main, &ignored);
     if (g_own_probe) vtable_probe::Remove(kManager, &ignored);
     return false;
   }
   g_installed = true;
-  log::Line("replay player: showing a take (%zu objects, %zu ticks); the manager's end of tick passes through",
+  log::Line("replay player: showing a take (%zu objects, %zu ticks); the end of tick and the transform setter pass through",
             g_rows.size(), g_track.ticks());
   return true;
 }
@@ -619,22 +601,14 @@ bool Seek(double tick, std::string* error) {
 
 void SetDry(bool dry) {
   std::lock_guard<std::mutex> lock(g_mutex);
-  if (g_dry == dry) return;
   g_dry = dry;
-  // What a dry look counted as given was never given.
-  for (Row& row : g_rows) {
-    if (!row.saved) row.given = kNothing;
-  }
+  Publish();
 }
 
-void SetInPlace(bool on) {
+void SetSwap(bool on) {
   std::lock_guard<std::mutex> lock(g_mutex);
-  g_in_place = on;
-}
-
-void SetReader(bool on) {
-  std::lock_guard<std::mutex> lock(g_mutex);
-  g_reader = on;
+  g_swap = on;
+  Publish();
 }
 
 bool Stop(std::string* error) {
@@ -651,6 +625,7 @@ bool Stop(std::string* error) {
     } else if (g_mode == Mode::Showing) {
       g_mode = Mode::Off;
     }
+    Publish();   // the game's own writes are its own again from here
   }
   // The world goes back in the game's own ticks: wait for them.
   for (int waited = 0; wait && waited < 300; ++waited) {
@@ -663,6 +638,10 @@ bool Stop(std::string* error) {
   const bool back = vtable_probe::Restore(kManager, kEndOfTickSlot, &ignored);
   if (back && g_own_probe) vtable_probe::Remove(kManager, &ignored);
   g_own_probe = false;
+  const uintptr_t main = g_stream - kMainBefore;
+  const bool set_back = vtable_probe::Restore(main, kSetSlot, &ignored);
+  if (set_back && g_own_main_probe) vtable_probe::Remove(main, &ignored);
+  g_own_main_probe = false;
   g_installed = false;
   bool restored = false;
   {
@@ -670,6 +649,7 @@ bool Stop(std::string* error) {
     restored = g_mode == Mode::Off;
     g_restored = restored;
     if (g_mode != Mode::Failed) g_mode = Mode::Off;
+    Publish();
   }
   log::Line("replay player: stopped; the world %s", restored ? "has its own transforms back" : "was NOT put back");
   if (!restored) {
@@ -721,23 +701,18 @@ State Get() {
   state.rate = g_head.rate();
   state.game_ticks = g_counts.game_ticks;
   state.no_frame = g_counts.no_frame;
-  state.fed = g_counts.fed;
-  state.feeds = g_counts.feeds;
-  state.odd_returns = g_counts.odd_returns;
-  state.written = g_counts.written;
-  state.in_place = g_in_place;
-  state.reader = g_reader;
+  state.swap = g_swap;
+  state.set = g_counts.set;
+  state.swapped = g_swapped.load(std::memory_order_relaxed);
   state.touched = g_counts.touched;
   state.wanted = g_counts.wanted;
   state.not_there = g_counts.not_there;
   state.other = g_counts.other;
   state.gone = g_counts.gone;
-  state.orphans = g_counts.orphans;
   state.game_wrote = g_counts.game_wrote;
-  state.last_fed = g_counts.last_fed;
-  state.last_written = g_counts.last_written;
+  state.differ = g_counts.differ;
+  state.last_set = g_counts.last_set;
   state.waiting = g_counts.waiting;
-  state.resting = g_counts.resting;
   state.frame_version = g_counts.frame_version;
   state.ms_last = g_counts.ms_last;
   state.ms_worst = g_counts.ms_worst;

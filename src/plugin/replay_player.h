@@ -3,30 +3,28 @@
 // A take, played back onto the world that is running.
 //
 // The tap (plugin/replay_tap.h) keeps a take of the game's state streams. The player puts the
-// take's moments back: at the end of each of the game's ticks it gives every object of the
-// transform stream the state the take holds for it at the playhead, through the stream's own
-// reader, the way the game's replay player would. The objects are the live ones: nothing is made a
-// second time.
+// take's moments back onto the live objects: each tick, every object of the transform stream gets
+// the transform the take holds for it at the playhead. Nothing is made a second time.
 //
-// How it gets its turn: the state stream manager's end-of-tick call (table slot 31) is pointed
-// at a function of the plugin through a table probe; the function does its work while the
-// tick's frame is still open and hands the call on unchanged. No code is patched.
+// How a transform gets onto an object: through the stream's own setter, the function every writer
+// of the game calls. It begins a write the way the game does, so an object the game wrote in the
+// same tick is no trouble, and the picture follows. Two things were tried before and are gone:
+//  - the stream's reader (what the game's replay player would call). It ends the game for any
+//    object the game writes itself, in the same tick or a later one (crashes 4 and 5).
+//  - writing the floats of a state where they lie. Safe, and the picture never hears of it.
 //
-// Two ways a state gets onto an object, both off until asked for:
-//  - in place: an object the game itself wrote in this tick has a fresh state, and that state
-//    takes the take's transform where it lies. Nothing of the game's is called.
-//  - the reader: an object at rest is handed to the stream's reader, which makes it a new state.
-//    ONLY for objects the game never writes itself. One that the game writes too ends the game:
-//    in the same tick (crash 4) and also when the game writes it a tick later, which it does for
-//    anything it moves (crash 5: soldiers' and vehicles' transforms, rewritten by the game the
-//    tick after they were handed over). An object that changes in a take is one the game writes,
-//    so the reader is not a way to play a take; it is kept for objects set by hand.
+// How it gets its turn, through table probes (no code is patched):
+//  - the state stream manager's end-of-tick call (slot 31): the player sets every object whose
+//    transform is not the take's;
+//  - the setter itself (the stream's main interface, slot 7): a write of the game's own for an
+//    object the take is showing carries the take's transform instead, so the two do not take
+//    turns on something the game moves every tick.
 // Every address read is read guarded, every id is looked up in the recorder's own map first, and
 // each record is checked to be the live view's object of that id.
 //
-// What it plays so far: where things are (stream 3). Not yet: poses, objects that the take makes
-// or ends, the camera. A take is only good in the run of the game it was recorded in.
-
+// What it plays so far: where things are (stream 3, plain transforms). Not yet: poses, the parts
+// of an object made of several, objects that the take makes or ends, the camera. A take is only
+// good in the run of the game it was recorded in.
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -39,8 +37,7 @@ struct State {
   bool installed = false;      // the end-of-tick call passes through the player
   bool playing = false;
   bool dry = false;            // looks and counts, writes nothing
-  bool in_place = false;       // fresh states take the take's transform where they lie
-  bool reader = false;         // objects at rest go through the game's reader
+  bool swap = true;            // the game's own writes of a shown object carry the take's transform
   bool at_end = false;
   bool failed = false;
   std::string failure;
@@ -58,22 +55,18 @@ struct State {
   uint64_t game_ticks = 0;     // end-of-tick calls it worked in
   uint64_t no_frame = 0;       // calls without an open frame: nothing was done
   uint64_t busy = 0;           // calls that found the player being changed: nothing was done
-  uint64_t fed = 0;            // states handed to the reader
-  uint64_t feeds = 0;          // calls of the reader
-  uint64_t odd_returns = 0;    // the reader gave back another address than the end of its commands
-  uint64_t written = 0;        // states the game wrote in the tick, overwritten in place
+  uint64_t set = 0;            // transforms the player set at the end of a tick
+  uint64_t swapped = 0;        // writes of the game's own that carried the take's transform
   uint32_t touched = 0;        // objects whose own transform is kept for the stop
   // The last tick.
   uint32_t wanted = 0;         // objects the take has a plain transform for at the playhead
   uint32_t not_there = 0;      // not alive at that moment of the take
   uint32_t other = 0;          // a state of a kind that is not played
   uint32_t gone = 0;           // no longer in the game (or not this view's object)
-  uint32_t orphans = 0;        // their parent is no longer in the game
-  uint32_t game_wrote = 0;     // written by the game in this tick, whatever kind their state is
-  uint32_t last_fed = 0;
-  uint32_t last_written = 0;
-  uint32_t waiting = 0;        // due, left for the next tick (the most a tick hands over)
-  uint32_t resting = 0;        // due, but at rest: the game wrote no state for them to take
+  uint32_t game_wrote = 0;     // of the wanted: have a state made in this tick
+  uint32_t differ = 0;         // of the wanted: did not hold the take's transform when the tick ended
+  uint32_t last_set = 0;       // of those: set by the player
+  uint32_t waiting = 0;        // of those: left for the next tick (the most a tick sets)
   uint32_t frame_version = 0;
   double ms_last = 0;
   double ms_worst = 0;
@@ -92,9 +85,9 @@ bool Pause(std::string* error);
 bool Seek(double tick, std::string* error);
 // Looks and counts without writing anything, or stops doing so.
 void SetDry(bool dry);
-// The two ways a state gets onto an object (above). Both start off.
-void SetInPlace(bool on);
-void SetReader(bool on);
+// Whether the game's own writes of a shown object carry the take's transform (on at the start).
+// Off, the game and the player take turns on what the game moves: for measuring.
+void SetSwap(bool on);
 // Gives every object it moved the transform it had before, and the manager its own call back.
 // False when the world could not be put back (the game's ticks did not come by); the call is the
 // game's own again in any case.
