@@ -125,16 +125,26 @@ void PassiveStoreBoundsInvalidationAndEviction() {
   RamPreviewStore store;
   auto make_bc1 = [&](uint8_t marker) { return std::make_shared<std::vector<uint8_t>>(frame_bytes, marker); };
 
-  CHECK(store.StorePassive(10, 1, 42, 2, W, H, make_bc1(10)));
-  CHECK(store.StorePassive(12, 1, 42, 2, W, H, make_bc1(12)));
-  CHECK(store.StorePassive(14, 1, 42, 2, W, H, make_bc1(14)));
-  CHECK(store.StorePassive(20, 1, 42, 2, W, H, make_bc1(20)));
+  // Pass 1 stores frames 10, 12, 14, 20.
+  CHECK(store.StorePassive(10, 1, 42, 2, W, H, 1, 10, make_bc1(10)));
+  CHECK(store.StorePassive(12, 1, 42, 2, W, H, 1, 11, make_bc1(12)));
+  CHECK(store.StorePassive(14, 1, 42, 2, W, H, 1, 13, make_bc1(14)));
+  CHECK(store.StorePassive(20, 1, 42, 2, W, H, 1, 15, make_bc1(20)));
 
   CHECK(store.HasFrame(10, 1, 42, 2));
+  CHECK(store.HasFrameFromPass(10, 1, 42, 2, 1));
+  CHECK(!store.HasFrameFromPass(10, 1, 42, 2, 2));
   CHECK(!store.HasFrame(11, 1, 42, 2));
   CHECK(!store.HasFrame(10, 1, 43, 2));
 
-  // Snapshot merges <= 2-frame gaps cleanly into emerald hairline spans.
+  // Settled paused frame (pass_id=0) never clobbers an existing playback-pass frame.
+  CHECK(!store.StorePassive(10, 1, 42, 2, W, H, 0, -1, make_bc1(99)));
+  CachedFrame hit;
+  CHECK(store.LookupNearest(10, 1, 42, 2, 2, 0, 100, &hit));
+  CHECK((*hit.bc1)[0] == 10);
+  const uint64_t tag_pass1 = hit.tag;
+
+  // Snapshot merges <= 3-frame gaps cleanly into emerald hairline spans.
   const RamPreviewSnapshot snap = store.Snapshot(1, 42, 2);
   CHECK(snap.cached_frames == 4);
   CHECK(snap.width == W && snap.height == H);
@@ -144,7 +154,6 @@ void PassiveStoreBoundsInvalidationAndEviction() {
   CHECK(snap.ranges[1] == (FrameRange{20, 20}));
 
   // Nearest lookup within tolerance and clamped by explosion cue boundary.
-  CachedFrame hit;
   CHECK(store.LookupNearest(11, 1, 42, 2, 2, 0, 100, &hit));
   CHECK(hit.frame == 10 || hit.frame == 12);
   // Boundary at frame 12 prevents frame 11 from snapping forward across a detonation at 12.
@@ -153,6 +162,19 @@ void PassiveStoreBoundsInvalidationAndEviction() {
   // Out of tolerance misses.
   CHECK(!store.LookupNearest(17, 1, 42, 2, 2, 0, 100, &hit));
 
+  // Coherent Pass 2 sweeps odd/even Pass-1 frames even if intermediate jobs were dropped from the
+  // encoder queue (so caller passed sweep_from=13 instead of 12, store still sweeps from last_pass_frame+1!).
+  CHECK(store.StorePassive(11, 1, 42, 2, W, H, 2, 10, make_bc1(111)));
+  CHECK(store.StorePassive(13, 1, 42, 2, W, H, 2, 13, make_bc1(113)));
+  CHECK(!store.HasFrame(10, 1, 42, 2));  // Pass 1 frame 10 swept by pass_start
+  CHECK(!store.HasFrame(12, 1, 42, 2));  // Pass 1 frame 12 swept despite dropped intermediate job!
+  CHECK(store.HasFrameFromPass(11, 1, 42, 2, 2));
+  CHECK(store.HasFrameFromPass(13, 1, 42, 2, 2));
+  CHECK(store.HasFrameFromPass(14, 1, 42, 2, 1));  // Untouched outside [10, 13]
+  CHECK(store.StorePassive(10, 1, 42, 2, W, H, 2, 10, make_bc1(210)));
+  CHECK(store.LookupNearest(10, 1, 42, 2, 0, 0, 100, &hit));
+  CHECK((*hit.bc1)[0] == 210 && hit.tag != tag_pass1);
+
   // Revision / serial / camera mismatch returns empty snapshot and misses lookup.
   CHECK(!store.LookupNearest(10, 1, 43, 2, 2, 0, 100, &hit));
   CHECK(!store.LookupNearest(10, 2, 42, 2, 2, 0, 100, &hit));
@@ -160,7 +182,7 @@ void PassiveStoreBoundsInvalidationAndEviction() {
   CHECK(store.Snapshot(1, 43, 2).cached_frames == 0);
 
   // Storing a frame for a new revision automatically resets prior stale frames.
-  CHECK(store.StorePassive(30, 1, 43, 2, W, H, make_bc1(30)));
+  CHECK(store.StorePassive(30, 1, 43, 2, W, H, 1, 30, make_bc1(30)));
   CHECK(store.Snapshot(1, 43, 2).cached_frames == 1);
   CHECK(!store.HasFrame(10, 1, 42, 2));
 
@@ -171,7 +193,7 @@ void PassiveStoreBoundsInvalidationAndEviction() {
   CHECK(big_bytes == 4ull * 1024ull * 1024ull);
   auto make_big = [&](uint8_t m) { return std::make_shared<std::vector<uint8_t>>(big_bytes, m); };
   for (int f = 0; f < 6; ++f) {
-    CHECK(tight.StorePassive(f * 10, 1, 1, 1, 4096, 2048, make_big(static_cast<uint8_t>(f))));
+    CHECK(tight.StorePassive(f * 10, 1, 1, 1, 4096, 2048, 1, f * 10, make_big(static_cast<uint8_t>(f))));
   }
   const RamPreviewSnapshot tsnap = tight.Snapshot(1, 1, 1);
   CHECK(tsnap.cached_frames == 4);

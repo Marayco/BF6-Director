@@ -82,15 +82,20 @@ class RamPreviewStore {
   void SetBudget(size_t budget_bytes);
 
   // Inserts a passively captured BC1 frame. If (doc_serial, doc_revision, camera_id, width, height)
-  // changed, clears prior stale frames automatically. Evicts the frame furthest from `frame` if
-  // needed to stay within budget_bytes_.
+  // changed, clears prior stale frames automatically. When `pass_id != 0` and `sweep_from >= 0`,
+  // removes any frames from older playback passes inside [sweep_from, frame] so scrubbing never
+  // interleaves frames from two different non-deterministic playback takes. Evicts the frame
+  // furthest from `frame` if needed to stay within budget_bytes_.
   bool StorePassive(int frame, uint64_t doc_serial, uint64_t doc_revision, int camera_id,
-                    uint32_t width, uint32_t height, std::shared_ptr<const std::vector<uint8_t>> bc1);
+                    uint32_t width, uint32_t height, uint64_t pass_id, int sweep_from,
+                    std::shared_ptr<const std::vector<uint8_t>> bc1);
 
   void Clear();
 
   // Fast exact check used before scheduling a GPU readback so we never recapture an already-cached frame.
   bool HasFrame(int frame, uint64_t doc_serial, uint64_t doc_revision, int camera_id) const;
+  // Exact check scoped to a specific playback pass so a new pass replaces old-pass frames coherently.
+  bool HasFrameFromPass(int frame, uint64_t doc_serial, uint64_t doc_revision, int camera_id, uint64_t pass_id) const;
 
   // Looks up the closest cached frame within `max_distance` and bounded by [min_frame, max_frame]
   // (e.g. bounded by explosion cue boundaries so drag snapping never crosses a detonation).
@@ -111,8 +116,14 @@ class RamPreviewStore {
   uint32_t width_ = 0;
   uint32_t height_ = 0;
   uint64_t generation_ = 0;
+  uint64_t last_pass_id_ = 0;
+  int last_pass_frame_ = -1;
   size_t bytes_used_ = 0;
-  std::map<int, std::shared_ptr<const std::vector<uint8_t>>> frames_;
+  struct Entry {
+    std::shared_ptr<const std::vector<uint8_t>> bc1;
+    uint64_t pass_id = 0;
+  };
+  std::map<int, Entry> frames_;
 };
 
 }  // namespace bf6d

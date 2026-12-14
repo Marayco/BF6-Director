@@ -169,6 +169,8 @@ struct ScrubCaptureMeta {
   uint32_t width = 0;
   uint32_t height = 0;
   uint32_t dxgi_format = 0;
+  uint64_t pass_id = 0;
+  int sweep_from = -1;
 };
 
 using ScrubCaptureCallback = void (*)(const ScrubCaptureMeta& meta, std::vector<uint8_t>&& raw, size_t row_pitch);

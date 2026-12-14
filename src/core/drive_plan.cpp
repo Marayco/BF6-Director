@@ -992,7 +992,7 @@ void BlastReaction(const std::vector<Item>& items, const DriveTracks* tracks, co
     if (item.kind != ItemKind::Vehicle) continue;
     const auto track = tracks ? TrackOf(*tracks, item.id) : nullptr;
     const int burst = FirstExplodeFrame(PlaybackCues(item, track.get()));
-    if (burst < 0 || burst > death.start || death.start - burst > rate / 4) continue;
+    if (burst < 0 || std::abs(death.start - burst) > rate / 4) continue;
     VehiclePose pose;
     if (track) pose = TrackAt(*track, burst);
     const float* source = track ? pose.position : item.position;

@@ -183,6 +183,13 @@ void SpinAndBlastFollowTheFilm() {
   float far[3]{};
   BlastReaction({car},nullptr,death,604,60,far);
   CHECK(far[0] == 0 && far[2] == 0);
+  // A death clip authored slightly before the explosion cue (e.g. 587 vs 589) still receives blast impulse.
+  car.cues.front().frame = 589;
+  death.start = 587;
+  death.length = 100;
+  float early[3]{};
+  BlastReaction({car},nullptr,death,620,60,early);
+  CHECK(early[0] < 0 && early[2] < 0 && std::hypot(early[0], early[2]) > 1.0f);
 }
 
 void OnlyVisibleWalksAndSurfaceDrivesNeedMotion() {

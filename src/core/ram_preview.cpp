@@ -133,34 +133,32 @@ bool EncodeBc1FromSurface(const uint8_t* src, size_t src_row_pitch, uint32_t wid
         continue;
       }
 
-      // Principal color axis via 3x3 covariance power iteration (handles anti-correlated hues
-      // such as orange fireballs against blue sky or dark foliage cleanly).
+      // Fast integer covariance + 2-step power iteration for principal color axis (handles
+      // anti-correlated hues such as orange fireballs against blue sky cleanly at 250+ FPS).
       int sum_r = 0, sum_g = 0, sum_b = 0;
       for (int i = 0; i < 16; ++i) {
         sum_r += br[i];
         sum_g += bg[i];
         sum_b += bb[i];
       }
-      const float mr = static_cast<float>(sum_r) * (1.0f / 16.0f);
-      const float mg = static_cast<float>(sum_g) * (1.0f / 16.0f);
-      const float mb = static_cast<float>(sum_b) * (1.0f / 16.0f);
-      float cxx = 0.0f, cyy = 0.0f, czz = 0.0f;
-      float cxy = 0.0f, cxz = 0.0f, cyz = 0.0f;
+      int64_t icxx = 0, icyy = 0, iczz = 0, icxy = 0, icxz = 0, icyz = 0;
       for (int i = 0; i < 16; ++i) {
-        const float dr = static_cast<float>(br[i]) - mr;
-        const float dg = static_cast<float>(bg[i]) - mg;
-        const float db = static_cast<float>(bb[i]) - mb;
-        cxx += dr * dr;
-        cyy += dg * dg;
-        czz += db * db;
-        cxy += dr * dg;
-        cxz += dr * db;
-        cyz += dg * db;
+        const int dr = (static_cast<int>(br[i]) << 4) - sum_r;
+        const int dg = (static_cast<int>(bg[i]) << 4) - sum_g;
+        const int db = (static_cast<int>(bb[i]) << 4) - sum_b;
+        icxx += dr * dr;
+        icyy += dg * dg;
+        iczz += db * db;
+        icxy += dr * dg;
+        icxz += dr * db;
+        icyz += dg * db;
       }
+      const float cxx = static_cast<float>(icxx), cyy = static_cast<float>(icyy), czz = static_cast<float>(iczz);
+      const float cxy = static_cast<float>(icxy), cxz = static_cast<float>(icxz), cyz = static_cast<float>(icyz);
       float ax = static_cast<float>(max_r - min_r);
       float ay = static_cast<float>(max_g - min_g);
       float az = static_cast<float>(max_b - min_b);
-      for (int iter = 0; iter < 4; ++iter) {
+      for (int iter = 0; iter < 2; ++iter) {
         const float nx = cxx * ax + cxy * ay + cxz * az;
         const float ny = cxy * ax + cyy * ay + cyz * az;
         const float nz = cxz * ax + cyz * ay + czz * az;
@@ -192,33 +190,31 @@ bool EncodeBc1FromSurface(const uint8_t* src, size_t src_row_pitch, uint32_t wid
       uint16_t c1 = Pack565(br[lo_i], bg[lo_i], bb[lo_i]);
       if (c0 < c1) std::swap(c0, c1);
 
+      // Fast 1D dot-product quantization along the (e0 - e1) color line (perceptual 2:4:1 weighted).
       auto assign_mask = [&](uint16_t e0, uint16_t e1) -> uint32_t {
         if (e0 == e1) return 0u;
-        int pr[4], pg[4], pb[4];
-        Unpack565(e0, pr[0], pg[0], pb[0]);
-        Unpack565(e1, pr[1], pg[1], pb[1]);
-        pr[2] = (2 * pr[0] + pr[1] + 1) / 3;
-        pg[2] = (2 * pg[0] + pg[1] + 1) / 3;
-        pb[2] = (2 * pb[0] + pb[1] + 1) / 3;
-        pr[3] = (pr[0] + 2 * pr[1] + 1) / 3;
-        pg[3] = (pg[0] + 2 * pg[1] + 1) / 3;
-        pb[3] = (pb[0] + 2 * pb[1] + 1) / 3;
+        int r0, g0, b0, r1, g1, b1;
+        Unpack565(e0, r0, g0, b0);
+        Unpack565(e1, r1, g1, b1);
+        const int dr = (r0 - r1) * 2;
+        const int dg = (g0 - g1) * 4;
+        const int db = (b0 - b1);
+        const int d0 = r0 * dr + g0 * dg + b0 * db;
+        const int d1 = r1 * dr + g1 * dg + b1 * db;
+        // Midpoints in 6x space to stay exact in integer arithmetic without division.
+        const int s0 = 5 * d0 + d1;      // boundary between 0 (c0) and 2 (2/3 c0 + 1/3 c1)
+        const int s1 = 3 * (d0 + d1);    // boundary between 2 and 3
+        const int s2 = d0 + 5 * d1;      // boundary between 3 and 1 (c1)
         uint32_t m = 0;
         for (int i = 0; i < 16; ++i) {
-          const int r = br[i], g = bg[i], b = bb[i];
-          int best = 0;
-          int best_err = std::numeric_limits<int>::max();
-          for (int k = 0; k < 4; ++k) {
-            const int dr = r - pr[k];
-            const int dg = g - pg[k];
-            const int db = b - pb[k];
-            const int err = 2 * dr * dr + 4 * dg * dg + db * db;
-            if (err < best_err) {
-              best_err = err;
-              best = k;
-            }
+          const int dot6 = 6 * (br[i] * dr + bg[i] * dg + bb[i] * db);
+          uint32_t k;
+          if (dot6 >= s1) {
+            k = (dot6 >= s0) ? 0u : 2u;
+          } else {
+            k = (dot6 >= s2) ? 3u : 1u;
           }
-          m |= static_cast<uint32_t>(best) << (i * 2);
+          m |= k << (i * 2);
         }
         return m;
       };
@@ -250,8 +246,9 @@ bool EncodeBc1FromSurface(const uint8_t* src, size_t src_row_pitch, uint32_t wid
         if (det > 0) {
           const float scale = 3.0f / static_cast<float>(det);
           auto clamp_u8 = [](float v) -> uint8_t {
-            const int iv = static_cast<int>(std::lround(v));
-            return static_cast<uint8_t>(std::clamp(iv, 0, 255));
+            if (v <= 0.0f) return 0u;
+            if (v >= 255.0f) return 255u;
+            return static_cast<uint8_t>(static_cast<int>(v + 0.5f));
           };
           uint16_t r0 = Pack565(clamp_u8((bb_w * ar - ab * br_c) * scale),
                                 clamp_u8((bb_w * ag - ab * bg_c) * scale),
@@ -337,7 +334,7 @@ void RamPreviewStore::SetBudget(size_t budget_bytes) {
   budget_bytes_ = std::max<size_t>(budget_bytes, 16ull * 1024ull * 1024ull);
   while (bytes_used_ > budget_bytes_ && !frames_.empty()) {
     auto it = std::prev(frames_.end());
-    bytes_used_ -= it->second ? it->second->size() : 0;
+    bytes_used_ -= it->second.bc1 ? it->second.bc1->size() : 0;
     frames_.erase(it);
   }
 }
@@ -351,11 +348,14 @@ void RamPreviewStore::ResetLocked(uint64_t doc_serial, uint64_t doc_revision, in
   camera_id_ = camera_id;
   width_ = width;
   height_ = height;
+  last_pass_id_ = 0;
+  last_pass_frame_ = -1;
   ++generation_;
 }
 
 bool RamPreviewStore::StorePassive(int frame, uint64_t doc_serial, uint64_t doc_revision, int camera_id,
-                                   uint32_t width, uint32_t height, std::shared_ptr<const std::vector<uint8_t>> bc1) {
+                                   uint32_t width, uint32_t height, uint64_t pass_id, int sweep_from,
+                                   std::shared_ptr<const std::vector<uint8_t>> bc1) {
   if (frame < 0 || !bc1) return false;
   const size_t need = Bc1ByteSize(width, height);
   if (need == 0 || bc1->size() < need) return false;
@@ -368,10 +368,36 @@ bool RamPreviewStore::StorePassive(int frame, uint64_t doc_serial, uint64_t doc_
   const size_t add = bc1->size();
   if (add > budget_bytes_) return false;
 
+  // Coherent playback-pass sweep: erase any older-pass frames inside the swept interval so a new
+  // playback take never interleaves alternating frames with a previous explosion/physics pass —
+  // even if intermediate raw jobs were dropped from the background encoder queue.
+  if (pass_id != 0) {
+    int lo = -1;
+    if (pass_id == last_pass_id_ && last_pass_frame_ >= 0 && last_pass_frame_ < frame) {
+      lo = last_pass_frame_ + 1;
+    } else if (sweep_from >= 0 && sweep_from <= frame) {
+      lo = sweep_from;
+    }
+    if (lo >= 0) {
+      for (auto it = frames_.lower_bound(lo); it != frames_.end() && it->first <= frame;) {
+        if (it->second.pass_id != pass_id) {
+          bytes_used_ -= it->second.bc1 ? it->second.bc1->size() : 0;
+          it = frames_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+    last_pass_id_ = pass_id;
+    last_pass_frame_ = frame;
+  }
+
   const auto existing = frames_.find(frame);
   if (existing != frames_.end()) {
-    bytes_used_ -= existing->second ? existing->second->size() : 0;
-    existing->second = std::move(bc1);
+    // A settled paused capture (pass_id == 0) never overwrites a frame from a coherent playback pass.
+    if (pass_id == 0 && existing->second.pass_id != 0) return false;
+    bytes_used_ -= existing->second.bc1 ? existing->second.bc1->size() : 0;
+    existing->second = Entry{std::move(bc1), pass_id};
     bytes_used_ += add;
     return true;
   }
@@ -383,11 +409,11 @@ bool RamPreviewStore::StorePassive(int frame, uint64_t doc_serial, uint64_t doc_
     const int d_first = std::abs(first->first - frame);
     const int d_last = std::abs(last->first - frame);
     const auto victim = d_first >= d_last ? first : last;
-    bytes_used_ -= victim->second ? victim->second->size() : 0;
+    bytes_used_ -= victim->second.bc1 ? victim->second.bc1->size() : 0;
     frames_.erase(victim);
   }
 
-  frames_.emplace(frame, std::move(bc1));
+  frames_.emplace(frame, Entry{std::move(bc1), pass_id});
   bytes_used_ += add;
   return true;
 }
@@ -401,6 +427,8 @@ void RamPreviewStore::Clear() {
   camera_id_ = 0;
   width_ = 0;
   height_ = 0;
+  last_pass_id_ = 0;
+  last_pass_frame_ = -1;
   ++generation_;
 }
 
@@ -409,6 +437,15 @@ bool RamPreviewStore::HasFrame(int frame, uint64_t doc_serial, uint64_t doc_revi
   if (frames_.empty()) return false;
   if (doc_serial != doc_serial_ || doc_revision != doc_revision_ || camera_id != camera_id_) return false;
   return frames_.find(frame) != frames_.end();
+}
+
+bool RamPreviewStore::HasFrameFromPass(int frame, uint64_t doc_serial, uint64_t doc_revision, int camera_id,
+                                       uint64_t pass_id) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (frames_.empty()) return false;
+  if (doc_serial != doc_serial_ || doc_revision != doc_revision_ || camera_id != camera_id_) return false;
+  const auto it = frames_.find(frame);
+  return it != frames_.end() && it->second.pass_id == pass_id;
 }
 
 bool RamPreviewStore::LookupNearest(int frame, uint64_t doc_serial, uint64_t doc_revision, int camera_id,
@@ -440,21 +477,23 @@ bool RamPreviewStore::LookupNearest(int frame, uint64_t doc_serial, uint64_t doc
       }
     }
   }
-  if (best == frames_.end() || !best->second) return false;
+  if (best == frames_.end() || !best->second.bc1) return false;
 
-  out->bc1 = best->second;
+  out->bc1 = best->second.bc1;
   out->frame = best->first;
   out->width = width_;
   out->height = height_;
-  out->tag = (generation_ << 32) | static_cast<uint32_t>(best->first);
+  const uint64_t tag = ((generation_ * 0x9E3779B97F4A7C15ull) ^ (best->second.pass_id * 0xBF58476D1CE4E5B9ull)) ^
+                       (static_cast<uint64_t>(best->first) + 1ull);
+  out->tag = tag != 0 ? tag : 1ull;
   return true;
 }
 
 std::vector<FrameRange> RamPreviewStore::RangesLocked() const {
   std::vector<FrameRange> out;
   if (frames_.empty()) return out;
-  // Coalesce cached frames up to 2 frames apart into continuous hairline spans (smooth at 1x and 2x).
-  constexpr int kGap = 2;
+  // Coalesce cached frames up to 3 frames apart into continuous hairline spans (smooth at 1x and 2x).
+  constexpr int kGap = 3;
   int start = -1, last = -1;
   for (const auto& kv : frames_) {
     if (start < 0) {

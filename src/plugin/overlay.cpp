@@ -2099,6 +2099,8 @@ bool DrawFrame(IDXGISwapChain* swap) {
     capture_meta.width = r.scrub_w;
     capture_meta.height = r.scrub_h;
     capture_meta.dxgi_format = static_cast<uint32_t>(r.scrub_format);
+    capture_meta.pass_id = scrub_req.pass_id;
+    capture_meta.sweep_from = scrub_req.sweep_from;
     auto* fg = ImGui::GetForegroundDrawList();
     fg->AddCallback(BeginScrubRt, &r);
     fg->PushClipRect(ImVec2(0, 0), ImVec2(static_cast<float>(r.scrub_w), static_cast<float>(r.scrub_h)), false);

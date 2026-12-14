@@ -50,6 +50,8 @@ struct ScrubCaptureRequest {
   int frame = -1;
   uint32_t width = 0;
   uint32_t height = 0;
+  uint64_t pass_id = 0;
+  int sweep_from = -1;
 };
 
 // One frame of the editor, inside a Dear ImGui frame on the presenting thread.

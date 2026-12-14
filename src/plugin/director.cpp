@@ -409,10 +409,16 @@ uint64_t g_capture_last_serial = 0;
 uint64_t g_capture_last_rev = 0;
 int g_capture_last_cam = 0;
 int g_capture_stable_presents = 0;
+uint64_t g_capture_pass_id = 0;
+bool g_capture_was_playing = false;
+float g_capture_pass_speed = 1.0f;
+int g_capture_pass_start_frame = -1;
+int g_capture_pass_last_sent_frame = -1;
 struct RecentScrubCapture {
   uint64_t serial = 0;
   uint64_t rev = 0;
   int cam_id = 0;
+  uint64_t pass_id = 0;
   int frame = -1;
 };
 std::array<RecentScrubCapture, 8> g_capture_inflight{};
@@ -4328,7 +4334,8 @@ void ScrubEncoderLoop(ScrubEncoder* enc) {
       continue;
     }
     g_ram_preview.StorePassive(job.meta.frame, job.meta.doc_serial, job.meta.doc_revision, job.meta.camera_id,
-                               job.meta.width, job.meta.height, std::move(bc1));
+                               job.meta.width, job.meta.height, job.meta.pass_id, job.meta.sweep_from,
+                               std::move(bc1));
   }
 }
 
@@ -4367,7 +4374,7 @@ void OnScrubFrameCaptured(const overlay::ScrubCaptureMeta& meta, std::vector<uin
   }
   std::lock_guard<std::mutex> lock(g_scrub_enc->mutex);
   if (g_scrub_enc->stop) return;
-  constexpr size_t kMaxQueuedRaw = 3;
+  constexpr size_t kMaxQueuedRaw = 8;
   while (g_scrub_enc->queue.size() >= kMaxQueuedRaw) g_scrub_enc->queue.pop_front();
   g_scrub_enc->queue.push_back(ScrubRawJob{meta, std::move(raw), row_pitch});
   g_scrub_enc->cv.notify_one();
@@ -4446,7 +4453,7 @@ bool SyncRamPreviewFrameLocked(ImTextureID preview_tex, bool steering, ImTexture
   int min_bound = 0, max_bound = playhead;
   ComputeExplosionBoundsLocked(playhead, &min_bound, &max_bound);
   CachedFrame cached;
-  if (!g_ram_preview.LookupNearest(playhead, serial, rev, cam_id, 2, min_bound, max_bound, &cached)) {
+  if (!g_ram_preview.LookupNearest(playhead, serial, rev, cam_id, 4, min_bound, max_bound, &cached)) {
     overlay::ClearRamPreviewFrame();
     g_ram_preview_showing.store(false, std::memory_order_relaxed);
     g_ram_preview_shown_frame.store(-1, std::memory_order_relaxed);
@@ -5785,15 +5792,37 @@ void EditorFrame(void* context) {
     const uint64_t rev = CacheRevisionLocked();
     const int frame = g_doc->playhead();
     const int fps = std::max(1, g_doc->film().fps);
+    const bool playing_now = g_doc->playing();
     const bool live_clean = CanUseScrubCacheLocked(input.steering) && cam_id > 0 && !cached_now &&
                             !g_ui->scrubbing() && !input.effects_pending && !input.clearing_effects &&
-                            !g_wait_for_marks && !(args.retain_picture && *args.retain_picture) &&
+                            !AwaitingRewind() && (playing_now || !g_wait_for_marks) &&
+                            !(args.retain_picture && *args.retain_picture) &&
                             args.picture != nullptr && args.width >= 64.0f && args.height >= 64.0f;
-    if (!live_clean || serial != g_capture_last_serial || rev != g_capture_last_rev || cam_id != g_capture_last_cam) {
+    const bool identity_changed =
+        serial != g_capture_last_serial || rev != g_capture_last_rev || cam_id != g_capture_last_cam;
+    if (playing_now) {
+      const bool new_pass = !g_capture_was_playing || identity_changed || frame < g_capture_last_frame ||
+                            std::fabs(g_doc->speed() - g_capture_pass_speed) > 0.001f;
+      if (new_pass) {
+        ++g_capture_pass_id;
+        if (g_capture_pass_id == 0) g_capture_pass_id = 1;
+        g_capture_pass_start_frame = frame;
+        g_capture_pass_last_sent_frame = -1;
+        g_capture_inflight = {};
+        g_capture_pass_speed = g_doc->speed();
+      }
+      g_capture_was_playing = true;
+    } else {
+      g_capture_was_playing = false;
+      g_capture_pass_start_frame = -1;
+      g_capture_pass_last_sent_frame = -1;
+    }
+
+    if (!live_clean || identity_changed) {
       g_capture_stable_presents = 0;
     } else {
       const int delta = std::abs(frame - g_capture_last_frame);
-      const int max_step = g_doc->playing()
+      const int max_step = playing_now
                                ? std::max(3, static_cast<int>(std::ceil(static_cast<float>(fps) *
                                                                         std::max(0.1f, g_doc->speed()) * 0.25f)))
                                : 0;
@@ -5808,12 +5837,15 @@ void EditorFrame(void* context) {
     g_capture_last_cam = cam_id;
     g_capture_last_frame = frame;
 
-    const int need_presents = g_doc->playing() ? 2 : 4;
-    if (live_clean && g_capture_stable_presents >= need_presents &&
-        !g_ram_preview.HasFrame(frame, serial, rev, cam_id)) {
+    const int need_presents = playing_now ? 2 : 4;
+    const uint64_t pass_id = playing_now ? g_capture_pass_id : 0ull;
+    const bool already_stored = playing_now ? g_ram_preview.HasFrameFromPass(frame, serial, rev, cam_id, pass_id)
+                                            : g_ram_preview.HasFrame(frame, serial, rev, cam_id);
+    if (live_clean && g_capture_stable_presents >= need_presents && !already_stored) {
       bool inflight = false;
       for (const RecentScrubCapture& rc : g_capture_inflight) {
-        if (rc.serial == serial && rc.rev == rev && rc.cam_id == cam_id && rc.frame == frame) {
+        if (rc.serial == serial && rc.rev == rev && rc.cam_id == cam_id && rc.pass_id == pass_id &&
+            rc.frame == frame) {
           inflight = true;
           break;
         }
@@ -5822,6 +5854,14 @@ void EditorFrame(void* context) {
       if (!inflight &&
           ScrubTargetDimensions(static_cast<uint32_t>(args.width), static_cast<uint32_t>(args.height),
                                 kDefaultRamPreviewHeight, &tw, &th)) {
+        const int sweep_from =
+            playing_now
+                ? (g_capture_pass_last_sent_frame >= 0 && g_capture_pass_last_sent_frame < frame
+                       ? g_capture_pass_last_sent_frame + 1
+                       : (g_capture_pass_start_frame >= 0 && g_capture_pass_start_frame <= frame
+                              ? g_capture_pass_start_frame
+                              : frame))
+                : -1;
         args.scrub_capture->want = true;
         args.scrub_capture->doc_serial = serial;
         args.scrub_capture->doc_revision = rev;
@@ -5829,8 +5869,11 @@ void EditorFrame(void* context) {
         args.scrub_capture->frame = frame;
         args.scrub_capture->width = tw;
         args.scrub_capture->height = th;
+        args.scrub_capture->pass_id = pass_id;
+        args.scrub_capture->sweep_from = sweep_from;
+        if (playing_now) g_capture_pass_last_sent_frame = frame;
         g_capture_inflight[g_capture_inflight_next % g_capture_inflight.size()] =
-            RecentScrubCapture{serial, rev, cam_id, frame};
+            RecentScrubCapture{serial, rev, cam_id, pass_id, frame};
         ++g_capture_inflight_next;
       }
     }
