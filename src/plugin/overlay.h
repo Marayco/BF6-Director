@@ -160,9 +160,26 @@ bool SetVehiclePreview(int cell, const std::vector<uint8_t>& rgba);
 bool VehiclePreviewReady(int cell);
 bool PackedVehiclePreviews(const uint8_t** data, size_t* size);
 
-// AE-style RAM Preview frame presented directly into the editor monitor via a dedicated D3D12
-// texture slot with per-backbuffer upload buffers (zero GPU stalls, 0-frame scrub latency).
-void SetRamPreviewFrame(std::shared_ptr<const std::vector<uint8_t>> rgba, uint32_t width, uint32_t height, uint64_t tag);
+// Metadata paired with a zero-stall async GPU downscale + readback for the passive BC1 scrub cache.
+struct ScrubCaptureMeta {
+  uint64_t doc_serial = 0;
+  uint64_t doc_revision = 0;
+  int camera_id = 0;
+  int frame = -1;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t dxgi_format = 0;
+};
+
+using ScrubCaptureCallback = void (*)(const ScrubCaptureMeta& meta, std::vector<uint8_t>&& raw, size_t row_pitch);
+
+// Registers the callback invoked on the presenting thread once a per-backbuffer GPU readback has
+// already finished naturally on its fence (zero GPU stall). Pass nullptr before shutting down.
+void SetScrubCaptureCallback(ScrubCaptureCallback cb);
+
+// Passive BC1 (DXT1) scrub cache frame presented directly into the editor monitor via a dedicated
+// DXGI_FORMAT_BC1_UNORM texture slot with per-backbuffer upload buffers (zero CPU decode, zero stalls).
+void SetRamPreviewFrame(std::shared_ptr<const std::vector<uint8_t>> bc1, uint32_t width, uint32_t height, uint64_t tag);
 void ClearRamPreviewFrame();
 
 // Takes the detour out and lets go of everything. False when it could not be taken out

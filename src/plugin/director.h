@@ -40,6 +40,18 @@ void RestoreLook();
 // A flight has started: the camera starts where it is, and its lens is the game's own.
 void FlightStarted();
 
+// Request from director::Frame for the overlay to passively capture the clean game picture into a
+// downscaled per-backbuffer readback slot on this Present (zero GPU stalls).
+struct ScrubCaptureRequest {
+  bool want = false;
+  uint64_t doc_serial = 0;
+  uint64_t doc_revision = 0;
+  int camera_id = 0;
+  int frame = -1;
+  uint32_t width = 0;
+  uint32_t height = 0;
+};
+
 // One frame of the editor, inside a Dear ImGui frame on the presenting thread.
 struct FrameArgs {
   bool* retain_picture = nullptr;  // keep the prior monitor image through a paused effect seek
@@ -54,7 +66,8 @@ struct FrameArgs {
   float picture_aspect = 16.0f / 9.0f;
   ImTextureID portraits = nullptr;          // the sheet of the soldiers' portraits (overlay::SetPortrait)
   ImTextureID vehicle_previews = nullptr;   // the sheet of the vehicles' studio previews (overlay::SetVehiclePreview)
-  ImTextureID ram_preview = nullptr;        // cached RAM Preview frame texture (overlay::SetRamPreviewFrame)
+  ImTextureID ram_preview = nullptr;        // cached BC1 scrub frame texture (overlay::SetRamPreviewFrame)
+  ScrubCaptureRequest* scrub_capture = nullptr;
 };
 // A fault inside the editor (an access violation: a bug of its own) is caught below the
 // director's lock, so the lock is let go (2026-12-08: one held after the walk tool faulted on
@@ -499,10 +512,8 @@ bool ExportVideo(const std::string& path, const ExportSettings& settings, std::s
 ui::VideoNow VideoState();
 void CancelVideo();
 
-// AE-style RAM Preview cache: deterministic forward render into RAM for locked-FPS scrubbing & playback.
-bool StartRamPreview(int start_frame, int end_frame, int step, uint32_t max_height, std::string* error);
+// Silent passive BC1 scrub cache state & controls.
 ui::RamPreviewNow RamPreviewState();
-void CancelRamPreview();
 void ClearRamPreview();
 void SetRamPreviewEnabled(bool enabled);
 

@@ -184,8 +184,6 @@ void DirectorUi::DrawMenu(int menu) {
       const bool cine = CinematicCamera(doc_->shot(), doc_->selected_id()) != nullptr;
       MenuAction("cinematic", doc_->cinematic() ? "Stop cinematic" : "Play cinematic", false, cine || doc_->cinematic());
       MenuAction("play", doc_->playing() ? "Pause" : "Play");
-      const RamPreviewNow ram = host_->RamPreviewState();
-      MenuAction("ram-preview", ram.snap.caching ? "Stop RAM preview cache" : "Cache RAM preview", ram.snap.caching, ram.can);
       MenuAction("record", "Record a take", false, host_->CanRecord());
       ImGui::Separator();
       MenuAction("workspace-in");

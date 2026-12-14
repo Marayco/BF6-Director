@@ -248,14 +248,13 @@ struct BoothNow {
   std::string note;
 };
 
-// Status of the AE-style RAM Preview frame cache (Host::RamPreviewState).
+// Status of the silent passive BC1 scrub cache (Host::RamPreviewState).
 struct RamPreviewNow {
-  bool can = false;        // host supports RAM Preview caching
-  bool enabled = true;     // user wants cached playback when available
-  bool showing = false;    // current monitor frame is being served directly from RAM cache
+  bool can = false;        // host supports passive scrub caching
+  bool enabled = true;     // scrub cache display enabled
+  bool showing = false;    // current monitor frame is being served from the passive scrub cache
   int shown_frame = -1;    // film frame of the displayed cached image
   RamPreviewSnapshot snap;
-  std::string note;        // brief status or last error
 };
 
 // How the last video went (Host::VideoState).
@@ -478,11 +477,8 @@ class Host {
   virtual VideoNow VideoState() const { return {}; }
   virtual void ExportVideo(const std::string& path, const ExportSettings& settings) {}
   virtual void CancelVideo() {}
-  // AE-style RAM Preview cache: deterministic forward render into RAM for locked-FPS scrubbing & playback.
+  // Silent passive BC1 scrub cache: captures clean rendered frames while playing for instant scrubbing.
   virtual RamPreviewNow RamPreviewState() const { return {}; }
-  virtual void StartRamPreview(int start_frame, int end_frame, int step = 2,
-                               uint32_t max_height = kDefaultRamPreviewHeight) {}
-  virtual void CancelRamPreview() {}
   virtual void ClearRamPreview() {}
   virtual void SetRamPreviewEnabled(bool enabled) {}
   // The catalog's booth: OpenBooth brings the camera to a spot in front of where it is; ShowInBooth
@@ -616,6 +612,7 @@ class DirectorUi {
   // True while a text field has the keyboard.
   bool typing() const { return typing_; }
   bool scrubbing() const { return scrubbing_; }
+  bool clean() const { return panels_.clean; }
   // The catalog ("Select your actor"), which + opens, and the card chosen in it.
   bool catalog_open() const { return catalog_open_; }
   int catalog_index() const { return catalog_index_; }
@@ -849,10 +846,6 @@ class DirectorUi {
   void StartExport();                  // as the window's choices (settings_.video) say
   ExportSource ExportSourceNow() const;
   uint64_t video_serial_ = 0;          // the last video whose outcome has been shown
-  void DefaultRamPreviewRange(int* start, int* end) const;
-  void ToggleRamPreviewCache();
-  uint64_t ram_preview_gen_ = 0;       // last completed RAM preview generation shown as a toast
-  bool ram_preview_was_caching_ = false;
   void SyncWorkspaceLoop();
   void SetWorkspaceIn(int frame);
   void SetWorkspaceOut(int frame);

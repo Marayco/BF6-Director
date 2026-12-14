@@ -1745,34 +1745,43 @@ try {
       (PngBitDepth $pngs[0].FullName) -eq 16 -and $null -ne $timing -and $timing.bits -eq 16 -and "$($r.json.note)" -match '16 bits')
     if ($r.json.failed) { Write-Host "  video png16: $($r.json.note)" }
     Remove-Item -LiteralPath $frames -Recurse -ErrorAction SilentlyContinue
-    # AE-style RAM preview: deterministic forward capture into RAM, D3D12 SRV upload (watched by the
-    # Direct3D debug layer), zero-latency cached scrubbing, live toggle, and clean clear.
-    $r = Tool cmd --pid $g.id preview cache in=0 out=8 step=2 height=360
-    Check 'preview: cache starts cleanly without deadlock' ($r.code -eq 0 -and $r.json.ok -eq $true -and $r.json.can -eq $true)
-    $deadline = (Get-Date).AddSeconds(20)
-    do {
-      Start-Sleep -Milliseconds 60
-      $r = Tool cmd --pid $g.id preview state
-    } while (($r.json.caching -or ($r.json.generation -eq 0 -and $r.json.note -eq '')) -and (Get-Date) -lt $deadline)
-    Check 'preview: caches every sample in the range with zero faults' ($r.code -eq 0 -and $r.json.caching -eq $false -and
-      $r.json.cached_frames -eq 5 -and $r.json.height -eq 360 -and $r.json.bytes_used -gt 0 -and
-      @($r.json.ranges).Count -eq 1)
-    $null = Tool cmd --pid $g.id film stop
+    # Silent passive BC1 scrub cache: plays live at 0.25x (no timeline freeze conflict) while
+    # async GPU downscale + readback + BC1 compression fills RAM silently (watched by the D3D12
+    # debug layer), then scrubs seamlessly across cached frames via DXGI_FORMAT_BC1_UNORM SRV.
+    $r = Tool cmd --pid $g.id preview clear
+    Check 'preview: clear starts empty and reports BC1 cache available' ($r.code -eq 0 -and $r.json.ok -eq $true -and
+      $r.json.can -eq $true -and $r.json.cached_frames -eq 0 -and $r.json.bytes_used -eq 0)
     $null = Tool cmd --pid $g.id film view camera
-    $null = Tool cmd --pid $g.id film playhead 6
-    $st = ReadWhen { (Tool cmd --pid $g.id preview state).json } { param($p) $p.showing -eq $true -and $p.shown_frame -eq 6 }
-    Check 'preview: scrubbing inside cached range presents cached frame via D3D12 SRV' ($st.showing -eq $true -and $st.shown_frame -eq 6)
-    $null = Tool cmd --pid $g.id film playhead 2
-    $st = ReadWhen { (Tool cmd --pid $g.id preview state).json } { param($p) $p.showing -eq $true -and $p.shown_frame -eq 2 }
-    Check 'preview: scrubbing backward updates cached frame immediately' ($st.showing -eq $true -and $st.shown_frame -eq 2)
+    $null = Tool cmd --pid $g.id film speed 0.25
+    $null = Tool cmd --pid $g.id film playhead 0
+    $null = Tool cmd --pid $g.id film play
+    $st = ReadWhen { (Tool cmd --pid $g.id preview state).json } { param($p) $p.cached_frames -ge 6 } 10
+    $expectedBc1 = [int64]$st.cached_frames * 259200
+    Check 'preview: passive 0.25x playback caches BC1 frames silently while staying in live 3D' ($st.cached_frames -ge 6 -and
+      $st.showing -eq $false -and $st.width -eq 960 -and $st.height -eq 540 -and $st.bytes_used -eq $expectedBc1 -and
+      @($st.ranges).Count -ge 1)
+    $null = Tool cmd --pid $g.id film stop
+    $st = (Tool cmd --pid $g.id preview state).json
+    $span = @($st.ranges)[0]
+    $f1 = [int]$span[0]
+    $f2 = [int]$span[1]
+    $cur = [int](Tool cmd --pid $g.id film state).json.playhead
+    if ($f1 -eq $cur -and $f2 -gt $f1) { $f1 = $f1 + 1 }
+    $null = Tool cmd --pid $g.id film playhead $f1
+    $st = ReadWhen { (Tool cmd --pid $g.id preview state).json } { param($p) $p.showing -eq $true -and [math]::Abs($p.shown_frame - $f1) -le 2 }
+    Check 'preview: scrubbing into cached range presents BC1 frame via D3D12 SRV' ($st.showing -eq $true -and [math]::Abs($st.shown_frame - $f1) -le 2)
+    $null = Tool cmd --pid $g.id film playhead $f2
+    $st = ReadWhen { (Tool cmd --pid $g.id preview state).json } { param($p) $p.showing -eq $true -and [math]::Abs($p.shown_frame - $f2) -le 2 }
+    Check 'preview: scrubbing to another cached frame updates immediately' ($st.showing -eq $true -and [math]::Abs($st.shown_frame - $f2) -le 2)
     $r = Tool cmd --pid $g.id preview show off
     $st = ReadWhen { (Tool cmd --pid $g.id preview state).json } { param($p) $p.showing -eq $false }
-    Check 'preview: toggling live view stops cached presentation' ($r.code -eq 0 -and $st.enabled -eq $false -and $st.showing -eq $false)
+    Check 'preview: disabling scrub cache returns to live view' ($r.code -eq 0 -and $st.enabled -eq $false -and $st.showing -eq $false)
     $r = Tool cmd --pid $g.id preview show on
     $st = ReadWhen { (Tool cmd --pid $g.id preview state).json } { param($p) $p.showing -eq $true }
-    Check 'preview: toggling cached view resumes immediately' ($r.code -eq 0 -and $st.enabled -eq $true -and $st.showing -eq $true)
+    Check 'preview: re-enabling scrub cache resumes immediately' ($r.code -eq 0 -and $st.enabled -eq $true -and $st.showing -eq $true)
     $r = Tool cmd --pid $g.id preview clear
-    Check 'preview: clear frees all cached frames and bytes' ($r.code -eq 0 -and $r.json.cached_frames -eq 0 -and $r.json.bytes_used -eq 0)
+    Check 'preview: clear frees all cached frames and bytes' ($r.code -eq 0 -and $r.json.cached_frames -eq 0 -and $r.json.bytes_used -eq 0 -and $r.json.showing -eq $false)
+    $null = Tool cmd --pid $g.id film speed 1
     $r = Tool cmd --pid $g.id film clip list
     Check 'film clip: no performances in a film without actors' ($r.code -eq 0 -and @($r.json.clips).Count -eq 0)
     $r = Tool cmd --pid $g.id film clip add 99 0 0 Some_Cue

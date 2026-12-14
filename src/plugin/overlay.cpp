@@ -23,6 +23,7 @@
 #include "core/export_settings.h"
 #include "core/portrait.h"
 #include "core/portrait_pack.h"
+#include "core/ram_preview.h"
 #include "core/screen_pointer.h"
 #include "core/ui_layout.h"
 #include "imgui.h"
@@ -98,6 +99,9 @@ float WantedScale(UINT width, UINT height, UINT dpi) {
 struct FrameSlot {
   ID3D12CommandAllocator* allocator = nullptr;
   ID3D12Resource* ram_preview_upload = nullptr;
+  ID3D12Resource* scrub_readback = nullptr;
+  bool scrub_pending = false;
+  ScrubCaptureMeta scrub_meta{};
   UINT64 fence_value = 0;
 };
 
@@ -147,9 +151,20 @@ struct Renderer {
   bool vehicle_previews_failed = false;
   ID3D12Resource* ram_preview = nullptr;
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT ram_preview_footprint{};
+  UINT ram_preview_rows = 0;
+  UINT64 ram_preview_row_bytes = 0;
   UINT ram_preview_width = 0;
   UINT ram_preview_height = 0;
   uint64_t ram_preview_tag = 0;
+  // Passive BC1 scrub capture: downscaled render target matching the swap chain's format, copied
+  // into per-backbuffer readback slots (zero GPU stalls).
+  ID3D12Resource* scrub_rt = nullptr;
+  UINT scrub_w = 0;
+  UINT scrub_h = 0;
+  DXGI_FORMAT scrub_format = DXGI_FORMAT_UNKNOWN;
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT scrub_footprint{};
+  UINT64 scrub_readback_bytes = 0;
+  FrameSlot* scrub_active_slot = nullptr;
   ui::Fonts fonts;
   float scale = 0;
   // The picture's size and the window's DPI as FollowScale saw them last, and since when they
@@ -504,7 +519,7 @@ void ForgetVehiclePreviewUploads() {
   g_vehicle_previews_waiting.store(waiting);
 }
 
-// Staged RAM Preview frame shared zero-copy from director's RamPreviewStore.
+// Staged BC1 scrub frame shared zero-copy from director's RamPreviewStore.
 struct PendingRamPreview {
   std::shared_ptr<const std::vector<uint8_t>> pixels;
   uint32_t width = 0;
@@ -513,6 +528,7 @@ struct PendingRamPreview {
 };
 std::mutex g_ram_preview_mutex;
 PendingRamPreview g_ram_preview_pending;
+std::atomic<ScrubCaptureCallback> g_scrub_capture_cb{nullptr};
 
 bool WaitForFence(Renderer& r, UINT64 value, DWORD timeout_ms) {
   if (r.fence->GetCompletedValue() >= value) return true;
@@ -535,8 +551,17 @@ void ReleaseRenderer() {
   for (FrameSlot& slot : r.slots) {
     Release(slot.allocator);
     Release(slot.ram_preview_upload);
+    Release(slot.scrub_readback);
+    slot.scrub_pending = false;
   }
+  Release(r.scrub_rt);
+  r.scrub_w = r.scrub_h = 0;
+  r.scrub_format = DXGI_FORMAT_UNKNOWN;
+  r.scrub_readback_bytes = 0;
+  r.scrub_active_slot = nullptr;
   Release(r.ram_preview);
+  r.ram_preview_rows = 0;
+  r.ram_preview_row_bytes = 0;
   r.ram_preview_width = r.ram_preview_height = 0;
   r.ram_preview_tag = 0;
   Release(r.path_sheet);
@@ -598,7 +623,7 @@ bool Bind(IDXGISwapChain* swap, const DXGI_SWAP_CHAIN_DESC& desc, std::string* p
 
   D3D12_DESCRIPTOR_HEAP_DESC targets{};
   targets.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-  targets.NumDescriptors = kMaxBuffers + 1;
+  targets.NumDescriptors = kMaxBuffers + 2;   // backbuffers + PathSheet + passive scrub RT
   D3D12_DESCRIPTOR_HEAP_DESC textures{};
   textures.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
   textures.NumDescriptors = kTextures;
@@ -642,6 +667,18 @@ bool Bind(IDXGISwapChain* swap, const DXGI_SWAP_CHAIN_DESC& desc, std::string* p
   io.BackendFlags |= ImGuiBackendFlags_HasMouseCursors;
   io.BackendPlatformName = "bf6director";
   r.texture_size = r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+  {
+    D3D12_SHADER_RESOURCE_VIEW_DESC null_srv{};
+    null_srv.Format = DXGI_FORMAT_BC1_UNORM;
+    null_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    null_srv.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
+        D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0, D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1,
+        D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1);
+    null_srv.Texture2D.MipLevels = 1;
+    D3D12_CPU_DESCRIPTOR_HANDLE slot_cpu = r.texture_heap->GetCPUDescriptorHandleForHeapStart();
+    slot_cpu.ptr += static_cast<SIZE_T>(kRamPreviewSlot) * r.texture_size;
+    r.device->CreateShaderResourceView(nullptr, &null_srv, slot_cpu);
+  }
   r.sized_dpi = WindowDpi(desc.OutputWindow);
   r.scale = WantedScale(desc.BufferDesc.Width, desc.BufferDesc.Height, r.sized_dpi);
   g_dpi.store(r.sized_dpi);
@@ -800,6 +837,138 @@ void EndTile(const ImDrawList*, const ImDrawCmd* cmd) {
   Renderer& r = *static_cast<Renderer*>(cmd->UserCallbackData);
   Transition(r.list, r.path_sheet, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
   r.list->OMSetRenderTargets(1, &r.back_target, FALSE, nullptr);
+}
+
+bool IsSupportedScrubFormat(DXGI_FORMAT fmt) {
+  switch (fmt) {
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool EnsureScrubCapture(Renderer& r, UINT width, UINT height, DXGI_FORMAT fmt) {
+  if (width == 0 || height == 0 || (width & 3u) != 0 || (height & 3u) != 0) return false;
+  if (fmt != r.format || !IsSupportedScrubFormat(fmt)) return false;
+  if (r.scrub_rt && r.scrub_w == width && r.scrub_h == height && r.scrub_format == fmt) return true;
+  if (r.scrub_rt) {
+    Drain(r);
+    Release(r.scrub_rt);
+    for (FrameSlot& slot : r.slots) {
+      Release(slot.scrub_readback);
+      slot.scrub_pending = false;
+    }
+    r.scrub_w = r.scrub_h = 0;
+    r.scrub_format = DXGI_FORMAT_UNKNOWN;
+    r.scrub_readback_bytes = 0;
+  }
+  D3D12_HEAP_PROPERTIES def_heap{};
+  def_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+  D3D12_RESOURCE_DESC rt{};
+  rt.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  rt.Width = width;
+  rt.Height = height;
+  rt.DepthOrArraySize = 1;
+  rt.MipLevels = 1;
+  rt.Format = fmt;
+  rt.SampleDesc.Count = 1;
+  rt.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+  rt.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+  if (FAILED(r.device->CreateCommittedResource(&def_heap, D3D12_HEAP_FLAG_NONE, &rt,
+                                               D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr,
+                                               IID_PPV_ARGS(&r.scrub_rt)))) {
+    return false;
+  }
+  D3D12_CPU_DESCRIPTOR_HANDLE rtv = r.target_heap->GetCPUDescriptorHandleForHeapStart();
+  rtv.ptr += static_cast<SIZE_T>(kMaxBuffers + 1) * r.target_size;
+  r.device->CreateRenderTargetView(r.scrub_rt, nullptr, rtv);
+
+  UINT64 total_bytes = 0;
+  r.device->GetCopyableFootprints(&rt, 0, 1, 0, &r.scrub_footprint, nullptr, nullptr, &total_bytes);
+  D3D12_HEAP_PROPERTIES rb_heap{};
+  rb_heap.Type = D3D12_HEAP_TYPE_READBACK;
+  D3D12_RESOURCE_DESC buf{};
+  buf.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  buf.Width = total_bytes;
+  buf.Height = 1;
+  buf.DepthOrArraySize = 1;
+  buf.MipLevels = 1;
+  buf.Format = DXGI_FORMAT_UNKNOWN;
+  buf.SampleDesc.Count = 1;
+  buf.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  for (UINT i = 0; i < r.buffers && i < kMaxBuffers; ++i) {
+    if (FAILED(r.device->CreateCommittedResource(&rb_heap, D3D12_HEAP_FLAG_NONE, &buf,
+                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                 IID_PPV_ARGS(&r.slots[i].scrub_readback)))) {
+      Release(r.scrub_rt);
+      for (FrameSlot& slot : r.slots) {
+        Release(slot.scrub_readback);
+        slot.scrub_pending = false;
+      }
+      return false;
+    }
+  }
+  r.scrub_w = width;
+  r.scrub_h = height;
+  r.scrub_format = fmt;
+  r.scrub_readback_bytes = total_bytes;
+  return true;
+}
+
+void BeginScrubRt(const ImDrawList*, const ImDrawCmd* cmd) {
+  Renderer& r = *static_cast<Renderer*>(cmd->UserCallbackData);
+  Transition(r.list, r.scrub_rt, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+  D3D12_CPU_DESCRIPTOR_HANDLE target = r.target_heap->GetCPUDescriptorHandleForHeapStart();
+  target.ptr += static_cast<SIZE_T>(kMaxBuffers + 1) * r.target_size;
+  r.list->OMSetRenderTargets(1, &target, FALSE, nullptr);
+  D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(r.scrub_w), static_cast<float>(r.scrub_h), 0.0f, 1.0f};
+  r.list->RSSetViewports(1, &vp);
+}
+
+void EndScrubRt(const ImDrawList*, const ImDrawCmd* cmd) {
+  Renderer& r = *static_cast<Renderer*>(cmd->UserCallbackData);
+  Transition(r.list, r.scrub_rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  if (r.scrub_active_slot && r.scrub_active_slot->scrub_readback) {
+    D3D12_TEXTURE_COPY_LOCATION dst{};
+    dst.pResource = r.scrub_active_slot->scrub_readback;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint = r.scrub_footprint;
+    D3D12_TEXTURE_COPY_LOCATION src{};
+    src.pResource = r.scrub_rt;
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    src.SubresourceIndex = 0;
+    r.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+  }
+  r.list->OMSetRenderTargets(1, &r.back_target, FALSE, nullptr);
+}
+
+void HarvestScrubCapture(Renderer& r, FrameSlot& slot) {
+  if (!slot.scrub_pending) return;
+  slot.scrub_pending = false;
+  const ScrubCaptureCallback cb = g_scrub_capture_cb.load(std::memory_order_acquire);
+  if (!cb || !slot.scrub_readback || r.scrub_w == 0 || r.scrub_h == 0 || r.scrub_readback_bytes == 0) return;
+  if (slot.scrub_meta.width != r.scrub_w || slot.scrub_meta.height != r.scrub_h ||
+      slot.scrub_meta.dxgi_format != static_cast<uint32_t>(r.scrub_format)) {
+    return;
+  }
+  const D3D12_RANGE read_range{0, static_cast<SIZE_T>(r.scrub_readback_bytes)};
+  void* mapped = nullptr;
+  if (FAILED(slot.scrub_readback->Map(0, &read_range, &mapped)) || !mapped) return;
+  const size_t row_bytes = static_cast<size_t>(r.scrub_w) * 4u;
+  const size_t src_pitch = r.scrub_footprint.Footprint.RowPitch;
+  std::vector<uint8_t> raw(row_bytes * r.scrub_h);
+  const uint8_t* src = static_cast<const uint8_t*>(mapped) + r.scrub_footprint.Offset;
+  for (UINT y = 0; y < r.scrub_h; ++y) {
+    std::memcpy(raw.data() + static_cast<size_t>(y) * row_bytes, src + static_cast<size_t>(y) * src_pitch, row_bytes);
+  }
+  const D3D12_RANGE written{0, 0};
+  slot.scrub_readback->Unmap(0, &written);
+  cb(slot.scrub_meta, std::move(raw), row_bytes);
 }
 
 ImTextureID PictureId(const Renderer& r) {
@@ -974,7 +1143,7 @@ ImTextureID RamPreviewId(const Renderer& r) {
 }
 
 bool EnsureRamPreview(Renderer& r, UINT width, UINT height) {
-  if (width == 0 || height == 0) return false;
+  if (width == 0 || height == 0 || (width & 3u) != 0 || (height & 3u) != 0) return false;
   if (r.ram_preview && r.ram_preview_width == width && r.ram_preview_height == height) return true;
   if (r.ram_preview) {
     if (r.queue && r.fence && r.event) {
@@ -983,6 +1152,8 @@ bool EnsureRamPreview(Renderer& r, UINT width, UINT height) {
     }
     Release(r.ram_preview);
     for (FrameSlot& slot : r.slots) Release(slot.ram_preview_upload);
+    r.ram_preview_rows = 0;
+    r.ram_preview_row_bytes = 0;
     r.ram_preview_width = r.ram_preview_height = 0;
     r.ram_preview_tag = 0;
   }
@@ -994,7 +1165,7 @@ bool EnsureRamPreview(Renderer& r, UINT width, UINT height) {
   tex.Height = height;
   tex.DepthOrArraySize = 1;
   tex.MipLevels = 1;
-  tex.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  tex.Format = DXGI_FORMAT_BC1_UNORM;
   tex.SampleDesc.Count = 1;
   tex.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
   if (FAILED(r.device->CreateCommittedResource(&def_heap, D3D12_HEAP_FLAG_NONE, &tex,
@@ -1002,8 +1173,10 @@ bool EnsureRamPreview(Renderer& r, UINT width, UINT height) {
                                                IID_PPV_ARGS(&r.ram_preview)))) {
     return false;
   }
+  UINT num_rows = 0;
+  UINT64 row_bytes = 0;
   UINT64 upload_bytes = 0;
-  r.device->GetCopyableFootprints(&tex, 0, 1, 0, &r.ram_preview_footprint, nullptr, nullptr, &upload_bytes);
+  r.device->GetCopyableFootprints(&tex, 0, 1, 0, &r.ram_preview_footprint, &num_rows, &row_bytes, &upload_bytes);
   D3D12_HEAP_PROPERTIES up_heap{};
   up_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
   D3D12_RESOURCE_DESC buf{};
@@ -1025,13 +1198,17 @@ bool EnsureRamPreview(Renderer& r, UINT width, UINT height) {
     }
   }
   D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-  srv.Format = tex.Format;
+  srv.Format = DXGI_FORMAT_BC1_UNORM;
   srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-  srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  srv.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
+      D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0, D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1,
+      D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1);
   srv.Texture2D.MipLevels = 1;
   D3D12_CPU_DESCRIPTOR_HANDLE slot_cpu = r.texture_heap->GetCPUDescriptorHandleForHeapStart();
   slot_cpu.ptr += static_cast<SIZE_T>(kRamPreviewSlot) * r.texture_size;
   r.device->CreateShaderResourceView(r.ram_preview, &srv, slot_cpu);
+  r.ram_preview_rows = num_rows;
+  r.ram_preview_row_bytes = row_bytes;
   r.ram_preview_width = width;
   r.ram_preview_height = height;
   r.ram_preview_tag = 0;
@@ -1045,18 +1222,19 @@ void UploadRamPreview(Renderer& r, FrameSlot& slot) {
     pending = g_ram_preview_pending;
   }
   if (!pending.pixels || pending.width == 0 || pending.height == 0 || pending.tag == 0) return;
-  if (pending.pixels->size() < static_cast<size_t>(pending.width) * static_cast<size_t>(pending.height) * 4u) return;
+  const size_t expected = Bc1ByteSize(pending.width, pending.height);
+  if (expected == 0 || pending.pixels->size() < expected) return;
   if (!EnsureRamPreview(r, pending.width, pending.height) || !slot.ram_preview_upload) return;
   if (pending.tag == r.ram_preview_tag) return;
 
   void* mapped = nullptr;
   const D3D12_RANGE none{0, 0};
   if (FAILED(slot.ram_preview_upload->Map(0, &none, &mapped)) || !mapped) return;
-  const size_t src_row = static_cast<size_t>(pending.width) * 4u;
+  const size_t src_row = static_cast<size_t>(r.ram_preview_row_bytes);
   const uint8_t* from = pending.pixels->data();
   uint8_t* to = static_cast<uint8_t*>(mapped) + r.ram_preview_footprint.Offset;
   const size_t dst_pitch = r.ram_preview_footprint.Footprint.RowPitch;
-  for (uint32_t y = 0; y < pending.height; ++y) {
+  for (UINT y = 0; y < r.ram_preview_rows; ++y) {
     std::memcpy(to + static_cast<size_t>(y) * dst_pitch, from + static_cast<size_t>(y) * src_row, src_row);
   }
   slot.ram_preview_upload->Unmap(0, nullptr);
@@ -1813,7 +1991,9 @@ bool DrawFrame(IDXGISwapChain* swap) {
   // Pair the view with this back buffer before fence waits, readback and editor work.
   director::FrameArgs args;
   bool retain_picture = false;
+  director::ScrubCaptureRequest scrub_req;
   args.retain_picture = &retain_picture;
+  args.scrub_capture = &scrub_req;
   sl_tap::DrawnCamera(&args.drawn, 250);
   Renderer& r = g_renderer;
   IDXGISwapChain3* swap3 = nullptr;
@@ -1823,6 +2003,7 @@ bool DrawFrame(IDXGISwapChain* swap) {
   if (index >= r.buffers) return false;
   FrameSlot& slot = r.slots[index];
   if (!WaitForFence(r, slot.fence_value, 500)) return false;
+  HarvestScrubCapture(r, slot);
   ID3D12Resource* buffer = nullptr;
   if (FAILED(swap->GetBuffer(index, IID_PPV_ARGS(&buffer)))) return false;
 
@@ -1904,6 +2085,28 @@ bool DrawFrame(IDXGISwapChain* swap) {
     list->AddCallback(EndTile, &r);
     list->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
   }
+  bool capture_armed = false;
+  ScrubCaptureMeta capture_meta{};
+  r.scrub_active_slot = nullptr;
+  if (!taking && scrub_req.want && picture && !retain_picture && args.picture &&
+      EnsureScrubCapture(r, scrub_req.width, scrub_req.height, r.picture_format)) {
+    r.scrub_active_slot = &slot;
+    capture_armed = true;
+    capture_meta.doc_serial = scrub_req.doc_serial;
+    capture_meta.doc_revision = scrub_req.doc_revision;
+    capture_meta.camera_id = scrub_req.camera_id;
+    capture_meta.frame = scrub_req.frame;
+    capture_meta.width = r.scrub_w;
+    capture_meta.height = r.scrub_h;
+    capture_meta.dxgi_format = static_cast<uint32_t>(r.scrub_format);
+    auto* fg = ImGui::GetForegroundDrawList();
+    fg->AddCallback(BeginScrubRt, &r);
+    fg->PushClipRect(ImVec2(0, 0), ImVec2(static_cast<float>(r.scrub_w), static_cast<float>(r.scrub_h)), false);
+    fg->AddImage(args.picture, ImVec2(0, 0), ImVec2(args.width, args.height));
+    fg->PopClipRect();
+    fg->AddCallback(EndScrubRt, &r);
+    fg->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+  }
   const int64_t rendering = Now();
   ImGui::Render();
   double render_ms = Milliseconds(rendering, Now());
@@ -1936,6 +2139,7 @@ bool DrawFrame(IDXGISwapChain* swap) {
     r.list->SetDescriptorHeaps(1, &r.texture_heap);
     const int64_t recording = Now();
     ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), r.list);
+    r.scrub_active_slot = nullptr;
     render_ms += Milliseconds(recording, Now());
     Transition(r.list, buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
     if (picture) Transition(r.list, r.picture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1946,6 +2150,10 @@ bool DrawFrame(IDXGISwapChain* swap) {
       r.queue->Signal(r.fence, r.fence_value);
       slot.fence_value = r.fence_value;
       drawn = true;
+      if (capture_armed) {
+        slot.scrub_meta = capture_meta;
+        slot.scrub_pending = true;
+      }
     }
   }
   if (portrait || vehicle_preview) {
@@ -2321,10 +2529,14 @@ bool PackedVehiclePreviews(const uint8_t** data, size_t* size) {
   return true;
 }
 
-void SetRamPreviewFrame(std::shared_ptr<const std::vector<uint8_t>> rgba, uint32_t width, uint32_t height,
+void SetScrubCaptureCallback(ScrubCaptureCallback cb) {
+  g_scrub_capture_cb.store(cb, std::memory_order_release);
+}
+
+void SetRamPreviewFrame(std::shared_ptr<const std::vector<uint8_t>> bc1, uint32_t width, uint32_t height,
                         uint64_t tag) {
   std::lock_guard<std::mutex> lock(g_ram_preview_mutex);
-  g_ram_preview_pending = PendingRamPreview{std::move(rgba), width, height, tag};
+  g_ram_preview_pending = PendingRamPreview{std::move(bc1), width, height, tag};
 }
 
 void ClearRamPreviewFrame() {
