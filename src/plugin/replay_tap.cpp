@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "plugin/log.h"
+#include "plugin/vtable_probe.h"
 
 namespace bf6d::replay_tap {
 namespace {
@@ -221,8 +222,10 @@ bool Start(std::string* error) {
     return false;
   }
   if (g_swapped.load()) return true;
-  if (ReadWord(kManager) != kManagerTable) {
-    *error = "the state stream manager is not where it is expected (" + Hex(ReadWord(kManager)) + ")";
+  // The manager's own table: a table probe on it (the player's, or one put there by hand) keeps
+  // the game's aside, and the job description this tap changes is not part of the table.
+  if (vtable_probe::TableOf(kManager) != kManagerTable) {
+    *error = "the state stream manager is not where it is expected (" + Hex(vtable_probe::TableOf(kManager)) + ")";
     return false;
   }
   const uintptr_t held = ReadWord(kEndJobFunction);
@@ -354,6 +357,21 @@ std::vector<replay_take::Share> Shares() {
   std::lock_guard<std::mutex> lock(g_data);
   const replay_take::Tick* newest = g_take.FromEnd(0);
   return newest ? replay_take::Shares(*newest) : std::vector<replay_take::Share>();
+}
+
+bool WithTake(void (*use)(const replay_take::Take& take, void* context), void* context, std::string* error) {
+  std::lock_guard<std::mutex> control(g_control);
+  if (g_swapped.load()) {
+    *error = "the tap is on: turn it off first (replay tap off), a take is played once it is whole";
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(g_data);
+  if (g_take.ticks() == 0) {
+    *error = "the take is empty: record one first (replay tap on, then replay tap off)";
+    return false;
+  }
+  use(g_take, context);
+  return true;
 }
 
 bool Save(const std::wstring& path, uint64_t* bytes, std::string* error) {

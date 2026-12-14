@@ -44,6 +44,7 @@
 #include "plugin/record.h"
 #include "plugin/safe_point.h"
 #include "plugin/scratch_memory.h"
+#include "plugin/replay_player.h"
 #include "plugin/replay_tap.h"
 #include "plugin/sl_tap.h"
 #include "plugin/tweaks.h"
@@ -3169,6 +3170,93 @@ std::string SlTap(const Tokens& t) {
       .Done();
 }
 
+// replay load [all] | play [rate] | pause | seek <tick> | dry | inplace | reader | stop | unload | player: a
+// take of the tap's, put back onto the running world (plugin/replay_player.h). `play` shows the
+// take from its playhead on (a rate below 0 runs backwards), `pause` holds the moment, `seek`
+// shows a tick, `stop` gives every object its own transform back. `dry on`: the player looks and
+// counts and writes nothing. `inplace on`: a state the game wrote in the tick takes the take's
+// transform where it lies. `reader on`: objects at rest go through the game's reader (never for
+// an object the game writes: that ends the game). Both start off, so a take is looked at, not
+// shown, until one is switched on. `load all` keeps the objects that never change too.
+// `player` (and every other word) answers with the player's state.
+std::string ReplayPlayer(const Tokens& t) {
+  static const char kUsage[] =
+      "usage: replay load [all] | play [rate] | pause | seek <tick> | dry on|off | inplace on|off | reader on|off | stop | unload | player  (or: replay tap ...)";
+  const std::string& verb = t[1];
+  std::string error;
+  if (verb == "load" && (t.size() == 2 || (t.size() == 3 && t[2] == "all"))) {
+    if (!replay_player::Load(t.size() == 3, &error)) return protocol::Error(error);
+  } else if (verb == "play" && (t.size() == 2 || t.size() == 3)) {
+    float rate = 1;
+    if (t.size() == 3 && (!ParseNumber(t[2], &rate) || rate < -16 || rate > 16 || rate == 0)) {
+      return protocol::Error("the rate is takes a second: -16 to 16, not 0 (1 as recorded, below 0 backwards)");
+    }
+    if (!replay_player::Play(rate, &error)) return protocol::Error(error);
+  } else if (verb == "pause" && t.size() == 2) {
+    if (!replay_player::Pause(&error)) return protocol::Error(error);
+  } else if (verb == "seek" && t.size() == 3) {
+    float tick = 0;
+    if (!ParseNumber(t[2], &tick) || tick < 0) return protocol::Error("the tick to show: 0 is the take's first");
+    if (!replay_player::Seek(tick, &error)) return protocol::Error(error);
+  } else if (verb == "dry" && t.size() == 3 && (t[2] == "on" || t[2] == "off")) {
+    replay_player::SetDry(t[2] == "on");
+  } else if (verb == "inplace" && t.size() == 3 && (t[2] == "on" || t[2] == "off")) {
+    replay_player::SetInPlace(t[2] == "on");
+  } else if (verb == "reader" && t.size() == 3 && (t[2] == "on" || t[2] == "off")) {
+    replay_player::SetReader(t[2] == "on");
+  } else if (verb == "stop" && t.size() == 2) {
+    if (!replay_player::Stop(&error)) return protocol::Error(error);
+  } else if (verb == "unload" && t.size() == 2) {
+    if (!replay_player::Unload(&error)) return protocol::Error(error);
+  } else if (verb != "player" || t.size() != 2) {
+    return protocol::Error(kUsage);
+  }
+  const replay_player::State s = replay_player::Get();
+  return Reply()
+      .Bool("ok", true)
+      .Bool("supported", s.supported)
+      .Bool("loaded", s.loaded)
+      .Bool("installed", s.installed)
+      .Bool("playing", s.playing)
+      .Bool("dry", s.dry)
+      .Bool("in_place", s.in_place)
+      .Bool("reader", s.reader)
+      .Bool("at_end", s.at_end)
+      .Bool("failed", s.failed)
+      .Str("failure", s.failure)
+      .Bool("restored", s.restored)
+      .U64("objects", s.objects)
+      .U64("states", s.states)
+      .U64("ticks", s.ticks)
+      .U64("bytes", s.bytes)
+      .Raw("tick_seconds", Number(s.tick_seconds))
+      .Raw("load_ms", Number(s.load_ms))
+      .Raw("playhead", Number(s.playhead))
+      .Raw("rate", Number(s.rate))
+      .U64("game_ticks", s.game_ticks)
+      .U64("no_frame", s.no_frame)
+      .U64("busy", s.busy)
+      .U64("fed", s.fed)
+      .U64("feeds", s.feeds)
+      .U64("odd_returns", s.odd_returns)
+      .U64("written", s.written)
+      .U64("touched", s.touched)
+      .U64("wanted", s.wanted)
+      .U64("not_there", s.not_there)
+      .U64("other", s.other)
+      .U64("gone", s.gone)
+      .U64("orphans", s.orphans)
+      .U64("game_wrote", s.game_wrote)
+      .U64("last_fed", s.last_fed)
+      .U64("last_written", s.last_written)
+      .U64("waiting", s.waiting)
+      .U64("resting", s.resting)
+      .U64("frame_version", s.frame_version)
+      .Raw("ms_last", Number(s.ms_last))
+      .Raw("ms_worst", Number(s.ms_worst))
+      .Done();
+}
+
 // replay tap on | off | state | clear | repeat | ids [n] | budget <MB> | save <name>: the game's
 // replay recorder, listened to (plugin/replay_tap.h). Every tick it records is copied into a
 // take of the director's own, within a budget of memory. `repeat`: how much of the newest tick
@@ -3807,7 +3895,7 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "frame") return Frame(context, t);
   if (name == "setting") return Setting(t);
   if (name == "sltap") return SlTap(t);
-  if (name == "replay") return ReplayTap(context, t);
+  if (name == "replay") return t.size() > 1 && t[1] != "tap" ? ReplayPlayer(t) : ReplayTap(context, t);
   if (name == "input") return Input(t);
   if (name == "cursor") return CursorCommand(context, t);
   if (name == "load") return Load(context, t);

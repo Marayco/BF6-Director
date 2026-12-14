@@ -1858,6 +1858,44 @@ try {
     Check 'replay tap save: a name cannot leave the folder' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage: replay tap')
     $r = Tool cmd --pid $g.id replay tap off
     Check 'replay tap off: off while it was never on is fine' ($r.code -eq 0 -and $r.json.on -eq $false)
+
+    # replay player: a take put back onto the world needs the supported build's state streams, so
+    # in the stand-in nothing is loaded, nothing is installed and nothing is touched.
+    $r = Tool cmd --pid $g.id replay player
+    Check 'replay player: nothing loaded or installed in another program' ($r.code -eq 0 -and
+      $r.json.supported -eq $false -and $r.json.loaded -eq $false -and $r.json.installed -eq $false -and
+      $r.json.playing -eq $false -and $r.json.fed -eq 0 -and $r.json.written -eq 0)
+    # Regression (2026-12-14, the game died): a take's objects were handed to the game's reader by
+    # default. Both ways of writing start off; a take is only looked at until one is asked for.
+    Check 'replay player: neither way of writing is on by itself' ($r.code -eq 0 -and $r.json.reader -eq $false -and
+      $r.json.in_place -eq $false)
+    $r = Tool cmd --pid $g.id replay reader on
+    Check 'replay reader on: the reader is only used when asked for' ($r.code -eq 0 -and $r.json.reader -eq $true)
+    $r = Tool cmd --pid $g.id replay reader off
+    Check 'replay reader off: and no longer' ($r.code -eq 0 -and $r.json.reader -eq $false)
+    $r = Tool cmd --pid $g.id replay inplace on
+    Check 'replay inplace on: fresh states take the take''s transform' ($r.code -eq 0 -and $r.json.in_place -eq $true)
+    $r = Tool cmd --pid $g.id replay inplace off
+    Check 'replay inplace off: and no longer' ($r.code -eq 0 -and $r.json.in_place -eq $false)
+    $r = Tool cmd --pid $g.id replay play
+    Check 'replay play: refused outside the supported build' ($r.code -ne 0 -and "$($r.json.error)" -match '1\.0\.387\.51411')
+    $r = Tool cmd --pid $g.id replay seek 3
+    Check 'replay seek: refused outside the supported build' ($r.code -ne 0 -and "$($r.json.error)" -match '1\.0\.387\.51411')
+    $r = Tool cmd --pid $g.id replay load
+    Check 'replay load: refused outside the supported build' ($r.code -ne 0 -and "$($r.json.error)" -match '1\.0\.387\.51411')
+    $r = Tool cmd --pid $g.id replay play 0
+    Check 'replay play: a rate of 0 is refused' ($r.code -ne 0 -and "$($r.json.error)" -match 'rate')
+    $r = Tool cmd --pid $g.id replay sideways
+    Check 'replay: an unknown word is a usage error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage: replay load')
+    $r = Tool cmd --pid $g.id replay dry on
+    Check 'replay dry on: the player only looks' ($r.code -eq 0 -and $r.json.dry -eq $true)
+    $r = Tool cmd --pid $g.id replay dry off
+    Check 'replay dry off: and writes again' ($r.code -eq 0 -and $r.json.dry -eq $false)
+    $r = Tool cmd --pid $g.id replay stop
+    Check 'replay stop: stopping while nothing is shown is fine' ($r.code -eq 0 -and $r.json.installed -eq $false -and
+      $r.json.restored -eq $true)
+    $r = Tool cmd --pid $g.id replay unload
+    Check 'replay unload: nothing to let go is fine' ($r.code -eq 0 -and $r.json.loaded -eq $false)
     $r = Tool cmd --pid $g.id ui on
     Check 'ui: on twice is still on' ($r.code -eq 0 -and $r.json.visible -eq $true)
     $r = Tool cmd --pid $g.id ui off

@@ -83,6 +83,9 @@ void SetBudget(size_t bytes);
 bool Repeats(replay_take::Repeat* out);
 // What each id takes of the newest tick, the largest first.
 std::vector<replay_take::Share> Shares();
+// Hands the take to `use`, held still for as long as it runs. Only while the tap is off (a tick
+// must not wait for the reader) and only a take with a tick in it.
+bool WithTake(void (*use)(const replay_take::Take& take, void* context), void* context, std::string* error);
 // The take as a file (core/replay_take.h). Only while the tap is off: writing takes seconds.
 bool Save(const std::wstring& path, uint64_t* bytes, std::string* error);
 
