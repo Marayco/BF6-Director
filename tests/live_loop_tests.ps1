@@ -1831,6 +1831,33 @@ try {
     Check 'frame save depth: no file is left behind' ($shots -ne '' -and -not (Test-Path -LiteralPath (Join-Path $shots 'loop-depth.png')))
     $r = Tool cmd --pid $g.id sltap off
     Check 'sltap off: off while it was never on is fine' ($r.code -eq 0 -and $r.json.on -eq $false)
+
+    # replay tap: the tap on the game's replay recorder knows the supported build only too, so in
+    # the stand-in it stays off and its take stays empty.
+    $r = Tool cmd --pid $g.id replay tap state
+    Check 'replay tap state: off, not supported and empty in another program' ($r.code -eq 0 -and
+      $r.json.supported -eq $false -and $r.json.on -eq $false -and $r.json.recorder -eq $false -and
+      $r.json.ticks -eq 0 -and $r.json.seen -eq 0)
+    $r = Tool cmd --pid $g.id replay tap on
+    Check 'replay tap on: refused outside the supported build' ($r.code -ne 0 -and "$($r.json.error)" -match '1\.0\.387\.51411')
+    $r = Tool cmd --pid $g.id replay tap sideways
+    Check 'replay tap: an unknown word is a usage error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage: replay tap')
+    $r = Tool cmd --pid $g.id replay tap budget 64
+    Check 'replay tap budget: the take gets its budget' ($r.code -eq 0 -and $r.json.budget -eq 64MB)
+    $r = Tool cmd --pid $g.id replay tap budget 0
+    Check 'replay tap budget: none is refused' ($r.code -ne 0 -and "$($r.json.error)" -match 'megabytes')
+    $r = Tool cmd --pid $g.id replay tap repeat
+    Check 'replay tap repeat: an error with nothing to compare' ($r.code -ne 0 -and "$($r.json.error)" -match 'fewer than two')
+    $r = Tool cmd --pid $g.id replay tap ids
+    Check 'replay tap ids: none in an empty take' ($r.code -eq 0 -and $r.json.ids -eq 0)
+    $r = Tool cmd --pid $g.id replay tap save loop-take
+    Check 'replay tap save: an empty take is not written' ($r.code -ne 0 -and "$($r.json.error)" -match 'empty')
+    Check 'replay tap save: no file is left behind' ($shots -ne '' -and
+      -not (Test-Path -LiteralPath (Join-Path (Split-Path $shots) 'replays\loop-take.bf6take')))
+    $r = Tool cmd --pid $g.id replay tap save ..\\up
+    Check 'replay tap save: a name cannot leave the folder' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage: replay tap')
+    $r = Tool cmd --pid $g.id replay tap off
+    Check 'replay tap off: off while it was never on is fine' ($r.code -eq 0 -and $r.json.on -eq $false)
     $r = Tool cmd --pid $g.id ui on
     Check 'ui: on twice is still on' ($r.code -eq 0 -and $r.json.visible -eq $true)
     $r = Tool cmd --pid $g.id ui off

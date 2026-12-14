@@ -32,6 +32,7 @@
 #include "plugin/pipe_server.h"
 #include "plugin/safe_point.h"
 #include "plugin/scratch_memory.h"
+#include "plugin/replay_tap.h"
 #include "plugin/sl_tap.h"
 #include "plugin/tweaks.h"
 #include "plugin/vtable_probe.h"
@@ -100,6 +101,7 @@ DWORD WINAPI Worker(LPVOID) {
   lights::Init(context.build != nullptr);
   vehicles::Init(context.build != nullptr);
   sl_tap::Init(context.build != nullptr);
+  replay_tap::Init(context.build != nullptr);
   director::Init(context.build != nullptr);
   // Before the free camera: it comes on by itself within moments, and its first Block puts
   // the input hooks in.
@@ -120,7 +122,8 @@ DWORD WINAPI Worker(LPVOID) {
   // copy swapped in after this one puts its input hooks in only once its own probes are in.
   // The game's table of Streamline calls gets its own entries back once nothing draws.
   const bool picture_clean = overlay::Shutdown();
-  const bool tap_clean = sl_tap::Stop();
+  // The recorder's end-of-tick job gets the game's own function back the same way.
+  const bool tap_clean = sl_tap::Stop() & replay_tap::Stop();
   const bool window_clean = game_window::Shutdown();
   free_camera::Shutdown();
   const bool input_clean = game_input::Shutdown();

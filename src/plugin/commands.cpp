@@ -44,6 +44,7 @@
 #include "plugin/record.h"
 #include "plugin/safe_point.h"
 #include "plugin/scratch_memory.h"
+#include "plugin/replay_tap.h"
 #include "plugin/sl_tap.h"
 #include "plugin/tweaks.h"
 #include "plugin/vtable_probe.h"
@@ -3168,6 +3169,127 @@ std::string SlTap(const Tokens& t) {
       .Done();
 }
 
+// replay tap on | off | state | clear | repeat | ids [n] | budget <MB> | save <name>: the game's
+// replay recorder, listened to (plugin/replay_tap.h). Every tick it records is copied into a
+// take of the director's own, within a budget of memory. `repeat`: how much of the newest tick
+// says again what the one before said. `ids`: what each replay id takes of the newest tick.
+// `save` (tap off): the take as "replays\<name>.bf6take" next to the plugin.
+std::string ReplayTap(const Context& context, const Tokens& t) {
+  static const char kUsage[] =
+      "usage: replay tap on | off | state | clear | repeat | ids [n] | budget <MB> | save <name: letters, digits, - and _>";
+  if (t.size() < 3 || t[1] != "tap") return protocol::Error(kUsage);
+  const std::string& verb = t[2];
+  std::string error;
+  if (verb == "on" && t.size() == 3) {
+    if (!replay_tap::Start(&error)) return protocol::Error(error);
+  } else if (verb == "off" && t.size() == 3) {
+    if (!replay_tap::Stop()) return protocol::Error("a job may still lead into the plugin, so it stays mapped");
+  } else if (verb == "clear" && t.size() == 3) {
+    replay_tap::Clear();
+  } else if (verb == "budget" && t.size() == 4) {
+    float megabytes = 0;
+    if (!ParseNumber(t[3], &megabytes) || megabytes < 1 || megabytes > 8192) {
+      return protocol::Error("the budget is megabytes of memory, 1 to 8192");
+    }
+    replay_tap::SetBudget(static_cast<size_t>(megabytes) << 20);
+  } else if (verb == "repeat" && t.size() == 3) {
+    replay_take::Repeat r;
+    if (!replay_tap::Repeats(&r)) return protocol::Error("the take holds fewer than two ticks");
+    return Reply()
+        .Bool("ok", true)
+        .U64("records", r.records)
+        .U64("made", r.made)
+        .U64("matched", r.matched)
+        .U64("identical", r.identical)
+        .U64("payload_bytes", r.payload_bytes)
+        .U64("blob_bytes", r.blob_bytes)
+        .U64("matched_bytes", r.matched_bytes)
+        .U64("same_bytes", r.same_bytes)
+        .Done();
+  } else if (verb == "ids" && (t.size() == 3 || t.size() == 4)) {
+    float most = 20;
+    if (t.size() == 4 && (!ParseNumber(t[3], &most) || most < 1 || most > 1000)) {
+      return protocol::Error("how many ids: 1 to 1000");
+    }
+    const std::vector<replay_take::Share> shares = replay_tap::Shares();
+    std::string list = "[";
+    for (size_t i = 0; i < shares.size() && i < static_cast<size_t>(most); ++i) {
+      if (i) list += ",";
+      list += Reply()
+                  .Addr("id", shares[i].id)
+                  .U64("records", shares[i].records)
+                  .U64("made", shares[i].made)
+                  .U64("payload_bytes", shares[i].payload_bytes)
+                  .U64("blob_bytes", shares[i].blob_bytes)
+                  .Done();
+    }
+    return Reply().Bool("ok", true).U64("ids", shares.size()).Raw("largest", list + "]").Done();
+  } else if (verb == "save" && t.size() == 4 && SafeName(t[3])) {
+    const std::wstring folder = PluginFolder(context);
+    if (folder.empty()) return protocol::Error("the plugin's folder is not known");
+    const std::wstring replays = folder + L"replays";
+    CreateDirectoryW(replays.c_str(), nullptr);
+    const std::wstring path = replays + L"\\" + Widen(t[3]) + L".bf6take";
+    uint64_t bytes = 0;
+    if (!replay_tap::Save(path, &bytes, &error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Str("path", Narrow(path)).U64("bytes", bytes).Done();
+  } else if (verb != "state" || t.size() != 3) {
+    return protocol::Error(kUsage);
+  }
+  const replay_tap::State s = replay_tap::Get();
+  std::string refused = "{";
+  for (size_t i = 1; i < std::size(s.refused); ++i) {
+    if (!s.refused[i]) continue;
+    if (refused.size() > 1) refused += ",";
+    refused += "\"" + std::string(replay_take::Name(static_cast<replay_take::Copy>(i))) + "\":" + std::to_string(s.refused[i]);
+  }
+  refused += "}";
+  std::string base_refused = "{";
+  for (size_t i = 1; i < std::size(s.base_refused); ++i) {
+    if (!s.base_refused[i]) continue;
+    if (base_refused.size() > 1) base_refused += ",";
+    base_refused +=
+        "\"" + std::string(replay_take::Name(static_cast<replay_take::Copy>(i))) + "\":" + std::to_string(s.base_refused[i]);
+  }
+  base_refused += "}";
+  return Reply()
+      .Bool("ok", true)
+      .Bool("supported", s.supported)
+      .Bool("on", s.on)
+      .Bool("recorder", s.recorder)
+      .Raw("seconds", Number(s.seconds))
+      .U64("seen", s.seen)
+      .U64("kept", s.kept)
+      .Raw("refused", refused)
+      .U64("no_memory", s.no_memory)
+      .U64("ticks", s.ticks)
+      .U64("bytes", s.bytes)
+      .U64("budget", s.budget)
+      .U64("dropped", s.dropped)
+      .Bool("base", s.base)
+      .U64("base_objects", s.base_objects)
+      .U64("base_bytes", s.base_bytes)
+      .Raw("base_ms", Number(s.base_ms))
+      .Raw("base_refused", base_refused)
+      .U64("now_objects", s.now_objects)
+      .U64("now_bytes", s.now_bytes)
+      .U64("orphans", s.orphans)
+      .U64("blobless", s.blobless)
+      .U64("made", s.made)
+      .U64("ended", s.ended)
+      .Raw("first_time", Number(s.first_time))
+      .Raw("last_time", Number(s.last_time))
+      .U64("number", s.number)
+      .U64("records", s.records)
+      .U64("tick_bytes", s.tick_bytes)
+      .U64("torn", s.torn)
+      .U64("torn_ever", s.torn_ever)
+      .Raw("copy_ms", Number(s.copy_last))
+      .Raw("copy_ms_mean", Number(s.copy_mean))
+      .Raw("copy_ms_worst", Number(s.copy_worst))
+      .Done();
+}
+
 // setting get <group> <offset> <type> | setting set <group> <offset> <type> <value> |
 // setting restore <group> <offset> | setting restore all | setting list: any field of the
 // game's settings groups, by the group's name and the field's offset in its instance (see
@@ -3685,6 +3807,7 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "frame") return Frame(context, t);
   if (name == "setting") return Setting(t);
   if (name == "sltap") return SlTap(t);
+  if (name == "replay") return ReplayTap(context, t);
   if (name == "input") return Input(t);
   if (name == "cursor") return CursorCommand(context, t);
   if (name == "load") return Load(context, t);
