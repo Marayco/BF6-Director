@@ -2778,6 +2778,13 @@ bool AwaitingActorMarks() {
   return g_seek_settle.Waiting(now, worst);
 }
 
+// Whether the ruler is being dragged: by the person's mouse, or by `film playhead <frame> drag`, which
+// stands in for a mouse's drag in live checks (each such command counts as one for 300 ms).
+std::atomic<double> g_command_drag_until{0};
+bool RulerDragged() {
+  return (g_ui && g_ui->scrubbing()) || SteadySeconds() < g_command_drag_until.load(std::memory_order_relaxed);
+}
+
 // Rewinding a detonation replaces its vehicle. A just-spawned aircraft
 // starts on the ground. Keep the timeline at the requested frame while
 // the replacement settles. Never wait on a failed spawn indefinitely.
@@ -2898,7 +2905,7 @@ uint64_t FollowVehicles() {
         const int64_t rested = std::chrono::duration_cast<std::chrono::nanoseconds>(at - state.moved_at).count();
         // A video being made steps the film itself, a frame at a time: it plays, for this.
         const bool was = state.wrecked;
-        const bool dragging = g_ui && g_ui->scrubbing() && !g_doc->playing();
+        const bool dragging = RulerDragged() && !g_doc->playing();
         state.wrecked = WreckWanted(cues, frame, playing, state.wrecked, rested, dragging);
         if (state.wrecked) g_rebuilding.erase(item.id);
         if (was && !state.wrecked && tracks && TrackOf(*tracks, item.id) && !g_exporting.load())
@@ -2909,9 +2916,7 @@ uint64_t FollowVehicles() {
         }
         const double age = ExplosionAgeSeconds(cues, frame, fps);
         if (state.wrecked) {
-          if (playing || (!dragging && rested >= kCueRestNs)) {
-            state.settled_age = age;
-          }
+          state.settled_age = SettledBlastAge(state.settled_age, age, playing, dragging, rested);
         } else {
           state.settled_age = -1.0;
         }
@@ -6568,9 +6573,10 @@ void SetLookingThrough(bool on) {
   Apply();
 }
 
-bool SetPlayhead(int frame, std::string* error) {
+bool SetPlayhead(int frame, std::string* error, bool as_drag) {
   std::lock_guard<std::mutex> lock(g_mutex);
   Ensure();
+  if (as_drag) g_command_drag_until.store(SteadySeconds() + 0.3, std::memory_order_relaxed);
   if (frame < 0 || frame >= g_doc->shot().length) {
     *error = "the film is " + std::to_string(g_doc->shot().length) + " frames long";
     return false;

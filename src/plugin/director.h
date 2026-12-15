@@ -225,7 +225,8 @@ struct State {
   std::vector<KeyEase> eases;  // how each of them is come to and left
 };
 State Get();
-bool SetPlayhead(int frame, std::string* error);
+// s_drag: as a drag of the ruler by the mouse would (for 300 ms), which holds a blast from going back.
+bool SetPlayhead(int frame, std::string* error, bool as_drag = false);
 bool Play(std::string* error);
 bool Unkey(int frame, std::string* error);
 bool MoveKey(int from, int to, std::string* error);

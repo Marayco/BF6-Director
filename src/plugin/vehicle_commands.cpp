@@ -9,6 +9,7 @@
 #include "core/protocol.h"
 #include "core/vehicle_kinds.h"
 #include "plugin/director.h"
+#include "plugin/drawn_pins.h"
 #include "plugin/drive_commands.h"
 #include "plugin/fly.h"
 #include "plugin/ground.h"
@@ -142,9 +143,27 @@ std::string Vehicle(const Tokens& t) {
   const std::string usage =
       "usage: vehicle kinds [words] | vehicle state | vehicle followers | vehicle follower <address> "
       "pause|resume|start|stop | vehicle event <item> destroy|selfdestruct|enable|disable|0x<hash> | "
-      "vehicle quiet on|off|state | vehicle drive state|tilt|glide|reread";
+      "vehicle quiet on|off|state | vehicle pin on|off|state | vehicle drive state|tilt|glide|reread";
   if (t.size() < 2) return protocol::Error(usage);
   if (t[1] == "drive") return drive_commands::Vehicle(t);
+  // The film's pose handed to the game for a vehicle's drawn body (plugin/drawn_pins.h). Off for the
+  // census and the recorder's player, which stand on the same calls.
+  if (t[1] == "pin" && t.size() == 3 && (t[2] == "on" || t[2] == "off" || t[2] == "state")) {
+    if (t[2] != "state") drawn_pins::Enable(t[2] == "on");
+    const drawn_pins::State state = drawn_pins::Get();
+    return Reply()
+        .Bool("ok", true)
+        .Bool("supported", state.supported)
+        .Bool("enabled", state.enabled)
+        .Bool("holding", state.holding)
+        .U64("pins", static_cast<uint64_t>(state.pins))
+        .U64("given", state.given)
+        .U64("refused", state.refused)
+        .Raw("behind", Number(state.behind))
+        .Raw("turn_off", Number(state.turn_off))
+        .Str("note", state.note)
+        .Done();
+  }
   if (t[1] == "quiet" && t.size() == 3 && (t[2] == "on" || t[2] == "off" || t[2] == "state")) {
     if (t[2] != "state") vehicles::SetQuiet(t[2] == "on");
     const vehicles::State state = vehicles::Get();

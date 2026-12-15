@@ -74,8 +74,13 @@ void ViewToo(bool take);
 bool Stop(std::string* error);
 // Lets the take go. Refused while it is recorded or shown.
 bool Drop(std::string* error);
-// Recording or showing: the calls pass through the plugin.
+// Recording, showing or kept (KeepCalls): the calls pass through the plugin.
 bool On();
+// Keeps the calls passing through the plugin while no take is recorded or shown, for the vehicles'
+// pins (plugin/drawn_pins.h), which are given their rows in the same call; or lets them go again
+// (they stay while a take is recorded or shown). False with why when they cannot be had (the census
+// or the recorder's player stands on them).
+bool KeepCalls(bool wanted, std::string* error);
 // Which take it is: another number with every take that is begun or let go. Whoever keeps a place for
 // a take (the film) knows by it that the take is still the one.
 uint64_t Generation();

@@ -492,7 +492,7 @@ bool Install(std::string* error) {
     return false;
   }
   if (scene_take::On()) {
-    *error = "a take of the scene is on the transform stream's calls: scene end or scene stop first";
+    *error = "a take of the scene or the vehicles' pins are on the transform stream's calls: scene end, scene stop or vehicle pin off first";
     return false;
   }
   if (!g_loaded && !LoadLocked(false, error)) return false;

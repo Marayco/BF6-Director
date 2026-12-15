@@ -53,14 +53,47 @@ void APlayingFilmActsAtOnceAStandingOneAfterARest() {
   CHECK(WreckWanted(cues, 150, false, false, kCueRestNs));   // rested: wrecked
   CHECK(WreckWanted(cues, 50, false, true, kCueRestNs - 1));   // crossing back briefly keeps the frozen wreck
   CHECK(WreckWanted(cues, 99.9, false, true, 0));
-  CHECK(!WreckWanted(cues, 50, false, true, kCueRestNs));
+  // Back to before it costs seconds (the wreck is taken away and the vehicle made again): only after
+  // the longer rest, so a row of steps backwards is one of them.
+  CHECK(WreckWanted(cues, 50, false, true, kCueRestNs));
+  CHECK(WreckWanted(cues, 50, false, true, kCueRewindRestNs - 1));
+  CHECK(!WreckWanted(cues, 50, false, true, kCueRewindRestNs));
   CHECK(WreckWanted(cues, 150, false, true, 0));         // nothing changes: it stays a wreck
   CHECK(!WreckWanted(cues, 50, false, false, 0));        // and whole stays whole
-  // Pausing mid-drag must neither destroy the car nor rewind a frozen burst.
-  CHECK(!WreckWanted(cues, 150, false, false, kCueRestNs * 20, true));
-  CHECK(WreckWanted(cues, 50, false, true, kCueRestNs * 20, true));
+  // Under a drag of the ruler the blast follows the playhead forwards, at once (the person scrubs
+  // slowly to see it happen), and is never taken back before the drag ends.
+  CHECK(WreckWanted(cues, 150, false, false, 0, true));
+  CHECK(WreckWanted(cues, 100, false, false, 0, true));
+  CHECK(!WreckWanted(cues, 99, false, false, kCueRestNs * 20, true));
+  CHECK(WreckWanted(cues, 50, false, true, kCueRewindRestNs * 20, true));
   CHECK(WreckWanted(cues, 150, true, false, 0, true));
   CHECK(!WreckWanted(cues, 50, true, true, 0, true));
+}
+
+// The moment of its blast a wreck is held at follows the playhead forwards (at once under a drag,
+// after the short rest otherwise) and goes back only when the playhead has rested the longer time
+// with no drag: going back means blowing the vehicle up anew. Fails if a slow drag through a blast
+// shows nothing of it until the mouse is let go, or if every step backwards starts a rebuild.
+void ABlastFollowsTheScrubForwardsAndGoesBackOnlyAtRest() {
+  // Playing: where the film is.
+  CHECK(SettledBlastAge(0.5, 0.7, true, false, 0) == 0.7);
+  CHECK(SettledBlastAge(0.5, 0.2, true, false, 0) == 0.2);
+  // Just wrecked (none settled yet): the playhead's moment once it rested, at once under a drag.
+  CHECK(SettledBlastAge(-1.0, 0.3, false, false, 0) == -1.0);
+  CHECK(SettledBlastAge(-1.0, 0.3, false, false, kCueRestNs) == 0.3);
+  CHECK(SettledBlastAge(-1.0, 0.3, false, true, 0) == 0.3);
+  // Forwards under a drag: every move.
+  CHECK(SettledBlastAge(0.30, 0.32, false, true, 0) == 0.32);
+  // Forwards by steps (no drag): after the short rest.
+  CHECK(SettledBlastAge(0.30, 0.32, false, false, kCueRestNs - 1) == 0.30);
+  CHECK(SettledBlastAge(0.30, 0.32, false, false, kCueRestNs) == 0.32);
+  // Backwards: never under a drag, and without one only after the long rest.
+  CHECK(SettledBlastAge(0.50, 0.40, false, true, kCueRewindRestNs * 10) == 0.50);
+  CHECK(SettledBlastAge(0.50, 0.40, false, false, kCueRestNs) == 0.50);
+  CHECK(SettledBlastAge(0.50, 0.40, false, false, kCueRewindRestNs - 1) == 0.50);
+  CHECK(SettledBlastAge(0.50, 0.40, false, false, kCueRewindRestNs) == 0.40);
+  // The same moment stays.
+  CHECK(SettledBlastAge(0.50, 0.50, false, true, 0) == 0.50);
 }
 
 // Jet at 557, Marauder at 589. A seek to 591 used to fire the
@@ -281,6 +314,7 @@ int main() {
   NamesRoundTrip();
   AWreckFromTheCuesFrameOn();
   APlayingFilmActsAtOnceAStandingOneAfterARest();
+  ABlastFollowsTheScrubForwardsAndGoesBackOnlyAtRest();
   OverlappingBurstsSeekInFilmOrder();
   ReconstructionHonorsEachIgnition();
   StallsCannotAgeAnUnrenderedBurst();

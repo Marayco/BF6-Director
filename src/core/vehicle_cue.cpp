@@ -37,10 +37,20 @@ bool WreckedAt(const std::vector<VehicleCue>& cues, double frame) {
 
 bool WreckWanted(const std::vector<VehicleCue>& cues, double frame, bool playing, bool was_wrecked,
                  int64_t rested_ns, bool dragging) {
-  // Keep the old exposure frozen through a drag. Removing even one wreck
-  // would force the entire group to be recreated if the cursor turns back.
-  if (!playing && (dragging || rested_ns < kCueRestNs)) return was_wrecked;
-  return WreckedAt(cues, frame);
+  const bool at = WreckedAt(cues, frame);
+  if (playing || at == was_wrecked) return at;
+  // Forwards the blast only has to happen: at once under a drag of the ruler (the person scrubs
+  // slowly to see it), after a short rest otherwise.
+  if (at) return dragging || rested_ns >= kCueRestNs;
+  // Backwards the wreck is taken away and the vehicle made again, and its whole group with it: never
+  // in the middle of a drag, and only once the playhead rested the longer time.
+  return dragging || rested_ns < kCueRewindRestNs;
+}
+
+double SettledBlastAge(double settled, double age, bool playing, bool dragging, int64_t rested_ns) {
+  if (playing) return age;
+  if (age >= settled) return dragging || rested_ns >= kCueRestNs ? age : settled;
+  return !dragging && rested_ns >= kCueRewindRestNs ? age : settled;
 }
 
 int FirstExplodeFrame(const std::vector<VehicleCue>& cues) {

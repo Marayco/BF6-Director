@@ -1282,7 +1282,26 @@ try {
   Check 'actor shift: frames are a number' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
   $r = Tool cmd --pid $b.id actor recast 4660 0
   Check 'actor recast: no actor, no new kind' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor 4660')
-  # An actor's weapon (2026-12-14): the film's choice is refused for an actor it does not have, and
+  # The vehicles' pins (2026-12-14): outside the game nothing is pinned and the game's calls are not
+# taken; the switch answers both ways. And a playhead moved as a drag of the ruler is taken.
+$r = Tool cmd --pid $b.id vehicle pin state
+Check 'vehicle pin: answers outside the game with nothing pinned and no call taken' ($r.code -eq 0 -and $r.json.ok -eq $true -and
+  $r.json.pins -eq 0 -and $r.json.holding -eq $false -and $r.json.given -eq 0 -and $r.json.refused -eq 0)
+$r = Tool cmd --pid $b.id vehicle pin off
+Check 'vehicle pin off: switched off' ($r.code -eq 0 -and $r.json.enabled -eq $false -and $r.json.pins -eq 0)
+$r = Tool cmd --pid $b.id vehicle pin on
+Check 'vehicle pin on: asked for again, and still nothing held outside the game' ($r.code -eq 0 -and $r.json.holding -eq $false)
+$r = Tool cmd --pid $b.id vehicle pin sideways
+Check 'vehicle pin: an unknown word is a usage error' ($r.code -ne 0 -and "$($r.json.error)" -match 'vehicle pin on\|off\|state')
+$playheadWas = (Tool cmd --pid $b.id film state).json.playhead
+$r = Tool cmd --pid $b.id film playhead 7 drag
+$after = (Tool cmd --pid $b.id film state).json.playhead
+Check 'film playhead <frame> drag: moves the playhead as a drag of the ruler does' ($r.code -eq 0 -and $after -eq 7)
+$r = Tool cmd --pid $b.id film playhead 7 shove
+Check 'film playhead: a word that is not drag is a usage error' ($r.code -ne 0)
+$null = Tool cmd --pid $b.id film playhead $playheadWas
+
+# An actor's weapon (2026-12-14): the film's choice is refused for an actor it does not have, and
   # outside the game the weapons answer without touching anything.
   $r = Tool cmd --pid $b.id actor weapon 4660
   Check 'actor weapon: no reading of an actor the film does not have' ($r.code -ne 0 -and "$($r.json.error)" -match 'no actor 4660')

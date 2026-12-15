@@ -1886,9 +1886,9 @@ std::string FilmCommand(const Tokens& t) {
   } else if (verb == "unkey" && t.size() == 3) {
     if (!ParseFrame(t[2], &a)) return protocol::Error("not a frame: " + t[2]);
     done = director::Unkey(a, &error);
-  } else if (verb == "playhead" && t.size() == 3) {
+  } else if (verb == "playhead" && (t.size() == 3 || (t.size() == 4 && t[3] == "drag"))) {
     if (!ParseFrame(t[2], &a)) return protocol::Error("not a frame: " + t[2]);
-    done = director::SetPlayhead(a, &error);
+    done = director::SetPlayhead(a, &error, t.size() == 4);
   } else if (verb == "play" && t.size() == 2) {
     done = director::Play(&error);
   } else if (verb == "play" && t.size() == 3 && (t[2] == "cinematic" || t[2] == "start")) {

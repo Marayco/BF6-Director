@@ -123,7 +123,7 @@ void SpinAndBlastFollowTheFilm() {
   CHECK(heli.cues.empty() && PlaybackCues(heli, original.get()).empty());
   CHECK(!WreckedAt(impactCues, hit - 0.01) && WreckedAt(impactCues, hit));
   CHECK(WreckWanted(impactCues, 1452, false, false, kCueRestNs));
-  CHECK(!WreckWanted(impactCues, hit - 1, false, true, kCueRestNs));
+  CHECK(!WreckWanted(impactCues, hit - 1, false, true, kCueRewindRestNs));
   CHECK_NEAR(ExplosionAgeSeconds(impactCues, hit + 60, 60), 1, 1e-6);
   CHECK_NEAR(TrackAt(*spin, hit).position[1], kVehicleRest + kSpinOutClearance, 1e-4);
   CHECK(TrackAt(*spin, hit).position[1] > kVehicleRest + 0.5f);

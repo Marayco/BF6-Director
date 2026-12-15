@@ -1,5 +1,7 @@
 #include "plugin/scene_take.h"
 
+#include "plugin/drawn_pins.h"
+
 #include <windows.h>
 
 #include <intrin.h>
@@ -52,6 +54,8 @@ bool g_supported = false;
 std::mutex g_control;                 // the commands, one at a time
 bool g_installed = false;             // under g_control: the three calls pass through the plugin
 std::atomic<bool> g_hooked{false};    // the same, for the others that stand on those calls to ask
+bool g_keep_calls = false;            // under g_control: the calls stay the plugin's for the pins (KeepCalls)
+bool g_unended = false;               // under g_control: a recording was begun and End has not been asked
 bool g_own_probe = false;
 bool g_own_main_probe = false;
 uintptr_t g_main = 0;
@@ -168,16 +172,20 @@ int64_t OnSet(int64_t main, int64_t value, int64_t data, int64_t a4) {
   vtable_probe::Inside inside;
   Entered entered;
   const int mode = g_mode.load(std::memory_order_acquire);
-  if (mode != kOff && data) {
+  const bool pins = drawn_pins::Any();
+  if ((mode != kOff || pins) && data) {
     alignas(16) uint8_t rows[write_take::kRowsSize];
+    // A vehicle of the film's is drawn at the film's pose (plugin/drawn_pins.h): its rows are the
+    // pin's from here on, for the recording too (a take keeps what was drawn).
+    const bool pinned = pins && drawn_pins::Give(from, HandleOf(value), static_cast<uint64_t>(data), rows);
     if (mode == kRecording) {
-      if (ReadGuarded(static_cast<uint64_t>(data), rows, sizeof(rows))) {
+      if (pinned || ReadGuarded(static_cast<uint64_t>(data), rows, sizeof(rows))) {
         g_take->Set(g_tick.load(std::memory_order_relaxed), HandleOf(value), rows);
       } else {
         g_unreadable.fetch_add(1, std::memory_order_relaxed);
       }
-    } else if (g_rest.load(std::memory_order_relaxed)) {
-      // Nothing of the take is shown now.
+    } else if (mode != kShowing || g_rest.load(std::memory_order_relaxed)) {
+      // Nothing of a take is shown now.
     } else if (from >= kViewFrom && from < kViewTo && !g_view_too.load(std::memory_order_relaxed)) {
       g_view_left.fetch_add(1, std::memory_order_relaxed);
     } else if (const uint8_t* had = g_take->SetAt(HandleOf(value), g_shown.load(std::memory_order_relaxed))) {
@@ -185,6 +193,7 @@ int64_t OnSet(int64_t main, int64_t value, int64_t data, int64_t a4) {
       g_given_sets.fetch_add(1, std::memory_order_relaxed);
       return reinterpret_cast<Fn>(kSet)(main, value, reinterpret_cast<int64_t>(rows), a4);
     }
+    if (pinned) return reinterpret_cast<Fn>(kSet)(main, value, reinterpret_cast<int64_t>(rows), a4);
   }
   return reinterpret_cast<Fn>(kSet)(main, value, data, a4);
 }
@@ -308,9 +317,24 @@ bool Uninstall() {
   return g_inside.load(std::memory_order_acquire) == 0;
 }
 
+// The calls are given back unless the pins keep them (KeepCalls). True once they are the game's own,
+// or kept.
+bool Release() { return g_keep_calls ? true : Uninstall(); }
+
 // A recording that ended by itself still has the calls: give them back.
 void Tidy() {
-  if (g_installed && g_mode.load(std::memory_order_acquire) == kOff) Uninstall();
+  if (g_installed && g_mode.load(std::memory_order_acquire) == kOff) {
+    Release();
+    g_unended = false;
+  }
+}
+
+// With the mode off: true once no call of the game's that could still hold the take is inside. The
+// calls may be the plugin's all along (the pins keep them), so one is inside now and then for a
+// moment; whichever comes in after the mode went off does not touch the take.
+bool Quiet() {
+  for (int waited = 0; waited < 2000 && g_inside.load(std::memory_order_acquire) > 0; ++waited) Sleep(0);
+  return g_inside.load(std::memory_order_acquire) == 0;
 }
 
 bool Show(std::string* error) {
@@ -345,7 +369,7 @@ bool StopLocked(std::string* error) {
   int expected = kShowing;
   g_mode.compare_exchange_strong(expected, kOff, std::memory_order_acq_rel);
   Finish(kAsked);
-  if (!Uninstall()) {
+  if (!Release()) {
     *error = "a call of the game's is still inside the plugin";
     return false;
   }
@@ -380,7 +404,7 @@ bool Record(size_t budget, double most_seconds, std::string* error) {
     *error = "a take is being recorded or shown: scene end or scene stop first";
     return false;
   }
-  if (g_inside.load(std::memory_order_acquire) > 0) {
+  if (!Quiet()) {
     *error = "a call of the game's is still inside the plugin";
     return false;
   }
@@ -390,7 +414,7 @@ bool Record(size_t budget, double most_seconds, std::string* error) {
   g_take = new (std::nothrow) Take(kHandles, budget);
   g_generation.fetch_add(1, std::memory_order_release);
   if (!g_take) {
-    Uninstall();
+    Release();
     *error = "no memory for a take";
     return false;
   }
@@ -409,6 +433,7 @@ bool Record(size_t budget, double most_seconds, std::string* error) {
     g_head.Reset(0, 0);
     QueryPerformanceCounter(&g_started);
   }
+  g_unended = true;
   g_mode.store(kRecording, std::memory_order_release);
   log::Line("scene take: recording (at most %zu MB%s); the game's transforms and parts pass through", budget >> 20,
             most_seconds > 0 ? ", timed" : "");
@@ -418,12 +443,15 @@ bool Record(size_t budget, double most_seconds, std::string* error) {
 bool End(std::string* error) {
   std::lock_guard<std::mutex> control(g_control);
   const bool was_recording = g_mode.load(std::memory_order_acquire) == kRecording;
-  if (!was_recording && !(g_installed && g_mode.load(std::memory_order_acquire) == kOff)) {
+  // (A recording that ended by itself, full or timed, is ended here too. The calls being the plugin's
+  // says nothing of it since the pins may keep them: g_unended does.)
+  if (!was_recording && !(g_unended && g_take && g_mode.load(std::memory_order_acquire) == kOff)) {
     *error = "no take is being recorded";
     return false;
   }
+  g_unended = false;
   Finish(kAsked);
-  if (!Uninstall()) {
+  if (!Release()) {
     *error = "a call of the game's is still inside the plugin";
     return false;
   }
@@ -501,7 +529,7 @@ bool Stop(std::string* error) {
 bool Drop(std::string* error) {
   std::lock_guard<std::mutex> control(g_control);
   Tidy();
-  if (g_mode.load(std::memory_order_acquire) != kOff || g_inside.load(std::memory_order_acquire) > 0) {
+  if (g_mode.load(std::memory_order_acquire) != kOff || !Quiet()) {
     *error = "the take is being recorded or shown: scene end or scene stop first";
     return false;
   }
@@ -551,8 +579,28 @@ State Get() {
   return state;
 }
 
+bool KeepCalls(bool wanted, std::string* error) {
+  std::lock_guard<std::mutex> control(g_control);
+  if (!g_supported) {
+    *error = "the supported build's transform stream is needed";
+    return false;
+  }
+  if (wanted) {
+    if (!Install(error)) return false;
+    g_keep_calls = true;
+    return true;
+  }
+  g_keep_calls = false;
+  if (g_mode.load(std::memory_order_acquire) == kOff && !Uninstall()) {
+    *error = "a call of the game's is still inside the plugin";
+    return false;
+  }
+  return true;
+}
+
 void Shutdown() {
   std::lock_guard<std::mutex> control(g_control);
+  g_keep_calls = false;
   std::string ignored;
   StopLocked(&ignored);
 }

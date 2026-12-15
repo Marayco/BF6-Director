@@ -27,6 +27,8 @@
 #include "core/vehicle_engine.h"
 #include "core/vehicle_keeper.h"
 #include "core/vehicle_spawner.h"
+#include "core/drawn_pose.h"
+#include "plugin/drawn_pins.h"
 #include "plugin/ground.h"
 #include "plugin/log.h"
 #include "plugin/playback_trace.h"
@@ -50,6 +52,13 @@ constexpr uintptr_t kClientVehicleList = 0x14994C830 + 0x78;
 constexpr uintptr_t kClientVehicleLink = 0x98;
 constexpr uintptr_t kClientVehicleBody = 0x288;
 constexpr uintptr_t kClientBodyTable = 0x1488B3FA8;
+// What the game draws of a client vehicle is an object of its transform stream (plugin/drawn_pins.h).
+// The vehicle's components that hang on that object name it (measured live 2026-12-14 on a Marauder,
+// a Little Bird, an F-16 and a Flyer 60: each has one to five of them, all naming the one object).
+constexpr uintptr_t kClientComponents = 0x68;     // [it]: count byte at +8, 32-byte entries from +0x10, the component at an entry's +0x10
+constexpr uintptr_t kClientPartTable = 0x1485EE9C8;
+constexpr uintptr_t kPartDrawnOn = 0xF28;         // u32: the drawn object's handle + 2
+constexpr double kPinLookEvery = 0.25;   // its drawn object is looked up again this often
 constexpr uintptr_t kVehicleData = 0x40;       // shared by the server and client copies
 constexpr uintptr_t kVehicleInstance = 0x5C;  // replicated instance ID, same offset on both copies
 constexpr uintptr_t kServerSoldier = 0x148643910;    // ServerSPAICharacterEntity
@@ -582,6 +591,13 @@ struct Record : VehicleFight {
   float lag_ms = 0;
   uint64_t posed_epoch = 0;
   bool posed = false;
+  // What the game draws of it (PinDrawn): the server vehicle it was looked up for, its handle in the
+  // transform stream (PinTable::kNoHandle while not found) and when it is looked up again.
+  // A handle is taken only once two looks a quarter of a second apart name the same one, for the
+  // vehicle as it was made this time (pin_made = made_at), and never while it is young.
+  PinChoice pin;
+  uint32_t pin_handle = PinTable::kNoHandle;   // what is in the pins' table for it now
+  double pin_next = 0;
   bool read = false;                      // read_at and read_turn hold what the game had
   float read_at[3] = {0, 0, 0};
   float read_turn[4] = {0, 0, 0, 1};
@@ -922,6 +938,80 @@ bool WriteParamFloat(uintptr_t body, const MachineParam& param, float value, boo
   return wrote;
 }
 
+// The client copy of a server vehicle: the one of the same data with the same replicated instance id.
+uintptr_t ClientTwinOf(uintptr_t server) {
+  uint32_t instance = 0;
+  const uintptr_t data = Word(server + kVehicleData);
+  if (!data || !ReadAt(server + kVehicleInstance, &instance) || !instance) return 0;
+  uintptr_t link = Word(kClientVehicleList);
+  for (int i = 0; i < 256 && Plausible(link); ++i) {
+    const uintptr_t client = link - kClientVehicleLink;
+    uint32_t id = 0;
+    if (IsA(client, kClientVehicleTable) && ReadAt(client + kVehicleInstance, &id) && id == instance &&
+        Word(client + kVehicleData) == data) {
+      return client;
+    }
+    link = Word(link);
+  }
+  return 0;
+}
+
+// The handle of what the game draws of a client vehicle, as its part components name it; kNoHandle
+// when it has none, or when they do not agree.
+uint32_t DrawnHandleOf(uintptr_t client) {
+  const uintptr_t list = Word(client + kClientComponents);
+  uint8_t count = 0;
+  if (!Plausible(list) || !ReadAt(list + 8, &count)) return PinTable::kNoHandle;
+  uint32_t found = PinTable::kNoHandle;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uintptr_t part = Word(list + 0x10 + i * 32 + 0x10);
+    if (!Plausible(part) || !IsA(part, kClientPartTable)) continue;
+    uint32_t named = 0;
+    if (!ReadAt(part + kPartDrawnOn, &named) || named < 2 || named == PinTable::kNoHandle) continue;
+    if (found != PinTable::kNoHandle && found != named - 2) return PinTable::kNoHandle;
+    found = named - 2;
+  }
+  return found;
+}
+
+// What the game draws of the record's vehicle is the game's own again, at once: it is being wrecked,
+// taken away or made anew, or is on no drive any more.
+void Unpin(Record* record) {
+  if (record->pin_handle != PinTable::kNoHandle) drawn_pins::Drop(record->pin_handle);
+  record->pin_handle = PinTable::kNoHandle;
+  record->pin.Forget();
+  record->pin_next = 0;
+}
+
+// The vehicle is drawn at `pose` from now on: what the game draws of it is pinned there
+// (plugin/drawn_pins.h), whatever its client copy has caught up with. Never a young vehicle (the game
+// is still setting it up, and its client copy may name the object of the vehicle before it), and its
+// drawn object only once two looks name the same one.
+void PinDrawn(Record* record, uintptr_t server, const Pose& pose, double now) {
+  if (!server || !drawn_pins::Enabled() || record->destroyed) {
+    Unpin(record);
+    return;
+  }
+  if (now >= record->pin_next) {
+    record->pin_next = now + kPinLookEvery;
+    const uintptr_t client = ClientTwinOf(server);
+    const uint32_t settled =
+        record->pin.Look(record->made_at, now - record->made_at, client ? DrawnHandleOf(client) : PinTable::kNoHandle);
+    if (settled != record->pin_handle) {
+      if (record->pin_handle != PinTable::kNoHandle) drawn_pins::Drop(record->pin_handle);
+      record->pin_handle = settled;
+      if (settled != PinTable::kNoHandle) {
+        log::Line("vehicles: item %d: drawn as object %u of the transform stream (client %p): pinned to the film's pose",
+                  record->item, settled, reinterpret_cast<void*>(client));
+      }
+    }
+  }
+  if (record->pin_handle == PinTable::kNoHandle) return;
+  DrawnPose drawn;
+  for (int i = 0; i < 3; ++i) drawn.position[i] = pose.position[i];
+  for (int i = 0; i < 4; ++i) drawn.turn[i] = pose.turn[i];
+  drawn_pins::Put(record->pin_handle, drawn);
+}
 // Resolve the exact rendered twin. Crafted and level-owned helicopters can share a model or a
 // position; the replicated instance and the shared vehicle data identify the one the film owns.
 void DriveClientRotors(Record* record, uintptr_t server, float rpm, double now) {
@@ -1283,6 +1373,7 @@ void ClearExplosionEmitters() {
 // 2026-12-09: a removal that faulted or found no spawner answered as one that took it away, and the
 // stuck rule said "taken away"). `why`, when given, is the reason of one that did not end cleanly.
 VehicleRemoval Remove(Record* record, std::string* why = nullptr) {
+  Unpin(record);   // before anything of it goes: the game's calls for it pass as they come
   ReleaseRotorValue(record->rotor_client);
   const uintptr_t vehicle = VehicleOf(record->handle);
   if (!vehicle) return VehicleRemoval::kGoneAlready;   // caller still clears detached effects
@@ -1981,6 +2072,7 @@ bool Pass(const std::vector<Wish>& wishes, const VehicleClock& clock) {
           if (!wish.playing) any_explosion_seeking = true;
         } else {
           log::Trace("burst f=%.4f id=%d cue=%d age=%.4f", clock.frame, record.item, wish.burst_frame, wish.wreck_age);
+          Unpin(&record);   // the blast is the game's: nothing of the wreck is held at the film's pose
           if (SendVehicleEvent(vehicle, record.handle, kDestroyEvent, &error)) {
             g_level_blasted.store(true, std::memory_order_relaxed);
             g_blast_count.fetch_add(1, std::memory_order_relaxed);
@@ -2018,6 +2110,10 @@ bool Pass(const std::vector<Wish>& wishes, const VehicleClock& clock) {
       continue;
     }
     const WorldSim sim = WorldSimLately(now_ns);
+    if (record.track) {
+      // On a drive it is drawn at the pose it is held at, moving or standing (a wreck is the game's).
+      PinDrawn(&record, VehicleOf(record.handle), pose, now);
+    }
     if (record.track && record.moving) {
       // On its way along its drive (or scrubbed): put at its pose by the glide every few milliseconds,
       // or by this pass when the glide is off; none of the rules of a vehicle at rest. One settling on
@@ -2085,6 +2181,19 @@ bool Pass(const std::vector<Wish>& wishes, const VehicleClock& clock) {
   else if (preview && settling) scale = flight_scale;
   g_seek_scale = scale;
   world_time::SetTimelineFreeze(hold && !recovering, recovering || export_hold_effects);
+  // Whoever is on no drive any more, wrecked, stuck or gone, is drawn as the game has it again: the
+  // pins that stay are those the glide keeps up between two passes (GlideRound), so that none is let
+  // go and taken again within a tick of the game's.
+  std::vector<uint32_t> pinned;
+  for (auto& [item, record] : g_records) {
+    const bool on_a_drive = record.track && record.wished && !record.stuck && !record.destroyed && VehicleOf(record.handle) != 0;
+    if (!on_a_drive) {
+      Unpin(&record);
+    } else if (record.pin_handle != PinTable::kNoHandle) {
+      pinned.push_back(record.pin_handle);
+    }
+  }
+  drawn_pins::Keep(pinned);
   HoldFollowers(now, made_one);
   const bool any_made = std::any_of(g_records.begin(), g_records.end(), [](const auto& r) { return r.second.handle != 0; });
   if (!any_made && !g_held_followers.empty() && wishes.empty()) ResumeFollowers();
@@ -2171,6 +2280,7 @@ bool GlideRound(const VehicleClock& clock, bool* spinning, const std::vector<Wis
       continue;
     }
     const Pose pose = HeldPose(&record, clock, now_ns);
+    PinDrawn(&record, vehicle, pose, now);
     uintptr_t written_slot = 0;
     if (record.moving && !StillSettling(&record, now, pose.position[1])) {
       any = true;
@@ -2285,6 +2395,7 @@ void KeeperThread() {
     if (g_level_reset.exchange(false)) {
       lock.unlock();
       for (auto& [_, record] : g_records) ReleaseRotorValue(record.rotor_client);
+      drawn_pins::Keep({});
       g_records.clear();
       g_held_followers.clear();
       g_crew_asked.clear();
@@ -2688,6 +2799,7 @@ std::string CutNames(uint32_t cut) {
 
 bool Shutdown() {
   world_time::SetTimelineFreeze(false);
+  drawn_pins::Keep({});
   if (!GiveBackAll(6000)) log::Line("vehicles: not every vehicle could be taken away before unloading");
   std::thread thread;
   {

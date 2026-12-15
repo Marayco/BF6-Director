@@ -33,10 +33,22 @@ bool WreckedAt(const std::vector<VehicleCue>& cues, double frame);
 inline constexpr int64_t kCueRestNs = 85'000'000;
 
 // Whether the vehicle is to be a wreck now, given whether it was wished one. A film that plays (or a
-// video being made, which steps it) wrecks it at the cue's frame and not before; one that stands, or is
-// scrubbed, holds the current state until the playhead settles on either side.
+// video being made, which steps it) wrecks it at the cue's frame and not before; one that stands wrecks
+// it once the playhead rested past the cue (at once under a drag of the ruler) and makes it whole again
+// only after the longer rest before it, never in the middle of a drag (kCueRewindRestNs).
 bool WreckWanted(const std::vector<VehicleCue>& cues, double frame, bool playing, bool was_wrecked,
                  int64_t rested_ns, bool dragging = false);
+
+// How long the playhead rests before a film that stands takes a blast BACK (a wreck is a vehicle
+// again, or a blast is at an earlier moment of itself). Either costs seconds: the wreck is taken
+// away, the vehicle made again and blown up anew. So a row of steps backwards is one of them.
+inline constexpr int64_t kCueRewindRestNs = 350'000'000;
+
+// The moment of its blast (seconds since the cue) a wreck is held at, given the one it was held at
+// (`settled`, -1 when none yet) and the playhead's (`age`). Forwards the game only has to run on:
+// at once under a drag of the ruler, after kCueRestNs otherwise. Backwards only once the playhead
+// rested kCueRewindRestNs with no drag.
+double SettledBlastAge(double settled, double age, bool playing, bool dragging, int64_t rested_ns);
 
 // Minimum detonation age before freezing a paused explosion (seconds) so the initial fireball spawns.
 inline constexpr double kMinExplosionFreezeSeconds = 0.05;

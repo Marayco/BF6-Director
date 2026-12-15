@@ -38,6 +38,7 @@
 #include "plugin/replay_census.h"
 #include "plugin/replay_player.h"
 #include "plugin/replay_tap.h"
+#include "plugin/drawn_pins.h"
 #include "plugin/scene_take.h"
 #include "plugin/sl_tap.h"
 #include "plugin/tweaks.h"
@@ -168,6 +169,7 @@ DWORD WINAPI Worker(LPVOID) {
   replay_player::Init(level);
   replay_census::Init(level);
   scene_take::Init(level);
+  drawn_pins::Init(level);
   if (bare) director::HoldNoFilms();
   director::Init(level);
   // Before the free camera: it comes on by itself within moments, and its first Block puts
@@ -195,6 +197,8 @@ DWORD WINAPI Worker(LPVOID) {
   replay_player::Shutdown();
   Leaving("the census");
   replay_census::Shutdown();  // the stream's five calls are the game's own again
+  Leaving("the vehicles' pins");
+  drawn_pins::Shutdown();     // before the hook they stand on: the vehicles are drawn as the game has them
   Leaving("the scene take");
   scene_take::Shutdown();     // a take that is recorded or shown lets go of the game's calls
   Leaving("the interface");
