@@ -71,6 +71,7 @@
 #include "plugin/lights.h"
 #include "plugin/log.h"
 #include "plugin/mission_area.h"
+#include "plugin/mission_flow.h"
 #include "plugin/playback_trace.h"
 #include "core/seek_settle.h"
 #include "plugin/overlay.h"
@@ -5576,7 +5577,14 @@ class GameHost : public ui::Host {
   // The person's settings (plugin/keys.h): the keys of Settings > Keys and the editor's size.
   Settings GetSettings() const override { return keys::Get(); }
   uint64_t SettingsRevision() const override { return keys::Revision(); }
-  bool SetSettings(const Settings& settings, std::string* error) override { return keys::Set(settings, error); }
+  bool SetSettings(const Settings& settings, std::string* error) override {
+    mission_flow::SetWish(settings.hold_mission);
+    return keys::Set(settings, error);
+  }
+  ui::MissionNow MissionState() const override {
+    const mission_flow::State now = mission_flow::Get();
+    return ui::MissionNow{now.supported, now.wish, now.held};
+  }
   bool PressedChord(Chord* chord) override { return keys::PollCapture(chord); }
 
  private:

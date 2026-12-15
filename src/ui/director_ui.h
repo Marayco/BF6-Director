@@ -288,6 +288,13 @@ struct NewSoldierNow {
   std::string name;           // its name
 };
 
+// The mission's script (Host::MissionState).
+struct MissionNow {
+  bool can = false;    // there is a mission to hold here
+  bool wish = false;   // the person wants it held
+  bool held = false;   // it is held now (not while the level still loads)
+};
+
 // The level's own soldiers taken away (Host::ClearState): enemies, friends and bystanders, for
 // good; a level loaded again brings them back. The film's actors stay.
 struct ClearNow {
@@ -409,6 +416,9 @@ class Host {
   // off; the game's interface is hidden. Off brings nobody back. False, with the reason as a
   // sentence, when it could not be switched on.
   virtual bool CalmOn() const { return false; }
+  // The mission's script (core/mission_hold.h): held, no cinematic, objective, wave or trigger of
+  // the mission goes on. The wish is the person's setting (Settings::hold_mission).
+  virtual MissionNow MissionState() const { return {}; }
   virtual bool SetCalm(bool on, std::string* error) {
     *error = "The stage cannot be kept calm here";
     return false;
@@ -629,6 +639,7 @@ class DirectorUi {
   // The World page's button that takes the level's soldiers away, where it was drawn in the last
   // frame; empty when it was not.
   const Rect& clear_button() const { return clear_rect_; }
+  const Rect& mission_button() const { return mission_rect_; }
   // The rows of the picked clip's timing on the Actor page (DrawClipTiming), where they were drawn in
   // the last frame; empty when they were not.
   const ClipTimingBoxes& clip_timing() const { return clip_boxes_; }
@@ -1167,6 +1178,8 @@ class DirectorUi {
   void DrawLookCurves();
   void DrawSpeedRamp();
   void DrawClearLevel();
+  void DrawMissionHold();
+  Rect mission_rect_;                  // World > Level's mission button in the last frame; empty when not drawn
   Rect clear_rect_;                    // the button in the last frame; empty when it was not drawn
   bool clear_armed_ = false;           // clicked once: the next click on it takes them away
   bool clear_asked_ = false;           // the host was asked, and its answer is awaited

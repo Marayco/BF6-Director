@@ -1174,8 +1174,36 @@ void DirectorUi::DrawClearLevel() {
   }
   ImGui::SetCursorScreenPos(ImVec2(reset_at.x, reset_at.y + px(38)));
   ImGui::Dummy(ImVec2(row_width_, 0));
+  DrawMissionHold();
 }
 
+// The mission held: the mission's script stopped while the director works, on unless the person
+// lets it run. The setting is theirs and kept.
+void DirectorUi::DrawMissionHold() {
+  mission_rect_ = Rect{};
+  const MissionNow mission = host_->MissionState();
+  if (!mission.can) return;
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  const ImVec2 min(at.x, at.y + px(2));
+  const ImVec2 max(at.x + row_width_, at.y + px(30));
+  mission_rect_ = Rect{min.x, min.y, max.x - min.x, max.y - min.y};
+  const char* label = !mission.wish ? "Hold the mission"
+                      : mission.held ? "Mission is held: click to let it run"
+                                     : "Mission is held once the level stands";
+  const char* tip = mission.wish ? "The mission's own script is stopped: no cinematic, objective, wave or trigger of it goes "
+                                   "on while you direct. The map, its soldiers and your actors stay as they are. Click "
+                                   "to let the mission go on from where it stands"
+                                 : "Stops the mission's own script: no cinematic, objective, wave or trigger of it goes on "
+                                   "while you direct. The map, its soldiers and your actors stay as they are";
+  if (TextButton("##mission-hold", label, min, max, tip)) {
+    Settings next = settings_;
+    next.hold_mission = !mission.wish;
+    ChangeSettings(next);
+    Notify(next.hold_mission ? "The mission is held: its script goes no further." : "The mission runs again from where it stood.", 1);
+  }
+  ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + px(38)));
+  ImGui::Dummy(ImVec2(row_width_, 0));
+}
 void DirectorUi::DrawKnobRow(size_t index, bool settings_button) {
   const KnobRow& row = kRows[index];
   ImDrawList* list = ImGui::GetWindowDrawList();

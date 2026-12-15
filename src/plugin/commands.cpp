@@ -34,6 +34,7 @@
 #include "plugin/drive_commands.h"
 #include "plugin/log.h"
 #include "plugin/mission_area.h"
+#include "plugin/mission_flow.h"
 #include "plugin/sandbox.h"
 #include "plugin/current_map.h"
 #include "core/map_load.h"
@@ -3449,8 +3450,37 @@ std::string Area(const Tokens& t) {
 // sandbox [state] | tick | health on|off: what keeps the mission from interrupting the director
 // (plugin/sandbox.h): the level read for its fences until one is known, and the person's soldier kept
 // from dying. `tick` looks once now, as the director does a few times a second while it flies.
-std::string Sandbox(const Tokens& t) {
-  const char* usage = "usage: sandbox [state] | tick | health on|off";
+// flow [state] | hold | release: the mission's script (plugin/mission_flow.h). `hold` and `release`
+// say what the person wants for this run of the plugin, as the World page's button does (which also
+// keeps it in the settings); the script is held only once the level stands and loads nothing.
+std::string Flow(const Tokens& t) {
+  const char* usage = "usage: flow [state] | hold | release";
+  if (t.size() > 2) return protocol::Error(usage);
+  const std::string verb = t.size() == 2 ? t[1] : "state";
+  if (verb == "hold" || verb == "release") {
+    mission_flow::SetWish(verb == "hold");
+  } else if (verb != "state") {
+    return protocol::Error(usage);
+  }
+  const mission_flow::State s = mission_flow::Get();
+  return Reply()
+      .Bool("ok", true)
+      .Bool("supported", s.supported)
+      .Bool("wish", s.wish)
+      .Addr("director", s.director)
+      .Bool("started", s.started)
+      .Bool("held", s.held)
+      .U64("loading", s.loading)
+      .Bool("leaving", s.leaving)
+      .U64("beats", s.beats)
+      .U64("holds", s.holds)
+      .U64("lets", s.lets)
+      .U64("looks", s.looks)
+      .Str("note", s.note)
+      .Done();
+}
+
+std::string Sandbox(const Tokens& t) {  const char* usage = "usage: sandbox [state] | tick | health on|off";
   if (t.size() > 3) return protocol::Error(usage);
   const std::string verb = t.size() >= 2 ? t[1] : "state";
   if (verb == "health" && t.size() == 3 && (t[2] == "on" || t[2] == "off")) {
@@ -4239,6 +4269,7 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "scene") return SceneTake(t);
   if (name == "area") return Area(t);
   if (name == "sandbox") return Sandbox(t);
+  if (name == "flow") return Flow(t);
   if (name == "map") return Map(t);
   if (name == "replay" && t.size() > 1 && t[1] == "census") return ReplayCensus(t);
   if (name == "replay") return t.size() > 1 && t[1] != "tap" ? ReplayPlayer(t) : ReplayTap(context, t);
@@ -4262,6 +4293,7 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
     // this map's and none is carried to the next plugin.
     if (t.size() == 2 && t[1] == "map") {
       director::LeaveForAMap();
+      mission_flow::LeaveForAMap();
     } else if (t.size() != 1) {
       return protocol::Error("usage: unload [map]");
     }

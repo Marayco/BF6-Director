@@ -14,6 +14,7 @@
 
 #include "core/game_build.h"
 #include "core/map_load.h"
+#include "core/mission_hold.h"
 #include "core/protocol.h"
 #include "tool/capture.h"
 #include "tool/input.h"
@@ -283,6 +284,9 @@ constexpr uint64_t kLoadingCount = 0x149FC8058;        // u32: levels being load
 constexpr uint64_t kStartMission = 0x141299D90;        // (manager): the game's own "start mission N"
 constexpr uint64_t kHarmless = 0x1435AF270;            // (server): reads one byte of it
 constexpr int kServerUpdateSlot = 20;                  // called about 30 times a second
+constexpr uint64_t kBeatDirectorPointer = 0x1498564A0; // the level's beat director (plugin/mission_flow.h)
+constexpr uint64_t kBeatDirectorTable = 0x148713248;
+constexpr uint64_t kBeatFlagsAt = 0x28;                // byte: core kFlowRuns is the bit its update asks for
 
 std::string Hex(uint64_t value) {
   char text[32];
@@ -353,6 +357,30 @@ bool SendAway(DWORD pid, const std::string& line, bool* stayed, std::string* err
     return false;
   }
   *stayed = true;
+  return true;
+}
+
+// A mission the director held (it stays held when the director leaves for a map) runs again from
+// here on: a level left with its flow held took the game down as the next level started
+// (2026-12-15, twice). Called just before the game is asked, so that the mission's script has no
+// time to fail the mission before the request is in. False when a held flow could not be let run.
+bool LetTheMissionRun(DWORD pid, std::string* said) {
+  uint64_t director = 0, table = 0, flags = 0;
+  if (!ReadWord(pid, kBeatDirectorPointer, 8, &director, said)) return false;
+  if (!director) return true;
+  if (!ReadWord(pid, director, 8, &table, said) || table != kBeatDirectorTable) {
+    *said = "what the game holds as its beat director is not one";
+    return false;
+  }
+  if (!ReadWord(pid, director + kBeatFlagsAt, 8, &flags, said)) return false;
+  const uint8_t now = static_cast<uint8_t>(flags & 0xFF);
+  if ((now & bf6d::kFlowRuns) != 0) return true;
+  if (!Asked(pid, "wb " + Hex(director + kBeatFlagsAt) + " " + std::to_string(bf6d::FlagsRunning(now)), 3000, said)) return false;
+  if (!ReadWord(pid, director + kBeatFlagsAt, 8, &flags, said)) return false;
+  if ((flags & bf6d::kFlowRuns) == 0) {
+    *said = "the bit did not stay set";
+    return false;
+  }
   return true;
 }
 
@@ -433,6 +461,7 @@ int Map(const Args& args, DWORD pid) {
   if (!Asked(pid, "wd " + Hex(manager + kMissionAt) + " " + std::to_string(mission), 3000, &said)) {
     return give_up("the mission's number could not be written: " + said, true);
   }
+  if (!LetTheMissionRun(pid, &said)) return give_up("the held mission could not be let run, so the game was not asked: " + said, true);
   const ULONGLONG asked_at = GetTickCount64();
   if (!Asked(pid, at + Hex(kStartMission) + " " + Hex(manager), 8000, &said)) {
     return give_up("the game was not asked: " + said, true);
@@ -463,7 +492,9 @@ int Map(const Args& args, DWORD pid) {
   if (phase == bf6d::LoadPhase::Failed) {
     // A request the game never took leaves the level as it was: the director may come back. A load
     // that did not end is left alone, the bare copy still in the game for a look.
-    if (seconds <= bf6d::LoadWatch::kTaken + 5.0) return give_up(watch.why(), true);
+    if (seconds <= bf6d::LoadWatch::kTaken + 5.0) {
+      return give_up(watch.why() + " (it takes none while a mission-failed menu is up: restart the checkpoint, then ask again)", true);
+    }
     return Fail(watch.why() + "; the bare copy of the plugin is still in the game");
   }
 

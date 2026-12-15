@@ -2002,6 +2002,16 @@ $r = Tool cmd --pid $g.id sandbox health on
 Check 'sandbox health on: and on again' ($r.code -eq 0 -and $r.json.health_net -eq $true)
 $r = Tool cmd --pid $g.id sandbox health maybe
 Check 'sandbox: a bad word is a usage error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage: sandbox')
+
+# flow: the mission's script held. In another program nothing looks at it and nothing is written.
+$r = Tool cmd --pid $g.id flow
+Check 'flow: nothing of it in another program' ($r.code -eq 0 -and $r.json.supported -eq $false -and $r.json.held -eq $false -and $r.json.looks -eq 0 -and $r.json.holds -eq 0 -and "$($r.json.director)" -eq '0x0')
+$r = Tool cmd --pid $g.id flow hold
+Check 'flow hold: the wish is taken and nothing is held in another program' ($r.code -eq 0 -and $r.json.wish -eq $true -and $r.json.held -eq $false -and $r.json.holds -eq 0)
+$r = Tool cmd --pid $g.id flow release
+Check 'flow release: and taken back' ($r.code -eq 0 -and $r.json.wish -eq $false -and $r.json.lets -eq 0)
+$r = Tool cmd --pid $g.id flow maybe
+Check 'flow: a bad word is a usage error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage: flow')
 # scene: a take of what the game sets of its soldiers and vehicles. Another program has none of it.
 $r = Tool cmd --pid $g.id scene state
 Check 'scene: no take, nothing recorded or shown in another program' ($r.code -eq 0 -and $r.json.recording -eq $false -and

@@ -30,6 +30,7 @@
 #include "plugin/log.h"
 #include "plugin/current_map.h"
 #include "plugin/mission_area.h"
+#include "plugin/mission_flow.h"
 #include "plugin/overlay.h"
 #include "plugin/physics_guard.h"
 #include "plugin/pipe_server.h"
@@ -164,6 +165,8 @@ DWORD WINAPI Worker(LPVOID) {
   lights::Init(level);
   mission_area::Init(level);
   sandbox::Init(level);
+  mission_flow::Init(level);
+  mission_flow::SetWish(keys::Get().hold_mission);
   current_map::Init(context.build != nullptr);   // read only: a bare copy may say where the game is
   vehicles::Init(level);
   sl_tap::Init(level);
@@ -232,6 +235,8 @@ DWORD WINAPI Worker(LPVOID) {
   const bool stage_clean = stage::Shutdown();  // before the seek: its thread waits on a scan
   Leaving("the mission's area");
   mission_area::Release();  // after the stage: no scan can hand it areas any more
+  Leaving("the mission's script");
+  mission_flow::Shutdown();  // a mission this director held runs again
   Leaving("the seek");
   seek::Shutdown();   // a scan's thread must not outlive the plugin
   Leaving("the data watch");

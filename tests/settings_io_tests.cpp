@@ -256,6 +256,25 @@ void TestTheCatalogsPreviewComesBack() {
   CHECK(!Read(R"({"format": "bf6-director-settings", "catalog_preview": "yes"})").catalog_preview);
 }
 
+// The mission is held while the director works unless the person says otherwise (World > Level), and
+// what they said is kept.
+void TestTheMissionIsHeldUnlessSaidOtherwise() {
+  const Settings defaults;
+  CHECK(defaults.hold_mission);
+  bool ok = false;
+  CHECK(Read(SettingsToText(defaults), &ok).hold_mission);
+  CHECK(ok);
+  Settings running;
+  running.hold_mission = false;
+  const std::string text = SettingsToText(running);
+  CHECK(text.find("\"hold_mission\": false") != std::string::npos);
+  CHECK(!Read(text, &ok).hold_mission);
+  CHECK(ok);
+  // A file from before the setting, or one that says something else than yes or no: held.
+  CHECK(Read(R"({"format": "bf6-director-settings", "version": 1})").hold_mission);
+  CHECK(Read(R"({"format": "bf6-director-settings", "hold_mission": "no"})").hold_mission);
+}
+
 // The Actor page's Perform section folds away: open at first, and folded it stays folded the next
 // time.
 void TestPerformStaysFolded() {
@@ -457,6 +476,7 @@ int main() {
   TestTheAccentComesBack();
   TestHowRTurnsActorsComesBack();
   TestTheCatalogsPreviewComesBack();
+  TestTheMissionIsHeldUnlessSaidOtherwise();
   TestPerformStaysFolded();
   TestTheExportsChoicesComeBack();
   TestTheStillsChoicesComeBack();
