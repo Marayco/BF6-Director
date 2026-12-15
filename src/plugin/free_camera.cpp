@@ -20,6 +20,7 @@
 #include "plugin/overlay.h"
 #include "plugin/record.h"
 #include "plugin/safe_point.h"
+#include "plugin/scene_take.h"
 #include "plugin/vtable_probe.h"
 #include "plugin/world_time.h"
 #include "xhook/core/memory.hpp"
@@ -45,6 +46,9 @@ constexpr uint32_t kSafeSlot = 28;                    // a GameView slot the gam
 constexpr uint32_t kModeGame = 2;
 constexpr uint32_t kModeFree = 1;
 constexpr uint32_t kCallTimeoutMs = 3000;
+// Memory a take's scene may use: about three minutes of a busy level (thirty soldiers moving at once
+// cost 13 MB a second, a quiet one a fortieth of that). Used up, the scene ends and the take goes on.
+constexpr size_t kSceneBudget = size_t{768} << 20;
 // The camera manager keeps one view for the player; the view keeps the active camera, and
 // the game asks for it through one function of the view's table.
 constexpr uintptr_t kCameraManager = 0x149876348;     // -> the camera manager
@@ -578,6 +582,11 @@ bool StartRecording(std::string* error) {
   // The editor gives way to the take's timer; the window keeps no frame of its own meanwhile.
   overlay::SetRecording(true);
   record::Begin();
+  // The scene is taken with the view: every soldier and vehicle as the game sets it, tick by tick
+  // (plugin/scene_take.h). The one before is let go. A take without its scene is still a take.
+  std::string scene_error;
+  scene_take::Stop(&scene_error);
+  if (!scene_take::Record(kSceneBudget, 0, &scene_error)) log::Line("take: the scene is not recorded: %s", scene_error.c_str());
   g_recording.store(true);
   log::Line("take started");
   return true;
@@ -590,6 +599,9 @@ bool StopRecording(std::string* error) {
     return false;
   }
   const record::State taken = record::Get();
+  std::string scene_error;
+  const bool scene_ended = scene_take::End(&scene_error);
+  const scene_take::State scene = scene_take::Get();
   std::vector<TakeSample> samples = record::End();
   const std::vector<BodySample> body = record::TakeBody();
   g_recording.store(false);
@@ -603,6 +615,12 @@ bool StopRecording(std::string* error) {
   }
   std::string take_error;
   const int take = director::AddTake(samples, body, &take_error);
+  if (take != 0 && scene_ended && scene.have) {
+    director::SceneTaken(scene.seconds);
+    if (scene.counts.full) log::Line("take: the scene's memory was used up %.1f s in: the rest of it is not in the scene", scene.seconds);
+  } else if (!scene_ended) {
+    log::Line("take: no scene with it: %s", scene_error.c_str());
+  }
   director::StepOutOfTheActor();
   log::Line("take ended: %.1f s, %zu views of %llu frames (%llu unread), %zu of his soldier; %s", taken.seconds,
             samples.size(), static_cast<unsigned long long>(taken.frames), static_cast<unsigned long long>(taken.missed),

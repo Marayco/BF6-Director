@@ -1629,8 +1629,11 @@ try {
     Check 'still: the stand-in cannot draw larger' ($r.code -eq 0 -and $r.json.busy -eq $false -and $r.json.supersample -eq $false)
     $r = Tool cmd --pid $g.id still export supersample=1 format=png16 $still
     Check 'still: one starts' ($r.code -eq 0 -and $r.json.busy -eq $true)
-    $r2 = Tool cmd --pid $g.id still export supersample=1 $still
-    Check 'still: one at a time' ($r2.code -ne 0 -and "$($r2.json.error)" -match 'being taken')
+    $r2 = Tool cmd --pid $g.id still export supersample=1 format=png16 $still
+    # A still of the stand-in takes 0.2 to 0.3 s, and on a busy machine the second asking can come after
+    # it: then the first is the one the reply calls saved, and there was nothing to refuse.
+    Check 'still: one at a time' (($r2.code -ne 0 -and "$($r2.json.error)" -match 'being taken') -or
+      ($r2.code -eq 0 -and $r2.json.busy -eq $true -and "$($r2.json.note)" -match 'Saved the still'))
     $r = StillWhenDone $g.id
     Check 'still: a 16-bit PNG of the picture' ($r.json.failed -eq $false -and (Test-Path -LiteralPath $still) -and
       (PngBitDepth $still) -eq 16 -and "$($r.json.note)" -match '1280 x 720, 16 bits' -and "$($r.json.path)" -eq $still)
@@ -1875,6 +1878,57 @@ try {
     Check 'replay swap off: the game''s own writes keep the game''s transform' ($r.code -eq 0 -and $r.json.swap -eq $false)
     $r = Tool cmd --pid $g.id replay swap on
     Check 'replay swap on: and carry the take''s again' ($r.code -eq 0 -and $r.json.swap -eq $true)
+# replay census: the game's own writes, counted. Another program has no transform stream.
+$r = Tool cmd --pid $g.id replay census state
+Check 'replay census: off and nothing counted in another program' ($r.code -eq 0 -and $r.json.on -eq $false -and
+  $r.json.counted -eq $false -and $r.json.calls.set -eq 0 -and $r.json.objects.world -eq 0)
+$r = Tool cmd --pid $g.id replay census on
+Check 'replay census on: refused where the transform stream is not the game''s' ($r.code -ne 0 -and "$($r.json.error)" -match 'transform stream|supported build')
+$r = Tool cmd --pid $g.id replay census near 0 0 0
+Check 'replay census near: says that nothing was counted' ($r.code -ne 0 -and "$($r.json.error)" -match 'nothing was counted')
+$r = Tool cmd --pid $g.id replay census top nothing
+Check 'replay census: a call it does not know is a usage error' ($r.code -ne 0 -and "$($r.json.error)" -match 'nothing was counted|usage: replay census')
+$r = Tool cmd --pid $g.id replay census shift 5 0 1 0
+Check 'replay census shift: only while the census is on' ($r.code -ne 0 -and "$($r.json.error)" -match 'census is not on')
+# scene: a take of what the game sets of its soldiers and vehicles. Another program has none of it.
+$r = Tool cmd --pid $g.id scene state
+Check 'scene: no take, nothing recorded or shown in another program' ($r.code -eq 0 -and $r.json.recording -eq $false -and
+  $r.json.showing -eq $false -and $r.json.have -eq $false -and $r.json.ticks -eq 0 -and $r.json.given_sets -eq 0)
+$r = Tool cmd --pid $g.id scene record
+Check 'scene record: refused where the transform stream is not the game''s' ($r.code -ne 0 -and "$($r.json.error)" -match 'supported build')
+$r = Tool cmd --pid $g.id scene play
+Check 'scene play: says that there is no take' ($r.code -ne 0 -and "$($r.json.error)" -match 'no take to show')
+$r = Tool cmd --pid $g.id scene end
+Check 'scene end: says that nothing is being recorded' ($r.code -ne 0 -and "$($r.json.error)" -match 'no take is being recorded')
+$r = Tool cmd --pid $g.id scene stop
+Check 'scene stop: with nothing shown is no error' ($r.code -eq 0 -and $r.json.showing -eq $false)
+$r = Tool cmd --pid $g.id scene play 0
+Check 'scene play 0: a rate of nothing is refused' ($r.code -ne 0 -and "$($r.json.error)" -match 'rate')
+$r = Tool cmd --pid $g.id scene at 1.5
+Check 'scene at: says that there is no take' ($r.code -ne 0 -and "$($r.json.error)" -match 'no take to show')
+$r = Tool cmd --pid $g.id scene at -1
+Check 'scene at: a moment before the recording is refused' ($r.code -ne 0 -and "$($r.json.error)" -match 'seconds into the recording')
+$r = Tool cmd --pid $g.id scene rest
+Check 'scene rest: with nothing shown is no error and shows nothing' ($r.code -eq 0 -and $r.json.showing -eq $false -and $r.json.resting -eq $false)
+$r = Tool cmd --pid $g.id scene state
+Check 'scene: the view is the game''s own unless asked' ($r.code -eq 0 -and $r.json.view -eq 'own' -and $r.json.view_left -eq 0)
+$r = Tool cmd --pid $g.id scene view take
+Check 'scene view take: the take''s view is asked for' ($r.code -eq 0 -and $r.json.view -eq 'take')
+$r = Tool cmd --pid $g.id scene view own
+Check 'scene view own: and given back' ($r.code -eq 0 -and $r.json.view -eq 'own')
+$r = Tool cmd --pid $g.id scene view sideways
+Check 'scene view: another word is a usage error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage: scene record')
+$r = Tool cmd --pid $g.id scene film
+Check 'scene film: a film without a recorded scene says so' ($r.code -eq 0 -and $r.json.item -eq 0 -and $r.json.shown -eq $false -and
+  $r.json.on -eq $true -and $r.json.end -eq 0)
+$r = Tool cmd --pid $g.id scene film off
+Check 'scene film off: kept, with nothing to hide' ($r.code -eq 0 -and $r.json.on -eq $false -and $r.json.shown -eq $false)
+$r = Tool cmd --pid $g.id scene film on
+Check 'scene film on: and on again' ($r.code -eq 0 -and $r.json.on -eq $true)
+$r = Tool cmd --pid $g.id scene
+Check 'scene: no verb is a usage error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage: scene record')
+$r = Tool cmd --pid $g.id replay census
+Check 'replay census: no verb is a usage error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage: replay census')
     $r = Tool cmd --pid $g.id replay play
     Check 'replay play: refused outside the supported build' ($r.code -ne 0 -and "$($r.json.error)" -match '1\.0\.387\.51411')
     $r = Tool cmd --pid $g.id replay seek 3

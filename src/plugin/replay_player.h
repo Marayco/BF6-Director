@@ -73,6 +73,10 @@ struct State {
 };
 
 void Init(bool supported_build);
+// The object the game's own code sets transforms through, and its table of calls: for the census
+// (plugin/replay_census.h). Refused while the player shows a take, and when the game's streams are
+// not what is expected.
+bool TransformCalls(uintptr_t* main, uintptr_t* table, std::string* error);
 // Builds the track from the tap's take (tap off). With `still_too`, objects that never change in
 // the take are kept too: for looking, not for playing. Refused while installed.
 bool Load(bool still_too, std::string* error);

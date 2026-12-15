@@ -11,7 +11,9 @@
 
 #include "core/replay_track.h"
 #include "plugin/log.h"
+#include "plugin/replay_census.h"
 #include "plugin/replay_tap.h"
+#include "plugin/scene_take.h"
 #include "plugin/vtable_probe.h"
 
 namespace bf6d::replay_player {
@@ -485,6 +487,14 @@ bool FindStream(std::string* error) {
 // Shows the loaded take: the end-of-tick call passes through the player. Under g_control.
 bool Install(std::string* error) {
   if (g_installed) return true;
+  if (replay_census::On()) {
+    *error = "the census is on the transform stream's calls: replay census off first";
+    return false;
+  }
+  if (scene_take::On()) {
+    *error = "a take of the scene is on the transform stream's calls: scene end or scene stop first";
+    return false;
+  }
   if (!g_loaded && !LoadLocked(false, error)) return false;
   const uint64_t holder = Word(kReplay);
   if (!holder || !Word(holder)) {
@@ -562,6 +572,31 @@ bool Install(std::string* error) {
 }  // namespace
 
 void Init(bool supported_build) { g_supported = supported_build; }
+
+bool TransformCalls(uintptr_t* main, uintptr_t* table, std::string* error) {
+  std::lock_guard<std::mutex> control(g_control);
+  if (!g_supported) {
+    *error = "the transform stream is the supported build's";
+    return false;
+  }
+  if (g_installed) {
+    *error = "the player is showing a take through the transform stream's setter: replay stop first";
+    return false;
+  }
+  if (vtable_probe::TableOf(kManager) != kManagerTable) {
+    *error = "the state stream manager is not what it is expected to be";
+    return false;
+  }
+  if (!FindStream(error)) return false;
+  const uintptr_t found = g_stream - kMainBefore;
+  if (vtable_probe::TableOf(found) != kMainTable) {
+    *error = "the transform stream's own calls are not where they are expected";
+    return false;
+  }
+  *main = found;
+  *table = kMainTable;
+  return true;
+}
 
 bool Load(bool still_too, std::string* error) {
   std::lock_guard<std::mutex> control(g_control);

@@ -126,6 +126,24 @@ void KeepCast(bool on);
 // began at (AddActorTake). Returns the camera's or the actor's id; 0 with the reason when there was
 // nothing to make one from.
 int AddTake(const std::vector<TakeSample>& samples, const std::vector<BodySample>& body, std::string* error);
+// The recording AddTake just put on the film came with a take of the scene (plugin/scene_take.h),
+// `seconds` long by the recording's clock. From here on the film shows it: while the playhead is in
+// the take's place the game draws the recorded moment (every soldier and vehicle as it was, the
+// person's own soldier among them), and outside it the scene is the game's own. It is the newest
+// recording's only, lives in memory, and goes with the film it was recorded into.
+void SceneTaken(double seconds);
+struct SceneOnFilm {
+  int item = 0;         // the camera's take or the actor it came with; 0: the film has no scene
+  int start = 0;        // the film's frames it lies on
+  double end = 0;
+  double seconds = 0;   // the recording's length
+  double lead = 0;      // seconds of it before `start`
+  bool on = true;       // shown under the playhead (ShowScene)
+  bool shown = false;   // given to the game now
+  double at = 0;        // the recording's seconds that are shown
+};
+SceneOnFilm Scene();
+void ShowScene(bool on);
 // The next take is an actor's (an item of the film), recorded on his track; 0: a camera take. Said
 // before the take starts; a take that ends forgets it.
 void RecordTakeFor(int item);

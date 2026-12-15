@@ -8,6 +8,7 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <string>
 
 #include "core/game_build.h"
@@ -32,8 +33,10 @@
 #include "plugin/pipe_server.h"
 #include "plugin/safe_point.h"
 #include "plugin/scratch_memory.h"
+#include "plugin/replay_census.h"
 #include "plugin/replay_player.h"
 #include "plugin/replay_tap.h"
+#include "plugin/scene_take.h"
 #include "plugin/sl_tap.h"
 #include "plugin/tweaks.h"
 #include "plugin/vtable_probe.h"
@@ -58,6 +61,41 @@ bool ForeignHostAllowed() {
   wchar_t value[8]{};
   const DWORD n = GetEnvironmentVariableW(L"BF6D_ALLOW_FOREIGN", value, 8);
   return n == 1 && value[0] == L'1';
+}
+
+// An unload that does not finish says where it stands. Each step of the way out names itself first;
+// a watcher of its own says, every five seconds the unload is still going, which step that is. (The
+// loop test has seen an unload hang with nothing in the log: REGRESSIONS, "Open".)
+std::atomic<const char*> g_leaving{"nothing yet"};
+HANDLE g_left = nullptr;
+HANDLE g_leaving_watch = nullptr;
+
+DWORD WINAPI WatchLeaving(LPVOID) {
+  for (unsigned waited = 5; WaitForSingleObject(g_left, 5000) == WAIT_TIMEOUT; waited += 5) {
+    bf6d::log::Line("unload: after %u s still at: %s", waited, g_leaving.load(std::memory_order_acquire));
+  }
+  return 0;
+}
+
+void Leaving(const char* step) { g_leaving.store(step, std::memory_order_release); }
+
+void StartWatchingTheWayOut() {
+  g_left = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (g_left) g_leaving_watch = CreateThread(nullptr, 0, &WatchLeaving, nullptr, 0, nullptr);
+}
+
+// Before the plugin's code goes, or its log closes: the watcher is no longer in either.
+void StopWatchingTheWayOut() {
+  if (g_left) SetEvent(g_left);
+  if (g_leaving_watch) {
+    WaitForSingleObject(g_leaving_watch, INFINITE);
+    CloseHandle(g_leaving_watch);
+    g_leaving_watch = nullptr;
+  }
+  if (g_left) {
+    CloseHandle(g_left);
+    g_left = nullptr;
+  }
 }
 
 DWORD WINAPI Worker(LPVOID) {
@@ -104,6 +142,8 @@ DWORD WINAPI Worker(LPVOID) {
   sl_tap::Init(context.build != nullptr);
   replay_tap::Init(context.build != nullptr);
   replay_player::Init(context.build != nullptr);
+  replay_census::Init(context.build != nullptr);
+  scene_take::Init(context.build != nullptr);
   director::Init(context.build != nullptr);
   // Before the free camera: it comes on by itself within moments, and its first Block puts
   // the input hooks in.
@@ -125,32 +165,60 @@ DWORD WINAPI Worker(LPVOID) {
   // The game's table of Streamline calls gets its own entries back once nothing draws.
   // A take that is being shown goes first: the world gets its own transforms back in the game's
   // ticks, and the manager its own end-of-tick call, while everything else still runs.
+  StartWatchingTheWayOut();
+  Leaving("the replay player");
   replay_player::Shutdown();
+  Leaving("the census");
+  replay_census::Shutdown();  // the stream's five calls are the game's own again
+  Leaving("the scene take");
+  scene_take::Shutdown();     // a take that is recorded or shown lets go of the game's calls
+  Leaving("the interface");
   const bool picture_clean = overlay::Shutdown();
   // The recorder's end-of-tick job gets the game's own function back the same way.
+  Leaving("the Streamline and recorder taps");
   const bool tap_clean = sl_tap::Stop() & replay_tap::Stop();
+  Leaving("the window");
   const bool window_clean = game_window::Shutdown();
+  Leaving("the free camera");
   free_camera::Shutdown();
+  Leaving("the game's input");
   const bool input_clean = game_input::Shutdown();
+  Leaving("the settings");
   tweaks::RestoreAll();
+  Leaving("the director");
   director::Shutdown();
+  Leaving("the lights");
   lights::Shutdown();  // the lights back to the level's state, through the game view's probe
+  Leaving("the vehicles");
   const bool vehicles_clean = vehicles::Shutdown();  // take the film's vehicles away through the stage's call point
+  Leaving("the walker");
   walker::Shutdown();  // its thread calls into the stage
+  Leaving("the stage");
   const bool stage_clean = stage::Shutdown();  // before the seek: its thread waits on a scan
+  Leaving("the seek");
   seek::Shutdown();   // a scan's thread must not outlive the plugin
+  Leaving("the data watch");
   data_watch::Stop();  // the threads' debug registers, and the handler that is our code
+  Leaving("the physics guard");
   physics_guard::Shutdown();  // after the vehicles are gone; its handler is our code too
+  Leaving("the scratch memory");
   scratch_memory::Shutdown();  // blocks still out stay: the game may hold on to them
+  Leaving("the world's time");
   world_time::Shutdown();
+  Leaving("the table probes");
   const bool tables_clean = vtable_probe::RemoveAll();
-  if (!safe_point::RemoveAll() || !tables_clean || !picture_clean || !tap_clean || !window_clean || !input_clean ||
+  Leaving("the safe points");
+  const bool points_clean = safe_point::RemoveAll();
+  StopWatchingTheWayOut();
+  if (!points_clean || !tables_clean || !picture_clean || !tap_clean || !window_clean || !input_clean ||
       !stage_clean || !vehicles_clean) {
     // Mapped for good, with threads of ours perhaps still in it: its last words stay in.
     log::Line("a probe could not be removed: staying mapped, no longer serving");
     log::Close();
     ExitThread(0);
   }
+  replay_census::Free();  // no call of the game's can still be inside
+  scene_take::Free();
   log::Line(served ? "unloading on request" : "unloading: command pipe unavailable");
   last_words::Uninstall();
   log::Close();

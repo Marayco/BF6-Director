@@ -52,11 +52,13 @@
 #include "core/root_motion.h"
 #include "core/still_settings.h"
 #include "core/take.h"
+#include "core/take_clock.h"
 #include "core/time_control.h"
 #include "core/vehicle_keeper.h"
 #include "core/vehicle_kinds.h"
 #include "core/video_writer.h"
 #include "plugin/actors.h"
+#include "plugin/scene_take.h"
 #include "plugin/stage.h"
 #include "plugin/anim_library.h"
 #include "plugin/fly.h"
@@ -307,6 +309,25 @@ constexpr std::chrono::seconds kTakeAskedFor{3};
 int g_take_actor = 0;
 int g_take_frame = 0;
 bool g_taking = false;
+// The scene the newest recording took with it (plugin/scene_take.h: every soldier's and vehicle's
+// transform and parts, tick by tick), and where on the film it lies: under g_mutex. While the playhead
+// is in its place the game draws the recorded moment; outside it, the scene is the game's own.
+struct FilmScene {
+  SceneSpan span;              // span.item 0: the film has none
+  uint64_t serial = 0;         // the document it was recorded into
+  uint64_t generation = 0;     // the scene take it is (scene_take::Generation)
+  bool on = true;              // `scene film on|off`
+  bool shown = false;          // the take is given to the game's calls now
+  double at = -1;              // the recording's seconds last asked for
+};
+FilmScene g_scene;
+// What AddTake put on the film last, for the scene that came with it (SceneTaken).
+struct TakePlace {
+  int item = 0;
+  int start = 0;
+  double lead = 0;
+};
+TakePlace g_take_place;
 // The person in an actor's body for his take (StepIntoTheActor): he waits, hidden, where the
 // person's soldier stood, and both go back when it ends (StepOutOfTheActor).
 struct StandIn {
@@ -896,11 +917,16 @@ bool ApplyCast(const std::vector<actors::Actor>& all) {
     bool hidden = false;
     const Role role = RoleOf(soldier, &hidden);
     bool want = g_clean_plate_pass ? false : WantDrawn(g_cast, role, hidden);
+    const bool spare = role == Role::Level && std::any_of(made.begin(), made.end(), [&](const stage::Made& one) {
+                         return one.client_soldier == soldier.entity;
+                       });
     if (g_booth.open) {
       want = soldier.entity == g_booth.soldier;
-    } else if (role == Role::Level && std::any_of(made.begin(), made.end(), [&](const stage::Made& one) {
-                 return one.client_soldier == soldier.entity;
-               })) {
+    } else if (g_scene.shown && !g_clean_plate_pass) {
+      // A recorded scene is shown: whoever was drawn while it was recorded is drawn again, the
+      // person's own soldier and the level's among them, whatever the World page hides in a flight.
+      want = DrawnInTake(role, hidden, spare);
+    } else if (spare) {
       want = false;
     }
     switch (CastFor(want, soldier.visible, soldier.hid)) {
@@ -915,6 +941,50 @@ bool ApplyCast(const std::vector<actors::Actor>& all) {
     }
   }
   return wrote;
+}
+
+// The recorded scene is no longer given to the game: its calls pass as they come. Under g_mutex.
+void LeaveScene() {
+  if (!g_scene.shown) return;
+  scene_take::Rest();
+  g_scene.shown = false;
+  g_scene.at = -1;
+  ApplyCast(actors::List());
+}
+
+// The recorded scene under the film's playhead (FilmScene). Under g_mutex, wherever the film's time
+// is placed: the flight's tick, and a video's frames.
+void FollowScene() {
+  if (g_scene.span.item == 0 || !g_doc) return;
+  // It was recorded into another film, or another take of the scene has taken its place.
+  if (g_scene.serial != g_doc->serial() || g_scene.generation != scene_take::Generation()) {
+    LeaveScene();
+    g_scene = FilmScene{};
+    return;
+  }
+  const auto& items = g_doc->shot().items;
+  const auto item = std::find_if(items.begin(), items.end(), [](const Item& one) { return one.id == g_scene.span.item; });
+  double seconds = 0;
+  // An item that is gone may come back by an undo: the scene waits for it.
+  const bool in = g_scene.on && !g_taking && item != items.end() && !item->hidden &&
+                  SecondsIn(g_scene.span, g_doc->time(), &seconds);
+  if (!in) {
+    LeaveScene();
+    return;
+  }
+  if (g_scene.shown && seconds == g_scene.at) return;
+  std::string error;
+  if (!scene_take::ShowAt(seconds, &error)) {
+    log::Line("film: the recorded scene cannot be shown: %s", error.c_str());
+    LeaveScene();
+    g_scene = FilmScene{};
+    return;
+  }
+  g_scene.at = seconds;
+  if (!g_scene.shown) {
+    g_scene.shown = true;
+    ApplyCast(actors::List());
+  }
 }
 
 // The floor under an actor's mark, as the game's ground last told it (plugin/ground.h).
@@ -3917,6 +3987,7 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
           marks_asked = FollowMarks();
         }
         FollowLookCurves(plan.first);
+        FollowScene();
         FollowVehicles();
         epoch = vehicles::SetClockFrame(plan.first, true);
       }
@@ -4033,6 +4104,7 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
         // there: SetClockFrame), the same poses as the editor showed at that playhead.
         const std::shared_ptr<const DriveTracks> tracks = DriveTracksLocked();
         has_movers = g_supported && tracks && !tracks->by_item.empty();
+        FollowScene();
         FollowVehicles();
         vehicle_epoch = vehicles::SetClockFrame(frame, true);
       }
@@ -5488,6 +5560,7 @@ void Tick(float seconds) {
   FollowMarks();
   const auto marks = begin_pose ? overlay::Now() : 0;
   Apply();
+  FollowScene();
   FollowLookCurves(g_doc->time());
   FollowLights(g_doc->playhead(), g_doc->playing());
   const auto view = begin_pose ? overlay::Now() : 0;
@@ -5602,6 +5675,7 @@ void RestoreLook() {
   CalmSwitch(&g_calm, false);   // the level is the person's again: nobody is taken away while they play
   g_calm_waiting = false;
   CloseBoothLocked(false);  // the catalog's booth goes with the free camera
+  LeaveScene();     // a recorded scene is shown in a flight only
   ShowEveryone();   // every soldier the plugin hid is drawn again, the person's own too
   LeaveClips();     // what the film's clips had the actors at ends
   DropHandCues();
@@ -5925,6 +5999,8 @@ void RecordingStarted() {
   g_take_asked = 0;
   g_take_frame = g_doc ? g_doc->playhead() : 0;
   g_taking = true;
+  g_take_place = TakePlace{};
+  LeaveScene();   // the person plays in the level as it is, not in a recording of it
   if (g_take_actor) log::Line("take: for actor %d, from frame %d", g_take_actor, g_take_frame);
   CloseBoothLocked(false);
   // In first person the person plays, and the level is theirs: everyone the plugin hid is drawn,
@@ -6095,6 +6171,9 @@ int AddTake(const std::vector<TakeSample>& samples, const std::vector<BodySample
     // From his body: what came before is the person on the way there (core/walk_plan.h FromArrival).
     const std::vector<BodySample> taken = g_stand_in.actor == actor ? FromArrival(body, g_stand_in.body, kArrivedWithin) : body;
     if (AddActorTakeLocked(actor, g_take_frame, KeysOfBody(taken), error) < 0) return 0;
+    // His track begins where the person arrived in his place: what was recorded before is the lead.
+    g_take_place = TakePlace{actor, g_take_frame,
+                             !taken.empty() && !body.empty() ? std::max(0.0, taken.front().seconds - body.front().seconds) : 0.0};
     g_doc->Select(actor);
     g_doc->SetPlayhead(g_take_frame);
     Apply();
@@ -6109,9 +6188,48 @@ int AddTake(const std::vector<TakeSample>& samples, const std::vector<BodySample
   }
   const double seconds = samples.size() > 1 ? samples.back().seconds - samples.front().seconds : 0;
   const int id = bf6d::AddTake(&doc, NextTakeName(doc.shot()), keys, seconds);
+  g_take_place = TakePlace{id, keys.front().frame, 0.0};
   // The camera goes to the take's first frame, where the playhead is.
   Apply();
   return id;
+}
+
+void SceneTaken(double seconds) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  const TakePlace place = std::exchange(g_take_place, TakePlace{});
+  LeaveScene();
+  g_scene = FilmScene{};
+  if (!g_doc || place.item == 0 || !(seconds > place.lead)) return;
+  g_scene.span.item = place.item;
+  g_scene.span.start = place.start;
+  g_scene.span.fps = std::max(1, g_doc->film().fps);
+  g_scene.span.lead = place.lead;
+  g_scene.span.seconds = seconds;
+  g_scene.serial = g_doc->serial();
+  g_scene.generation = scene_take::Generation();
+  log::Line("film: the scene was recorded with the take: %.1f s, frames %d to %.0f of item %d", seconds - place.lead,
+            place.start, EndOf(g_scene.span), place.item);
+  if (g_ui) g_ui->NotifyOf("scene-take", "The scene was recorded too: move the playhead through the take to see it again", 1);
+}
+
+SceneOnFilm Scene() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  SceneOnFilm out;
+  out.item = g_scene.span.item;
+  out.start = g_scene.span.start;
+  out.end = EndOf(g_scene.span);
+  out.seconds = g_scene.span.seconds;
+  out.lead = g_scene.span.lead;
+  out.on = g_scene.on;
+  out.shown = g_scene.shown;
+  out.at = g_scene.shown ? g_scene.at : 0;
+  return out;
+}
+
+void ShowScene(bool on) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_scene.on = on;
+  if (!on) LeaveScene();
 }
 
 void Monitor(float* x, float* y, float* w, float* h) {

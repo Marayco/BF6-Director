@@ -44,8 +44,10 @@
 #include "plugin/record.h"
 #include "plugin/safe_point.h"
 #include "plugin/scratch_memory.h"
+#include "plugin/replay_census.h"
 #include "plugin/replay_player.h"
 #include "plugin/replay_tap.h"
+#include "plugin/scene_take.h"
 #include "plugin/sl_tap.h"
 #include "plugin/tweaks.h"
 #include "plugin/vtable_probe.h"
@@ -3180,7 +3182,7 @@ std::string SlTap(const Tokens& t) {
 // `player` (and every other word) answers with the player's state.
 std::string ReplayPlayer(const Tokens& t) {
   static const char kUsage[] =
-      "usage: replay load [all] | play [rate] | pause | seek <tick> | dry on|off | swap on|off | stop | unload | player  (or: replay tap ...)";
+      "usage: replay load [all] | play [rate] | pause | seek <tick> | dry on|off | swap on|off | stop | unload | player  (or: replay tap ..., replay census ...)";
   const std::string& verb = t[1];
   std::string error;
   if (verb == "load" && (t.size() == 2 || (t.size() == 3 && t[2] == "all"))) {
@@ -3246,6 +3248,225 @@ std::string ReplayPlayer(const Tokens& t) {
       .U64("frame_version", s.frame_version)
       .Raw("ms_last", Number(s.ms_last))
       .Raw("ms_worst", Number(s.ms_worst))
+      .Done();
+}
+
+// scene record [seconds [MB]] | end | play [rate] | pause | seek <tick> | stop | drop | state: a take of
+// the scene (plugin/scene_take.h). `record` keeps what the game sets of every soldier and vehicle,
+// tick by tick, until `end`, the seconds given, or its budget of memory (512 MB unless given). `play`
+// gives the take back to the game's own calls from the playhead on (a rate from -16 to 16, not 0;
+// below 0 backwards), `pause` holds the moment, `seek` shows a tick. `stop`: the game's writes are
+// its own again. `drop` lets the take go.
+std::string SceneTake(const Tokens& t) {
+  static const char kUsage[] =
+      "usage: scene record [seconds [MB]] | end | play [rate] | pause | seek <tick> | at <seconds> | rest | view own|take | "
+      "film [on|off] | stop | drop | state";
+  if (t.size() < 2) return protocol::Error(kUsage);
+  const std::string& verb = t[1];
+  std::string error;
+  if (verb == "record" && t.size() <= 4) {
+    float seconds = 0, megabytes = 512;
+    if ((t.size() > 2 && (!ParseNumber(t[2], &seconds) || seconds < 0 || seconds > 3600)) ||
+        (t.size() > 3 && (!ParseNumber(t[3], &megabytes) || megabytes < 1 || megabytes > 8192))) {
+      return protocol::Error("seconds to record (0: until scene end, to 3600), then megabytes of memory at most (1 to 8192)");
+    }
+    if (!scene_take::Record(static_cast<size_t>(megabytes) << 20, seconds, &error)) return protocol::Error(error);
+  } else if (verb == "end" && t.size() == 2) {
+    if (!scene_take::End(&error)) return protocol::Error(error);
+  } else if (verb == "play" && (t.size() == 2 || t.size() == 3)) {
+    float rate = 1;
+    if (t.size() == 3 && (!ParseNumber(t[2], &rate) || rate < -16 || rate > 16 || rate == 0)) {
+      return protocol::Error("the rate is takes a second: -16 to 16, not 0 (1 as recorded, below 0 backwards)");
+    }
+    if (!scene_take::Play(rate, &error)) return protocol::Error(error);
+  } else if (verb == "pause" && t.size() == 2) {
+    if (!scene_take::Pause(&error)) return protocol::Error(error);
+  } else if (verb == "seek" && t.size() == 3) {
+    float tick = 0;
+    if (!ParseNumber(t[2], &tick) || tick < 0) return protocol::Error("the tick to show: 0 is the take's first");
+    if (!scene_take::Seek(tick, &error)) return protocol::Error(error);
+  } else if (verb == "at" && t.size() == 3) {
+    float seconds = 0;
+    if (!ParseNumber(t[2], &seconds) || seconds < 0) return protocol::Error("seconds into the recording: 0 is its start");
+    if (!scene_take::ShowAt(seconds, &error)) return protocol::Error(error);
+  } else if (verb == "rest" && t.size() == 2) {
+    scene_take::Rest();
+  } else if (verb == "view" && t.size() == 3 && (t[2] == "own" || t[2] == "take")) {
+    scene_take::ViewToo(t[2] == "take");
+  } else if (verb == "film" && (t.size() == 2 || (t.size() == 3 && (t[2] == "on" || t[2] == "off")))) {
+    if (t.size() == 3) director::ShowScene(t[2] == "on");
+    const director::SceneOnFilm scene = director::Scene();
+    return Reply()
+        .Bool("ok", true)
+        .Raw("item", std::to_string(scene.item))
+        .Raw("start", std::to_string(scene.start))
+        .Raw("end", Number(scene.end))
+        .Raw("seconds", Number(scene.seconds))
+        .Raw("lead", Number(scene.lead))
+        .Bool("on", scene.on)
+        .Bool("shown", scene.shown)
+        .Raw("at", Number(scene.at))
+        .Done();
+  } else if (verb == "stop" && t.size() == 2) {
+    if (!scene_take::Stop(&error)) return protocol::Error(error);
+  } else if (verb == "drop" && t.size() == 2) {
+    if (!scene_take::Drop(&error)) return protocol::Error(error);
+  } else if (verb != "state" || t.size() != 2) {
+    return protocol::Error(kUsage);
+  }
+  const scene_take::State s = scene_take::Get();
+  return Reply()
+      .Bool("ok", true)
+      .Bool("supported", s.supported)
+      .Bool("recording", s.recording)
+      .Bool("showing", s.showing)
+      .Bool("playing", s.playing)
+      .Bool("have", s.have)
+      .Bool("at_end", s.at_end)
+      .Bool("full", s.counts.full)
+      .Str("ended_by", s.ended_by)
+      .U64("ticks", s.counts.ticks)
+      .Raw("seconds", Number(s.seconds))
+      .Raw("tick_seconds", Number(s.tick_seconds))
+      .U64("objects", s.counts.objects)
+      .U64("bytes", s.counts.bytes)
+      .U64("sets", s.counts.sets)
+      .U64("parts", s.counts.parts)
+      .U64("kept", s.counts.kept)
+      .U64("repeats", s.counts.repeats)
+      .U64("refused", s.counts.refused)
+      .U64("odd", s.counts.odd)
+      .Raw("playhead", Number(s.playhead))
+      .Raw("rate", Number(s.rate))
+      .U64("game_ticks", s.game_ticks)
+      .U64("given_sets", s.given_sets)
+      .U64("given_parts", s.given_parts)
+      .U64("other_parts", s.other_parts)
+      .U64("unreadable", s.unreadable)
+      .Bool("resting", s.resting)
+      .Raw("shown_seconds", Number(s.shown_seconds))
+      .Str("view", s.view_take ? "take" : "own")
+      .U64("view_left", s.view_left)
+      .Done();
+}
+
+// replay census on | off | state | near <x> <y> <z> [radius [n]] | top <call> [n] | who <call> [n] |
+// of <handle>: the game's own writes to its transform stream, counted as they pass
+// (plugin/replay_census.h). `near`: the objects last set or answered near a point of the world,
+// nearest first. `top`: the objects with the most calls of a kind (set, parts, parent, value,
+// world). `who`: the places in the game's code that make them. Nothing of the game is written, but
+// by `shift`: the game's own transforms of one object go on with their place moved, until `shift
+// off` (to see whether the picture follows what passes through the call).
+std::string CensusRow(const write_census::Row& row, bool with_distance) {
+  using write_census::Call;
+  Reply reply;
+  reply.U64("handle", row.handle)
+      .U64("set", row.calls[static_cast<size_t>(Call::Set)])
+      .U64("parts", row.calls[static_cast<size_t>(Call::Parts)])
+      .U64("parent", row.calls[static_cast<size_t>(Call::Parent)])
+      .U64("value", row.calls[static_cast<size_t>(Call::Value)])
+      .U64("world", row.calls[static_cast<size_t>(Call::World)])
+      .Raw("set_at", row.has_set ? Numbers3(row.set) : std::string("null"))
+      .Raw("world_at", row.has_world ? Numbers3(row.world) : std::string("null"))
+      .U64("parts_given", row.parts)
+      .U64("parent_given", row.parent)
+      .Addr("set_by", static_cast<uintptr_t>(row.caller[static_cast<size_t>(Call::Set)]))
+      .Addr("parts_by", static_cast<uintptr_t>(row.caller[static_cast<size_t>(Call::Parts)]))
+      .Addr("world_by", static_cast<uintptr_t>(row.caller[static_cast<size_t>(Call::World)]));
+  if (with_distance) reply.Raw("distance", Number(row.distance));
+  return reply.Done();
+}
+
+std::string ReplayCensus(const Tokens& t) {
+  using write_census::Call;
+  static const char kUsage[] =
+      "usage: replay census on | off | state | near <x> <y> <z> [radius [n]] | top <call> [n] | who <call> [n] | of <handle>"
+      " | shift <handle> <x> <y> <z> | shift off"
+      "  (call: set, parts, parent, value, world)";
+  if (t.size() < 3) return protocol::Error(kUsage);
+  const std::string& verb = t[2];
+  std::string error;
+  if (verb == "on" && t.size() == 3) {
+    if (!replay_census::Start(&error)) return protocol::Error(error);
+  } else if (verb == "off" && t.size() == 3) {
+    if (!replay_census::Stop(&error)) return protocol::Error(error);
+  } else if (verb == "shift" && t.size() == 4 && t[3] == "off") {
+    replay_census::ShiftOff();
+  } else if (verb == "shift" && t.size() == 7) {
+    uint64_t handle = 0;
+    float by[3] = {};
+    if (!protocol::ParseU64(t[3], &handle) || handle > 0xFFFFFFFFull || !ParseNumber(t[4], &by[0]) ||
+        !ParseNumber(t[5], &by[1]) || !ParseNumber(t[6], &by[2])) {
+      return protocol::Error("a handle and how far to move its place: x y z in metres");
+    }
+    if (!replay_census::Shift(static_cast<uint32_t>(handle), by, &error)) return protocol::Error(error);
+  } else if (verb == "near" || verb == "top" || verb == "who" || verb == "of") {
+    const write_census::Census* census = replay_census::Counted();
+    if (!census) return protocol::Error("nothing was counted yet: replay census on");
+    std::string list = "[";
+    if (verb == "near" && t.size() >= 6 && t.size() <= 8) {
+      float point[3] = {}, radius = 5;
+      uint64_t most = 40;
+      if (!ParseNumber(t[3], &point[0]) || !ParseNumber(t[4], &point[1]) || !ParseNumber(t[5], &point[2]) ||
+          (t.size() > 6 && (!ParseNumber(t[6], &radius) || radius <= 0)) || !ParseCount(t, 7, 40, &most) || most < 1 ||
+          most > 400) {
+        return protocol::Error("a point of the world, then metres around it (5) and how many at most (40, to 400)");
+      }
+      const std::vector<write_census::Row> rows = census->Near(point, radius, static_cast<size_t>(most));
+      for (size_t i = 0; i < rows.size(); ++i) list += (i ? "," : "") + CensusRow(rows[i], true);
+      return Reply().Bool("ok", true).U64("found", rows.size()).Raw("objects", list + "]").Done();
+    }
+    Call call = Call::Set;
+    uint64_t most = 20;
+    if ((verb == "top" || verb == "who") && (t.size() == 4 || t.size() == 5) && CallNamed(t[3], &call) &&
+        ParseCount(t, 4, 20, &most) && most >= 1 && most <= 400) {
+      if (verb == "top") {
+        const std::vector<write_census::Row> rows = census->Top(call, static_cast<size_t>(most));
+        for (size_t i = 0; i < rows.size(); ++i) list += (i ? "," : "") + CensusRow(rows[i], false);
+        return Reply().Bool("ok", true).U64("found", rows.size()).Raw("objects", list + "]").Done();
+      }
+      const std::vector<write_census::Caller> callers = census->Callers(call, static_cast<size_t>(most));
+      for (size_t i = 0; i < callers.size(); ++i) {
+        list += (i ? "," : "") + Reply()
+                                     .Addr("caller", static_cast<uintptr_t>(callers[i].caller))
+                                     .U64("objects", callers[i].handles)
+                                     .U64("calls", callers[i].calls)
+                                     .Done();
+      }
+      return Reply().Bool("ok", true).U64("found", callers.size()).Raw("callers", list + "]").Done();
+    }
+    uint64_t handle = 0;
+    if (verb == "of" && t.size() == 4 && protocol::ParseU64(t[3], &handle) && handle <= 0xFFFFFFFFull) {
+      write_census::Row row;
+      if (!census->Of(static_cast<uint32_t>(handle), &row)) return protocol::Error("nothing was said about that handle");
+      return Reply().Bool("ok", true).Raw("object", CensusRow(row, false)).Done();
+    }
+    return protocol::Error(kUsage);
+  } else if (verb != "state" || t.size() != 3) {
+    return protocol::Error(kUsage);
+  }
+  const replay_census::State s = replay_census::Get();
+  const auto each = [](const uint64_t* values) {
+    std::string object = "{";
+    for (size_t i = 0; i < write_census::kCalls; ++i) {
+      object += std::string(i ? "," : "") + "\"" + write_census::Name(static_cast<Call>(i)) + "\":" + std::to_string(values[i]);
+    }
+    return object + "}";
+  };
+  uint64_t handles[write_census::kCalls];
+  for (size_t i = 0; i < write_census::kCalls; ++i) handles[i] = s.totals.handles[i];
+  return Reply()
+      .Bool("ok", true)
+      .Bool("supported", s.supported)
+      .Bool("on", s.on)
+      .Bool("counted", s.counted)
+      .Raw("seconds", Number(s.seconds))
+      .Raw("calls", each(s.totals.calls))
+      .Raw("objects", each(handles))
+      .U64("outside", s.totals.outside)
+      .U64("unreadable", s.unreadable)
+      .Raw("shift", std::to_string(s.shift_handle))
+      .U64("shifted", s.shifted)
       .Done();
 }
 
@@ -3887,6 +4108,8 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "frame") return Frame(context, t);
   if (name == "setting") return Setting(t);
   if (name == "sltap") return SlTap(t);
+  if (name == "scene") return SceneTake(t);
+  if (name == "replay" && t.size() > 1 && t[1] == "census") return ReplayCensus(t);
   if (name == "replay") return t.size() > 1 && t[1] != "tap" ? ReplayPlayer(t) : ReplayTap(context, t);
   if (name == "input") return Input(t);
   if (name == "cursor") return CursorCommand(context, t);
