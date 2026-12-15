@@ -34,6 +34,7 @@
 #include "plugin/drive_commands.h"
 #include "plugin/log.h"
 #include "plugin/mission_area.h"
+#include "plugin/sandbox.h"
 #include "plugin/current_map.h"
 #include "core/map_load.h"
 #include "plugin/fly.h"
@@ -3445,6 +3446,37 @@ std::string Area(const Tokens& t) {
       .Done();
 }
 
+// sandbox [state] | tick | health on|off: what keeps the mission from interrupting the director
+// (plugin/sandbox.h): the level read for its fences until one is known, and the person's soldier kept
+// from dying. `tick` looks once now, as the director does a few times a second while it flies.
+std::string Sandbox(const Tokens& t) {
+  const char* usage = "usage: sandbox [state] | tick | health on|off";
+  if (t.size() > 3) return protocol::Error(usage);
+  const std::string verb = t.size() >= 2 ? t[1] : "state";
+  if (verb == "health" && t.size() == 3 && (t[2] == "on" || t[2] == "off")) {
+    sandbox::SetHealthNet(t[2] == "on");
+  } else if (verb == "tick" && t.size() == 2) {
+    sandbox::Tick();
+  } else if (verb != "state" || t.size() > 2) {
+    return protocol::Error(usage);
+  }
+  const sandbox::State s = sandbox::Get();
+  return Reply()
+      .Bool("ok", true)
+      .Bool("supported", s.supported)
+      .Bool("health_net", s.health_net)
+      .U64("scans", s.scans)
+      .U64("areas", s.areas)
+      .Addr("soldier", s.soldier)
+      .Raw("health", Number(s.health))
+      .Raw("whole", Number(s.whole))
+      .U64("given", s.given)
+      .U64("hits", s.hits)
+      .Raw("taken", Number(s.taken))
+      .Str("note", s.note)
+      .Done();
+}
+
 // replay census on | off | state | near <x> <y> <z> [radius [n]] | top <call> [n] | who <call> [n] |
 // of <handle>: the game's own writes to its transform stream, counted as they pass
 // (plugin/replay_census.h). `near`: the objects last set or answered near a point of the world,
@@ -4206,6 +4238,7 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "sltap") return SlTap(t);
   if (name == "scene") return SceneTake(t);
   if (name == "area") return Area(t);
+  if (name == "sandbox") return Sandbox(t);
   if (name == "map") return Map(t);
   if (name == "replay" && t.size() > 1 && t[1] == "census") return ReplayCensus(t);
   if (name == "replay") return t.size() > 1 && t[1] != "tap" ? ReplayPlayer(t) : ReplayTap(context, t);

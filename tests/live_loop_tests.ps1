@@ -1990,6 +1990,18 @@ Check 'area release: with nothing held nothing is put back' ($r.code -eq 0 -and 
 Check 'area release: and nothing is kept wide or found wide' ($r.code -eq 0 -and $r.json.kept -eq 0 -and $r.json.found -eq 0)
 $r = Tool cmd --pid $g.id area wider
 Check 'area: an unknown verb is a usage error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage: area')
+# sandbox: the level read for its fences and the person's soldier kept from dying. In another
+# program nothing is read, asked of the stage or written.
+$r = Tool cmd --pid $g.id sandbox
+Check 'sandbox: nothing of it in another program' ($r.code -eq 0 -and $r.json.supported -eq $false -and $r.json.health_net -eq $true -and $r.json.scans -eq 0 -and $r.json.given -eq 0)
+$r = Tool cmd --pid $g.id sandbox tick
+Check 'sandbox tick: no reading is asked for and no health is given in another program' ($r.code -eq 0 -and $r.json.scans -eq 0 -and $r.json.given -eq 0 -and $r.json.hits -eq 0 -and "$($r.json.soldier)" -eq '0x0')
+$r = Tool cmd --pid $g.id sandbox health off
+Check 'sandbox health off: the net is off' ($r.code -eq 0 -and $r.json.health_net -eq $false)
+$r = Tool cmd --pid $g.id sandbox health on
+Check 'sandbox health on: and on again' ($r.code -eq 0 -and $r.json.health_net -eq $true)
+$r = Tool cmd --pid $g.id sandbox health maybe
+Check 'sandbox: a bad word is a usage error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage: sandbox')
 # scene: a take of what the game sets of its soldiers and vehicles. Another program has none of it.
 $r = Tool cmd --pid $g.id scene state
 Check 'scene: no take, nothing recorded or shown in another program' ($r.code -eq 0 -and $r.json.recording -eq $false -and

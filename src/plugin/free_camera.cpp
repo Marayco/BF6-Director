@@ -20,6 +20,7 @@
 #include "plugin/overlay.h"
 #include "plugin/record.h"
 #include "plugin/safe_point.h"
+#include "plugin/sandbox.h"
 #include "plugin/scene_take.h"
 #include "plugin/vtable_probe.h"
 #include "plugin/world_time.h"
@@ -368,8 +369,15 @@ void Watch() {
   std::vector<int> watched = keymap.PressedKeys();
   bool was_down[256] = {};
   ULONGLONG next_try = 0;
+  ULONGLONG next_sandbox = 0;
   std::string last_wait;
   while (WaitForSingleObject(g_stop, 10) == WAIT_TIMEOUT) {
+    // The mission is kept from interrupting (plugin/sandbox.h) while the director flies and during
+    // a take in first person, where no editor is drawn to do it.
+    if ((g_on.load() || g_recording.load()) && GetTickCount64() >= next_sandbox) {
+      next_sandbox = GetTickCount64() + 250;
+      sandbox::Tick();
+    }
     // Into the free camera by itself, as soon as there is a level to fly in.
     if (!g_on.load() && !g_recording.load() && g_auto.load() && GetTickCount64() >= next_try) {
       next_try = GetTickCount64() + 2000;

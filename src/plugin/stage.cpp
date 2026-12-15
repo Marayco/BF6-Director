@@ -1388,6 +1388,13 @@ uintptr_t OwnServer(std::string* error) {
 
 bool CanMoveOwn(std::string* error) { return OwnServer(error) != 0; }
 
+uintptr_t OwnServerSoldier() {
+  const uintptr_t mine = actors::Mine();
+  if (!mine) return 0;
+  const uintptr_t own = ServerOf(mine);
+  return own && vtable_probe::TableOf(own) == kServerSoldier ? own : 0;
+}
+
 bool MoveOwn(uintptr_t via_client_soldier, const float position[3], float heading, std::string* error) {
   const uintptr_t own = OwnServer(error);
   if (!own) return false;

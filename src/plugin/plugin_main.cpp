@@ -39,6 +39,7 @@
 #include "plugin/replay_player.h"
 #include "plugin/replay_tap.h"
 #include "plugin/drawn_pins.h"
+#include "plugin/sandbox.h"
 #include "plugin/scene_take.h"
 #include "plugin/sl_tap.h"
 #include "plugin/tweaks.h"
@@ -162,6 +163,7 @@ DWORD WINAPI Worker(LPVOID) {
   anim_library::Init(level);
   lights::Init(level);
   mission_area::Init(level);
+  sandbox::Init(level);
   current_map::Init(context.build != nullptr);   // read only: a bare copy may say where the game is
   vehicles::Init(level);
   sl_tap::Init(level);
@@ -210,6 +212,8 @@ DWORD WINAPI Worker(LPVOID) {
   const bool window_clean = game_window::Shutdown();
   Leaving("the free camera");
   free_camera::Shutdown();
+  Leaving("the sandbox");
+  sandbox::Release();   // after the free camera's watcher, which ticks it: his own health again
   Leaving("the game's input");
   const bool input_clean = game_input::Shutdown();
   Leaving("the settings");

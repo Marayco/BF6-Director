@@ -91,6 +91,8 @@ bool MoveOwn(uintptr_t via_client_soldier, const float position[3], float headin
 // Whether MoveOwn can find the person's soldier now; asked before anything else is moved for it. Starts
 // a reading of the level when the stage has none yet (right after a swap).
 bool CanMoveOwn(std::string* error);
+// The person's own server soldier as the stage knows him now, 0 when it does not. Starts nothing.
+uintptr_t OwnServerSoldier();
 // Turns him to heading (radians, actors::Actor::heading's sense). His facing has two masters. While
 // he plays an external state it is his body's: the rotation of his motion machine's own transform
 // (core/cast HeadingRotation), from which the game's other copies are recomputed every tick. With

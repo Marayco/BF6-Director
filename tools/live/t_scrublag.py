@@ -11,7 +11,8 @@ Usage: py -3 tools/live/t_scrublag.py <pid> <from frame> <to frame> [cue frame]
     picture   the frame saved 0.12 s after a fast scrub (12 frames every 33 ms) is the frame saved 3 s later (`frame save`, the
               game's own frames; under 1.5 % of the pixels differ: the world runs for a moment after a scrub,
               so leaves and reflections differ by about 0.7 %)
-    off       with `vehicle pin off` the same scrub leaves the picture behind (more than twice as many differ)
+    off       with `vehicle pin off` the same scrub leaves the picture behind (more than twice as many differ);
+              only where the film holds the world while it stands, else skipped
   With a cue frame (an Explode cue of the film's):
     blast     dragged slowly past the cue (`film playhead <frame> drag`) the vehicle is a wreck at once
     held      dragged back before the cue it stays a wreck while the drag lasts
@@ -135,7 +136,12 @@ p.command("vehicle pin off")
 time.sleep(0.5)
 off = scrubbed_picture("off")
 p.command("vehicle pin on")
-check("off", off > on * 2, f"{off * 100:.2f} % without the pins, {on * 100:.2f} % with them")
+# Only a film that holds the world while it stands (a flight, a blast) leaves the game's own copy behind
+# after a scrub: where the world runs on (a ground drive alone) that copy catches up within a tick.
+if p.command("time state")["held"]:
+    check("off", off > on * 2, f"{off * 100:.2f} % without the pins, {on * 100:.2f} % with them")
+else:
+    print(f"skip  off  (the world runs while this film stands: {off * 100:.2f} % without the pins, {on * 100:.2f} % with them)")
 
 if CUE >= 0:
     def wreck():
