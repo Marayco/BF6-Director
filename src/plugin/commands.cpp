@@ -32,6 +32,7 @@
 #include "plugin/director.h"
 #include "plugin/drive_commands.h"
 #include "plugin/log.h"
+#include "plugin/mission_area.h"
 #include "plugin/fly.h"
 #include "plugin/game_input.h"
 #include "plugin/world_time.h"
@@ -3350,6 +3351,32 @@ std::string SceneTake(const Tokens& t) {
       .Done();
 }
 
+// area [state] | hold | release: the mission's fence (plugin/mission_area.h). The director makes the
+// fence the person stands in wide by itself while it flies; `hold` does it now, `release` puts every
+// fence back as the level made it (the director makes it wide again at its next reading).
+std::string Area(const Tokens& t) {
+  if (t.size() > 2) return protocol::Error("usage: area [state] | hold | release");
+  const std::string verb = t.size() == 2 ? t[1] : "state";
+  if (verb == "hold") {
+    mission_area::Hold();
+  } else if (verb == "release") {
+    mission_area::Release();
+  } else if (verb != "state") {
+    return protocol::Error("usage: area [state] | hold | release");
+  }
+  const mission_area::State s = mission_area::Get();
+  return Reply()
+      .Bool("ok", true)
+      .Bool("supported", s.supported)
+      .U64("areas", s.areas)
+      .U64("wide", s.wide)
+      .U64("put_back", s.put_back)
+      .U64("left", s.left)
+      .Raw("reach", Number(s.reach))
+      .Str("note", s.note)
+      .Done();
+}
+
 // replay census on | off | state | near <x> <y> <z> [radius [n]] | top <call> [n] | who <call> [n] |
 // of <handle>: the game's own writes to its transform stream, counted as they pass
 // (plugin/replay_census.h). `near`: the objects last set or answered near a point of the world,
@@ -4109,6 +4136,7 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "setting") return Setting(t);
   if (name == "sltap") return SlTap(t);
   if (name == "scene") return SceneTake(t);
+  if (name == "area") return Area(t);
   if (name == "replay" && t.size() > 1 && t[1] == "census") return ReplayCensus(t);
   if (name == "replay") return t.size() > 1 && t[1] != "tap" ? ReplayPlayer(t) : ReplayTap(context, t);
   if (name == "input") return Input(t);

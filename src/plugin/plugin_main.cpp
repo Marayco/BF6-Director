@@ -28,6 +28,7 @@
 #include "plugin/lights.h"
 #include "plugin/vehicles.h"
 #include "plugin/log.h"
+#include "plugin/mission_area.h"
 #include "plugin/overlay.h"
 #include "plugin/physics_guard.h"
 #include "plugin/pipe_server.h"
@@ -138,6 +139,7 @@ DWORD WINAPI Worker(LPVOID) {
   ground::Init(context.build != nullptr);
   anim_library::Init(context.build != nullptr);
   lights::Init(context.build != nullptr);
+  mission_area::Init(context.build != nullptr);
   vehicles::Init(context.build != nullptr);
   sl_tap::Init(context.build != nullptr);
   replay_tap::Init(context.build != nullptr);
@@ -195,6 +197,8 @@ DWORD WINAPI Worker(LPVOID) {
   walker::Shutdown();  // its thread calls into the stage
   Leaving("the stage");
   const bool stage_clean = stage::Shutdown();  // before the seek: its thread waits on a scan
+  Leaving("the mission's area");
+  mission_area::Release();  // after the stage: no scan can hand it areas any more
   Leaving("the seek");
   seek::Shutdown();   // a scan's thread must not outlive the plugin
   Leaving("the data watch");

@@ -1890,6 +1890,16 @@ $r = Tool cmd --pid $g.id replay census top nothing
 Check 'replay census: a call it does not know is a usage error' ($r.code -ne 0 -and "$($r.json.error)" -match 'nothing was counted|usage: replay census')
 $r = Tool cmd --pid $g.id replay census shift 5 0 1 0
 Check 'replay census shift: only while the census is on' ($r.code -ne 0 -and "$($r.json.error)" -match 'census is not on')
+# area: the mission's fence, made wide in the campaign. Another program has no fence, and nothing of
+# it is written.
+$r = Tool cmd --pid $g.id area
+Check 'area: no fence in another program' ($r.code -eq 0 -and $r.json.supported -eq $false -and $r.json.areas -eq 0 -and $r.json.wide -eq 0)
+$r = Tool cmd --pid $g.id area hold
+Check 'area hold: nothing is made wide in another program' ($r.code -eq 0 -and $r.json.wide -eq 0 -and "$($r.json.note)" -eq '')
+$r = Tool cmd --pid $g.id area release
+Check 'area release: with nothing held nothing is put back' ($r.code -eq 0 -and $r.json.put_back -eq 0 -and $r.json.left -eq 0)
+$r = Tool cmd --pid $g.id area wider
+Check 'area: an unknown verb is a usage error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage: area')
 # scene: a take of what the game sets of its soldiers and vehicles. Another program has none of it.
 $r = Tool cmd --pid $g.id scene state
 Check 'scene: no take, nothing recorded or shown in another program' ($r.code -eq 0 -and $r.json.recording -eq $false -and

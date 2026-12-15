@@ -28,6 +28,7 @@
 #include "plugin/actors.h"
 #include "plugin/anim_library.h"
 #include "plugin/log.h"
+#include "plugin/mission_area.h"
 #include "plugin/playback_trace.h"
 #include "plugin/scratch_memory.h"
 #include "plugin/seek.h"
@@ -750,8 +751,9 @@ void Scan() {
   // were left, and all 30 data objects with their states).
   // And the level's vehicle spawners and spline followers (5 and 6), for the vehicles: one scan
   // reads memory once for every value.
+  // And the level's fenced areas (7), for plugin/mission_area.
   const std::vector<std::string> values = {"0x148643910", "0x1489A7080", "0x1488B2298", "0x1488BAA98",
-                                           "0x148643230", "0x148610108", "0x1486237F8"};
+                                           "0x148643230", "0x148610108", "0x1486237F8", "0x1485D8948"};
   {
     // Where each spawner takes its kit from is looked up again: a level that came since may have
     // put another spawner where one stood.
@@ -784,6 +786,10 @@ void Scan() {
     std::vector<uintptr_t> hits;
     size_t total = 0;
     if (!seek::Hits(values[v], seek::kMaxHits, &hits, &total)) continue;
+    if (v == 7) {
+      mission_area::Found(hits);   // it checks each hit itself
+      continue;
+    }
     for (uintptr_t hit : hits) {
       if (v < 2) {
         if (Alive(hit)) soldiers.push_back(hit);

@@ -67,6 +67,7 @@
 #include "plugin/keys.h"
 #include "plugin/lights.h"
 #include "plugin/log.h"
+#include "plugin/mission_area.h"
 #include "plugin/playback_trace.h"
 #include "core/seek_settle.h"
 #include "plugin/overlay.h"
@@ -4882,6 +4883,9 @@ class GameHost : public ui::Host {
     listed_once_ = true;
     listed_.clear();
     CheckLeases();
+    // The fence the person stands in is wide while the director works: an actor's take may put his
+    // soldier anywhere (plugin/mission_area.h).
+    mission_area::Hold();
     std::vector<actors::Actor> all = actors::List();
     EnsureCast(all);   // an actor without his soldier gets one; a soldier of no actor's goes
     if (ApplyCast(all)) all = actors::List();
