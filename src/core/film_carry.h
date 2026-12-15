@@ -20,8 +20,9 @@ namespace bf6d {
 bool FilmWorthCarrying(const Film& film);
 
 // The file's name for the game's process `pid` ("carried-film-1234.json"): another game, or the stand-in
-// the tests run, never opens this one's.
-std::string CarriedFilmName(uint32_t pid);
+// the tests run, never opens this one's. `map` is the map's own part of the name (core/map_load.h
+// MapFileSuffix, "-tankassault"; empty for the Prologue): a film is carried within one map only.
+std::string CarriedFilmName(uint32_t pid, std::string_view map = {});
 
 // Seconds a carried film stays fresh: a swap takes a few; a film written when the game was left and
 // found the next time it is started is not opened.
@@ -100,6 +101,13 @@ class CarryWatch {
 // each change, in Documents\BF6 Director (not among the films); the plugin that comes into the next
 // game opens it when the game that wrote it is gone. A swap is the carry's (above), not this.
 inline constexpr std::string_view kKeptFilmName = "kept-film.json";
+// Each map keeps its own: the name with the map's part in it ("kept-film-tankassault.json"; the
+// Prologue's, with an empty part, is kKeptFilmName).
+std::string KeptFilmName(std::string_view map);
+// The game a film is kept as when its director leaves for another map (`unload map`): nobody's, so
+// the director that comes into that map again opens it, in the very game that wrote it too. (A swap
+// within a map is the carry's; there the kept film stays this game's and is not opened.)
+inline constexpr uint32_t kKeptByNobody = 0;
 // A day: a game that crashed in the evening and is started the next morning brings the film back.
 inline constexpr int64_t kKeptFreshSeconds = 24 * 60 * 60;
 // Seconds between a change and its writing: a drag that changes the film every frame is written

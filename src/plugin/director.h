@@ -31,6 +31,15 @@
 namespace bf6d::director {
 
 void Init(bool supported_build);
+// Before Init, in a bare copy of the plugin: no film is taken from the plugin before and none is
+// kept for the next one.
+void HoldNoFilms();
+// The game is about to load another map (`unload map`, sent by `bf6d map`): at Shutdown no film is
+// carried to the next plugin (its actors' soldiers end with the level); the film is kept on disk as
+// this map's instead, for the director that comes into this map again.
+void LeaveForAMap();
+// The map the film in hand belongs to (core/map_load.h Missions), -1 while that is not told.
+int FilmsMap();
 // Puts the game's own settings and the window's frame back and stops playing the camera.
 // Call after the flight and the interface have stopped. The window's thread is stopped here
 // too if the stop sequence has not already done so (game_window::Shutdown).

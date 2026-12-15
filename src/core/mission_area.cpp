@@ -94,4 +94,14 @@ bool WidenFence(const std::vector<FencePoint>& fence, FencePoint about, float re
   return true;
 }
 
+bool MayPutFenceBack(const std::vector<FencePoint>& own, FencePoint person, float room) {
+  if (!IsFence(own) || !std::isfinite(person.x) || !std::isfinite(person.z) || !std::isfinite(room) || room < 0) return false;
+  return InsideFence(own, person.x, person.z) && FenceClearance(own, person.x, person.z) >= room;
+}
+
+bool HoldsReach(const std::vector<FencePoint>& fence, FencePoint person, float reach) {
+  if (!IsFence(fence) || !std::isfinite(person.x) || !std::isfinite(person.z) || !std::isfinite(reach) || reach <= 0) return false;
+  return InsideFence(fence, person.x, person.z) && FenceClearance(fence, person.x, person.z) >= reach;
+}
+
 }  // namespace bf6d

@@ -201,6 +201,40 @@ void AFilmKeptOnDiskComesBackAfterACrash() {
   CHECK(!OpenKeptFilm(other));
 }
 
+// Each map has its own film (2026-12-14: the Prologue's film came up in Tank Assault after a map load,
+// its vehicles made at the Prologue's coordinates, and was written back over the kept one from there).
+void EachMapKeepsItsOwnFilm() {
+  CHECK(KeptFilmName("") == std::string(kKeptFilmName));
+  CHECK(KeptFilmName("-tankassault") == "kept-film-tankassault.json");
+  CHECK(CarriedFilmName(1234, "") == CarriedFilmName(1234));
+  CHECK(CarriedFilmName(1234, "-tankassault") == "carried-film-1234-tankassault.json");
+  // The stale ones are found by how the name starts and ends, whatever the map.
+  CHECK(CarriedFilmName(1234, "-tankassault").rfind("carried-film-", 0) == 0);
+}
+
+// A director that leaves for another map keeps its film as nobody's (`unload map`): the director that
+// comes into that map again opens it, in the same game too, where no swap carries a film.
+void AFilmKeptOnLeavingAMapIsNobodys() {
+  KeptFilmFound found;
+  found.film_empty = true;
+  found.writer = kKeptByNobody;
+  found.self = 3196;
+  found.writer_running = true;   // whatever is asked about "process 0"
+  found.written = 1000;
+  found.now = 1000 + 60;
+  found.worth = true;
+  CHECK(OpenKeptFilm(found));
+  KeptFilmFound other = found;
+  other.film_empty = false;      // a film in hand stays
+  CHECK(!OpenKeptFilm(other));
+  other = found;
+  other.worth = false;
+  CHECK(!OpenKeptFilm(other));
+  other = found;
+  other.now = found.written + kKeptFreshSeconds + 1;
+  CHECK(!OpenKeptFilm(other));
+}
+
 // It is written a moment after a change, not on every frame of a drag, and only once the film changed
 // in this plugin's hands (a plugin just come in does not write its empty film over the kept one).
 void AFilmIsKeptAMomentAfterAChange() {
@@ -249,6 +283,8 @@ void CarriedActorsWaitForTheirSoldiersFromTheTake() {
 
 int main() {
   AFilmKeptOnDiskComesBackAfterACrash();
+  EachMapKeepsItsOwnFilm();
+  AFilmKeptOnLeavingAMapIsNobodys();
   AFilmIsKeptAMomentAfterAChange();
   AFilmWithAnythingInItIsCarried();
   AFilmOfVehiclesAloneIsCarried();

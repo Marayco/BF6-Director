@@ -35,6 +35,7 @@
 #include "core/export_settings.h"
 #include "core/film.h"
 #include "core/film_carry.h"
+#include "core/map_load.h"
 #include "core/film_io.h"
 #include "core/fly_camera.h"
 #include "core/forced_value.h"
@@ -58,6 +59,7 @@
 #include "core/vehicle_kinds.h"
 #include "core/video_writer.h"
 #include "plugin/actors.h"
+#include "plugin/current_map.h"
 #include "plugin/scene_take.h"
 #include "plugin/stage.h"
 #include "plugin/anim_library.h"
@@ -2044,10 +2046,46 @@ void Apply(bool place = true) {
 
 // --- the film across a swap of the plugin (core/film_carry.h) ---
 
-// Documents\BF6 Director\carried-film-<this game's pid>.json; empty when there is no such folder.
+// --- the map the film belongs to (core/map_load.h) ---
+//
+// A film is made of places, and a place means something in one map only (2026-12-14: after a map
+// load the Prologue's film came up in Tank Assault, its vehicles made at the Prologue's coordinates,
+// and was written back over the kept one from there). So the files a film is kept in carry their
+// map's name, and the director takes none until it knows where it is: it may be loaded at the menu,
+// before any level. The map is told once: a film in hand stays that map's.
+constexpr int kMapNotTold = -2;
+int g_map = kMapNotTold;
+bool g_map_moved = false;   // the game has gone to another map with this film in hand: said once
+
+// A bare copy of the plugin (plugin_main IsBareCopy) is in the game while a level goes and another
+// comes: it takes no film and keeps none (2026-12-14: it took the film a director had carried out
+// for the next one a minute before, and wrote it out again as new when it left).
+bool g_no_films = false;
+
+// Whether the film's files may be named: always in the stand-in the tests run (it has no maps).
+bool MapTold() { return !g_no_films && (!g_supported || g_map != kMapNotTold); }
+
+std::string MapSuffix() { return g_map > 0 ? MapFileSuffix(g_map) : std::string(); }
+
+// Whether the game is still in the film's map. A map that cannot be read just now (a level being
+// loaded) is not another one.
+bool InTheFilmsMap() {
+  if (!g_supported || g_map == kMapNotTold) return true;
+  const int now = current_map::Mission();
+  if (now < 0 || now == g_map) return true;
+  if (!g_map_moved) {
+    log::Line("film: the game went from map %d to map %d with this film in hand: it is no longer kept on disk", g_map, now);
+    g_map_moved = true;
+  }
+  return false;
+}
+
+// Documents\BF6 Director\carried-film-<this game's pid><the map>.json; empty when there is no such
+// folder, or the map is not told yet.
 std::string CarryPath() {
   const std::string home = ui::HomeFolder();
-  return home.empty() ? std::string() : home + "\\" + CarriedFilmName(static_cast<uint32_t>(_getpid()));
+  if (home.empty() || !MapTold()) return std::string();
+  return home + "\\" + CarriedFilmName(static_cast<uint32_t>(_getpid()), MapSuffix());
 }
 
 int64_t NowSeconds() {
@@ -2082,7 +2120,17 @@ void RestoreDocument(Film film, const std::string& name) {
   }
 }
 
+// The director leaves because the game is about to load another map (`unload map`): no film is
+// carried, since its actors' soldiers end with the level, and the film on disk is kept as nobody's
+// for the director that comes into this map again.
+bool g_leaving_map = false;
+void KeepFilmAsNobodys();
+
 void CarryFilmOut() {
+  if (g_leaving_map) {
+    KeepFilmAsNobodys();
+    return;
+  }
   if (!g_doc || !FilmWorthCarrying(g_doc->film())) return;
   const std::string path = CarryPath();
   std::string error;
@@ -2270,10 +2318,12 @@ void CarryFilmLater() {
 
 // --- the film kept on disk for after a crash (core/film_carry.h KeptText) ---
 
-// Documents\BF6 Director\kept-film.json; empty when there is no such folder.
+// Documents\BF6 Director\kept-film<the map>.json; empty when there is no such folder, the map is not
+// told yet, or the game has left the film's map.
 std::string KeptPath() {
   const std::string home = ui::HomeFolder();
-  return home.empty() ? std::string() : home + "\\" + std::string(kKeptFilmName);
+  if (home.empty() || !MapTold() || !InTheFilmsMap()) return std::string();
+  return home + "\\" + KeptFilmName(MapSuffix());
 }
 
 // The document and its revision as last written (or as found when this plugin came), when that was,
@@ -2306,16 +2356,22 @@ void KeptFilmIn() {
       found.film_empty = !FilmWorthCarrying(g_doc->film()) && g_carry_taken == 0;
       found.writer = writer;
       found.self = self;
-      found.writer_running = writer != self && ui::ProcessRunning(writer);
+      found.writer_running = writer != kKeptByNobody && writer != self && ui::ProcessRunning(writer);
       found.written = written;
       found.now = NowSeconds();
       found.worth = FilmWorthCarrying(film);
       if (OpenKeptFilm(found)) {
         RestoreDocument(std::move(film), origin);
         CheckLeases();
-        log::Line("film: opened the one kept on disk by game %u, which has gone (%lld s old)", writer,
-                  static_cast<long long>(found.now - written));
-        g_kept_notice = "The film is back as it was when the game closed.";
+        if (writer == kKeptByNobody) {
+          log::Line("film: opened this map's, kept on disk when the director left it (%lld s old)",
+                    static_cast<long long>(found.now - written));
+          g_kept_notice = "This map's film is back.";
+        } else {
+          log::Line("film: opened the one kept on disk by game %u, which has gone (%lld s old)", writer,
+                    static_cast<long long>(found.now - written));
+          g_kept_notice = "The film is back as it was when the game closed.";
+        }
         g_kept_serial = 0;   // written again as this game's
         return;
       }
@@ -2349,6 +2405,32 @@ void KeepFilm() {
   });
 }
 
+// At `unload map`: the film as it is, written at once and as nobody's. With g_mutex held.
+void KeepFilmAsNobodys() {
+  if (!g_supported || !g_doc) return;
+  if (g_kept_thread.joinable()) g_kept_thread.join();
+  const std::string path = KeptPath();
+  if (path.empty()) return;
+  std::string error;
+  if (!ui::WriteText(path, KeptText(NowSeconds(), kKeptByNobody, RecoveryText(*g_doc)), &error)) {
+    log::Line("film: not kept on disk for this map: %s", error.c_str());
+    return;
+  }
+  log::Line("film: kept on disk for this map (%s): the game goes to another", path.c_str());
+}
+
+// The map is told the first time the game is seen to be in one; the film kept for it comes in then.
+// With g_mutex held, g_doc made.
+void TellTheMap() {
+  if (!g_supported || g_map != kMapNotTold) return;
+  const int now = current_map::Mission();
+  if (now < 0) return;
+  g_map = now;
+  log::Line("film: the game is in map %d (%s)", now, Missions()[static_cast<size_t>(now)].title);
+  CarryFilmIn();
+  KeptFilmIn();
+}
+
 // The film's count of actors as last seen: a drop is written to the log with the step that made it
 // (2026-12-08: a film lost both its actors with no word of how).
 size_t g_actors_seen = 0;
@@ -2365,6 +2447,7 @@ void NoteActorCount() {
 
 void Ensure() {
   if (g_doc) {
+    TellTheMap();
     CarryFilmLater();
     NoteActorCount();
     KeepFilm();
@@ -2372,6 +2455,13 @@ void Ensure() {
   }
   g_doc = std::make_unique<Document>(GameFilm());
   g_carry_watch.Came(SteadySeconds());
+  if (g_supported) {
+    // The game's films wait for the map (the director may have come in at the menu).
+    g_kept_serial = g_doc->serial();
+    g_kept_revision = g_doc->revision();
+    TellTheMap();
+    return;
+  }
   CarryFilmIn();
   KeptFilmIn();
 }
@@ -5595,6 +5685,21 @@ bool KnobByName(const std::string& name, Knob* out) {
 const Item* CameraInUse() { return g_doc ? ViewCamera(g_doc->shot(), g_doc->selected_id()) : nullptr; }
 
 }  // namespace
+
+void LeaveForAMap() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_leaving_map = true;
+}
+
+void HoldNoFilms() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_no_films = true;
+}
+
+int FilmsMap() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  return g_map == kMapNotTold ? -1 : g_map;
+}
 
 void Init(bool supported_build) {
   LoadPackedPortraits();

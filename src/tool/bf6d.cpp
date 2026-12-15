@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "core/game_build.h"
+#include "core/map_load.h"
 #include "core/protocol.h"
 #include "tool/capture.h"
 #include "tool/input.h"
@@ -48,7 +49,7 @@ struct Args {
 };
 
 const std::set<std::wstring> kFlags = {L"--kill", L"--screen", L"--right", L"--no-click",
-                                       L"--as-invoker"};
+                                       L"--as-invoker", L"--beside"};
 
 bool ParseArgs(int argc, wchar_t** argv, Args* out, std::string* error) {
   if (argc < 2) {
@@ -150,36 +151,41 @@ void PruneLiveCopies(const std::wstring& live_dir, const std::wstring& keep) {
   FindClose(search);
 }
 
-int Inject(const Args& args, DWORD pid) {
-  ModuleEntry loaded;
-  if (FindPlugin(pid, &loaded)) {
-    return Fail("plugin is already loaded (" + Narrow(loaded.path) + "); use reload");
-  }
-  const std::wstring dll = FullPath(args.Get(L"--dll"));
-  if (args.Get(L"--dll").empty() || GetFileAttributesW(dll.c_str()) == INVALID_FILE_ATTRIBUTES) {
-    return Fail("plugin DLL not found; pass --dll <path to bf6director.dll>");
-  }
+struct LoadedCopy {
+  std::wstring copy;       // the file the game loaded
+  std::wstring live_dir;
+  const bf6d::KnownBuild* build = nullptr;
+};
 
+// Copies the plugin at `dll` into the live folder under a name of its own, loads that copy into the
+// process and waits until it answers on its pipe. `tag` ends the copy's name: a copy named
+// ...-bare.dll holds nothing of the level.
+bool LoadCopy(DWORD pid, const std::wstring& dll, std::wstring live_dir, const std::wstring& tag, LoadedCopy* out,
+              std::string* error) {
   // The game loads a private copy, so the build output is never locked by a running game
   // and can be rebuilt while the plugin is loaded.
-  std::wstring live_dir = args.Get(L"--live-dir");
   if (live_dir.empty()) live_dir = DirectoryOf(DirectoryOf(dll)) + L"\\live";
   live_dir = FullPath(live_dir);
   CreateDirectoryW(live_dir.c_str(), nullptr);
   PruneLiveCopies(live_dir, dll);
+  if (tag.size() > 24 ||
+      tag.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789") != std::wstring::npos) {
+    *error = "--tag takes up to 24 small letters and digits";
+    return false;
+  }
   wchar_t name[96];
-  swprintf_s(name, L"bf6director-%lu-%llx.dll", pid, GetTickCount64());
+  swprintf_s(name, L"bf6director-%lu-%llx%s%s.dll", pid, GetTickCount64(),
+             tag.empty() ? L"" : L"-", tag.c_str());
   const std::wstring copy = live_dir + L"\\" + name;
   if (!CopyFileW(dll.c_str(), copy.c_str(), FALSE)) {
-    return Fail("cannot copy the plugin to " + Narrow(copy) + " (error " +
-                std::to_string(GetLastError()) + ")");
+    *error = "cannot copy the plugin to " + Narrow(copy) + " (error " + std::to_string(GetLastError()) + ")";
+    return false;
   }
 
   const bf6d::KnownBuild* build = BuildOfProcess(pid);
-  std::string error;
-  if (!InjectLibrary(pid, copy, &error)) {
+  if (!InjectLibrary(pid, copy, error)) {
     DeleteFileW(copy.c_str());
-    return Fail(error);
+    return false;
   }
 
   // Loaded. Now the plugin either starts answering on its pipe or decides to leave.
@@ -187,28 +193,58 @@ int Inject(const Args& args, DWORD pid) {
   int missing = 0;
   while (GetTickCount64() < deadline) {
     std::string reply;
-    if (PipeRequest(pid, "ping", 500, &reply, &error) && reply.rfind("{\"ok\":true", 0) == 0) {
-      return Print(Reply()
-                       .Bool("ok", true)
-                       .U64("pid", pid)
-                       .Str("module", Narrow(copy))
-                       .Bool("supported", build != nullptr)
-                       .Str("build", build ? build->version : "unknown")
-                       .Str("log", Narrow(live_dir + L"\\bf6director.log"))
-                       .Done());
+    if (PipeRequest(pid, "ping", 500, &reply, error) && reply.rfind("{\"ok\":true", 0) == 0) {
+      out->copy = copy;
+      out->live_dir = live_dir;
+      out->build = build;
+      return true;
     }
-    if (!ProcessRunning(pid)) return Fail("the process exited during injection");
+    if (!ProcessRunning(pid)) {
+      *error = "the process exited during injection";
+      return false;
+    }
     missing = FindPlugin(pid, nullptr) ? 0 : missing + 1;
     if (missing >= 3) {
       DeleteFileW(copy.c_str());
       const std::string log = Narrow(live_dir + L"\\bf6director.log");
-      return Fail(build ? "the plugin unloaded itself during startup; see " + log
-                        : "unsupported executable: the plugin refused this process and "
-                          "unloaded itself; see " + log);
+      *error = build ? "the plugin unloaded itself during startup; see " + log
+                     : "unsupported executable: the plugin refused this process and "
+                       "unloaded itself; see " + log;
+      return false;
     }
     Sleep(50);
   }
-  return Fail("the plugin loaded but its command pipe never answered");
+  *error = "the plugin loaded but its command pipe never answered";
+  return false;
+}
+
+int Inject(const Args& args, DWORD pid) {
+  // A copy that could not take its picture hook out stays in the process for good, without a
+  // pipe (the hook's code lives in it). --beside loads the next copy next to such a one.
+  ModuleEntry loaded;
+  std::string ping, ping_error;
+  const bool answers = PipeRequest(pid, "ping", 1000, &ping, &ping_error);
+  if (args.Has(L"--beside")) {
+    if (answers) return Fail("a plugin answers in this process; use reload, or load and unload");
+  } else if (FindPlugin(pid, &loaded)) {
+    return Fail("plugin is already loaded (" + Narrow(loaded.path) + "); use " +
+                (answers ? "reload" : "inject --beside: that copy does not answer"));
+  }
+  const std::wstring dll = FullPath(args.Get(L"--dll"));
+  if (args.Get(L"--dll").empty() || GetFileAttributesW(dll.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    return Fail("plugin DLL not found; pass --dll <path to bf6director.dll>");
+  }
+  LoadedCopy loaded_now;
+  std::string error;
+  if (!LoadCopy(pid, dll, args.Get(L"--live-dir"), args.Get(L"--tag"), &loaded_now, &error)) return Fail(error);
+  return Print(Reply()
+                   .Bool("ok", true)
+                   .U64("pid", pid)
+                   .Str("module", Narrow(loaded_now.copy))
+                   .Bool("supported", loaded_now.build != nullptr)
+                   .Str("build", loaded_now.build ? loaded_now.build->version : "unknown")
+                   .Str("log", Narrow(loaded_now.live_dir + L"\\bf6director.log"))
+                   .Done());
 }
 
 int Eject(DWORD pid, bool quiet_if_absent, std::string* error) {
@@ -232,6 +268,222 @@ int Eject(DWORD pid, bool quiet_if_absent, std::string* error) {
   }
   DeleteFileW(loaded.path.c_str());
   return 0;
+}
+
+// --- another map (core/map_load.h) ---
+
+// Campaign build 1.0.387.51411 (no ASLR: static addresses hold).
+constexpr uint64_t kGamePointer = 0x149875B30;         // the server-side game context
+constexpr uint64_t kServerAt = 0xC8;                   // its BFServer
+constexpr uint64_t kServerTable = 0x1485FB110;
+constexpr uint64_t kLevelAt = 0x80;                    // the level the server runs, 0 while there is none
+constexpr uint64_t kSaveManagerPointer = 0x149852BC8;  // BFSaveGameManager
+constexpr uint64_t kMissionAt = 0xE0;                  // u32: the mission "start mission" starts
+constexpr uint64_t kLoadingCount = 0x149FC8058;        // u32: levels being loaded now
+constexpr uint64_t kStartMission = 0x141299D90;        // (manager): the game's own "start mission N"
+constexpr uint64_t kHarmless = 0x1435AF270;            // (server): reads one byte of it
+constexpr int kServerUpdateSlot = 20;                  // called about 30 times a second
+
+std::string Hex(uint64_t value) {
+  char text[32];
+  sprintf_s(text, "0x%llX", static_cast<unsigned long long>(value));
+  return text;
+}
+
+// One request to a plugin known to be there. Between two clients its pipe is gone for a moment (it
+// serves one at a time and makes the next instance after the last client left): a pipe not found is
+// asked for again for up to a second, where PipeRequest alone says at once that no plugin is loaded.
+bool Request(DWORD pid, const std::string& line, DWORD timeout_ms, std::string* reply, std::string* error) {
+  const ULONGLONG patience = GetTickCount64() + 1000;
+  for (;;) {
+    if (PipeRequest(pid, line, timeout_ms, reply, error)) return true;
+    if (error->find("not found") == std::string::npos || GetTickCount64() >= patience) return false;
+    Sleep(15);
+  }
+}
+
+// `said`, when given, is told which read failed and how.
+bool ReadWord(DWORD pid, uint64_t address, int bytes, uint64_t* value, std::string* said = nullptr) {
+  std::string reply, error;
+  const bool asked = Request(pid, "r " + Hex(address) + " " + std::to_string(bytes), 3000, &reply, &error);
+  if (asked && bf6d::WordOfReply(reply, bytes, value)) return true;
+  if (said) *said = "r " + Hex(address) + ": " + (asked ? reply : error);
+  return false;
+}
+
+// One command to the plugin that must answer ok; `said` is its reply or what went wrong.
+bool Asked(DWORD pid, const std::string& line, DWORD timeout_ms, std::string* said) {
+  std::string error;
+  if (!Request(pid, line, timeout_ms, said, &error)) {
+    *said = error;
+    return false;
+  }
+  return said->rfind("{\"ok\":true", 0) == 0;
+}
+
+size_t PluginCopies(DWORD pid) {
+  std::vector<ModuleEntry> modules;
+  if (!ListModules(pid, &modules)) return 0;
+  size_t count = 0;
+  for (const auto& m : modules) count += _wcsnicmp(m.name.c_str(), L"bf6director", 11) == 0 ? 1 : 0;
+  return count;
+}
+
+// Tells the plugin that answers to leave (`line`: unload, or unload map) and waits until its copy is
+// out of the process: only then are its hooks out, and the next copy may put its own in (a copy
+// loaded while the one before it still leaves made that one stay for good, 2026-12-14). False when
+// it did not leave in time; `stayed` when it stopped answering but its copy is still there.
+bool SendAway(DWORD pid, const std::string& line, bool* stayed, std::string* error) {
+  *stayed = false;
+  const size_t before = PluginCopies(pid);
+  std::string reply;
+  if (!Request(pid, line, 5000, &reply, error)) return false;
+  const ULONGLONG deadline = GetTickCount64() + 40000;
+  while (GetTickCount64() < deadline) {
+    if (!ProcessRunning(pid)) {
+      *error = "the game closed";
+      return false;
+    }
+    if (PluginCopies(pid) < before) return true;
+    Sleep(100);
+  }
+  std::string ping;
+  if (PipeRequest(pid, "ping", 1000, &ping, error)) {
+    *error = "the plugin was told to leave and still answers";
+    return false;
+  }
+  *stayed = true;
+  return true;
+}
+
+// The plugin beside this tool: build\tool\bf6d.exe -> build\plugin\bf6director.dll.
+std::wstring PluginBesideTheTool() {
+  wchar_t self[MAX_PATH * 2]{};
+  GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self)));
+  return DirectoryOf(DirectoryOf(self)) + L"\\plugin\\bf6director.dll";
+}
+
+int MapList() {
+  std::string list = "[";
+  for (const bf6d::Mission& m : bf6d::Missions()) {
+    if (m.index) list += ",";
+    list += Reply().U64("mission", static_cast<uint64_t>(m.index)).Str("name", m.key).Str("title", m.title).Done();
+  }
+  return Print(Reply().Bool("ok", true).Raw("missions", list + "]").Done());
+}
+
+// bf6d map <mission>: the game loads another of the campaign's maps by its own "start mission", and
+// the director is there when it is up. The director proper holds pieces of the level (probes on its
+// objects, soldiers, a camera), so it leaves first and a bare copy of the plugin asks; the director
+// comes back in once the level stands. Each map has its own film (core/map_load.h MapFileSuffix).
+int Map(const Args& args, DWORD pid) {
+  const char* usage = "usage: bf6d map <mission number or name> | bf6d map list";
+  if (args.rest.size() != 1) return Fail(usage);
+  if (args.rest[0] == L"list") return MapList();
+  int mission = -1;
+  if (!bf6d::MissionOf(Narrow(args.rest[0]), &mission)) {
+    return Fail("no such mission: " + Narrow(args.rest[0]) + " (bf6d map list names them)");
+  }
+  const bf6d::Mission& wanted = bf6d::Missions()[static_cast<size_t>(mission)];
+  if (!BuildOfProcess(pid)) return Fail("unsupported executable: maps are loaded in the campaign build only");
+  std::wstring dll = args.Get(L"--dll");
+  dll = FullPath(dll.empty() ? PluginBesideTheTool() : dll);
+  if (GetFileAttributesW(dll.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    return Fail("plugin DLL not found; pass --dll <path to bf6director.dll>");
+  }
+  const std::wstring live_dir = args.Get(L"--live-dir");
+  std::string error, said;
+
+  // 1. The director leaves, its film kept on disk as this map's.
+  bool stayed = false;
+  std::string ping;
+  if (PipeRequest(pid, "ping", 1000, &ping, &error)) {
+    if (!SendAway(pid, "unload map", &stayed, &error)) return Fail("the director did not leave: " + error);
+  }
+
+  // 2. A bare copy: it holds nothing of the level and asks the game for the map.
+  LoadedCopy bare;
+  if (!LoadCopy(pid, dll, live_dir, L"bare", &bare, &error)) return Fail("no bare copy of the plugin: " + error);
+  const auto give_up = [&](const std::string& why, bool director_back) {
+    bool ignored = false;
+    std::string e;
+    SendAway(pid, "unload", &ignored, &e);
+    LoadedCopy back;
+    if (director_back && !LoadCopy(pid, dll, live_dir, L"", &back, &e)) return Fail(why + "; and the director did not come back: " + e);
+    return Fail(why);
+  };
+
+  uint64_t game = 0, server = 0, table = 0, manager = 0, loading = 0;
+  if (!ReadWord(pid, kGamePointer, 8, &game, &said) || !game || !ReadWord(pid, game + kServerAt, 8, &server, &said) ||
+      !server || !ReadWord(pid, server, 8, &table, &said)) {
+    return give_up("the game's server was not found: is a campaign level up?" + (said.empty() ? said : " (" + said + ")"), true);
+  }
+  if (table != kServerTable) return give_up("what the game holds as its server is not one (" + Hex(table) + ")", true);
+  if (!ReadWord(pid, kSaveManagerPointer, 8, &manager) || !manager) return give_up("the game's save manager was not found", true);
+  if (!ReadWord(pid, kLoadingCount, 4, &loading) || loading != 0) return give_up("the game is loading a level now: ask again once it is up", true);
+
+  // 3. A point on the server's own update, proven with a call that changes nothing.
+  if (!Asked(pid, "vprobe add " + Hex(server), 5000, &said)) return give_up("no call point on the server: " + said, true);
+  const std::string at = "vcall " + Hex(server) + " " + std::to_string(kServerUpdateSlot) + " ";
+  if (!Asked(pid, at + Hex(kHarmless) + " " + Hex(server), 8000, &said)) {
+    return give_up("the server's update is not being called: " + said, true);
+  }
+
+  // 4. The mission's number, then the game's own "start mission".
+  if (!Asked(pid, "wd " + Hex(manager + kMissionAt) + " " + std::to_string(mission), 3000, &said)) {
+    return give_up("the mission's number could not be written: " + said, true);
+  }
+  const ULONGLONG asked_at = GetTickCount64();
+  if (!Asked(pid, at + Hex(kStartMission) + " " + Hex(manager), 8000, &said)) {
+    return give_up("the game was not asked: " + said, true);
+  }
+
+  // 5. The level goes and the new one comes: about 18 s.
+  bf6d::LoadWatch watch(mission);
+  bf6d::LoadPhase phase = bf6d::LoadPhase::Asked;
+  double seconds = 0;
+  while (phase != bf6d::LoadPhase::Done && phase != bf6d::LoadPhase::Failed) {
+    Sleep(200);
+    seconds = static_cast<double>(GetTickCount64() - asked_at) / 1000.0;
+    if (!ProcessRunning(pid)) return Fail("the game closed while it loaded " + std::string(wanted.title));
+    bf6d::LoadSample sample{seconds, 0, 0, 0};
+    uint64_t g = 0, s = 0, level = 0, count = 0, now = 0;
+    bool read = ReadWord(pid, kLoadingCount, 4, &count) && ReadWord(pid, kSaveManagerPointer, 8, &manager) && manager &&
+                ReadWord(pid, manager + kMissionAt, 4, &now) && ReadWord(pid, kGamePointer, 8, &g);
+    if (read && g && ReadWord(pid, g + kServerAt, 8, &s) && s) read = ReadWord(pid, s + kLevelAt, 8, &level);
+    if (!read) {
+      phase = watch.Missed(seconds);
+      continue;
+    }
+    sample.level = level;
+    sample.loading = static_cast<uint32_t>(count);
+    sample.mission = static_cast<uint32_t>(now);
+    phase = watch.Feed(sample);
+  }
+  if (phase == bf6d::LoadPhase::Failed) {
+    // A request the game never took leaves the level as it was: the director may come back. A load
+    // that did not end is left alone, the bare copy still in the game for a look.
+    if (seconds <= bf6d::LoadWatch::kTaken + 5.0) return give_up(watch.why(), true);
+    return Fail(watch.why() + "; the bare copy of the plugin is still in the game");
+  }
+
+  // 6. The bare copy leaves (the game put the server's own table back during the load: its probe is
+  // stale) and the director comes into the new map.
+  if (!SendAway(pid, "unload", &stayed, &error)) return Fail(std::string(wanted.title) + " is up, but the bare copy did not leave: " + error);
+  LoadedCopy director;
+  if (!LoadCopy(pid, dll, live_dir, L"", &director, &error)) {
+    return Fail(std::string(wanted.title) + " is up, but the director did not come in: " + error);
+  }
+  char took[32];
+  sprintf_s(took, "%.1f", seconds);
+  return Print(Reply()
+                   .Bool("ok", true)
+                   .U64("pid", pid)
+                   .U64("mission", static_cast<uint64_t>(mission))
+                   .Str("title", wanted.title)
+                   .Raw("seconds", took)
+                   .Str("module", Narrow(director.copy))
+                   .Done());
 }
 
 int Status(const Args& args) {
@@ -570,10 +822,14 @@ int Help() {
       "                                      --wait-window also waits for its main window and\n"
       "                                      reports the exit code if it quits first\n"
       "  wait-window [--timeout s]           wait for the main window\n"
-      "  inject --dll <path>                 load a private copy of the plugin\n"
+      "  inject --dll <path> [--tag t]       load a private copy of the plugin (--beside: next to\n"
+      "                                      a copy that stayed loaded and does not answer)\n"
       "  eject                               unload the plugin, leave the game running\n"
       "  reload --dll <path>                 eject if loaded, then inject\n"
       "  cmd <command...> [--timeout ms]     send one command to the plugin, print the reply\n"
+      "  map <mission> | map list            load another of the campaign's maps (number or name):\n"
+      "                                      the director leaves, the game loads it, the director\n"
+      "                                      comes back; each map has its own film [--dll <path>]\n"
       "  shot --out <png> [--max-width n] [--screen]\n"
       "  focus | key <name>... [--hold ms] [--gap ms] | type <text> | click <x> <y> [--right]\n"
       "  close [--timeout s] [--kill]        ask the game to close; --kill ends it if it does not\n"
@@ -597,6 +853,7 @@ int wmain(int argc, wchar_t** argv) {
   if (verb == L"help" || verb == L"--help" || verb == L"-h") return Help();
   if (verb == L"status") return Status(args);
   if (verb == L"launch") return Launch(args);
+  if (verb == L"map" && args.rest.size() == 1 && args.rest[0] == L"list") return MapList();
 
   DWORD pid = 0;
   if (!ResolvePid(args, true, &pid, &error)) return Fail(error);
@@ -620,6 +877,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     return Print(reply);
   }
+  if (verb == L"map") return Map(args, pid);
   if (verb == L"wait-window") return WaitWindow(args, pid);
   if (verb == L"close") return Close(args, pid);
   if (verb == L"shot") return Shot(args, pid);

@@ -258,6 +258,59 @@ try {
     @($words | Where-Object { $_ -match '  #\d+ bf6director-[^ ]+\.dll\+0x[0-9A-F]+$' }).Count -ge 3)
   Stop-Stub $dying
 
+  # A copy named ...-bare.dll holds nothing of the level: the copy to have in the game while a level
+  # goes and another comes. inject --tag names it so. --beside is only for a copy that stayed loaded
+  # and does not answer (2026-12-14: a swapped-out copy kept its picture hook in, so it stayed for
+  # good without a pipe, and nothing could be injected past it).
+  $bare = Start-Stub $true
+  $r = Tool inject --pid $bare.id --dll $dll --tag 'Bare!'
+  Check 'inject --tag: only small letters and digits' ($r.code -ne 0 -and "$($r.json.error)" -match 'tag')
+  # A film the director before carried out waits for the next director: a bare copy leaves it lying
+  # (2026-12-14: it took the Prologue's film and wrote it out again as new, a minute old).
+  $carriedBare = Join-Path ([Environment]::GetFolderPath('MyDocuments')) ("BF6 Director\carried-film-{0}.json" -f $bare.id)
+  New-Item -ItemType Directory -Force -Path (Split-Path $carriedBare) | Out-Null
+  $plantedBare = "written $([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`n{}"
+  [IO.File]::WriteAllText($carriedBare, $plantedBare, (New-Object Text.UTF8Encoding $false))
+  $r = Tool inject --pid $bare.id --dll $dll --tag bare
+  Check 'inject --tag bare: the copy is named so' (
+    $r.code -eq 0 -and "$($r.json.module)" -match 'bf6director-\d+-[0-9a-f]+-bare\.dll$')
+  Check 'bare: the copy says it holds nothing of the level' (
+    @(Get-Content $log -Tail 60 | Where-Object { $_ -match "\[pid $($bare.id)\] bare: " }).Count -eq 1)
+  Start-Sleep -Milliseconds 1500   # a director looks for a carried film twice a second
+  Check 'bare: a film carried out for the next director is left lying' (
+    (Test-Path -LiteralPath $carriedBare) -and [IO.File]::ReadAllText($carriedBare) -eq $plantedBare)
+  $r = Tool inject --pid $bare.id --dll $dll --beside
+  Check 'inject --beside: refused while a plugin answers' ($r.code -ne 0 -and "$($r.json.error)" -match 'answers')
+  $r = Tool cmd --pid $bare.id ping
+  Check 'inject --beside: the copy that answers is still the only one' ($r.code -eq 0 -and $r.json.ok -eq $true)
+
+  # Another map is the game's own to load (bf6d map): here only what can be said without the game.
+  $r = Tool map list
+  Check 'map list: the nine missions, without a game' (
+    $r.code -eq 0 -and @($r.json.missions).Count -eq 9 -and $r.json.missions[6].name -eq 'tankassault')
+  $r = Tool map 9 --pid $bare.id
+  Check 'map: a mission the game does not have is refused' ($r.code -ne 0 -and "$($r.json.error)" -match 'no such mission')
+  $r = Tool map tank --pid $bare.id
+  Check 'map: refused outside the campaign build' ($r.code -ne 0 -and "$($r.json.error)" -match 'unsupported')
+  $r = Tool cmd --pid $bare.id ping
+  Check 'map: and the plugin was not sent away for it' ($r.code -eq 0 -and $r.json.ok -eq $true)
+  $r = Tool cmd --pid $bare.id map
+  Check 'map (plugin): no map outside the game' ($r.code -eq 0 -and $r.json.mission -eq -1 -and $r.json.film -eq -1)
+  $r = Tool cmd --pid $bare.id unload now
+  Check 'unload: takes map or nothing' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage')
+  $r = Tool cmd --pid $bare.id unload map
+  Check 'unload map: the plugin leaves' ($r.code -eq 0 -and $r.json.unloading -eq $true)
+  $gone = $false
+  foreach ($i in 1..100) {
+    Start-Sleep -Milliseconds 100
+    if ((Tool status --pid $bare.id).json.loaded -eq $false) { $gone = $true; break }
+  }
+  Check 'unload map: and is out of the process' $gone
+  Check 'bare: and it wrote no film of its own as it left' (
+    (Test-Path -LiteralPath $carriedBare) -and [IO.File]::ReadAllText($carriedBare) -eq $plantedBare)
+  Remove-Item -LiteralPath $carriedBare -ErrorAction SilentlyContinue
+  Stop-Stub $bare
+
   # 2. With the explicit opt-in the probe layer runs in a foreign process.
   $b = Start-Stub $true
   $r = Tool inject --pid $b.id --dll $dll
@@ -577,6 +630,8 @@ try {
   Check 'stage: refused outside the supported build' ($r.code -ne 0 -and $r.json.ok -eq $false -and -not $b.proc.HasExited)
   $r = Tool cmd --pid $b.id stage mark $b.object 0 0 0
   Check 'stage: a mark outside the supported build is refused' ($r.code -ne 0 -and $r.json.ok -eq $false -and -not $b.proc.HasExited)
+  $r = Tool cmd --pid $b.id stage own $b.object 0 0 0
+  Check 'stage own: the person is moved nowhere outside the supported build' ($r.code -ne 0 -and $r.json.ok -eq $false -and "$($r.json.error)" -notmatch 'usage' -and -not $b.proc.HasExited)
   # The walker calls the game's path follower only for a soldier the stage knows: here none.
   $r = Tool cmd --pid $b.id stage walk $b.object walk 1 0 2
   Check 'stage walk: refused outside the supported build, and nothing is called' ($r.code -ne 0 -and $r.json.ok -eq $false -and -not $b.proc.HasExited)
@@ -1898,6 +1953,7 @@ $r = Tool cmd --pid $g.id area hold
 Check 'area hold: nothing is made wide in another program' ($r.code -eq 0 -and $r.json.wide -eq 0 -and "$($r.json.note)" -eq '')
 $r = Tool cmd --pid $g.id area release
 Check 'area release: with nothing held nothing is put back' ($r.code -eq 0 -and $r.json.put_back -eq 0 -and $r.json.left -eq 0)
+Check 'area release: and nothing is kept wide or found wide' ($r.code -eq 0 -and $r.json.kept -eq 0 -and $r.json.found -eq 0)
 $r = Tool cmd --pid $g.id area wider
 Check 'area: an unknown verb is a usage error' ($r.code -ne 0 -and "$($r.json.error)" -match 'usage: area')
 # scene: a take of what the game sets of its soldiers and vehicles. Another program has none of it.

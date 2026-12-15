@@ -28,6 +28,7 @@
 #include "plugin/lights.h"
 #include "plugin/vehicles.h"
 #include "plugin/log.h"
+#include "plugin/current_map.h"
 #include "plugin/mission_area.h"
 #include "plugin/overlay.h"
 #include "plugin/physics_guard.h"
@@ -54,6 +55,16 @@ std::wstring ModuleDirectory(HMODULE module) {
   std::wstring full(path, n < std::size(path) ? n : 0);
   const size_t slash = full.find_last_of(L"\\/");
   return slash == std::wstring::npos ? std::wstring(L".") : full.substr(0, slash);
+}
+
+// Whether this copy's file is named as a bare one (`bf6director-<pid>-bare.dll`): see Worker.
+bool IsBareCopy(HMODULE module) {
+  wchar_t path[MAX_PATH * 2]{};
+  const DWORD n = GetModuleFileNameW(module, path, static_cast<DWORD>(std::size(path)));
+  std::wstring full(path, n < std::size(path) ? n : 0);
+  const size_t slash = full.find_last_of(L"\\/");
+  const std::wstring name = slash == std::wstring::npos ? full : full.substr(slash + 1);
+  return name.find(L"-bare") != std::wstring::npos;
 }
 
 // A process that is not the supported build is only entered when it asks for it itself,
@@ -128,29 +139,39 @@ DWORD WINAPI Worker(LPVOID) {
               context.build->version, static_cast<unsigned long long>(context.exe.base));
   }
 
+  // A copy whose file is named `...-bare...` holds nothing of the level: no free camera, no stage,
+  // no vehicles, no film at work. It is the copy to have in the game while a level goes and another
+  // comes: only the commands that read, write and call are its own, and the film a swap carries
+  // passes through it untouched.
+  const bool bare = IsBareCopy(g_self);
+  if (bare) log::Line("bare: this copy holds nothing of the level");
+  const bool level = context.build != nullptr && !bare;
+
   // The person's keys and editor size first: the watcher, the flight and the editor read them.
   keys::Load();
   // Before anything that makes or takes away a vehicle: the game's own fault it guards against.
-  physics_guard::Init(context.build != nullptr);
+  physics_guard::Init(level);
   world_time::Init(context.build != nullptr);
   tweaks::Init(context.build != nullptr);
-  actors::Init(context.build != nullptr);
-  stage::Init(context.build != nullptr);
-  ground::Init(context.build != nullptr);
-  anim_library::Init(context.build != nullptr);
-  lights::Init(context.build != nullptr);
-  mission_area::Init(context.build != nullptr);
-  vehicles::Init(context.build != nullptr);
-  sl_tap::Init(context.build != nullptr);
-  replay_tap::Init(context.build != nullptr);
-  replay_player::Init(context.build != nullptr);
-  replay_census::Init(context.build != nullptr);
-  scene_take::Init(context.build != nullptr);
-  director::Init(context.build != nullptr);
+  actors::Init(level);
+  stage::Init(level);
+  ground::Init(level);
+  anim_library::Init(level);
+  lights::Init(level);
+  mission_area::Init(level);
+  current_map::Init(context.build != nullptr);   // read only: a bare copy may say where the game is
+  vehicles::Init(level);
+  sl_tap::Init(level);
+  replay_tap::Init(level);
+  replay_player::Init(level);
+  replay_census::Init(level);
+  scene_take::Init(level);
+  if (bare) director::HoldNoFilms();
+  director::Init(level);
   // Before the free camera: it comes on by itself within moments, and its first Block puts
   // the input hooks in.
-  game_input::Init(context.build != nullptr);
-  free_camera::Init(context.build != nullptr);
+  game_input::Init(level);
+  free_camera::Init(level);
   const bool served = RunPipeServer(context.pid, [&context](const std::string& line, bool* stop) {
     return Execute(context, line, stop);
   });

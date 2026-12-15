@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 
@@ -20,6 +21,8 @@ constexpr uintptr_t kShapeAt = 0xA0;
 constexpr uintptr_t kCornersAt = 0x20;           // [shape+0x20]: the corners, their count in the u32 before them
 constexpr uintptr_t kCornerSize = 16;            // x at +0, the height at +4, z at +8
 constexpr float kReach = 4000.0f;                // metres about a fence's middle: past any place a film is made in
+constexpr float kWideAsFound = kReach * 0.5f;    // a fence that holds this much about the person was made wide before
+constexpr float kRoomToPutBack = 2.0f;           // metres inside the level's own fence the person must stand for it to go back
 
 struct Held {
   uintptr_t entity = 0;
@@ -32,7 +35,8 @@ std::mutex g_mutex;
 std::atomic<bool> g_supported{false};
 std::vector<uintptr_t> g_entities;
 std::vector<Held> g_held;
-size_t g_put_back = 0, g_left = 0;
+std::vector<uintptr_t> g_found_wide;   // corner arrays found wide: the work of a director before this one
+size_t g_put_back = 0, g_left = 0, g_kept = 0;
 std::string g_note;
 
 template <typename T>
@@ -116,6 +120,7 @@ void Hold() {
     ++g_left;
     it = g_held.erase(it);
   }
+  std::vector<uintptr_t> found_wide;
   for (uintptr_t entity : g_entities) {
     uint32_t count = 0;
     const uintptr_t array = CornersOf(entity, &count);
@@ -126,6 +131,15 @@ void Hold() {
     held.entity = entity;
     held.array = array;
     if (!ReadFence(array, count, &held.own) || !IsFence(held.own) || !InsideFence(held.own, person.x, person.z)) continue;
+    // Wide already: a director before this one left it so (the person stood outside the level's own
+    // when it went). It is left as found: the level's own corners are not known to this one.
+    if (HoldsReach(held.own, person, kWideAsFound)) {
+      if (std::find(found_wide.begin(), found_wide.end(), array) == found_wide.end()) found_wide.push_back(array);
+      if (std::find(g_found_wide.begin(), g_found_wide.end(), array) == g_found_wide.end()) {
+        log::Line("mission area: the fence of %p (%u corners) is wide as found: left so", reinterpret_cast<void*>(entity), count);
+      }
+      continue;
+    }
     FencePoint middle;
     if (!FenceMiddle(held.own, person, &middle) || !WidenFence(held.own, middle, kReach, &held.wide)) continue;
     if (Same(held.own, held.wide)) continue;   // wide enough as the level made it
@@ -137,13 +151,25 @@ void Hold() {
       log::Line("mission area: the fence of %p could not be made wide", reinterpret_cast<void*>(entity));
       continue;
     }
-    log::Line("mission area: the fence of %p (%u corners about %.1f %.1f) is wide now: %.0f m about its middle are inside",
-              reinterpret_cast<void*>(entity), count, middle.x, middle.z, kReach);
+    // How far the level's own reached: past its farthest corner every place was outside.
+    float farthest = 0;
+    for (const FencePoint& p : held.own) farthest = (std::max)(farthest, std::hypot(p.x - middle.x, p.z - middle.z));
+    log::Line("mission area: the fence of %p (%u corners about %.1f %.1f, the farthest %.0f m off) is wide now: %.0f m "
+              "about its middle are inside",
+              reinterpret_cast<void*>(entity), count, middle.x, middle.z, farthest, kReach);
     g_held.push_back(std::move(held));
   }
+  g_found_wide = std::move(found_wide);
 }
 
 void Release() {
+  // Where the person stands decides: the level's own fence closing around a soldier outside it fails
+  // the mission six seconds later, with no director left to open it again.
+  const uintptr_t mine = g_supported.load() ? actors::Mine() : 0;
+  float at[3] = {};
+  float heading = 0;
+  const bool placed = mine && actors::Place(mine, at, &heading);
+  const FencePoint person{at[0], at[2]};
   std::lock_guard<std::mutex> lock(g_mutex);
   for (const Held& held : g_held) {
     // Only a fence that is still the level's and still as the director left it: after a level came
@@ -151,14 +177,27 @@ void Release() {
     uint32_t count = 0;
     std::vector<FencePoint> now;
     if (CornersOf(held.entity, &count) != held.array || count != held.wide.size() || !ReadFence(held.array, count, &now) ||
-        !Same(now, held.wide) || !WriteFence(held.array, held.own)) {
+        !Same(now, held.wide)) {
+      ++g_left;
+      continue;
+    }
+    if (!placed || !MayPutFenceBack(held.own, person, kRoomToPutBack)) {
+      ++g_kept;
+      log::Line("mission area: the fence of %p stays wide: %s", reinterpret_cast<void*>(held.entity),
+                placed ? "the person stands outside the level's own" : "where the person stands cannot be read");
+      continue;
+    }
+    if (!WriteFence(held.array, held.own)) {
       ++g_left;
       continue;
     }
     ++g_put_back;
   }
-  if (!g_held.empty()) log::Line("mission area: %zu fences put back, %zu left as they were found", g_put_back, g_left);
+  if (!g_held.empty()) {
+    log::Line("mission area: %zu fences put back, %zu kept wide, %zu left as they were found", g_put_back, g_kept, g_left);
+  }
   g_held.clear();
+  g_found_wide.clear();
 }
 
 State Get() {
@@ -174,8 +213,11 @@ State Get() {
     uint32_t count = 0;
     if (CornersOf(held.entity, &count) == held.array) ++out.wide;
   }
+  out.found = g_found_wide.size();
+  out.wide += out.found;
   out.put_back = g_put_back;
   out.left = g_left;
+  out.kept = g_kept;
   out.note = g_note;
   return out;
 }

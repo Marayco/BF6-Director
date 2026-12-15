@@ -19,7 +19,15 @@ bool FilmWorthCarrying(const Film& film) {
   return false;
 }
 
-std::string CarriedFilmName(uint32_t pid) { return "carried-film-" + std::to_string(pid) + ".json"; }
+std::string CarriedFilmName(uint32_t pid, std::string_view map) {
+  return "carried-film-" + std::to_string(pid) + std::string(map) + ".json";
+}
+
+std::string KeptFilmName(std::string_view map) {
+  const std::string_view whole = kKeptFilmName;
+  const size_t dot = whole.rfind('.');
+  return std::string(whole.substr(0, dot)) + std::string(map) + std::string(whole.substr(dot));
+}
 
 bool CarryIsFresh(int64_t written, int64_t now) { return written > 0 && now >= written && now - written <= kCarryFreshSeconds; }
 
@@ -176,7 +184,7 @@ bool ReadKeptText(std::string_view text, int64_t* written, uint32_t* game, std::
 
 bool OpenKeptFilm(const KeptFilmFound& found) {
   if (!found.film_empty || !found.worth) return false;
-  if (found.writer == found.self || found.writer_running) return false;
+  if (found.writer != kKeptByNobody && (found.writer == found.self || found.writer_running)) return false;
   return found.written > 0 && found.now >= found.written && found.now - found.written <= kKeptFreshSeconds;
 }
 

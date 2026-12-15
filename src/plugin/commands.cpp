@@ -33,6 +33,8 @@
 #include "plugin/drive_commands.h"
 #include "plugin/log.h"
 #include "plugin/mission_area.h"
+#include "plugin/current_map.h"
+#include "core/map_load.h"
 #include "plugin/fly.h"
 #include "plugin/game_input.h"
 #include "plugin/world_time.h"
@@ -2138,7 +2140,7 @@ std::string SwapList() {
 std::string StageCommand(const Tokens& t) {
   const std::string usage =
       "usage: stage refresh | stage state | stage cues [words...] | stage mark <soldier> <x> <y> <z> [heading] | "
-      "stage travel <cue> [seconds] | "
+      "stage own <soldier> <x> <y> <z> [heading] | stage travel <cue> [seconds] | "
       "stage parts <soldier> | stage play <soldier> <cue> | stage stop <soldier> | stage hold <soldier> on|off | "
       "stage pose <soldier> <cue> <sixtieths> [parts to a 60th] | stage from <soldier> <cue> <sixtieths> | stage end <soldier> | "
       "stage kinds | stage spawn <x> <y> <z> [heading [kind]] | stage made | stage spawners | "
@@ -2380,6 +2382,18 @@ std::string StageCommand(const Tokens& t) {
   }
   uint64_t soldier = 0;
   if (t.size() < 3 || !protocol::ParseU64(t[2], &soldier)) return protocol::Error(usage);
+  // The person's own soldier, moved on the update of `soldier`'s brain, as an actor's take moves
+  // him: the way to stand him outside the mission's fence by command (`area`).
+  if ((t.size() == 6 || t.size() == 7) && t[1] == "own") {
+    float position[3];
+    for (int i = 0; i < 3; ++i) {
+      if (!ParseNumber(t[3 + i], &position[i])) return protocol::Error(usage);
+    }
+    float heading = 0;
+    if (t.size() == 7 && !ParseNumber(t[6], &heading)) return protocol::Error(usage);
+    if (!stage::MoveOwn(static_cast<uintptr_t>(soldier), position, heading, &error)) return protocol::Error(error);
+    return Reply().Bool("ok", true).Done();
+  }
   if ((t.size() == 6 || t.size() == 7) && t[1] == "mark") {
     float position[3];
     for (int i = 0; i < 3; ++i) {
@@ -3354,6 +3368,21 @@ std::string SceneTake(const Tokens& t) {
 // area [state] | hold | release: the mission's fence (plugin/mission_area.h). The director makes the
 // fence the person stands in wide by itself while it flies; `hold` does it now, `release` puts every
 // fence back as the level made it (the director makes it wide again at its next reading).
+// map: which of the campaign's maps the game is in, and the map the film in hand belongs to
+// (-1: none, or not told yet). Another map is loaded by the tool, not from here: `bf6d map <mission>`.
+std::string Map(const Tokens& t) {
+  if (t.size() != 1) return protocol::Error("usage: map (another map: bf6d map <mission>)");
+  const int mission = current_map::Mission();
+  const std::string title = mission >= 0 ? Missions()[static_cast<size_t>(mission)].title : "";
+  return Reply()
+      .Bool("ok", true)
+      .Raw("mission", std::to_string(mission))
+      .Str("title", title)
+      .Str("path", current_map::Path())
+      .Raw("film", std::to_string(director::FilmsMap()))
+      .Done();
+}
+
 std::string Area(const Tokens& t) {
   if (t.size() > 2) return protocol::Error("usage: area [state] | hold | release");
   const std::string verb = t.size() == 2 ? t[1] : "state";
@@ -3370,8 +3399,10 @@ std::string Area(const Tokens& t) {
       .Bool("supported", s.supported)
       .U64("areas", s.areas)
       .U64("wide", s.wide)
+      .U64("found", s.found)
       .U64("put_back", s.put_back)
       .U64("left", s.left)
+      .U64("kept", s.kept)
       .Raw("reach", Number(s.reach))
       .Str("note", s.note)
       .Done();
@@ -4137,6 +4168,7 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "sltap") return SlTap(t);
   if (name == "scene") return SceneTake(t);
   if (name == "area") return Area(t);
+  if (name == "map") return Map(t);
   if (name == "replay" && t.size() > 1 && t[1] == "census") return ReplayCensus(t);
   if (name == "replay") return t.size() > 1 && t[1] != "tap" ? ReplayPlayer(t) : ReplayTap(context, t);
   if (name == "input") return Input(t);
@@ -4155,6 +4187,13 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
     last_words::DieForTest(t[1] == "terminate");
   }
   if (name == "unload") {
+    // `unload map`: the game is about to load another map (bf6d map). The film is kept on disk as
+    // this map's and none is carried to the next plugin.
+    if (t.size() == 2 && t[1] == "map") {
+      director::LeaveForAMap();
+    } else if (t.size() != 1) {
+      return protocol::Error("usage: unload [map]");
+    }
     *unload = true;
     return Reply().Bool("ok", true).Bool("unloading", true).Done();
   }

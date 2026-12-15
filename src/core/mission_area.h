@@ -41,4 +41,14 @@ bool FenceMiddle(const std::vector<FencePoint>& fence, FencePoint person, FenceP
 // not inside it or stands on it, or the reach is not a length.
 bool WidenFence(const std::vector<FencePoint>& fence, FencePoint about, float reach, std::vector<FencePoint>* wide);
 
+// Whether the level's own fence may go back in with the person where they stand: only when they
+// are inside it with `room` metres to spare. Around a person outside it (a take in first person may
+// end wherever the wide fence let them walk) the mission would fail six seconds later, so there the
+// fence stays wide until the level comes anew.
+bool MayPutFenceBack(const std::vector<FencePoint>& own, FencePoint person, float room);
+
+// Whether the fence holds every place within `reach` metres of the person already: the work of a
+// director before this one (a swap), which is left as found.
+bool HoldsReach(const std::vector<FencePoint>& fence, FencePoint person, float reach);
+
 }  // namespace bf6d

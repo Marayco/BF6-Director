@@ -14,8 +14,12 @@
 // place for 45 s and the mission went on. The game reads the corners every time: nothing had to be
 // told that they changed.
 //
-// So: every fence the person's soldier stands in is made wide (core/mission_area.h WidenFence), once,
-// and put back at unload when its corners still read as the director left them.
+// So: every fence the person's soldier stands in is made wide (core/mission_area.h WidenFence), once.
+// At unload it is put back when its corners still read as the director left them AND the person
+// stands inside the level's own fence: a take in first person may have ended out where the wide
+// fence let them walk, and the level's fence closing behind them would fail the mission six seconds
+// after the director has gone. A fence left wide stays so until the level or a checkpoint comes anew;
+// the director loaded next finds it wide and leaves it as found (core HoldsReach).
 
 #include <cstdint>
 #include <string>
@@ -34,15 +38,18 @@ void Found(const std::vector<uintptr_t>& hits);
 // reads for each area. Called a few times a second while the director flies.
 void Hold();
 
-// Puts back every fence that still reads as it was left. At unload.
+// Puts back every fence that still reads as it was left and that the person stands inside as the
+// level made it; the others stay wide. At unload.
 void Release();
 
 struct State {
   bool supported = false;
   size_t areas = 0;      // entities known from the last scan that still read as one
-  size_t wide = 0;       // fences held wide now
+  size_t wide = 0;       // fences held wide now, and those found wide (a director before this one)
+  size_t found = 0;      // of them: found wide, so not this director's to put back
   size_t put_back = 0;   // fences given back so far
   size_t left = 0;       // fences not given back: their corners were no longer the director's
+  size_t kept = 0;       // fences not given back: the person stood outside the level's own, so it stays wide
   float reach = 0;       // metres about a fence's middle that are inside it once wide
   std::string note;      // the last thing that went wrong, or empty
 };

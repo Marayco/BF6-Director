@@ -116,9 +116,49 @@ void WhatIsNotAFenceIsRefused() {
   CHECK(wide.size() == 1 && wide[0].x == 1 && wide[0].z == 2);   // nothing was written
 }
 
+// The level's own fence goes back in only around a person who stands inside it: a take in first
+// person may end out where the wide fence let them walk, and the mission fails six seconds after
+// the fence closes behind them.
+void TheLevelsFenceGoesBackOnlyAroundAPersonInsideIt() {
+  const auto fence = Barracks();
+  CHECK(MayPutFenceBack(fence, {-946.24f, 173.92f}, 2.0f));     // where the person wakes up
+  CHECK(!MayPutFenceBack(fence, {-1118.07f, 251.28f}, 2.0f));   // where the actor's take stood them
+  CHECK(!MayPutFenceBack(fence, {-1005.0f, 195.0f}, 2.0f));     // in the notch: outside
+  // Inside, but within a step of the fence: it stays wide.
+  const std::vector<FencePoint> square = {{0, 0}, {10, 0}, {10, 10}, {0, 10}};
+  CHECK(MayPutFenceBack(square, {5, 5}, 2.0f));
+  CHECK(!MayPutFenceBack(square, {1, 5}, 2.0f));
+  CHECK(MayPutFenceBack(square, {1, 5}, 0.5f));
+  // What is not a fence, or a room that is not a length, is never put anywhere.
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  CHECK(!MayPutFenceBack({{0, 0}, {10, 0}}, {5, 0}, 2.0f));
+  CHECK(!MayPutFenceBack(square, {5, 5}, nan));
+  CHECK(!MayPutFenceBack(square, {nan, 5}, 2.0f));
+}
+
+// A fence the director before this one made wide is wide as found: it is not widened again (a second
+// widening about another middle would push the corners out a little more with every swap).
+void AFenceMadeWideBeforeIsWideAsFound() {
+  const auto fence = Barracks();
+  const FencePoint person{-946.24f, 173.92f};
+  CHECK(!HoldsReach(fence, person, 2000.0f));
+  FencePoint middle;
+  CHECK(FenceMiddle(fence, person, &middle));
+  std::vector<FencePoint> wide;
+  CHECK(WidenFence(fence, middle, 4000.0f, &wide));
+  CHECK(HoldsReach(wide, person, 2000.0f));
+  CHECK(HoldsReach(wide, {-1118.07f, 251.28f}, 2000.0f));       // from the actor's place too
+  CHECK(!HoldsReach(wide, {-946.24f + 9000.0f, 173.92f}, 2000.0f));   // a person outside it holds nothing
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  CHECK(!HoldsReach(wide, person, nan));
+  CHECK(!HoldsReach({{0, 0}, {10, 0}}, {5, 0}, 1.0f));
+}
+
 }  // namespace
 
 int main() {
+  TheLevelsFenceGoesBackOnlyAroundAPersonInsideIt();
+  AFenceMadeWideBeforeIsWideAsFound();
   APlaceInsideTheFenceIsInside();
   APlaceOutsideTheFenceIsOutside();
   ClearanceIsTheDistanceToTheNearestSide();
