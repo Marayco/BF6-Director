@@ -20,6 +20,7 @@
 #include "core/portrait.h"
 #include "core/ram_preview.h"
 #include "core/video_writer.h"
+#include "core/weapon_names.h"
 #include "core/protocol.h"
 #include "plugin/actors.h"
 #include "plugin/anim_library.h"
@@ -57,6 +58,8 @@
 #include "plugin/light_commands.h"
 #include "plugin/vehicle_commands.h"
 #include "plugin/walk_commands.h"
+#include "plugin/weapon_commands.h"
+#include "plugin/weapons.h"
 #include "xhook/core/memory.hpp"
 
 namespace bf6d {
@@ -2555,8 +2558,42 @@ std::string Actor(const Tokens& t) {
       "usage: actor list | actor soldiers | actor frame <soldier id> | actor show <actor> | actor hide <actor> | "
       "actor mark <actor> <x> <y> <z> | actor face <actor> <degrees> | actor aim <actor> <target|off|x y z> | actor free <actor> | "
       "actor perform <actor> <cue number | clip path> | actor where <actor> | actor duplicate <actor> | "
-      "actor shift <actor> <frames, below 0 for earlier> | actor recast <actor> <kind number, stage kinds>";
+      "actor shift <actor> <frames, below 0 for earlier> | actor recast <actor> <kind number, stage kinds> | "
+      "actor weapon <actor> [<weapon's name or path, weapon list> | none | kit]";
   std::string error;
+  // His weapon (core/film.h Item::weapon), as the Actor page's Weapon picks it: the words name one of
+  // the weapons the game has loaded (weapon list), `none` leaves his hands empty, `kit` gives him his
+  // kit's own again; alone it says what the film gives him and what his soldier holds now.
+  if (t.size() >= 3 && t[1] == "weapon") {
+    uint64_t item = 0;
+    if (!protocol::ParseU64(t[2], &item) || item > 0x7FFFFFFF) return protocol::Error(usage);
+    if (t.size() > 3) {
+      std::string path;
+      if (t.size() == 4 && t[3] == kUnarmed) {
+        path = kUnarmed;
+      } else if (!(t.size() == 4 && t[3] == "kit")) {
+        std::string words;
+        for (size_t i = 3; i < t.size(); ++i) words += (i > 3 ? " " : "") + t[i];
+        const std::vector<std::string> paths = weapons::Paths();
+        const int found = FindWeapon(paths, words);
+        if (found < 0) return protocol::Error("no weapon the game has loaded is named so (weapon list)");
+        path = paths[static_cast<size_t>(found)];
+      }
+      if (!director::ArmActor(static_cast<int>(item), path, &error)) return protocol::Error(error);
+    }
+    std::string carried;
+    std::string weapon;
+    if (!director::ActorWeapon(static_cast<int>(item), &weapon, &carried)) {
+      return protocol::Error("no actor " + std::to_string(item) + " in the film");
+    }
+    return Reply()
+        .Bool("ok", true)
+        .Str("weapon", weapon)
+        .Str("label", WeaponChoiceLabel(weapon))
+        .Str("carries", carried)
+        .Str("carries_label", carried.empty() ? "" : WeaponLabel(carried))
+        .Done();
+  }
   // His menu's Duplicate, Move in time and Recast as (core/actor_copy.h).
   if (t.size() == 3 && t[1] == "duplicate") {
     uint64_t item = 0;
@@ -4159,6 +4196,7 @@ std::string Execute(const Context& context, const std::string& line, bool* unloa
   if (name == "ground") return GroundCommand(t);
   if (name == "light") return light_commands::Light(t);
   if (name == "vehicle") return vehicle_commands::Vehicle(t);
+  if (name == "weapon") return weapon_commands::Weapon(t);
   if (name == "anim") return Anim(t);
   if (name == "seek") return Seek(t);
   if (name == "watch") return Watch(t);

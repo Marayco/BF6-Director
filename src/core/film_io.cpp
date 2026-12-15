@@ -205,6 +205,8 @@ Value ItemValue(const Item& item) {
   if (item.kind == ItemKind::Actor) {
     if (item.aim_target > 0) out.Set("aim_target", Value::Number(item.aim_target));
     if (item.aim_has_point) out.Set("aim_point", Numbers(item.aim_point, 3));
+    // Only an actor with a weapon of the director's choosing writes it.
+    if (!item.weapon.empty()) out.Set("weapon", Value::String(item.weapon));
   }
   out.Set("kit", Value::String(item.kit));
   // Only an item that has walks writes them: a film without any is written as before walks were.
@@ -537,6 +539,7 @@ void ReadItem(const Value& object, Item* item) {
       item->aim_has_point = true;
       for (int i = 0; i < 3; ++i) item->aim_point[i] = ToFloat(&aim_pt[static_cast<size_t>(i)], 0.0f);
     }
+    item->weapon = TextField(object, "weapon");
   }
   item->kit = TextField(object, "kit");
   ReadWalks(object, item);

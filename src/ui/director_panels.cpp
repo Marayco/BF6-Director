@@ -1691,6 +1691,7 @@ void DirectorUi::DrawActorPage() {
     ImGui::Dummy(ImVec2(row_width_, px(6)));
   }
   DrawPlayedBy(id, name, here ? &shown : nullptr);
+  DrawWeapon(id, name);   // weapon_ui.cpp
   DrawMark(id, name, here ? &shown : nullptr);
   DrawClipTiming(id, name);   // clip_timing.cpp
   if (here) DrawStage(shown.id, name);

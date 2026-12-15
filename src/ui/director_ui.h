@@ -462,6 +462,9 @@ class Host {
   // The soldiers of the level an actor may be played by: all but the person's own, nearest the
   // camera first, each with the actor that has him now (SoldierChoice::actor).
   virtual std::vector<SoldierChoice> Castable() const { return {}; }
+  // The weapons an actor can be given: the paths of those the game has loaded (core/weapon_names.h).
+  // The film keeps an actor's by its path (Item::weapon), and the host hands it to his soldier.
+  virtual std::vector<std::string> Weapons() const { return {}; }
   // The film's marks changed (an actor placed or moved, Item::marked): the host keeps the soldiers
   // on them from now on, rather than from its next look. The film says where; the host holds them.
   virtual void MarksChanged() {}
@@ -581,9 +584,10 @@ class DirectorUi {
   // A note that replaces the last one while that is on the same topic (the fly speed, pressed again).
   void NotifyOf(const std::string& topic, const std::string& text, int level = 0);
   bool RunAction(const std::string& id);
-  // "add-actor-here:<n>" is one too: a new actor of the n-th kind in the middle of the picture.
+  // "add-actor-here:<n>" is one too: a new actor of the n-th kind in the middle of the picture. And
+  // "remove-actor:<item>": that actor of the film goes, as Remove this actor (for a command).
   bool HasAction(const std::string& id) const {
-    return FindAction(id) != nullptr || id.rfind("add-actor-here:", 0) == 0;
+    return FindAction(id) != nullptr || id.rfind("add-actor-here:", 0) == 0 || id.rfind("remove-actor:", 0) == 0;
   }
   // The animation browser: a window of its own over the workspace.
   bool browser_open() const { return browser_open_; }
@@ -702,7 +706,8 @@ class DirectorUi {
   void ShowShelf(int which);
   // Where some controls stood in the last frame, by a name of their own: the actor's menu rows
   // ("menu:duplicate"), its Recast as and Put a pose rows ("recast:0", "pose:0"), Played by and its
-  // kinds ("played-by", "played-by-kind:0"), Move in time's field and steps ("time:field",
+  // kinds ("played-by", "played-by-kind:0"), the Weapon row, its list's rows and a kind's weapons ("weapon",
+  // "weapon:kit", "weapon:none", "weapon-group:3", "weapon-item:3:0"), Move in time's field and steps ("time:field",
   // "time:+1s"), Keep a pose's button ("keep-pose"), the star of the clip row under the pointer
   // ("star"), an actor's row of the outliner and the head of his track ("outliner:4", "track:4", by
   // his item's id). For the lab's checks, which click them.
@@ -1481,6 +1486,7 @@ class DirectorUi {
   uint64_t stage_serial_ = 0;          // the stage's last outcome that has been shown
   void DrawStage(uint64_t soldier, const std::string& name);
   void DrawPlayedBy(int item_id, const std::string& name, const ActorInfo* here);
+  void DrawWeapon(int item_id, const std::string& name);   // weapon_ui.cpp
   void DrawMark(int item_id, const std::string& name, const ActorInfo* here);
   bool actors_open_ = true;            // the outliner lists them
   std::set<int> picks_;                // the actors picked (in the picture or the outliner); actor_ among them
@@ -1495,6 +1501,7 @@ class DirectorUi {
   void RemovePickedActors();
   std::vector<SoldierChoice> castable_; // the Played-by list, as the host gave it when it opened
   std::vector<SoldierKind> recast_kinds_; // and the kinds it offers to recast him as
+  std::vector<std::string> weapons_;      // the Weapon list, as the host gave it when it opened
 
   // actor_menu.cpp: an actor's own menu, a right click on him in the picture or on his row, and
   // what it offers beyond the Actor page: a copy of him beside him with what he does, his

@@ -965,7 +965,11 @@ def test_recording_an_actors_take() -> None:
     check("nothing is recorded to begin with", start.get("took_for") == 0 and walks(start) == [])
     him = actors(start)[0] if actors(start) else {}
 
-    clicked = lab(f"move {middle_of(button)}; down; up; wait", state="actor-mark")
+    # With the Weapon row (2026-12-14) the page is longer than its panel at this size, and the Walk
+    # section's buttons stand at its lower edge: the wheel brings them up, as a person would.
+    reach = f"move {middle_of(named(start, 'weapon'))}; wheel -6; wait; wait"
+    button = box(lab(reach, state="actor-mark"), "record_take_at")
+    clicked = lab(f"{reach}; move {middle_of(button)}; down; up; wait", state="actor-mark")
     check("a click records a take for the actor the page shows", clicked.get("took_for") == him.get("id")
           and clicked.get("recorded") is False)
     took = walks(clicked)
@@ -2105,6 +2109,35 @@ def test_recasting_an_actor() -> None:
           and chosen.get("undo") == "Recast actor" and him.get("soldier", "") != "")
 
 
+def test_an_actors_weapon() -> None:
+    start = lab("wait", state="actor-cast")
+    one = actors(start)[0] if actors(start) else {}
+    row = named(start, "weapon")
+    check("the Actor page has a Weapon row under Played by, his kit's own to begin with",
+          row[2] > row[0] and row[1] >= named(start, "played-by")[3] and one.get("weapon") == "")
+    open_list = f"move {middle_of(row)}; down; up; wait; wait"
+    listed = lab(open_list, state="actor-cast")
+    none, guns = named(listed, "weapon:none"), named(listed, "weapon-group:3")   # machine guns
+    check("its list offers his kit's own, empty hands and the game's weapons by kind",
+          named(listed, "weapon:kit")[2] > 0 and none[1] > row[3] and guns[1] > none[3])
+    unarmed = lab(f"{open_list}; move {middle_of(none)}; down; up; wait", state="actor-cast")
+    him = actors(unarmed)[0] if actors(unarmed) else {}
+    check("Unarmed chosen is the film's, one undo step", him.get("weapon") == "none" and unarmed.get("undo") == "Disarm actor")
+    back = lab(f"{open_list}; move {middle_of(none)}; down; up; wait; run undo; wait", state="actor-cast")
+    check("and undo gives him his kit's own again", (actors(back)[0] if actors(back) else {}).get("weapon") == "")
+
+    open_guns = f"{open_list}; move {middle_of(guns)}; wait; wait; wait"
+    kind = lab(open_guns, state="actor-cast")
+    gun = named(kind, "weapon-item:3:0")
+    check("a kind opens its weapons beside it (to the left: the page is at the window's right edge)",
+          gun[2] > gun[0] and (gun[2] <= guns[0] + 12 or gun[0] >= guns[2] - 12))
+    armed = lab(f"{open_guns}; move {(gun[0] + 20):.0f},{(gun[1] + gun[3]) / 2:.0f}; wait; down; up; wait", state="actor-cast")
+    him = actors(armed)[0] if actors(armed) else {}
+    check("a weapon chosen there is the film's for him, by its path",
+          "/MG/" in him.get("weapon", "") and him.get("weapon", "").endswith("_Ability") and armed.get("undo") == "Give actor a weapon")
+    check("and nothing else of him changes", him.get("kit") == one.get("kit") and him.get("soldier") == one.get("soldier"))
+
+
 def test_poses() -> None:
     kept = lab("enter; enter up; wait", state="keep-pose")
     poses = (kept.get("shelf") or {}).get("poses", [])
@@ -2252,7 +2285,7 @@ def main() -> int:
              test_the_walk_tool, test_gait_keys, test_gait_keys_on_the_timeline, test_track_visibility, test_shared_actor_dropdown,
              test_recording_an_actors_take, test_folding_perform, test_the_panels_edges,
              test_a_camera_that_works_with_an_actor, test_an_actors_menu, test_duplicating_an_actor,
-             test_copying_performances, test_moving_an_actor_in_time, test_recasting_an_actor, test_poses,
+             test_copying_performances, test_moving_an_actor_in_time, test_recasting_an_actor, test_an_actors_weapon, test_poses,
              test_favourite_and_recent_clips, test_vehicles_and_walks, test_turning_a_vehicle,
              test_dragging_a_vehicle, test_the_vehicle_pickers_list, test_vehicles_give_way, test_drawing_a_drive,
              test_drawing_a_flight, test_a_vehicle_on_its_drive, test_a_vehicles_explosions, test_drive_lanes, test_a_drive_running_into_something,

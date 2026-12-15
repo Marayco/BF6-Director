@@ -297,6 +297,13 @@ bool FaceActor(int item, float degrees, std::string* error);
 // Aims/looks an actor continuously at another shot item (Actor, Vehicle, or Camera), at a fixed
 // 3D world point (when `point != nullptr`), or clears aim tracking (target_item == 0 && !point).
 bool AimActor(int item, int target_item, const float* point, std::string* error);
+// Gives the film's actor the weapon of `path` (core/weapon_names.h; one undo step), or with an empty
+// path his kit's own again. His soldier is handed it by the keeper (plugin/weapons.h), now and
+// whenever he is made anew.
+bool ArmActor(int item, const std::string& path, std::string* error);
+// The weapon the film gives the actor (empty: his kit's), and what his soldier carries now. False
+// when the film has no such actor.
+bool ActorWeapon(int item, std::string* weapon, std::string* carried);
 // Plays the level's cue `cue` (of stage::Cues()) on the actor's soldier, as the Actor page's Perform
 // does: a cue that goes somewhere takes him along (core/root_motion.h), and his mark is where it
 // leaves him.

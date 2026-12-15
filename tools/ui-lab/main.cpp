@@ -921,6 +921,18 @@ class LabHost : public ui::Host {
   bool makes_ = false;
   int busy_kind_ = -1;   // the kind whose place of the level is busy, for a picture of one; -1 none
   int busy_other_ = 0;   // frames the host is busy with soldiers of its own (it takes one away)
+  // The weapons an actor can be given, as the game lists them in the Prologue (a few of each kind).
+  std::vector<std::string> Weapons() const override {
+    return {"Common/Hardware/Weapons/AssaultRifle/HK433/HK433_Ability", "Common/Hardware/weapons/AssaultRifle/G3A4/G3A4_Ability",
+            "Common/Hardware/Weapons/AssaultRifle/SCARL/SCARL_Ability", "Common/Hardware/Weapons/Carbine/M4A1/M4A1_Ability",
+            "Common/Hardware/weapons/Carbine/XM7/XM7_Ability",          "Common/Hardware/weapons/SMG/P90/P90_Ability",
+            "Common/Hardware/Weapons/SMG/MP7A2/MP7A2_Ability",          "Common/Hardware/Weapons/MG/M250/M250_Ability",
+            "Common/Hardware/Weapons/MG/M240L/M240L_Ability",           "Common/Hardware/Weapons/DMR/M39EMR/M39EMR_Ability",
+            "Common/Hardware/Weapons/BoltAction/M2010ESR/M2010ESR_Ability", "Common/Hardware/weapons/shotgun/M1014/M1014_Ability",
+            "Common/Hardware/Weapons/Secondary/M18/M18_Ability",         "Common/Hardware/weapons/Secondary/G22/G22_Ability",
+            "Common/Hardware/Weapons/Melee/CombatKnife/Ability_Melee_CombatKnife"};
+  }
+
   std::vector<ui::SoldierKind> SoldierKinds() const override {
     std::vector<ui::SoldierKind> kinds;
     if (!makes_) return kinds;
@@ -1112,11 +1124,11 @@ class LabHost : public ui::Host {
       for (const ui::ActorInfo& one : soldiers_) {
         if (lease != leases_.end() && one.id == lease->second) soldier = one.name;
       }
-      char row[512];
+      char row[768];
       std::snprintf(row, sizeof(row),
-                    "%s{\"id\":%d,\"name\":\"%s\",\"kit\":\"%s\",\"soldier\":\"%s\",\"marked\":%s,\"x\":%.3f,\"y\":%.3f,\"z\":%.3f,"
+                    "%s{\"id\":%d,\"name\":\"%s\",\"kit\":\"%s\",\"weapon\":\"%s\",\"soldier\":\"%s\",\"marked\":%s,\"x\":%.3f,\"y\":%.3f,\"z\":%.3f,"
                     "\"faced\":%s,\"heading\":%.1f,\"hidden\":%s,\"clips\":[",
-                    out.empty() ? "" : ",", item.id, item.name.c_str(), item.kit.c_str(), soldier.c_str(), item.marked ? "true" : "false",
+                    out.empty() ? "" : ",", item.id, item.name.c_str(), item.kit.c_str(), item.weapon.c_str(), soldier.c_str(), item.marked ? "true" : "false",
                     static_cast<double>(item.position[0]), static_cast<double>(item.position[1]),
                     static_cast<double>(item.position[2]), item.faced ? "true" : "false", static_cast<double>(item.heading),
                     item.hidden ? "true" : "false");

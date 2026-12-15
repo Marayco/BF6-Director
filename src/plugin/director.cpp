@@ -58,6 +58,7 @@
 #include "core/vehicle_keeper.h"
 #include "core/vehicle_kinds.h"
 #include "core/video_writer.h"
+#include "core/weapon_names.h"
 #include "plugin/actors.h"
 #include "plugin/current_map.h"
 #include "plugin/scene_take.h"
@@ -77,6 +78,7 @@
 #include "plugin/sl_tap.h"
 #include "plugin/vehicles.h"
 #include "plugin/walker.h"
+#include "plugin/weapons.h"
 #include "plugin/world_time.h"
 #include "ui/files.h"
 #include "xhook/core/memory.hpp"
@@ -1385,6 +1387,22 @@ uint64_t KeepMarks() {
     }
   }
   return stage::KeepMarks(marks);
+}
+
+// The weapons the film gives its actors (Item::weapon) are handed to their soldiers by the weapons'
+// keeper, as the marks are kept: while the free camera flies. A soldier made anew comes with his
+// kit's weapon and is handed the film's again.
+void KeepWeapons() {
+  std::vector<weapons::Wish> wishes;
+  const bool keeping = g_supported && g_doc && KeepsActors(fly::Get().flying, g_taking);
+  if (keeping) {
+    for (const auto& [id, lease] : g_leases) {
+      const Item* item = ActorItem(id);
+      if (!item || !lease.soldier) continue;   // one without a weapon of the film's gets his kit's own back
+      wishes.push_back({lease.soldier, item->weapon});
+    }
+  }
+  weapons::Keep(wishes, keeping);
 }
 
 // What a cue by hand asks of his soldier now (HandCueDriver).
@@ -4981,6 +4999,7 @@ class GameHost : public ui::Host {
     if (ApplyCast(all)) all = actors::List();
     soldiers_ = all.size();
     KeepCalm(all);
+    KeepWeapons();
     const fly::State camera = fly::Get();
     for (const auto& [item, lease] : g_leases) {
       if (!ActorItem(item)) continue;
@@ -5082,6 +5101,9 @@ class GameHost : public ui::Host {
 
   // The kinds of soldier this level's spawners make, read at most twice a second; the level's
   // soldiers are read first when they have not been.
+  // The weapons the game has loaded here, for the Actor page's Weapon list (plugin/weapons.h).
+  std::vector<std::string> Weapons() const override { return g_supported ? weapons::Paths() : std::vector<std::string>(); }
+
   std::vector<ui::SoldierKind> SoldierKinds() const override {
     const auto now = std::chrono::steady_clock::now();
     if (kinds_once_ && now - kinds_at_ < std::chrono::milliseconds(500)) return kinds_;
@@ -5790,6 +5812,7 @@ void RestoreLook() {
   DropHandCues();
   g_placed.clear();
   stage::KeepMarks({});   // and the actors are let go where they stand: the level is the person's again
+  weapons::Keep({}, false);   // nothing more is handed to them
   lights::Keep({}, false);   // the lights go back to the level's state
 }
 
@@ -6926,6 +6949,38 @@ bool AimActor(int item, int target_item, const float* point, std::string* error)
   }
   g_aimed_heading.erase(item);
   KeepMarks();
+  return true;
+}
+
+bool ArmActor(int item, const std::string& path, std::string* error) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* actor = ActorItem(item);
+  if (!actor) {
+    if (error) *error = "no actor " + std::to_string(item) + " in the film";
+    return false;
+  }
+  if (!IsWeaponChoice(path)) {
+    if (error) *error = "not a weapon: " + path;
+    return false;
+  }
+  if (SameWeapon(actor->weapon, path)) return true;
+  Item* edited = g_doc->EditItem(item, path.empty() ? "Actor's own weapon" : path == kUnarmed ? "Disarm actor" : "Give actor a weapon");
+  edited->weapon = path;
+  KeepWeapons();
+  return true;
+}
+
+bool ActorWeapon(int item, std::string* weapon, std::string* carried) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Ensure();
+  const Item* actor = ActorItem(item);
+  if (!actor) return false;
+  if (carried) {
+    const auto lease = g_leases.find(item);
+    *carried = lease != g_leases.end() && lease->second.soldier ? weapons::FirstOf(lease->second.soldier) : std::string();
+  }
+  if (weapon) *weapon = actor->weapon;
   return true;
 }
 

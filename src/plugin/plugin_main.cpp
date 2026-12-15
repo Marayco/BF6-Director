@@ -43,6 +43,7 @@
 #include "plugin/tweaks.h"
 #include "plugin/vtable_probe.h"
 #include "plugin/walker.h"
+#include "plugin/weapons.h"
 #include "plugin/world_time.h"
 
 namespace {
@@ -155,6 +156,7 @@ DWORD WINAPI Worker(LPVOID) {
   tweaks::Init(context.build != nullptr);
   actors::Init(level);
   stage::Init(level);
+  weapons::Init(level);
   ground::Init(level);
   anim_library::Init(level);
   lights::Init(level);
@@ -216,6 +218,8 @@ DWORD WINAPI Worker(LPVOID) {
   const bool vehicles_clean = vehicles::Shutdown();  // take the film's vehicles away through the stage's call point
   Leaving("the walker");
   walker::Shutdown();  // its thread calls into the stage
+  Leaving("the weapons");
+  weapons::Shutdown();  // its keeper calls into the stage too
   Leaving("the stage");
   const bool stage_clean = stage::Shutdown();  // before the seek: its thread waits on a scan
   Leaving("the mission's area");

@@ -1055,6 +1055,42 @@ void TestActorAimTargetRoundTrip() {
   CHECK(find(5) && find(5)->aim_target == 0);
 }
 
+// An actor's weapon (core/weapon_names.h) is kept by its path; a film without one is written as
+// before actors had any, and only an actor has one.
+void TestAnActorsWeaponIsWrittenAndRead() {
+  Film film = GameFilm();
+  Shot& shot = film.shots[0];
+  CHECK(FilmToText(film).find("\"weapon\"") == std::string::npos);
+  Item armed = NewItem(3, ItemKind::Actor, "Actor 1");
+  armed.weapon = "Common/Hardware/Weapons/MG/M250/M250_Ability";
+  Item plain = NewItem(4, ItemKind::Actor, "Actor 2");
+  shot.items.push_back(armed);
+  shot.items.push_back(plain);
+  const std::string text = FilmToText(film);
+  CHECK(text.find("\"weapon\": \"Common/Hardware/Weapons/MG/M250/M250_Ability\"") != std::string::npos);
+  const Film back = Opened(text);
+  const auto find = [&](int id) -> const Item* {
+    for (const Item& one : back.shots[0].items)
+      if (one.id == id) return &one;
+    return nullptr;
+  };
+  CHECK(find(3) && find(3)->weapon == "Common/Hardware/Weapons/MG/M250/M250_Ability");
+  CHECK(find(4) && find(4)->weapon.empty());
+  // What is not text is no weapon, and a camera has none.
+  Film odd;
+  std::string error;
+  CHECK(FilmFromText("{\"format\": \"bf6-director-film\", \"version\": 1, \"title\": \"t\", \"fps\": 24, "
+                     "\"shots\": [{\"id\": 1, \"name\": \"s\", \"length\": 10, \"items\": ["
+                     "{\"id\": 2, \"kind\": \"actor\", \"name\": \"Lead\", \"weapon\": 7},"
+                     "{\"id\": 3, \"kind\": \"camera\", \"name\": \"Cam\", \"weapon\": \"Common/Hardware/Weapons/MG/M250/M250_Ability\"}]}]}",
+                     &odd, &error));
+  CHECK(odd.shots.size() == 1 && odd.shots[0].items.size() == 2);
+  if (odd.shots.size() == 1 && odd.shots[0].items.size() == 2) {
+    CHECK(odd.shots[0].items[0].weapon.empty());
+    CHECK(odd.shots[0].items[1].weapon.empty());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1096,6 +1132,7 @@ int main() {
   TestAnActorsWalksAreWrittenAndRead();
   TestAnActorsTakeIsWrittenAndRead();
   TestWalksAreReadInOrderAndWhatIsNotAWalkIsLeftOut();
+  TestAnActorsWeaponIsWrittenAndRead();
   TestAVehiclesDrivesAreWrittenAndRead();
   TestAVehiclesCuesAreWrittenAndRead();
   TestAVehiclesEngineIsWrittenOnlyWhenOff();

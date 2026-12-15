@@ -119,6 +119,10 @@ struct Item {
   // of that kind for an actor that has none (core/cast.h PlanCast), so a film brings its actors.
   // Empty for one of the level's own soldiers taken into the film: he is never made.
   std::string kit;
+  // The weapon an actor is given: the path of the game's own record of it ("Common/Hardware/Weapons/
+  // MG/M250/M250_Ability", core/weapon_names.h). The host hands it to his soldier in place of what
+  // his kit gave him, again whenever the soldier is made anew (plugin/weapons.h). Empty: his kit's.
+  std::string weapon;
   // An actor's walks, in the order of their starts and never overlapping (core/walk_plan.h
   // SettleWalks). Where he stands at any time follows from them and his mark (StandAt).
   std::vector<Walk> walks;

@@ -522,6 +522,16 @@ bool DirectorUi::RunAction(const std::string& id) {
     AddActorHere(static_cast<size_t>(std::strtoul(id.c_str() + sizeof(kHere) - 1, nullptr, 10)));
     return true;
   }
+  constexpr const char kRemove[] = "remove-actor:";
+  if (id.rfind(kRemove, 0) == 0) {
+    const int item = static_cast<int>(std::strtoul(id.c_str() + sizeof(kRemove) - 1, nullptr, 10));
+    const bool actor = std::any_of(doc_->shot().items.begin(), doc_->shot().items.end(),
+                                   [&](const Item& one) { return one.id == item && one.kind == ItemKind::Actor; });
+    if (!actor) return false;
+    if (following_) EndFollowing(true);
+    RemoveActor(item);
+    return true;
+  }
   const Action* action = FindAction(id);
   if (!action) return false;
   // An action asked for by command runs before the editor's next frame has read the settings
