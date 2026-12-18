@@ -19,3 +19,6 @@
 # Python
 __pycache__/
 *.pyc
+
+# Local notes: kept on disk, not published.
+/docs/
