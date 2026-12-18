@@ -8,7 +8,7 @@
 #include "plugin/log.h"
 #include "plugin/mission_area.h"
 #include "plugin/stage.h"
-#include "xhook/core/memory.hpp"
+#include "kinhook/core/memory.hpp"
 
 namespace bf6d::sandbox {
 namespace {
@@ -35,7 +35,7 @@ double Now() {
 
 template <typename T>
 bool Read(uintptr_t address, T* out) {
-  return address > 0x10000 && xhook::memory::ReadValue(address, out);
+  return address > 0x10000 && kinhook::memory::ReadValue(address, out);
 }
 
 // The health and its full measure, when `component` still reads as a server soldier's.
@@ -60,7 +60,7 @@ void LeaveLocked() {
   float whole = 0;
   if (!g_component || !ReadHealth(g_component, &health, &whole)) return;
   const float leave = HealthToLeave(health, whole);
-  if (leave > 0 && xhook::memory::WriteSafe(g_component + kHealthAt, &leave, sizeof(leave))) {
+  if (leave > 0 && kinhook::memory::WriteSafe(g_component + kHealthAt, &leave, sizeof(leave))) {
     log::Line("sandbox: the person's soldier has his own health again (%.0f)", leave);
     g_state.health = leave;
   }
@@ -126,7 +126,7 @@ void Tick() {
   g_state.whole = whole;
   const float give = HealthToGive(health, whole);
   if (give < 0) return;
-  if (!xhook::memory::WriteSafe(component + kHealthAt, &give, sizeof(give))) return;
+  if (!kinhook::memory::WriteSafe(component + kHealthAt, &give, sizeof(give))) return;
   if (component == g_component && health > whole) {
     // He held the reserve: this was a hit.
     ++g_state.hits;

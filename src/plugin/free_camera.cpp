@@ -24,8 +24,8 @@
 #include "plugin/scene_take.h"
 #include "plugin/vtable_probe.h"
 #include "plugin/world_time.h"
-#include "xhook/core/memory.hpp"
-#include "xhook/core/types.hpp"
+#include "kinhook/core/memory.hpp"
+#include "kinhook/core/types.hpp"
 
 namespace bf6d::free_camera {
 namespace {
@@ -132,23 +132,23 @@ struct Objects {
 // An object is what it should be when it carries its class's table, or one of our copies.
 bool IsA(uintptr_t object, uintptr_t table) {
   uintptr_t current = 0;
-  if (!object || !xhook::memory::ReadValue(object, &current)) return false;
+  if (!object || !kinhook::memory::ReadValue(object, &current)) return false;
   return current == table || vtable_probe::Has(object);
 }
 
 bool Resolve(Objects* out, std::string* error) {
   uintptr_t root = 0;
-  if (!xhook::memory::ReadValue(kRoot, &root) || !root ||
-      !xhook::memory::ReadValue(root + kGameViewOffset, &out->game_view) || !IsA(out->game_view, kGameViewTable)) {
+  if (!kinhook::memory::ReadValue(kRoot, &root) || !root ||
+      !kinhook::memory::ReadValue(root + kGameViewOffset, &out->game_view) || !IsA(out->game_view, kGameViewTable)) {
     *error = "no game view: not in a level";
     return false;
   }
-  if (!xhook::memory::ReadValue(out->game_view + kFreeCameraOffset, &out->camera) ||
+  if (!kinhook::memory::ReadValue(out->game_view + kFreeCameraOffset, &out->camera) ||
       !IsA(out->camera, kFreeCameraTable)) {
     *error = "the game view has no free camera";
     return false;
   }
-  if (!xhook::memory::ReadValue(out->game_view + kModeOffset, &out->mode)) {
+  if (!kinhook::memory::ReadValue(out->game_view + kModeOffset, &out->mode)) {
     *error = "cannot read the game view";
     return false;
   }
@@ -175,11 +175,11 @@ bool SetMode(const Objects& objects, uint32_t mode, std::string* error) {
       *error = "the game did not pass the switch point within 3 s (paused or loading?); nothing was changed";
       return false;
     case safe_point::CallStatus::Faulted:
-      *error = "the camera switch faulted with exception " + xhook::HexAddress(fault);
+      *error = "the camera switch faulted with exception " + kinhook::HexAddress(fault);
       return false;
   }
   uint32_t now = 0;
-  if (!xhook::memory::ReadValue(objects.game_view + kModeOffset, &now) || now != mode) {
+  if (!kinhook::memory::ReadValue(objects.game_view + kModeOffset, &now) || now != mode) {
     *error = "the game view did not change mode";
     return false;
   }
@@ -194,14 +194,14 @@ uintptr_t ActiveCamera(uintptr_t view) {
   const uintptr_t place = reinterpret_cast<uintptr_t>(_ReturnAddress());
   vtable_probe::Inside inside;
   uintptr_t active = 0;
-  if (!xhook::memory::ReadValue(view + kActiveCameraOffset, &active)) return 0;
+  if (!kinhook::memory::ReadValue(view + kActiveCameraOffset, &active)) return 0;
   const uintptr_t player = g_stand_in.load(std::memory_order_acquire);
   if (!player || active != g_free_camera.load(std::memory_order_acquire)) return active;
   Count(place);
   if (!AnswerWithPlayer(place)) return active;
   // Only while the player's camera is still the object it was.
   uintptr_t table = 0;
-  if (!xhook::memory::ReadValue(player, &table) || table != kPlayerCameraTable) return active;
+  if (!kinhook::memory::ReadValue(player, &table) || table != kPlayerCameraTable) return active;
   return player;
 }
 
@@ -211,12 +211,12 @@ bool ResolveView(uintptr_t* view, uintptr_t* active) {
   uintptr_t first = 0;
   uintptr_t last = 0;
   uintptr_t table = 0;
-  return xhook::memory::ReadValue(kCameraManager, &manager) && manager &&
-         xhook::memory::ReadValue(manager + kViewsOffset, &first) &&
-         xhook::memory::ReadValue(manager + kViewsOffset + 8, &last) && first && last >= first + 8 &&
-         xhook::memory::ReadValue(first, view) && *view &&
-         ((xhook::memory::ReadValue(*view, &table) && table == kViewTable) || vtable_probe::Has(*view)) &&
-         xhook::memory::ReadValue(*view + kActiveCameraOffset, active);
+  return kinhook::memory::ReadValue(kCameraManager, &manager) && manager &&
+         kinhook::memory::ReadValue(manager + kViewsOffset, &first) &&
+         kinhook::memory::ReadValue(manager + kViewsOffset + 8, &last) && first && last >= first + 8 &&
+         kinhook::memory::ReadValue(first, view) && *view &&
+         ((kinhook::memory::ReadValue(*view, &table) && table == kViewTable) || vtable_probe::Has(*view)) &&
+         kinhook::memory::ReadValue(*view + kActiveCameraOffset, active);
 }
 
 // Starts or stops answering the game with the player's camera. Call with g_mutex held.
@@ -248,7 +248,7 @@ void ApplyEyes() {
     return;
   }
   g_view = view;
-  log::Line("free camera: the game is answered with the player's camera %s", xhook::HexAddress(player).c_str());
+  log::Line("free camera: the game is answered with the player's camera %s", kinhook::HexAddress(player).c_str());
 }
 
 bool InFront() {
@@ -488,17 +488,17 @@ bool EnterLocked(std::string* error) {
     uintptr_t view = 0;
     uintptr_t active = 0;
     uintptr_t table = 0;
-    const bool known = ResolveView(&view, &active) && xhook::memory::ReadValue(active, &table) &&
+    const bool known = ResolveView(&view, &active) && kinhook::memory::ReadValue(active, &table) &&
                        table == kPlayerCameraTable;
     g_player_camera.store(known ? active : 0);
     // Start from what the player is looking at, with the game's lens: the engine places the
     // free camera at the current view only while this flag is clear, and after the first
     // time it would come back wherever it was left.
     const uint8_t not_placed = 0;
-    xhook::memory::WriteSafe(objects.game_view + kPlacedOffset + kModeFree, &not_placed, sizeof(not_placed));
+    kinhook::memory::WriteSafe(objects.game_view + kPlacedOffset + kModeFree, &not_placed, sizeof(not_placed));
     float fov = 0;
-    if (xhook::memory::ReadValue(objects.game_view + kGameViewFovOffset, &fov) && fov >= 5.0f && fov <= 150.0f) {
-      xhook::memory::WriteSafe(objects.camera + kFovOffset, &fov, sizeof(fov));
+    if (kinhook::memory::ReadValue(objects.game_view + kGameViewFovOffset, &fov) && fov >= 5.0f && fov <= 150.0f) {
+      kinhook::memory::WriteSafe(objects.camera + kFovOffset, &fov, sizeof(fov));
     }
     if (!SetMode(objects, kModeFree, error)) return false;
   }
@@ -515,8 +515,8 @@ bool EnterLocked(std::string* error) {
   g_on.store(true);
   g_free_camera.store(objects.camera);
   director::FlightStarted();
-  log::Line("free camera on: game view %s, camera %s", xhook::HexAddress(objects.game_view).c_str(),
-            xhook::HexAddress(objects.camera).c_str());
+  log::Line("free camera on: game view %s, camera %s", kinhook::HexAddress(objects.game_view).c_str(),
+            kinhook::HexAddress(objects.camera).c_str());
   ApplyEyes();
   // As in MGSV Director, the editor and its pointer come up with the free camera, and the
   // right mouse button flies.
@@ -642,15 +642,15 @@ bool PlayerView(FlyPose* pose, float* fov) {
   uintptr_t view = 0;
   uintptr_t active = 0;
   uintptr_t table = 0;
-  if (!ResolveView(&view, &active) || !xhook::memory::ReadValue(active, &table) || table != kPlayerCameraTable) return false;
+  if (!ResolveView(&view, &active) || !kinhook::memory::ReadValue(active, &table) || table != kPlayerCameraTable) return false;
   float matrix[16] = {};
-  if (!xhook::memory::ReadSafe(active + kPlayerTransformOffset, matrix, sizeof(matrix))) return false;
+  if (!kinhook::memory::ReadSafe(active + kPlayerTransformOffset, matrix, sizeof(matrix))) return false;
   for (const float value : matrix) {
     if (!std::isfinite(value)) return false;
   }
   *pose = ReadFlyMatrix(matrix);
   float degrees = 0;
-  *fov = xhook::memory::ReadValue(active + kPlayerFovOffset, &degrees) && degrees >= 5.0f && degrees <= 150.0f ? degrees : 55.0f;
+  *fov = kinhook::memory::ReadValue(active + kPlayerFovOffset, &degrees) && degrees >= 5.0f && degrees <= 150.0f ? degrees : 55.0f;
   return true;
 }
 

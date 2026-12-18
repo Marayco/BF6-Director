@@ -9,7 +9,7 @@
 
 #include "plugin/log.h"
 #include "plugin/settings.h"
-#include "xhook/core/memory.hpp"
+#include "kinhook/core/memory.hpp"
 
 namespace bf6d::tweaks {
 namespace {
@@ -137,7 +137,7 @@ bool Get(const std::string& group, uint32_t offset, Type type, double* value, ui
   std::lock_guard<std::mutex> lock(g_mutex);
   if (!Address(group, offset, type, address, error)) return false;
   uint8_t bytes[4] = {};
-  if (!xhook::memory::ReadSafe(*address, bytes, Size(type))) {
+  if (!kinhook::memory::ReadSafe(*address, bytes, Size(type))) {
     *error = "cannot read there";
     return false;
   }
@@ -165,13 +165,13 @@ bool Set(const std::string& group, uint32_t offset, Type type, double value, std
     Saved saved;
     saved.type = type;
     saved.address = address;
-    if (!xhook::memory::ReadSafe(address, saved.bytes, Size(type))) {
+    if (!kinhook::memory::ReadSafe(address, saved.bytes, Size(type))) {
       *error = "cannot read there";
       return false;
     }
     g_saved.emplace(key, saved);
   }
-  if (!xhook::memory::WriteSafe(address, bytes, Size(type))) {
+  if (!kinhook::memory::WriteSafe(address, bytes, Size(type))) {
     *error = "cannot write there";
     return false;
   }
@@ -190,7 +190,7 @@ bool Restore(const std::string& group, uint32_t offset, std::string* error) {
   g_saved.erase(found);
   const uintptr_t instance = g_supported ? settings::Find(group.c_str()) : 0;
   if (instance && instance + offset == saved.address) {
-    xhook::memory::WriteSafe(saved.address, saved.bytes, Size(saved.type));
+    kinhook::memory::WriteSafe(saved.address, saved.bytes, Size(saved.type));
   }
   return true;
 }
@@ -201,7 +201,7 @@ size_t RestoreAll() {
   for (const auto& [key, saved] : g_saved) {
     const uintptr_t instance = g_supported ? settings::Find(key.first.c_str()) : 0;
     if (instance && instance + key.second == saved.address) {
-      xhook::memory::WriteSafe(saved.address, saved.bytes, Size(saved.type));
+      kinhook::memory::WriteSafe(saved.address, saved.bytes, Size(saved.type));
       ++count;
     }
   }
@@ -220,7 +220,7 @@ std::vector<Entry> List() {
     entry.type = saved.type;
     entry.original = Decode(saved.type, saved.bytes);
     uint8_t now[4] = {};
-    entry.now = xhook::memory::ReadSafe(saved.address, now, Size(saved.type))
+    entry.now = kinhook::memory::ReadSafe(saved.address, now, Size(saved.type))
                     ? Decode(saved.type, now)
                     : std::numeric_limits<double>::quiet_NaN();
     list.push_back(entry);

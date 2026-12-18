@@ -17,7 +17,7 @@
 #include "plugin/log.h"
 #include "plugin/vehicles.h"
 #include "plugin/vtable_probe.h"
-#include "xhook/core/memory.hpp"
+#include "kinhook/core/memory.hpp"
 
 namespace bf6d::physics_guard {
 namespace {
@@ -115,7 +115,7 @@ std::vector<fault_skip::Rule> Rules() {
 
 uintptr_t Word(uintptr_t address) {
   uintptr_t value = 0;
-  return address > 0x10000 && xhook::memory::ReadValue(address, &value) ? value : 0;
+  return address > 0x10000 && kinhook::memory::ReadValue(address, &value) ? value : 0;
 }
 
 // --- the gate ---------------------------------------------------------------------------------
@@ -136,7 +136,7 @@ uint64_t g_body_gate_logged = 0;
 
 uint64_t ReadCount(const volatile uint64_t* at) {
   uint64_t value = 0;
-  return xhook::memory::ReadValue(reinterpret_cast<uintptr_t>(at), &value) ? value : 0;
+  return kinhook::memory::ReadValue(reinterpret_cast<uintptr_t>(at), &value) ? value : 0;
 }
 
 std::string Hex(uintptr_t value) {
@@ -162,12 +162,12 @@ bool OurGate(uintptr_t code, UpdateGateCounters** counters, int* version) {
   uint8_t copy[kUpdateGateSize] = {};
   uint64_t original = 0;
   uint32_t body_at = 0, index_at = 0;
-  if (!Plausible(code & ~uintptr_t{7}) || !xhook::memory::ReadSafe(code, copy, sizeof(copy))) return false;
+  if (!Plausible(code & ~uintptr_t{7}) || !kinhook::memory::ReadSafe(code, copy, sizeof(copy))) return false;
   if (!ReadUpdateGate(copy, sizeof(copy), &original, counters, &body_at, &index_at, version)) return false;
   // A gate of version 1 owns two words of counters, a newer one all of them.
   const size_t owned = *version >= 2 ? sizeof(UpdateGateCounters) : 2 * sizeof(uint64_t);
   return original == kUpdate && body_at == kBodyAt && index_at == kWorldIndexAt && *counters &&
-         xhook::memory::ReadSafe(reinterpret_cast<uintptr_t>(*counters), copy, owned);
+         kinhook::memory::ReadSafe(reinterpret_cast<uintptr_t>(*counters), copy, owned);
 }
 
 void PutGateLocked() {
@@ -241,10 +241,10 @@ void PutGateLocked() {
 bool OurBodyGate(uintptr_t code, UpdateGateCounters** counters) {
   uint8_t copy[kBodyGateSize] = {};
   uint64_t original = 0;
-  if (!Plausible(code & ~uintptr_t{7}) || !xhook::memory::ReadSafe(code, copy, sizeof(copy))) return false;
+  if (!Plausible(code & ~uintptr_t{7}) || !kinhook::memory::ReadSafe(code, copy, sizeof(copy))) return false;
   if (!ReadBodyActiveGate(copy, sizeof(copy), &original, counters)) return false;
   return original == kMmBodyIsActive && *counters &&
-         xhook::memory::ReadSafe(reinterpret_cast<uintptr_t>(*counters), copy, sizeof(UpdateGateCounters));
+         kinhook::memory::ReadSafe(reinterpret_cast<uintptr_t>(*counters), copy, sizeof(UpdateGateCounters));
 }
 
 void PutBodyGateLocked() {

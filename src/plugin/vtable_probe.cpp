@@ -12,8 +12,8 @@
 #include "core/call_queue.h"
 #include "core/pass_thunk.h"
 #include "plugin/log.h"
-#include "xhook/core/memory.hpp"
-#include "xhook/hooks/vtable_hook.hpp"
+#include "kinhook/core/memory.hpp"
+#include "kinhook/hooks/vtable_hook.hpp"
 
 namespace bf6d::vtable_probe {
 namespace {
@@ -35,7 +35,7 @@ struct Slot {
 };
 
 struct Probe {
-  xhook::hooks::ShadowVTableHook hook;
+  kinhook::hooks::ShadowVTableHook hook;
   uintptr_t object = 0;
   uintptr_t table = 0;
   uint32_t count = 0;
@@ -91,7 +91,7 @@ void OnPass(void* context, void*) {
 // the object or rebuilt it in place, and so put the object's own table back by itself.
 bool Stale(const Probe& probe) {
   void** current = nullptr;
-  return !xhook::memory::ReadValue(probe.object, &current) || current != probe.hook.shadow_vtable();
+  return !kinhook::memory::ReadValue(probe.object, &current) || current != probe.hook.shadow_vtable();
 }
 
 // Lets go of stale probes without touching their objects.
@@ -100,7 +100,7 @@ void DropStale() {
     if (probe->active && Stale(*probe)) {
       probe->hook.AbandonInstance();
       probe->active = false;
-      log::Line("table probe on %s was stale and has been dropped", xhook::HexAddress(probe->object).c_str());
+      log::Line("table probe on %s was stale and has been dropped", kinhook::HexAddress(probe->object).c_str());
     }
   }
 }
@@ -116,8 +116,8 @@ Probe* Find(uintptr_t object) {
 // kGraceMs outside g_mutex before calling Detach() (or Detach() leaves storage alive until unload).
 void BeginReleaseLocked(Probe* probe) {
   void** current = nullptr;
-  if (xhook::memory::ReadValue(probe->object, &current) && current == probe->hook.shadow_vtable()) {
-    xhook::memory::WriteValue(probe->object, probe->hook.original_vtable());
+  if (kinhook::memory::ReadValue(probe->object, &current) && current == probe->hook.shadow_vtable()) {
+    kinhook::memory::WriteValue(probe->object, probe->hook.original_vtable());
   }
   probe->active = false;
 }
@@ -134,7 +134,7 @@ bool Add(uintptr_t object, uint32_t slots, std::string* error, uint32_t* watched
     }
   }
   uintptr_t table = 0;
-  if (!xhook::memory::ReadValue(object, &table) || !table) {
+  if (!kinhook::memory::ReadValue(object, &table) || !table) {
     *error = "cannot read a function table pointer there";
     return false;
   }
@@ -150,11 +150,11 @@ bool Add(uintptr_t object, uint32_t slots, std::string* error, uint32_t* watched
   while (count < kMaxSlots) {
     const uint32_t want = (kMaxSlots - count) < kChunk ? (kMaxSlots - count) : kChunk;
     uint32_t got = want;
-    if (!xhook::memory::ReadSafe(table + count * sizeof(void*), chunk, want * sizeof(void*))) {
+    if (!kinhook::memory::ReadSafe(table + count * sizeof(void*), chunk, want * sizeof(void*))) {
       // Page boundary: read one word at a time for the tail.
       got = 0;
       for (; got < want; ++got) {
-        if (!xhook::memory::ReadValue(table + (count + got) * sizeof(void*), &chunk[got])) break;
+        if (!kinhook::memory::ReadValue(table + (count + got) * sizeof(void*), &chunk[got])) break;
       }
     }
     bool ended = false;
@@ -170,7 +170,7 @@ bool Add(uintptr_t object, uint32_t slots, std::string* error, uint32_t* watched
   }
   if (count == kMaxSlots) {
     uintptr_t next = 0;
-    if (xhook::memory::ReadValue(table + count * sizeof(void*), &next) && code_cache.IsCode(next)) {
+    if (kinhook::memory::ReadValue(table + count * sizeof(void*), &next) && code_cache.IsCode(next)) {
       *error = "the table goes on past " + std::to_string(kMaxSlots) + " entries: a copy would cut it short";
       return false;
     }
@@ -182,7 +182,7 @@ bool Add(uintptr_t object, uint32_t slots, std::string* error, uint32_t* watched
   }
   if (slots && count > slots) {
     log::Line("table probe on %s: %u slots asked, the table has %u: copying all of them",
-              xhook::HexAddress(object).c_str(), slots, count);
+              kinhook::HexAddress(object).c_str(), slots, count);
   }
 
   auto probe = std::make_unique<Probe>();
@@ -220,15 +220,15 @@ bool Add(uintptr_t object, uint32_t slots, std::string* error, uint32_t* watched
       return false;
     }
     uintptr_t current_table = 0;
-    if (!xhook::memory::ReadValue(object, &current_table) || current_table != table) {
+    if (!kinhook::memory::ReadValue(object, &current_table) || current_table != table) {
       VirtualFree(probe->code, 0, MEM_RELEASE);
       *error = "the object's function table changed before the probe attached";
       return false;
     }
-    const xhook::Status attached =
-        probe->hook.Attach(reinterpret_cast<void*>(object), count, 1, "table probe " + xhook::HexAddress(object));
+    const kinhook::Status attached =
+        probe->hook.Attach(reinterpret_cast<void*>(object), count, 1, "table probe " + kinhook::HexAddress(object));
     if (!attached) {
-      *error = std::string("cannot attach: ") + xhook::StatusCodeName(attached.code) +
+      *error = std::string("cannot attach: ") + kinhook::StatusCodeName(attached.code) +
                (attached.detail.empty() ? "" : " (" + attached.detail + ")");
       VirtualFree(probe->code, 0, MEM_RELEASE);
       return false;
@@ -239,8 +239,8 @@ bool Add(uintptr_t object, uint32_t slots, std::string* error, uint32_t* watched
     probe->active = true;
     g_probes.push_back(std::move(probe));
   }
-  log::Line("table probe on %s: table %s, %u slots", xhook::HexAddress(object).c_str(),
-            xhook::HexAddress(table).c_str(), count);
+  log::Line("table probe on %s: table %s, %u slots", kinhook::HexAddress(object).c_str(),
+            kinhook::HexAddress(table).c_str(), count);
   *watched = count;
   return true;
 }
@@ -262,7 +262,7 @@ bool Remove(uintptr_t object, std::string* error) {
     std::unique_lock<std::shared_mutex> lock(g_mutex);
     probe->hook.Detach();
   }
-  log::Line("table probe taken off %s", xhook::HexAddress(object).c_str());
+  log::Line("table probe taken off %s", kinhook::HexAddress(object).c_str());
   return true;
 }
 
@@ -284,8 +284,8 @@ bool Redirect(uintptr_t object, uint32_t slot, uintptr_t function, std::string* 
     return false;
   }
   probe->slots[slot].redirect.store(function);
-  log::Line("table probe on %s: slot %u now leads to %s", xhook::HexAddress(object).c_str(), slot,
-            xhook::HexAddress(function).c_str());
+  log::Line("table probe on %s: slot %u now leads to %s", kinhook::HexAddress(object).c_str(), slot,
+            kinhook::HexAddress(function).c_str());
   return true;
 }
 
@@ -302,7 +302,7 @@ bool Restore(uintptr_t object, uint32_t slot, std::string* error) {
     return false;
   }
   if (probe->slots[slot].redirect.exchange(0)) {
-    log::Line("table probe on %s: slot %u leads to its own function again", xhook::HexAddress(object).c_str(), slot);
+    log::Line("table probe on %s: slot %u leads to its own function again", kinhook::HexAddress(object).c_str(), slot);
   }
   return true;
 }
@@ -322,7 +322,7 @@ uintptr_t TableOf(uintptr_t object) {
     if (const Probe* probe = Find(object); probe && !Stale(*probe)) return probe->table;
   }
   uintptr_t table = 0;
-  return xhook::memory::ReadValue(object, &table) ? table : 0;
+  return kinhook::memory::ReadValue(object, &table) ? table : 0;
 }
 
 std::vector<ProbeInfo> List() {

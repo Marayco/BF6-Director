@@ -18,7 +18,7 @@
 #include "plugin/log.h"
 #include "plugin/safe_point.h"
 #include "plugin/vtable_probe.h"
-#include "xhook/core/memory.hpp"
+#include "kinhook/core/memory.hpp"
 
 namespace bf6d::lights {
 namespace {
@@ -72,7 +72,7 @@ bool Plausible(uintptr_t pointer) { return pointer >= 0x10000 && pointer < 0x7FF
 
 template <typename T>
 bool ReadAt(uintptr_t address, T* out) {
-  return address > 0x10000 && xhook::memory::ReadValue(address, out);
+  return address > 0x10000 && kinhook::memory::ReadValue(address, out);
 }
 
 uintptr_t Word(uintptr_t address) {
@@ -96,7 +96,7 @@ void Walk(const Class& c, Visit visit) {
   uintptr_t link = Word(head);
   for (size_t n = 0; link && link != head && n < kMostInAList; ++n) {
     uintptr_t pair[2] = {};
-    if (!Plausible(link) || !xhook::memory::ReadSafe(link, pair, sizeof(pair))) return;
+    if (!Plausible(link) || !kinhook::memory::ReadSafe(link, pair, sizeof(pair))) return;
     if (pair[1] != back) return;   // not this list's link: the list changed under the walk
     visit(link - c.link);
     back = link;
@@ -122,10 +122,10 @@ bool Sane(const float* position) {
 bool LampPosition(uintptr_t lamp, float out[3]) {
   if (Word(lamp + kLampParts) != lamp) return false;
   uint8_t counts[2] = {};
-  if (!xhook::memory::ReadSafe(lamp + kLampParts + 9, counts, sizeof(counts))) return false;
+  if (!kinhook::memory::ReadSafe(lamp + kLampParts + 9, counts, sizeof(counts))) return false;
   const uintptr_t matrix = lamp + kLampParts + 0x10 + counts[0] * 0x20u + counts[1] * 0x40u;
   float row[3] = {};
-  if (!xhook::memory::ReadSafe(matrix + 0x30, row, sizeof(row)) || !Sane(row)) return false;
+  if (!kinhook::memory::ReadSafe(matrix + 0x30, row, sizeof(row)) || !Sane(row)) return false;
   for (int i = 0; i < 3; ++i) out[i] = row[i];
   return true;
 }
@@ -147,7 +147,7 @@ bool ReadOf(uintptr_t entity, const Class& c, Light* out) {
     if (!LampPosition(entity, light.position) || !ReadAt(entity + kLampOn, &on)) return false;
     light.fades = Word(entity + kLampFade) != 0;
   } else {
-    if (!xhook::memory::ReadSafe(entity + kRawPosition, light.position, sizeof(light.position)) || !Sane(light.position) ||
+    if (!kinhook::memory::ReadSafe(entity + kRawPosition, light.position, sizeof(light.position)) || !Sane(light.position) ||
         !ReadAt(entity + kRawOn, &on)) {
       return false;
     }

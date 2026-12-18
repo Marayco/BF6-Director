@@ -4,7 +4,7 @@
 #include <cstdint>
 
 #include "core/map_load.h"
-#include "xhook/core/memory.hpp"
+#include "kinhook/core/memory.hpp"
 
 namespace bf6d::current_map {
 namespace {
@@ -18,7 +18,7 @@ std::atomic<bool> g_supported{false};
 
 template <typename T>
 bool Read(uintptr_t address, T* out) {
-  return address > 0x10000 && xhook::memory::ReadValue(address, out);
+  return address > 0x10000 && kinhook::memory::ReadValue(address, out);
 }
 
 }  // namespace

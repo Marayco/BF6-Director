@@ -17,7 +17,7 @@
 #include "plugin/stage.h"
 #include "plugin/vtable_probe.h"
 #include "plugin/world_time.h"
-#include "xhook/core/memory.hpp"
+#include "kinhook/core/memory.hpp"
 
 namespace bf6d::weapons {
 namespace {
@@ -64,7 +64,7 @@ uintptr_t g_block = 0;
 
 template <typename T>
 bool Read(uintptr_t address, T* out) {
-  return address > 0x10000 && xhook::memory::ReadSafe(address, out, sizeof(T));
+  return address > 0x10000 && kinhook::memory::ReadSafe(address, out, sizeof(T));
 }
 
 uintptr_t Word(uintptr_t address) {
@@ -415,7 +415,7 @@ bool Give(uintptr_t client_soldier, const std::string& path, std::string* error)
     if (!g_block) return failed("no memory for the call");
   }
   uintptr_t words[8] = {0, 0, 0, 0, 0, 0, bus, data};
-  if (!xhook::memory::WriteSafe(g_block, words, sizeof(words))) return failed("the call's block cannot be written");
+  if (!kinhook::memory::WriteSafe(g_block, words, sizeof(words))) return failed("the call's block cannot be written");
   const uint64_t args[4] = {g_block, wished->record, set, 0};
   uint64_t result = 0;
   if (!stage::CallOnBrain(client_soldier, kGive, args, &result, error)) return failed(*error);

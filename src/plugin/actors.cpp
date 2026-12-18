@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "core/cast.h"
-#include "xhook/core/memory.hpp"
+#include "kinhook/core/memory.hpp"
 
 namespace bf6d::actors {
 namespace {
@@ -33,7 +33,7 @@ std::map<uintptr_t, int> g_numbers;           // entity -> the number it was fir
 int g_next = 1;
 std::set<uintptr_t> g_hidden;                 // soldiers the plugin stopped drawing
 
-bool ReadWord(uintptr_t address, uintptr_t* out) { return xhook::memory::ReadValue(address, out); }
+bool ReadWord(uintptr_t address, uintptr_t* out) { return kinhook::memory::ReadValue(address, out); }
 
 bool Plausible(uintptr_t pointer) { return pointer >= 0x10000 && pointer < 0x7FFFFFFF0000ull && (pointer & 7) == 0; }
 
@@ -52,7 +52,7 @@ uintptr_t NamedSoldier() {
 // Reads a soldier's place. False when the numbers are not those of a place in a level.
 bool ReadPlace(uintptr_t entity, Actor* actor) {
   float m[16] = {};
-  if (!xhook::memory::ReadSafe(entity + kTransform, m, sizeof(m))) return false;
+  if (!kinhook::memory::ReadSafe(entity + kTransform, m, sizeof(m))) return false;
   for (const float v : m) {
     if (!std::isfinite(v)) return false;
   }
@@ -76,7 +76,7 @@ bool Walk(uintptr_t class_info, Visit visit) {
   if (!ReadWord(back, &link)) return false;
   for (size_t n = 0; link && n < kMostInAList; ++n) {
     uintptr_t pair[2] = {};
-    if (!Plausible(link) || !xhook::memory::ReadSafe(link, pair, sizeof(pair))) return false;
+    if (!Plausible(link) || !kinhook::memory::ReadSafe(link, pair, sizeof(pair))) return false;
     if (pair[1] != back) return false;   // not this list's link: the list changed under the walk
     visit(link - kLink);
     back = link;
@@ -124,7 +124,7 @@ std::vector<Actor> ListLocked() {
       actor.entity = entity;
       if (!ReadPlace(entity, &actor)) return;
       uint8_t drawn = 1;
-      if (xhook::memory::ReadValue(entity + kDrawn, &drawn)) actor.visible = drawn != 0;
+      if (kinhook::memory::ReadValue(entity + kDrawn, &drawn)) actor.visible = drawn != 0;
       actor.hid = !actor.visible && g_hidden.count(entity) != 0;
       actor.player = entity == mine;
       if (actor.player) {
@@ -200,7 +200,7 @@ bool SetVisible(uintptr_t entity, bool visible) {
     return false;
   }
   const uint8_t drawn = visible ? 1 : 0;
-  if (!xhook::memory::WriteSafe(entity + kDrawn, &drawn, sizeof(drawn))) return false;
+  if (!kinhook::memory::WriteSafe(entity + kDrawn, &drawn, sizeof(drawn))) return false;
   if (visible) {
     g_hidden.erase(entity);
   } else {
@@ -225,7 +225,7 @@ void ShowAllBut(const std::vector<uintptr_t>& stay_hidden) {
     const ShowingAgain again = ShowAgain(std::vector<uint64_t>(g_hidden.begin(), g_hidden.end()), listed, whole, stay);
     std::set<uintptr_t> left(again.kept.begin(), again.kept.end());
     for (const uint64_t one : again.draw) {
-      if (!xhook::memory::WriteSafe(static_cast<uintptr_t>(one) + kDrawn, &drawn, sizeof(drawn))) left.insert(one);
+      if (!kinhook::memory::WriteSafe(static_cast<uintptr_t>(one) + kDrawn, &drawn, sizeof(drawn))) left.insert(one);
     }
     g_hidden = std::move(left);
     if (whole) break;

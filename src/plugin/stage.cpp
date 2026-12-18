@@ -34,8 +34,8 @@
 #include "plugin/seek.h"
 #include "plugin/vtable_probe.h"
 #include "plugin/world_time.h"
-#include "xhook/core/memory.hpp"
-#include "xhook/hooks/hook_engine.hpp"
+#include "kinhook/core/memory.hpp"
+#include "kinhook/hooks/hook_engine.hpp"
 
 namespace bf6d::stage {
 namespace {
@@ -224,7 +224,7 @@ std::mutex g_settle_mutex;
 
 template <typename T>
 bool Read(uintptr_t address, T* out) {
-  return address > 0x10000 && xhook::memory::ReadValue(address, out);
+  return address > 0x10000 && kinhook::memory::ReadValue(address, out);
 }
 
 uintptr_t Word(uintptr_t address) {
@@ -268,7 +268,7 @@ uintptr_t KitRecordOf(uintptr_t character) {
   uintptr_t record = 0;
   uint64_t words[32];
   for (uintptr_t at = character + 0x2C0; at < character + 0x1000 && !record; at += sizeof(words)) {
-    if (!xhook::memory::ReadSafe(at, words, sizeof(words))) break;
+    if (!kinhook::memory::ReadSafe(at, words, sizeof(words))) break;
     for (uint64_t word : words) {
       const uintptr_t one = static_cast<uintptr_t>(word & ~uint64_t{1});
       if (one < 0x10000 || one > 0x00007FFFFFFFFFFFull || (one & 7) != 0) continue;
@@ -313,7 +313,7 @@ bool Alive(uintptr_t soldier) {
 }
 
 bool ServerPosition(uintptr_t soldier, float out[3]) {
-  return xhook::memory::ReadSafe(soldier + 0x240, out, sizeof(float) * 3) && std::isfinite(out[0]);
+  return kinhook::memory::ReadSafe(soldier + 0x240, out, sizeof(float) * 3) && std::isfinite(out[0]);
 }
 
 // The first component of `soldier` whose own table is `table` and that names him as its owner.
@@ -627,7 +627,7 @@ void TidyClocks() {
     }
     float now = 0;
     if (vtable_probe::TableOf(it->first) == kClipController && Read(it->first + kClipScale, &now) && now != it->second &&
-        !xhook::memory::WriteSafe(it->first + kClipScale, &it->second, sizeof(float))) {
+        !kinhook::memory::WriteSafe(it->first + kClipScale, &it->second, sizeof(float))) {
       log::Line("stage: the time scale of a clip %p could not be put back", reinterpret_cast<void*>(it->first));
     }
     it = g_own_scales.erase(it);
@@ -1085,7 +1085,7 @@ bool Resolve(uintptr_t client_soldier, Cast* cast, std::string* error) {
 }
 
 using TeleportFn = void (*)(uintptr_t, const float*, uint8_t, uint64_t);
-xhook::hooks::InlineHook g_teleport_hook;
+kinhook::hooks::InlineHook g_teleport_hook;
 std::atomic<uintptr_t> g_teleport_orig{0};
 std::array<std::atomic<uintptr_t>, 64> g_guarded_soldiers{};
 std::atomic<uint64_t> g_blocked_teleports{0};
@@ -1150,18 +1150,18 @@ std::atomic<int64_t> g_teleport_retry_ns{0};
 void InstallTeleportGuard() {
   std::lock_guard<std::mutex> lock(g_teleport_install_mutex);
   if (g_leaving || g_teleport_orig.load(std::memory_order_acquire) != 0) return;
-  xhook::hooks::InlineHookConfig config;
+  kinhook::hooks::InlineHookConfig config;
   config.name = "ServerSoldier::Teleport";
   config.target = kTeleport;
   config.detour = reinterpret_cast<uintptr_t>(&DetourTeleport);
   // A replacement can start while the previous copy is still draining. Its trampoline
   // belongs to that copy and will disappear when it unloads.
-  config.foreign_policy = xhook::ForeignHookPolicy::FailClosed;
+  config.foreign_policy = kinhook::ForeignHookPolicy::FailClosed;
   // 0x14502C0D0 begins with a clean 15-byte straight-line prologue (no branches or RIP-relative ops).
   // Allow a 14-byte absolute jump fallback when Frostbite fills the +-2 GB region around bf6.exe
   // (otherwise Install failed with StatusCode::AllocationFailed = code 9 on 2 of 3 loads).
   config.allow_far_patch = true;
-  const xhook::Status st = g_teleport_hook.Install(config);
+  const kinhook::Status st = g_teleport_hook.Install(config);
   if (st) {
     g_teleport_orig.store(reinterpret_cast<uintptr_t>(g_teleport_hook.Original<TeleportFn>()),
                           std::memory_order_release);
@@ -1187,7 +1187,7 @@ bool RemoveTeleportGuard() {
   std::lock_guard<std::mutex> lock(g_mutex);
   ClearGuardedSoldiers();
   if (g_teleport_orig.load(std::memory_order_acquire) != 0) {
-    const xhook::Status status = g_teleport_hook.Remove(100);
+    const kinhook::Status status = g_teleport_hook.Remove(100);
     if (!status) {
       log::Line("stage: teleport guard did not drain (code %d)", static_cast<int>(status.code));
       return false;
@@ -1450,7 +1450,7 @@ uintptr_t RotationSlot(uintptr_t soldier, std::string* error, bool writing = fal
   uint8_t set = 0;
   if (!slots || !bits || !Read(bits + (slot_id >> 3), &set) || !((set >> (slot_id & 7)) & 1)) return refuse("not set");
   float value[8];
-  if (!xhook::memory::ReadSafe(slots + 32 * static_cast<uintptr_t>(slot_id), value, sizeof(value))) return refuse("unreadable");
+  if (!kinhook::memory::ReadSafe(slots + 32 * static_cast<uintptr_t>(slot_id), value, sizeof(value))) return refuse("unreadable");
   float at[3];
   if (!ServerPosition(soldier, at)) return refuse("no position");
   const float length = value[4] * value[4] + value[5] * value[5] + value[6] * value[6] + value[7] * value[7];
@@ -1511,7 +1511,7 @@ namespace {
 
 // The game's memory as core/vehicle_spawner.h reads it (ReadVehicleSpawnerWords, ReadSplineFollowerWords).
 bool ReadGame(uintptr_t address, void* out, size_t size) {
-  return address >= 0x10000 && xhook::memory::ReadSafe(address, out, size);
+  return address >= 0x10000 && kinhook::memory::ReadSafe(address, out, size);
 }
 
 }  // namespace
@@ -1590,7 +1590,7 @@ bool Face(uintptr_t client_soldier, float heading, std::string* error) {
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(80));
     float now[4];
-    held = xhook::memory::ReadSafe(rotation, now, sizeof(now)) && HeadingApart(HeadingOfRotation(now), heading) < 0.03f;
+    held = kinhook::memory::ReadSafe(rotation, now, sizeof(now)) && HeadingApart(HeadingOfRotation(now), heading) < 0.03f;
     if (!held) continue;
     if (!frozen) return true;
     for (int look = 0; look < 14; ++look) {   // up to 0.85 s
@@ -1641,14 +1641,14 @@ bool MachinePlace(uintptr_t client_soldier, float out[8], uintptr_t* where, cons
   *where = rotation - 16;
   if (write) {
     float place[4];
-    if (!xhook::memory::ReadSafe(rotation - 16, place, sizeof(place))) return false;
+    if (!kinhook::memory::ReadSafe(rotation - 16, place, sizeof(place))) return false;
     for (int i = 0; i < 3; ++i) place[i] = write[i];
     if (!StoreTurn(rotation - 16, place)) {
       *error = "not written";
       return false;
     }
   }
-  if (!xhook::memory::ReadSafe(rotation - 16, out, sizeof(float) * 8)) {
+  if (!kinhook::memory::ReadSafe(rotation - 16, out, sizeof(float) * 8)) {
     *error = "unreadable";
     return false;
   }
@@ -2796,7 +2796,7 @@ bool ReadRawTrajectory(uintptr_t animation, float rate, Trajectory* out, std::st
   const uintptr_t record = holder ? Word(holder + 0x20) : 0;
   uint32_t listed = 0, place_count = 0, key_blocks = 0, still_blocks = 0;
   uintptr_t frames_at = 0, places_at = 0, keys_at = 0, still_at = 0;
-  if (!xhook::memory::ReadSafe(animation + 0x64, counts, sizeof(counts)) || !record || !Read(record, &listed) ||
+  if (!kinhook::memory::ReadSafe(animation + 0x64, counts, sizeof(counts)) || !record || !Read(record, &listed) ||
       !Read(record + 0x4, &frames_at) || !Read(record + 0x18, &place_count) || !Read(record + 0x1C, &places_at) ||
       !Read(record + 0x24, &key_blocks) || !Read(record + 0x28, &keys_at) || !Read(record + 0x30, &still_blocks) ||
       !Read(record + 0x34, &still_at) || !places_at || !keys_at || place_count == 0 || place_count > 4096 ||
@@ -2806,10 +2806,10 @@ bool ReadRawTrajectory(uintptr_t animation, float rate, Trajectory* out, std::st
   }
   std::vector<uint16_t> places(place_count), frames(listed);
   std::vector<float> keys(size_t{key_blocks} * 4), still(size_t{still_blocks} * 4);
-  if (!xhook::memory::ReadSafe(places_at, places.data(), places.size() * sizeof(uint16_t)) ||
-      (key_blocks && !xhook::memory::ReadSafe(keys_at, keys.data(), keys.size() * sizeof(float))) ||
-      (still_blocks && (!still_at || !xhook::memory::ReadSafe(still_at, still.data(), still.size() * sizeof(float)))) ||
-      (listed && (!frames_at || !xhook::memory::ReadSafe(frames_at, frames.data(), frames.size() * sizeof(uint16_t))))) {
+  if (!kinhook::memory::ReadSafe(places_at, places.data(), places.size() * sizeof(uint16_t)) ||
+      (key_blocks && !kinhook::memory::ReadSafe(keys_at, keys.data(), keys.size() * sizeof(float))) ||
+      (still_blocks && (!still_at || !kinhook::memory::ReadSafe(still_at, still.data(), still.size() * sizeof(float)))) ||
+      (listed && (!frames_at || !kinhook::memory::ReadSafe(frames_at, frames.data(), frames.size() * sizeof(uint16_t))))) {
     *why = "the cue's clip data could not be read";
     return false;
   }
@@ -2865,7 +2865,7 @@ bool ReadClipTravel(uintptr_t clip, CueTravel* out, std::string* why, bool fall 
     return false;
   }
   std::vector<uint8_t> data(size);
-  if (!xhook::memory::ReadSafe(data_at, data.data(), size)) {
+  if (!kinhook::memory::ReadSafe(data_at, data.data(), size)) {
     *why = "the cue's clip data could not be read";
     return false;
   }
@@ -2874,8 +2874,8 @@ bool ReadClipTravel(uintptr_t clip, CueTravel* out, std::string* why, bool fall 
   // seen live on deaths, sharp turns and leans): none, a key on every frame (core/root_motion DctClip).
   std::vector<uint16_t> frames(listed ? keys : 0);
   static float basis[8 * 8 * 4];
-  if ((listed && !xhook::memory::ReadSafe(frames_at, frames.data(), keys * sizeof(uint16_t))) ||
-      !xhook::memory::ReadSafe(kDctBasis, basis, sizeof(basis))) {
+  if ((listed && !kinhook::memory::ReadSafe(frames_at, frames.data(), keys * sizeof(uint16_t))) ||
+      !kinhook::memory::ReadSafe(kDctBasis, basis, sizeof(basis))) {
     *why = "the cue's keys could not be read";
     return false;
   }
@@ -3160,7 +3160,7 @@ bool ReadSpawner(uintptr_t character, Spawner* out) {
 }
 
 bool WriteWord(uintptr_t address, uintptr_t value) {
-  return xhook::memory::WriteSafe(address, &value, sizeof(value));
+  return kinhook::memory::WriteSafe(address, &value, sizeof(value));
 }
 
 // The kit a spawner gives its next soldier is written where the spawner reads it (its record of
@@ -4341,7 +4341,7 @@ std::vector<KitFound> LoadedKits() {
   std::vector<uint64_t> words(2 * 4096);
   for (uintptr_t at = begin; at < end;) {
     const size_t bytes = std::min<size_t>(words.size() * 8, end - at);
-    if (!xhook::memory::ReadSafe(at, words.data(), bytes)) break;
+    if (!kinhook::memory::ReadSafe(at, words.data(), bytes)) break;
     for (size_t i = 0; i + 1 < bytes / 8; i += 2) {
       const uint16_t id = static_cast<uint16_t>(words[i] >> 32);
       const uintptr_t asset = static_cast<uintptr_t>(words[i + 1]);
@@ -4655,7 +4655,7 @@ bool Glide(const Keep& mark, Held* h, std::string* error) {
   const uintptr_t rotation = RotationSlot(cast.soldier, error, true);
   if (!rotation) return false;
   float place[4];
-  if (!xhook::memory::ReadSafe(rotation - 16, place, sizeof(place))) {
+  if (!kinhook::memory::ReadSafe(rotation - 16, place, sizeof(place))) {
     *error = "his place in his motion machine is unreadable";
     return false;
   }

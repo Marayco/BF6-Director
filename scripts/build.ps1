@@ -13,7 +13,7 @@
 # tests run side by side, each with its output kept and printed whole, in the usual order. At the
 # end the build says how long each step took (also in build\obj\<config>\times.txt).
 #
-# xHook is found through -XHookRoot, the XHOOK_ROOT environment variable, or "xhookRoot" in
+# KinHook is found through -KinHookRoot, the KINHOOK_ROOT environment variable, or "kinhookRoot" in
 # local.json at the repository root (see local.example.json).
 
 param(
@@ -21,7 +21,7 @@ param(
   [string]$Target = 'all',
   [ValidateSet('Release', 'Debug')]
   [string]$Config = 'Release',
-  [string]$XHookRoot,
+  [string]$KinHookRoot,
   [switch]$NoTests,
   [switch]$Clean,
   [switch]$DryRun,
@@ -44,18 +44,18 @@ $wantPlugin = $Target -in 'all', 'plugin'
 $wantTool = $Target -in 'all', 'tool'
 $wantUi = $Target -in 'all', 'ui'
 
-$xhookLib = $null
+$kinhookLib = $null
 if ($wantPlugin) {
-  if (-not $XHookRoot) { $XHookRoot = Get-Bf6Setting 'xhookRoot' 'XHOOK_ROOT' }
-  if (-not $XHookRoot -or -not (Test-Path (Join-Path $XHookRoot 'include\xhook\xhook.hpp'))) {
-    throw "xHook not found. Pass -XHookRoot, set XHOOK_ROOT, or set xhookRoot in local.json."
+  if (-not $KinHookRoot) { $KinHookRoot = Get-Bf6Setting 'kinhookRoot' 'KINHOOK_ROOT' }
+  if (-not $KinHookRoot -or -not (Test-Path (Join-Path $KinHookRoot 'include\kinhook\kinhook.hpp'))) {
+    throw "KinHook not found. Pass -KinHookRoot, set KINHOOK_ROOT, or set kinhookRoot in local.json."
   }
-  $xhookLib = Join-Path $XHookRoot "build\x64-$Config\xhook.lib"
-  if (-not (Test-Path $xhookLib)) {
-    if ($DryRun) { throw "xHook is not built yet ($xhookLib); a build would build it first." }
-    Write-Host "Building xHook (x64, $Config) first..." -ForegroundColor Cyan
-    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $XHookRoot 'scripts\build.ps1') -Arch x64 -Config $Config
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $xhookLib)) { throw "xHook build failed." }
+  $kinhookLib = Join-Path $KinHookRoot "build\x64-$Config\kinhook.lib"
+  if (-not (Test-Path $kinhookLib)) {
+    if ($DryRun) { throw "KinHook is not built yet ($kinhookLib); a build would build it first." }
+    Write-Host "Building KinHook (x64, $Config) first..." -ForegroundColor Cyan
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $KinHookRoot 'scripts\build.ps1') -Arch x64 -Config $Config
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $kinhookLib)) { throw "KinHook build failed." }
   }
 }
 
@@ -260,13 +260,13 @@ if ($wantPlugin) {
   $src = Sources 'src\plugin'
   $obj = Objects $dirs.plugin $src
   $imguiObj = Objects $dirs.imgui $imguiPluginSrc
-  $xinc = "/I`"$XHookRoot\include`" /I`"$XHookRoot\third_party\zydis\amalgamated-dist`" /DZYDIS_STATIC_BUILD /DZYCORE_STATIC_BUILD"
+  $xinc = "/I`"$KinHookRoot\include`" /I`"$KinHookRoot\third_party\zydis\amalgamated-dist`" /DZYDIS_STATIC_BUILD /DZYCORE_STATIC_BUILD"
   Add-Compile 'plugin' $src $dirs.plugin "$common $inc $iinc $xinc"
   $inputs = @($obj) + @($uiObj) + @($imguiObj) + @($coreObj)
   $objList = FileList 'plugin-obj' $inputs
   $dll = Join-Path $dirs.outPlugin 'bf6director.dll'
   # /MAP: a crash dump's plugin offsets can be named from bf6director.map.
-  Add-Made 'link bf6director.dll' $dll "link /nologo /DLL /MAP $objList `"$assetsRes`" `"$xhookLib`" kernel32.lib user32.lib psapi.lib advapi32.lib d3d12.lib dxgi.lib dxguid.lib d3dcompiler.lib imm32.lib shell32.lib ole32.lib uuid.lib /OUT:`"$dll`" /IMPLIB:`"$($dirs.plugin)\bf6director.lib`"" ($inputs + @($assetsRes, $xhookLib))
+  Add-Made 'link bf6director.dll' $dll "link /nologo /DLL /MAP $objList `"$assetsRes`" `"$kinhookLib`" kernel32.lib user32.lib psapi.lib advapi32.lib d3d12.lib dxgi.lib dxguid.lib d3dcompiler.lib imm32.lib shell32.lib ole32.lib uuid.lib /OUT:`"$dll`" /IMPLIB:`"$($dirs.plugin)\bf6director.lib`"" ($inputs + @($assetsRes, $kinhookLib))
 }
 
 if ($wantTool) {
@@ -370,9 +370,9 @@ if ($steps.Count -eq 0) {
 }
 # What was built, and when the build started: tests\build_plan_tests.py checks that a dry run of
 # the same target then finds nothing to do, unless a source was written after that.
-# Keep the actual include and library root for both dry runs, even when -XHookRoot
+# Keep the actual include and library root for both dry runs, even when -KinHookRoot
 # overrides local.json. A separate line preserves spaces in a checkout path.
-Set-Content -Path (Join-Path $objRoot 'last-build.txt') -Value @("$Target $Config $buildStarted", "$XHookRoot") -Encoding UTF8
+Set-Content -Path (Join-Path $objRoot 'last-build.txt') -Value @("$Target $Config $buildStarted", "$KinHookRoot") -Encoding UTF8
 
 function Write-Times {
   Add-Time 'in all' $wholeBuild.Elapsed.TotalSeconds

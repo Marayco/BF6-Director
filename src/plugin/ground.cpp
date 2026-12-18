@@ -10,7 +10,7 @@
 #include <mutex>
 
 #include "plugin/log.h"
-#include "xhook/core/memory.hpp"
+#include "kinhook/core/memory.hpp"
 
 namespace bf6d::ground {
 namespace {
@@ -35,7 +35,7 @@ thread_local bool t_game_thread = false;
 
 template <typename T>
 bool Read(uintptr_t address, T* out) {
-  return address > 0x10000 && xhook::memory::ReadValue(address, out);
+  return address > 0x10000 && kinhook::memory::ReadValue(address, out);
 }
 
 uintptr_t Word(uintptr_t address) {

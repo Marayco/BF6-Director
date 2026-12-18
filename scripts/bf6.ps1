@@ -15,7 +15,7 @@
 #   bf6 status | log                    state of game, plugin and machine lock; tail the log
 #   bf6 down                            eject, close the game, release the machine
 #
-# The game folder, the xHook checkout and the shared machine lock come from local.json.
+# The game folder, the KinHook checkout and the shared machine lock come from local.json.
 # Nothing is ever written into the game folder: the plugin is loaded from build\live.
 
 param(

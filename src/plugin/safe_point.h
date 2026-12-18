@@ -2,7 +2,7 @@
 
 // Probes and safe points.
 //
-// A probe is a register-preserving hook (xHook MidHook) on an address the host passes
+// A probe is a register-preserving hook (KinHook MidHook) on an address the host passes
 // through by itself, normally the entry of a function its update calls every frame. It counts
 // the passes, remembers which thread made the last one, and is a safe point: a call handed
 // to it runs right there, on the host's own thread, instead of on the plugin's pipe thread

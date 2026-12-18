@@ -3,7 +3,7 @@
 // Table probes.
 //
 // A table probe watches the virtual functions of one object. The object is given a copy of its
-// function table (xHook ShadowVTableHook) in which every entry leads through a small pass-through
+// function table (KinHook ShadowVTableHook) in which every entry leads through a small pass-through
 // thunk, so each call through the table is counted, with the thread that made it, before it
 // continues in the real function. No code is patched and no memory near the code is needed, which
 // matters in a process that has reserved all of it.

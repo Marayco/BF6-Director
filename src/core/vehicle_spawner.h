@@ -126,7 +126,7 @@ void LendFields(uintptr_t spawner, const SpawnerFields& ours, SpawnerLoan* loan)
 // not lent. The kCut* bits (0 when not quiet).
 uint32_t ReturnSpawner(uintptr_t spawner, SpawnerLoan* loan, const SpawnerReleases& releases);
 
-// Writes `size` bytes at `address`: false when they do not write (the plugin's xhook::memory::WriteSafe; a
+// Writes `size` bytes at `address`: false when they do not write (the plugin's kinhook::memory::WriteSafe; a
 // test's own).
 using WriteMemory = bool (*)(uintptr_t address, const void* in, size_t size);
 // What the keeper writes back from its own thread when the level's could not be given back on the server's
@@ -218,7 +218,7 @@ struct SplineFollowerWords {
   bool own_read = false;             // the state read
 };
 
-// Reads `size` bytes at `address`: false when they do not read (the plugin's xhook::memory::ReadSafe; a
+// Reads `size` bytes at `address`: false when they do not read (the plugin's kinhook::memory::ReadSafe; a
 // test's own).
 using ReadMemory = bool (*)(uintptr_t address, void* out, size_t size);
 // The words of the object at `object` as a spawner's (a follower's): false when its first 0x48 bytes do not

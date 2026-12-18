@@ -329,7 +329,7 @@ def test_a_build_leaves_nothing_to_do(folder: str) -> None:
         return
     with open(last, "r", encoding="utf-8-sig") as f:
         target, config, ticks = f.readline().split()[:3]
-        xhook_root = f.readline().rstrip("\r\n")  # absent on older builds
+        kinhook_root = f.readline().rstrip("\r\n")  # absent on older builds
     started = (int(ticks) - 621355968000000000) / 1e7   # .NET ticks (UTC) to seconds since 1970
     changed = tree_changed_since(started)
     if changed:
@@ -337,8 +337,8 @@ def test_a_build_leaves_nothing_to_do(folder: str) -> None:
         return
     dry_run = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", BUILD,
                "-Target", target, "-Config", config, "-DryRun"]
-    if xhook_root:
-        dry_run.extend(["-XHookRoot", xhook_root])
+    if kinhook_root:
+        dry_run.extend(["-KinHookRoot", kinhook_root])
     done = subprocess.run(dry_run, capture_output=True, text=True, timeout=300, cwd=ROOT)
     said = (done.stdout + done.stderr).strip()
     check(f"a dry run of '{target}' after its build has nothing to do (said: {said[:400]})",

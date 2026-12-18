@@ -10,7 +10,7 @@
 #include <thread>
 
 #include "core/protocol.h"
-#include "xhook/core/memory.hpp"
+#include "kinhook/core/memory.hpp"
 
 namespace bf6d::seek {
 namespace {
@@ -123,7 +123,7 @@ void Run(Job job) {
         while (last < count && pages[last].VirtualAttributes.Valid) ++last;
         const uintptr_t run = at + first * kPage;
         const size_t length = (last - first) * kPage;
-        if (xhook::memory::ReadSafe(run, buffer, length)) {
+        if (kinhook::memory::ReadSafe(run, buffer, length)) {
           read += length;
           since_rest += length;
           const auto* words = reinterpret_cast<const uint64_t*>(buffer);

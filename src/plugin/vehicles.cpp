@@ -37,8 +37,8 @@
 #include "plugin/vtable_probe.h"
 #include "plugin/overlay.h"
 #include "plugin/world_time.h"
-#include "xhook/core/memory.hpp"
-#include "xhook/hooks/mid_hook.hpp"
+#include "kinhook/core/memory.hpp"
+#include "kinhook/hooks/mid_hook.hpp"
 
 namespace bf6d::vehicles {
 namespace {
@@ -101,7 +101,7 @@ bool Plausible(uintptr_t pointer) { return pointer >= 0x10000 && pointer < 0x7FF
 
 template <typename T>
 bool ReadAt(uintptr_t address, T* out) {
-  return address > 0x10000 && xhook::memory::ReadValue(address, out);
+  return address > 0x10000 && kinhook::memory::ReadValue(address, out);
 }
 
 uintptr_t Word(uintptr_t address) {
@@ -130,7 +130,7 @@ double g_kinds_read_at = -1e9;
 
 std::string CString(uintptr_t address) {
   char text[256] = {};
-  if (!Plausible(address & ~uintptr_t{7}) || !xhook::memory::ReadSafe(address, text, sizeof(text) - 1)) return {};
+  if (!Plausible(address & ~uintptr_t{7}) || !kinhook::memory::ReadSafe(address, text, sizeof(text) - 1)) return {};
   text[sizeof(text) - 1] = 0;
   return text;
 }
@@ -345,7 +345,7 @@ uintptr_t VehicleOf(uintptr_t handle) {
 }
 
 bool PositionOf(uintptr_t vehicle, float out[3]) {
-  return xhook::memory::ReadSafe(vehicle + kPosition, out, sizeof(float) * 3) && std::isfinite(out[0]) &&
+  return kinhook::memory::ReadSafe(vehicle + kPosition, out, sizeof(float) * 3) && std::isfinite(out[0]) &&
          std::isfinite(out[1]) && std::isfinite(out[2]);
 }
 
@@ -437,7 +437,7 @@ struct RotorValue {
   std::atomic<float> rpm{0};
 };
 std::array<RotorValue, 64> g_rotor_values;
-xhook::hooks::MidHook g_rotor_copy, g_rotor_blend;
+kinhook::hooks::MidHook g_rotor_copy, g_rotor_blend;
 
 bool RotorValueAt(uintptr_t address, float* rpm) {
   for (const RotorValue& value : g_rotor_values) {
@@ -448,7 +448,7 @@ bool RotorValueAt(uintptr_t address, float* rpm) {
   return false;
 }
 
-void BeforeRotorCopy(xhook::hooks::MidHookContext& frame, void*) {
+void BeforeRotorCopy(kinhook::hooks::MidHookContext& frame, void*) {
   float rpm;
   if (frame.rdx != 2 || !RotorValueAt(frame.r10 + frame.rdx * 4, &rpm)) return;
   uint32_t bits = 0;
@@ -456,7 +456,7 @@ void BeforeRotorCopy(xhook::hooks::MidHookContext& frame, void*) {
   frame.rax = (frame.rax & ~static_cast<uintptr_t>(UINT32_MAX)) | bits;
 }
 
-void BeforeRotorBlend(xhook::hooks::MidHookContext& frame, void*) {
+void BeforeRotorBlend(kinhook::hooks::MidHookContext& frame, void*) {
   float rpm;
   if (frame.rax == 2 && RotorValueAt(frame.r11 + frame.rax * 4, &rpm)) frame.xmm[2].f32[0] = rpm;
 }
@@ -469,10 +469,10 @@ std::atomic<int64_t> g_rotor_retry_ns{0};
 void InstallRotorOverrides(bool quiet_fail = false) {
   std::lock_guard<std::mutex> lock(g_rotor_hook_mutex);
   if (g_rotor_shutting_down.load(std::memory_order_acquire)) return;
-  const auto install = [quiet_fail](xhook::hooks::MidHook& hook, std::atomic<bool>& flag, uintptr_t address,
-                                    const char* instruction, xhook::hooks::MidHookCallback callback, const char* name) {
+  const auto install = [quiet_fail](kinhook::hooks::MidHook& hook, std::atomic<bool>& flag, uintptr_t address,
+                                    const char* instruction, kinhook::hooks::MidHookCallback callback, const char* name) {
     if (flag.load(std::memory_order_acquire)) return;
-    xhook::hooks::MidHookConfig config;
+    kinhook::hooks::MidHookConfig config;
     config.name = name;
     config.target = address;
     config.callback = callback;
@@ -861,7 +861,7 @@ bool WriteGame(uintptr_t address, const void* in, size_t size) {
 }
 
 bool ReadMachine(uintptr_t address, void* out, size_t size) {
-  return address >= 0x10000 && xhook::memory::ReadSafe(address, out, size);
+  return address >= 0x10000 && kinhook::memory::ReadSafe(address, out, size);
 }
 
 bool KindRotors(uint32_t id) {
@@ -1354,18 +1354,18 @@ void ClearExplosionEmitters() {
   const uintptr_t group = settings::Find("EmitterSystem");
   if (!group) return;
   uint8_t was_enable = 0, was_graph = 0, was_render = 0;
-  const bool have_enable = xhook::memory::ReadValue(group + kEmitterEnableOffset, &was_enable) && was_enable == 1;
-  const bool have_graph = xhook::memory::ReadValue(group + kEmitterGraphOffset, &was_graph) && was_graph == 1;
-  const bool have_render = xhook::memory::ReadValue(group + kEmitterRenderOffset, &was_render) && was_render == 1;
+  const bool have_enable = kinhook::memory::ReadValue(group + kEmitterEnableOffset, &was_enable) && was_enable == 1;
+  const bool have_graph = kinhook::memory::ReadValue(group + kEmitterGraphOffset, &was_graph) && was_graph == 1;
+  const bool have_render = kinhook::memory::ReadValue(group + kEmitterRenderOffset, &was_render) && was_render == 1;
   if (!have_enable && !have_graph) return;
   const uint8_t off = 0, on = 1;
-  if (have_render) xhook::memory::WriteSafe(group + kEmitterRenderOffset, &off, sizeof(off));
-  if (have_enable) xhook::memory::WriteSafe(group + kEmitterEnableOffset, &off, sizeof(off));
-  if (have_graph) xhook::memory::WriteSafe(group + kEmitterGraphOffset, &off, sizeof(off));
+  if (have_render) kinhook::memory::WriteSafe(group + kEmitterRenderOffset, &off, sizeof(off));
+  if (have_enable) kinhook::memory::WriteSafe(group + kEmitterEnableOffset, &off, sizeof(off));
+  if (have_graph) kinhook::memory::WriteSafe(group + kEmitterGraphOffset, &off, sizeof(off));
   WaitDuringCleanup(std::chrono::milliseconds(50));
-  if (have_enable) xhook::memory::WriteSafe(group + kEmitterEnableOffset, &on, sizeof(on));
-  if (have_graph) xhook::memory::WriteSafe(group + kEmitterGraphOffset, &on, sizeof(on));
-  if (have_render) xhook::memory::WriteSafe(group + kEmitterRenderOffset, &on, sizeof(on));
+  if (have_enable) kinhook::memory::WriteSafe(group + kEmitterEnableOffset, &on, sizeof(on));
+  if (have_graph) kinhook::memory::WriteSafe(group + kEmitterGraphOffset, &on, sizeof(on));
+  if (have_render) kinhook::memory::WriteSafe(group + kEmitterRenderOffset, &on, sizeof(on));
   log::Line("vehicles: cleared explosion emitters (enable=%d graph=%d)", have_enable ? 1 : 0, have_graph ? 1 : 0);
 }
 
@@ -1407,8 +1407,8 @@ VehicleRemoval Remove(Record* record, std::string* why = nullptr) {
     const uintptr_t slot = stage::MachineSlot(vehicle, true, &ignored);
     if (slot && slot % 16 == 0) {
       float place[4], turn[4];
-      if (xhook::memory::ReadSafe(slot, place, sizeof(place)) &&
-          xhook::memory::ReadSafe(slot + 16, turn, sizeof(turn))) {
+      if (kinhook::memory::ReadSafe(slot, place, sizeof(place)) &&
+          kinhook::memory::ReadSafe(slot + 16, turn, sizeof(turn))) {
         place[1] += 2000.0f;
         if (StoreSlot(slot, place, turn)) {
           WaitDuringCleanup(std::chrono::milliseconds(60));
@@ -1473,7 +1473,7 @@ void Hold(Record* record, double now, const Pose& pose) {
     return;
   }
   float turn[4];
-  if (!xhook::memory::ReadSafe(slot + 16, turn, sizeof(turn))) return;
+  if (!kinhook::memory::ReadSafe(slot + 16, turn, sizeof(turn))) return;
   const float* wanted = pose.turn;
   float upright[4];
   VehicleTurn(pose.heading, upright);
@@ -1493,7 +1493,7 @@ void Hold(Record* record, double now, const Pose& pose) {
       VehicleAirborne(pose.position[1], record->ground)) {
     record->up = false;
     float place[4];
-    if (!xhook::memory::ReadSafe(slot, place, sizeof(place))) return;
+    if (!kinhook::memory::ReadSafe(slot, place, sizeof(place))) return;
     place[0] = pose.position[0];
     place[1] = record->ground + kVehicleRest;
     place[2] = pose.position[2];
@@ -1567,7 +1567,7 @@ void Hold(Record* record, double now, const Pose& pose) {
   // Its motion machine works only while the world's clock moves (world_time.h).
   if (world_time::Get().stopped()) world_time::Breathe(400);
   float place[4];
-  if (!xhook::memory::ReadSafe(slot, place, sizeof(place))) return;
+  if (!kinhook::memory::ReadSafe(slot, place, sizeof(place))) return;
   place[0] = pose.position[0];
   place[1] = pose.position[1];
   place[2] = pose.position[2];
@@ -1594,7 +1594,7 @@ bool GlideWrite(Record* record, const Pose& pose, const VehicleClock& clock, dou
   }
   if (out_slot) *out_slot = slot;
   float place[4];
-  if (!xhook::memory::ReadSafe(slot, place, sizeof(place))) {
+  if (!kinhook::memory::ReadSafe(slot, place, sizeof(place))) {
     record->write_error = "its slot cannot be read";
     return false;
   }
@@ -1704,7 +1704,7 @@ void Look(Record* record, const Pose& pose, const VehicleClock& clock, int64_t n
   std::string error;
   const uintptr_t slot = known_slot ? known_slot : stage::MachineSlot(vehicle, true, &error);   // as Hold finds it
   float turn[4];
-  if (!slot || !xhook::memory::ReadSafe(slot + 16, turn, sizeof(turn))) return;
+  if (!slot || !kinhook::memory::ReadSafe(slot + 16, turn, sizeof(turn))) return;
   record->read = true;
   for (int i = 0; i < 3; ++i) record->read_at[i] = at[i];
   for (int i = 0; i < 4; ++i) record->read_turn[i] = turn[i];

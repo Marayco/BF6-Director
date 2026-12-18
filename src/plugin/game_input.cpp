@@ -14,9 +14,9 @@
 
 #include "plugin/fly.h"
 #include "plugin/log.h"
-#include "xhook/core/types.hpp"
-#include "xhook/hooks/hook_engine.hpp"
-#include "xhook/hooks/iat_hook.hpp"
+#include "kinhook/core/types.hpp"
+#include "kinhook/hooks/hook_engine.hpp"
+#include "kinhook/hooks/iat_hook.hpp"
 
 #pragma comment(lib, "dxguid.lib")
 
@@ -56,7 +56,7 @@ struct Inside {
 struct Method {
   const char* name = "";
   uintptr_t target = 0;
-  xhook::hooks::InlineHook hook;
+  kinhook::hooks::InlineHook hook;
   uint8_t patch[kPatchCompared] = {};   // what the entry starts with while it leads to us
   size_t patch_size = 0;
 };
@@ -80,7 +80,7 @@ constexpr const char* kImportNames[kImportCount] = {
     "the game's ClipCursor",       "the game's SetCursorPos", "the game's GetCursorPos",
     "the game's GetAsyncKeyState", "the game's GetKeyState",  "the game's RegisterRawInputDevices",
     "DirectInput's ClipCursor",    "DirectInput's SetCursorPos"};
-xhook::hooks::IatHook g_import[kImportCount];
+kinhook::hooks::IatHook g_import[kImportCount];
 uintptr_t g_import_detour[kImportCount] = {};
 
 std::mutex g_control;                 // Block, Shutdown and putting the hooks in, one at a time
@@ -339,8 +339,8 @@ BOOL WINAPI OnRegisterRawInputDevices(PCRAWINPUTDEVICE devices, UINT count, UINT
 
 // --- putting the hooks in and taking them out ---------------------------------------------------
 
-std::string StatusText(const xhook::Status& status) {
-  return std::string(xhook::StatusCodeName(status.code)) + (status.detail.empty() ? "" : " (" + status.detail + ")");
+std::string StatusText(const kinhook::Status& status) {
+  return std::string(kinhook::StatusCodeName(status.code)) + (status.detail.empty() ? "" : " (" + status.detail + ")");
 }
 
 void Note(std::string* problems, const std::string& text) {
@@ -352,13 +352,13 @@ void Note(std::string* problems, const std::string& text) {
 void InstallMethod(Method* method, const char* name, uintptr_t target, uintptr_t detour, std::string* problems) {
   method->name = name;
   method->target = target;
-  xhook::hooks::InlineHookConfig config;
+  kinhook::hooks::InlineHookConfig config;
   config.name = name;
   config.target = target;
   config.detour = detour;
   // Overlays and input tools patch DirectInput too. Ours goes in front of theirs and calls on.
-  config.foreign_policy = xhook::ForeignHookPolicy::ChainOver;
-  const xhook::Status status = method->hook.Install(config);
+  config.foreign_policy = kinhook::ForeignHookPolicy::ChainOver;
+  const kinhook::Status status = method->hook.Install(config);
   if (!status) {
     Note(problems, std::string("cannot route ") + name + " through the plugin: " + StatusText(status));
     return;
@@ -370,14 +370,14 @@ void InstallMethod(Method* method, const char* name, uintptr_t target, uintptr_t
 }
 
 void InstallImport(int index, HMODULE module, const char* function, uintptr_t detour, std::string* problems) {
-  xhook::hooks::IatHookConfig config;
+  kinhook::hooks::IatHookConfig config;
   config.name = kImportNames[index];
   config.module_base = reinterpret_cast<uintptr_t>(module);
   config.import_dll = "USER32.dll";
   config.import_function = function;
   config.detour = detour;
   g_import_detour[index] = detour;
-  const xhook::Status status = g_import[index].Install(config);
+  const kinhook::Status status = g_import[index].Install(config);
   if (!status) {
     Note(problems, std::string("cannot route ") + kImportNames[index] + " through the plugin: " + StatusText(status));
     return;
@@ -482,13 +482,13 @@ bool RemoveMethod(Method* method) {
   if (!method->hook.installed()) return true;
   // Someone who patched the method after us calls on into our detour. Taking ours out would
   // take theirs out with it, so it stays, and with it the plugin.
-  const xhook::Status intact = method->hook.VerifyIntegrity();
+  const kinhook::Status intact = method->hook.VerifyIntegrity();
   if (!intact) {
     log::Line("game input: %s was patched again by someone else (%s): leaving the detour in", method->name,
               StatusText(intact).c_str());
     return false;
   }
-  const xhook::Status status = method->hook.Remove(kDrainMs);
+  const kinhook::Status status = method->hook.Remove(kDrainMs);
   if (status) return true;
   log::Line("game input: %s could not be given back cleanly: %s", method->name, StatusText(status).c_str());
   if (method->hook.installed()) method->hook.Rundown().Reset();   // still in: calls go through it as before
@@ -497,7 +497,7 @@ bool RemoveMethod(Method* method) {
 
 // True when the import slot holds what it held before us again.
 bool RemoveImport(int index) {
-  xhook::hooks::IatHook& hook = g_import[index];
+  kinhook::hooks::IatHook& hook = g_import[index];
   if (!hook.installed()) return true;
   // Someone who patched the slot after us calls on into our detour. Putting ours back would
   // cut them out and leave them calling into this copy once it is gone: it stays, and with it
@@ -508,7 +508,7 @@ bool RemoveImport(int index) {
     log::Line("game input: %s was patched again by someone else: leaving the detour in", kImportNames[index]);
     return false;
   }
-  const xhook::Status status = hook.Remove();
+  const kinhook::Status status = hook.Remove();
   if (status) return true;
   log::Line("game input: %s could not be given back: %s", kImportNames[index], StatusText(status).c_str());
   return false;

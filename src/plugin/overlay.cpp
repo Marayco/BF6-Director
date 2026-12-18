@@ -40,10 +40,10 @@
 #include "ui/key_codes.h"
 #include "ui/record_badge.h"
 #include "ui/ui_style.h"
-#include "xhook/core/memory.hpp"
-#include "xhook/core/target.hpp"
-#include "xhook/core/types.hpp"
-#include "xhook/hooks/hook_engine.hpp"
+#include "kinhook/core/memory.hpp"
+#include "kinhook/core/target.hpp"
+#include "kinhook/core/types.hpp"
+#include "kinhook/hooks/hook_engine.hpp"
 
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -221,8 +221,8 @@ std::string g_problem;
 Renderer g_renderer;
 ULONGLONG g_retry_at = 0;
 
-xhook::hooks::InlineHook g_present_hook;
-xhook::hooks::InlineHook g_present1_hook;
+kinhook::hooks::InlineHook g_present_hook;
+kinhook::hooks::InlineHook g_present1_hook;
 uintptr_t g_present_target = 0;
 uintptr_t g_present1_target = 0;
 uintptr_t g_queue_table = 0;          // the function table every Direct3D 12 command queue carries
@@ -263,8 +263,8 @@ void SetProblem(const std::string& text) {
   if (!text.empty()) log::Line("interface: %s", text.c_str());
 }
 
-std::string StatusText(const xhook::Status& status) {
-  return std::string(xhook::StatusCodeName(status.code)) + (status.detail.empty() ? "" : " (" + status.detail + ")");
+std::string StatusText(const kinhook::Status& status) {
+  return std::string(kinhook::StatusCodeName(status.code)) + (status.detail.empty() ? "" : " (" + status.detail + ")");
 }
 
 // --- what the editor's work costs -----------------------------------------------------------
@@ -351,8 +351,8 @@ struct PresentCalls {
 };
 
 bool InDxgi(uintptr_t address, std::string* owner) {
-  xhook::target::ModuleInfo module;
-  if (!xhook::target::QueryModuleByAddress(address, &module)) {
+  kinhook::target::ModuleInfo module;
+  if (!kinhook::target::QueryModuleByAddress(address, &module)) {
     *owner = "no module";
     return false;
   }
@@ -596,10 +596,10 @@ ID3D12CommandQueue* FindQueue(IDXGISwapChain* swap) {
   const uintptr_t base = reinterpret_cast<uintptr_t>(swap);
   for (size_t i = 1; i < kQueueSearchWords; ++i) {
     uintptr_t value = 0;
-    if (!xhook::memory::ReadValue(base + i * sizeof(uintptr_t), &value)) break;
+    if (!kinhook::memory::ReadValue(base + i * sizeof(uintptr_t), &value)) break;
     if (value < 0x10000 || value > 0x7FFFFFFFFFFFull || (value & 7) != 0) continue;
     uintptr_t table = 0;
-    if (!xhook::memory::ReadValue(value, &table) || table != g_queue_table) continue;
+    if (!kinhook::memory::ReadValue(value, &table) || table != g_queue_table) continue;
     if (SUCCEEDED(reinterpret_cast<IUnknown*>(value)->QueryInterface(IID_PPV_ARGS(&queue))) && queue) return queue;
   }
   return nullptr;
@@ -2300,14 +2300,14 @@ HRESULT STDMETHODCALLTYPE OnPresent1(IDXGISwapChain1* swap, UINT sync, UINT flag
   return result;
 }
 
-bool InstallOne(xhook::hooks::InlineHook* hook, const char* name, uintptr_t target, void* detour, std::string* error) {
-  xhook::hooks::InlineHookConfig config;
+bool InstallOne(kinhook::hooks::InlineHook* hook, const char* name, uintptr_t target, void* detour, std::string* error) {
+  kinhook::hooks::InlineHookConfig config;
   config.name = name;
   config.target = target;
   config.detour = reinterpret_cast<uintptr_t>(detour);
   // Recorders and overlays patch this call too. Ours goes in front of theirs and calls on.
-  config.foreign_policy = xhook::ForeignHookPolicy::ChainOver;
-  const xhook::Status status = hook->Install(config);
+  config.foreign_policy = kinhook::ForeignHookPolicy::ChainOver;
+  const kinhook::Status status = hook->Install(config);
   if (!status) {
     *error = std::string("cannot route ") + name + " through the plugin: " + StatusText(status);
     return false;
@@ -2317,17 +2317,17 @@ bool InstallOne(xhook::hooks::InlineHook* hook, const char* name, uintptr_t targ
 }
 
 // True when the hook is out and the call starts with its own bytes again.
-bool RemoveOne(xhook::hooks::InlineHook* hook, const char* name) {
+bool RemoveOne(kinhook::hooks::InlineHook* hook, const char* name) {
   if (!hook->installed()) return true;
   // Someone who patched the call after us calls on into our detour. Taking ours out would
   // take theirs out with it, so it stays, and with it the plugin.
-  const xhook::Status intact = hook->VerifyIntegrity();
+  const kinhook::Status intact = hook->VerifyIntegrity();
   if (!intact) {
     log::Line("interface: %s was patched again by someone else (%s): leaving the detour in", name,
               StatusText(intact).c_str());
     return false;
   }
-  const xhook::Status status = hook->Remove(kDrainMs);
+  const kinhook::Status status = hook->Remove(kDrainMs);
   if (status) return true;
   log::Line("interface: %s could not be given back cleanly: %s", name, StatusText(status).c_str());
   if (hook->installed()) hook->Rundown().Reset();   // still in: calls go through it as before

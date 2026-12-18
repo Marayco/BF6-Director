@@ -82,7 +82,7 @@
 #include "plugin/weapons.h"
 #include "plugin/world_time.h"
 #include "ui/files.h"
-#include "xhook/core/memory.hpp"
+#include "kinhook/core/memory.hpp"
 
 namespace bf6d::director {
 namespace {
@@ -596,10 +596,10 @@ bool ReadField(size_t i, float* out, uint8_t* raw = nullptr) {
   uint8_t enable = 1;
   // A Shift that is switched off is none, whatever its value: the value is not read then.
   if (field.kind == Kind::Shift) {
-    if (!xhook::memory::ReadValue(g_instance[i] + field.enable, &enable)) return false;
+    if (!kinhook::memory::ReadValue(g_instance[i] + field.enable, &enable)) return false;
     if (!enable) return Decode(field, bytes, enable, out);
   }
-  if (!xhook::memory::ReadSafe(g_instance[i] + field.offset, bytes, Size(field))) return false;
+  if (!kinhook::memory::ReadSafe(g_instance[i] + field.offset, bytes, Size(field))) return false;
   if (raw) std::memcpy(raw, bytes, sizeof(bytes));
   return Decode(field, bytes, enable, out);
 }
@@ -609,7 +609,7 @@ bool ReadField(size_t i, float* out, uint8_t* raw = nullptr) {
 // read has the groups looked up again in the next frame.
 void ReadFields() {
   uint8_t enable[kFieldCount] = {};
-  xhook::memory::ReadSpan spans[kFieldCount * 2];
+  kinhook::memory::ReadSpan spans[kFieldCount * 2];
   size_t count = 0;
   for (size_t i = 0; i < kFieldCount; ++i) {
     g_snap.read[i] = false;
@@ -620,7 +620,7 @@ void ReadFields() {
     if (field.kind == Kind::Shift) spans[count++] = {g_instance[i] + field.enable, &enable[i], sizeof(enable[i])};
   }
   if (count == 0) return;
-  const bool batch = xhook::memory::ReadBatchSafe(spans, count);
+  const bool batch = kinhook::memory::ReadBatchSafe(spans, count);
   for (size_t i = 0; i < kFieldCount; ++i) {
     if (!g_instance[i]) continue;
     g_snap.read[i] = batch ? Decode(kFields[i], g_snap.raw[i], enable[i], &g_snap.value[i])
@@ -670,9 +670,9 @@ world_time::State Time() { return g_in_frame ? g_snap.time : world_time::Get(); 
 // Puts the bytes the game had back, if the field is still where they were read.
 void WriteSaved(size_t i, const Saved& saved) {
   const Field& field = kFields[i];
-  xhook::memory::WriteSafe(saved.address, saved.bytes, Size(field));
+  kinhook::memory::WriteSafe(saved.address, saved.bytes, Size(field));
   if (field.kind == Kind::Shift) {
-    xhook::memory::WriteSafe(saved.address - field.offset + field.enable, &saved.enable, sizeof(saved.enable));
+    kinhook::memory::WriteSafe(saved.address - field.offset + field.enable, &saved.enable, sizeof(saved.enable));
   }
 }
 
@@ -688,8 +688,8 @@ bool HoldField(size_t i, uintptr_t* address) {
   Saved& saved = g_saved[i];
   if (saved.held && saved.address != *address) saved.held = false;   // another level: its own values
   if (!saved.held) {
-    if (!xhook::memory::ReadSafe(*address, saved.bytes, Size(field))) return false;
-    if (field.kind == Kind::Shift && !xhook::memory::ReadValue(g_instance[i] + field.enable, &saved.enable)) return false;
+    if (!kinhook::memory::ReadSafe(*address, saved.bytes, Size(field))) return false;
+    if (field.kind == Kind::Shift && !kinhook::memory::ReadValue(g_instance[i] + field.enable, &saved.enable)) return false;
     saved.address = *address;
     saved.held = true;
   }
@@ -703,7 +703,7 @@ bool WriteFieldFloats(size_t i, const float* values) {
     if (!std::isfinite(values[k])) return false;
   }
   uintptr_t address = 0;
-  return HoldField(i, &address) && xhook::memory::WriteSafe(address, values, Size(field));
+  return HoldField(i, &address) && kinhook::memory::WriteSafe(address, values, Size(field));
 }
 
 bool WriteField(size_t i, float value) {
@@ -720,7 +720,7 @@ bool WriteField(size_t i, float value) {
       }
       float values[kLargestField / 4];
       for (float& v : values) v = game;
-      return xhook::memory::WriteSafe(address, values, Size(field));
+      return kinhook::memory::WriteSafe(address, values, Size(field));
     }
     case Kind::Shift: {
       // Next to nothing is none: the game's own switch and value come back.
@@ -729,38 +729,38 @@ bool WriteField(size_t i, float value) {
         return true;
       }
       const uint8_t on = 1;
-      return xhook::memory::WriteSafe(address, &value, sizeof(value)) &&
-             xhook::memory::WriteSafe(g_instance[i] + field.enable, &on, sizeof(on));
+      return kinhook::memory::WriteSafe(address, &value, sizeof(value)) &&
+             kinhook::memory::WriteSafe(g_instance[i] + field.enable, &on, sizeof(on));
     }
     default:
       break;
   }
   switch (field.kind) {
     case Kind::Float:
-      return xhook::memory::WriteSafe(address, &value, sizeof(value));
+      return kinhook::memory::WriteSafe(address, &value, sizeof(value));
     case Kind::Int: {
       const int32_t whole = static_cast<int32_t>(std::lround(value));
-      return xhook::memory::WriteSafe(address, &whole, sizeof(whole));
+      return kinhook::memory::WriteSafe(address, &whole, sizeof(whole));
     }
     case Kind::ForceFloat: {
       // 0 is not forced: whatever the game had.
       float forced = value;
       if (value <= 0) std::memcpy(&forced, saved.bytes, sizeof(forced));
-      return xhook::memory::WriteSafe(address, &forced, sizeof(forced));
+      return kinhook::memory::WriteSafe(address, &forced, sizeof(forced));
     }
     case Kind::Bool: {
       const uint8_t on = value > 0.5f ? 1 : 0;
-      return xhook::memory::WriteSafe(address, &on, sizeof(on));
+      return kinhook::memory::WriteSafe(address, &on, sizeof(on));
     }
     case Kind::ForceInt: {
       int32_t forced = 1;
       if (value <= 0.5f) std::memcpy(&forced, saved.bytes, sizeof(forced));
       if (value <= 0.5f && forced == 1) forced = -1;
-      return xhook::memory::WriteSafe(address, &forced, sizeof(forced));
+      return kinhook::memory::WriteSafe(address, &forced, sizeof(forced));
     }
     case Kind::ForceSwitch: {
       const int32_t forced = WrittenForcedSwitch(value);
-      return xhook::memory::WriteSafe(address, &forced, sizeof(forced));
+      return kinhook::memory::WriteSafe(address, &forced, sizeof(forced));
     }
     default:
       return false;   // written above
@@ -807,7 +807,7 @@ bool GrainScalesNow(size_t i, float scales[3]) {
     std::memcpy(scales, g_snap.raw[i], 3 * sizeof(float));
     return true;
   }
-  return g_instance[i] && xhook::memory::ReadSafe(g_instance[i] + kFields[i].offset, scales, 3 * sizeof(float));
+  return g_instance[i] && kinhook::memory::ReadSafe(g_instance[i] + kFields[i].offset, scales, 3 * sizeof(float));
 }
 
 // The grain as the editor shows it. The game's own grain is grey. Grain forced to none, and grey
@@ -3637,17 +3637,17 @@ bool SetRenderScaleLocked(float scale) {
   const uintptr_t address = instance + kResolutionScale;
   if (!g_render_scale.held || g_render_scale.address != address) {
     float game = 0;
-    if (!xhook::memory::ReadValue(address, &game) || !std::isfinite(game) || game < 0.25f || game > 4.0f) return false;
+    if (!kinhook::memory::ReadValue(address, &game) || !std::isfinite(game) || game < 0.25f || game > 4.0f) return false;
     g_render_scale = {true, address, game};
   }
-  return xhook::memory::WriteSafe(address, &scale, sizeof(scale));
+  return kinhook::memory::WriteSafe(address, &scale, sizeof(scale));
 }
 
 void PutRenderScaleBackLocked() {
   if (!g_render_scale.held) return;
   const uintptr_t instance = g_supported ? settings::Find("Render") : 0;
   if (instance && instance + kResolutionScale == g_render_scale.address) {
-    xhook::memory::WriteSafe(g_render_scale.address, &g_render_scale.game, sizeof(g_render_scale.game));
+    kinhook::memory::WriteSafe(g_render_scale.address, &g_render_scale.game, sizeof(g_render_scale.game));
   }
   g_render_scale.held = false;
 }

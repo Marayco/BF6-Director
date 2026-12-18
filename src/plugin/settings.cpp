@@ -3,7 +3,7 @@
 #include <cstring>
 
 #include "core/game_settings.h"
-#include "xhook/core/memory.hpp"
+#include "kinhook/core/memory.hpp"
 
 namespace bf6d::settings {
 namespace {
@@ -22,7 +22,7 @@ char Lower(char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' +
 bool IsName(uintptr_t address, const char* name) {
   char text[64] = {};
   const size_t length = std::strlen(name);
-  if (length + 1 > sizeof(text) || !xhook::memory::ReadSafe(address, text, length + 1)) return false;
+  if (length + 1 > sizeof(text) || !kinhook::memory::ReadSafe(address, text, length + 1)) return false;
   for (size_t i = 0; i <= length; ++i) {
     if (Lower(text[i]) != Lower(name[i])) return false;
   }
@@ -35,21 +35,21 @@ uintptr_t Find(const char* name) {
   uintptr_t manager = 0;
   uintptr_t buckets = 0;
   uint32_t count = 0;
-  if (!xhook::memory::ReadValue(kSettingsManager, &manager) || !manager ||
-      !xhook::memory::ReadValue(manager + kBucketsOffset, &buckets) || !buckets ||
-      !xhook::memory::ReadValue(manager + kBucketCountOffset, &count) || count == 0 || count > 65536) {
+  if (!kinhook::memory::ReadValue(kSettingsManager, &manager) || !manager ||
+      !kinhook::memory::ReadValue(manager + kBucketsOffset, &buckets) || !buckets ||
+      !kinhook::memory::ReadValue(manager + kBucketCountOffset, &count) || count == 0 || count > 65536) {
     return 0;
   }
   uintptr_t node = 0;
-  if (!xhook::memory::ReadValue(buckets + 8ull * (SettingsNameHash(name) % count), &node)) return 0;
+  if (!kinhook::memory::ReadValue(buckets + 8ull * (SettingsNameHash(name) % count), &node)) return 0;
   for (int guard = 0; node && guard < 256; ++guard) {
     uintptr_t text = 0;
-    if (!xhook::memory::ReadValue(node + kNodeName, &text)) return 0;
+    if (!kinhook::memory::ReadValue(node + kNodeName, &text)) return 0;
     if (text && IsName(text, name)) {
       uintptr_t instance = 0;
-      return xhook::memory::ReadValue(node + kNodeInstance, &instance) ? instance : 0;
+      return kinhook::memory::ReadValue(node + kNodeInstance, &instance) ? instance : 0;
     }
-    if (!xhook::memory::ReadValue(node + kNodeNext, &node)) return 0;
+    if (!kinhook::memory::ReadValue(node + kNodeNext, &node)) return 0;
   }
   return 0;
 }

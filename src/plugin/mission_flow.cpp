@@ -9,7 +9,7 @@
 
 #include "core/mission_hold.h"
 #include "plugin/log.h"
-#include "xhook/core/memory.hpp"
+#include "kinhook/core/memory.hpp"
 
 namespace bf6d::mission_flow {
 namespace {
@@ -44,7 +44,7 @@ double Now() {
 
 template <typename T>
 bool Read(uintptr_t address, T* out) {
-  return address > 0x10000 && xhook::memory::ReadValue(address, out);
+  return address > 0x10000 && kinhook::memory::ReadValue(address, out);
 }
 
 // The level's beat director, when what the game holds there reads as one.
@@ -91,7 +91,7 @@ bool WriteBit(uintptr_t director, bool runs) {
   uint8_t flags = 0;
   if (!Read(director + kFlagsAt, &flags)) return false;
   const uint8_t wanted = runs ? FlagsRunning(flags) : FlagsHeld(flags);
-  return wanted == flags || xhook::memory::WriteSafe(director + kFlagsAt, &wanted, sizeof(wanted));
+  return wanted == flags || kinhook::memory::WriteSafe(director + kFlagsAt, &wanted, sizeof(wanted));
 }
 
 void Step() {

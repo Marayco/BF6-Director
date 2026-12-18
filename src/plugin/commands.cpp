@@ -62,7 +62,7 @@
 #include "plugin/walk_commands.h"
 #include "plugin/weapon_commands.h"
 #include "plugin/weapons.h"
-#include "xhook/core/memory.hpp"
+#include "kinhook/core/memory.hpp"
 
 namespace bf6d {
 namespace {
@@ -193,7 +193,7 @@ std::string Read(const Context& context, const Tokens& t) {
     return protocol::Error("length must be 1..1048576");
   }
   std::vector<uint8_t> buffer(static_cast<size_t>(length));
-  if (!xhook::memory::ReadSafe(address, buffer.data(), buffer.size())) {
+  if (!kinhook::memory::ReadSafe(address, buffer.data(), buffer.size())) {
     return protocol::Error("memory not readable");
   }
   std::string hex = protocol::ToHex(buffer.data(), buffer.size());
@@ -210,7 +210,7 @@ std::string Write(const Context& context, const Tokens& t) {
   std::vector<uint8_t> bytes;
   if (!ResolveAddress(context, t[1], &address, &error)) return protocol::Error(error);
   if (!protocol::ParseHexBytes(t[2], &bytes)) return protocol::Error("bad hex bytes");
-  if (!xhook::memory::WriteSafe(address, bytes.data(), bytes.size())) {
+  if (!kinhook::memory::WriteSafe(address, bytes.data(), bytes.size())) {
     return protocol::Error("memory not writable");
   }
   return Reply().Bool("ok", true).Addr("addr", address).U64("written", bytes.size()).Done();
@@ -233,7 +233,7 @@ std::string ReadString(const Context& context, const Tokens& t) {
     size_t chunk = kPage - (cursor & (kPage - 1));
     if (chunk > limit - text.size()) chunk = static_cast<size_t>(limit - text.size());
     char buffer[kPage];
-    if (!xhook::memory::ReadSafe(cursor, buffer, chunk)) {
+    if (!kinhook::memory::ReadSafe(cursor, buffer, chunk)) {
       if (text.empty()) return protocol::Error("memory not readable");
       break;
     }
@@ -290,8 +290,8 @@ std::string Query(const Context& context, const Tokens& t) {
       .Str("state", StateName(mbi.State))
       .Str("type", TypeName(mbi.Type))
       .Addr("protect", mbi.Protect);
-  xhook::target::ModuleInfo owner;
-  if (mbi.Type == MEM_IMAGE && xhook::target::QueryModuleByAddress(address, &owner)) {
+  kinhook::target::ModuleInfo owner;
+  if (mbi.Type == MEM_IMAGE && kinhook::target::QueryModuleByAddress(address, &owner)) {
     reply.Str("module", owner.name).Addr("rva", address - owner.base);
   }
   return reply.Done();
@@ -305,17 +305,17 @@ std::string Scan(const Context& context, const Tokens& t) {
   if (!ParseCount(t, 3, 16, &max_hits) || max_hits == 0 || max_hits > 4096) {
     return protocol::Error("max must be 1..4096");
   }
-  std::vector<xhook::target::PatternByte> parsed;
-  if (!xhook::target::ParsePattern(t[1], &parsed) || parsed.empty()) {
+  std::vector<kinhook::target::PatternByte> parsed;
+  if (!kinhook::target::ParsePattern(t[1], &parsed) || parsed.empty()) {
     return protocol::Error("bad pattern");
   }
   const char* section = t.size() > 2 && t[2] != "*" ? t[2].c_str() : nullptr;
-  const auto hits = xhook::target::ScanModuleSection(context.exe, t[1], section,
+  const auto hits = kinhook::target::ScanModuleSection(context.exe, t[1], section,
                                                      static_cast<size_t>(max_hits));
   std::string list = "[";
   for (const uintptr_t hit : hits) {
     if (list.size() > 1) list.push_back(',');
-    list += "\"" + xhook::HexAddress(hit) + "\"";
+    list += "\"" + kinhook::HexAddress(hit) + "\"";
   }
   list.push_back(']');
   return Reply().Bool("ok", true).U64("count", hits.size()).Raw("hits", list).Done();
@@ -420,7 +420,7 @@ std::string Find(const Tokens& t) {
         size_t want = region_end - at;
         if (want > kChunk + needle_size - 1) want = kChunk + needle_size - 1;
         if (want < needle_size) break;
-        if (!xhook::memory::ReadSafe(at, buffer, want)) continue;  // changed under us
+        if (!kinhook::memory::ReadSafe(at, buffer, want)) continue;  // changed under us
         scanned += want < kChunk ? want : kChunk;
         const uint8_t* p = buffer;
         const uint8_t* end = buffer + want - needle_size + 1;
@@ -430,7 +430,7 @@ std::string Find(const Tokens& t) {
           const uintptr_t hit = at + static_cast<uintptr_t>(p - buffer);
           if (hit % align == 0 && std::memcmp(p, needle, needle_size) == 0) {
             if (list.size() > 1) list.push_back(',');
-            list += "\"" + xhook::HexAddress(hit) + "\"";
+            list += "\"" + kinhook::HexAddress(hit) + "\"";
             ++count;
           }
           ++p;
@@ -510,7 +510,7 @@ std::string Census(const Context& context, const Tokens& t) {
   for (size_t offset = 0; offset < range; offset += kChunk) {
     const size_t want = range - offset < kChunk ? range - offset : kChunk;
     // A part that cannot be read stays zero, which no code address is.
-    xhook::memory::ReadSafe(low + offset, scratch + offset, want);
+    kinhook::memory::ReadSafe(low + offset, scratch + offset, want);
   }
 
   const uint64_t code_span = code_high - code_low;
@@ -551,7 +551,7 @@ std::string Census(const Context& context, const Tokens& t) {
           break;
         }
         const size_t want = region_end - at < kChunk ? static_cast<size_t>(region_end - at) : kChunk;
-        if (!xhook::memory::ReadSafe(at, buffer, want)) continue;  // changed under us
+        if (!kinhook::memory::ReadSafe(at, buffer, want)) continue;  // changed under us
         census.Feed(at, buffer, want);
         scanned += want;
       }
@@ -567,10 +567,10 @@ std::string Census(const Context& context, const Tokens& t) {
   std::string list = "[";
   for (const PointerCensus::Entry& entry : census.Entries(static_cast<size_t>(max_entries))) {
     if (list.size() > 1) list.push_back(',');
-    list += "[\"" + xhook::HexAddress(static_cast<uintptr_t>(entry.value)) + "\"," + std::to_string(entry.count) + ",[";
+    list += "[\"" + kinhook::HexAddress(static_cast<uintptr_t>(entry.value)) + "\"," + std::to_string(entry.count) + ",[";
     for (size_t i = 0; i < entry.samples.size(); ++i) {
       if (i) list.push_back(',');
-      list += "\"" + xhook::HexAddress(static_cast<uintptr_t>(entry.samples[i])) + "\"";
+      list += "\"" + kinhook::HexAddress(static_cast<uintptr_t>(entry.samples[i])) + "\"";
     }
     list += "]]";
   }
@@ -634,21 +634,21 @@ std::string Call(const Context& context, const Tokens& t) {
   uint64_t value = 0;
   uint32_t fault = 0;
   uint32_t thread = 0;
-  log::Line("call %s(%s, %s, %s, %s) at probe %s", xhook::HexAddress(function).c_str(),
-            xhook::HexAddress(static_cast<uintptr_t>(args[0])).c_str(),
-            xhook::HexAddress(static_cast<uintptr_t>(args[1])).c_str(),
-            xhook::HexAddress(static_cast<uintptr_t>(args[2])).c_str(),
-            xhook::HexAddress(static_cast<uintptr_t>(args[3])).c_str(), xhook::HexAddress(probe).c_str());
+  log::Line("call %s(%s, %s, %s, %s) at probe %s", kinhook::HexAddress(function).c_str(),
+            kinhook::HexAddress(static_cast<uintptr_t>(args[0])).c_str(),
+            kinhook::HexAddress(static_cast<uintptr_t>(args[1])).c_str(),
+            kinhook::HexAddress(static_cast<uintptr_t>(args[2])).c_str(),
+            kinhook::HexAddress(static_cast<uintptr_t>(args[3])).c_str(), kinhook::HexAddress(probe).c_str());
   switch (safe_point::Call(probe, function, args, kTimeoutMs, &value, &fault, &thread)) {
     case safe_point::CallStatus::Done:
       return Reply().Bool("ok", true).Addr("value", value).U64("thread", thread).Done();
     case safe_point::CallStatus::NoProbe:
-      return protocol::Error("no probe at " + xhook::HexAddress(probe) + ": add one first");
+      return protocol::Error("no probe at " + kinhook::HexAddress(probe) + ": add one first");
     case safe_point::CallStatus::TimedOut:
       return protocol::Error("the probe was not passed within 3000 ms; the call was withdrawn and did not run");
     case safe_point::CallStatus::Faulted:
-      log::Line("call faulted with exception %s", xhook::HexAddress(fault).c_str());
-      return protocol::Error("the call faulted with exception " + xhook::HexAddress(fault));
+      log::Line("call faulted with exception %s", kinhook::HexAddress(fault).c_str());
+      return protocol::Error("the call faulted with exception " + kinhook::HexAddress(fault));
   }
   return protocol::Error("call failed");
 }
@@ -742,23 +742,23 @@ std::string TableCall(const Context& context, const Tokens& t) {
   uint64_t value = 0;
   uint32_t fault = 0;
   uint32_t thread = 0;
-  log::Line("call %s(%s, %s, %s, %s) at slot %u of %s", xhook::HexAddress(function).c_str(),
-            xhook::HexAddress(static_cast<uintptr_t>(args[0])).c_str(),
-            xhook::HexAddress(static_cast<uintptr_t>(args[1])).c_str(),
-            xhook::HexAddress(static_cast<uintptr_t>(args[2])).c_str(),
-            xhook::HexAddress(static_cast<uintptr_t>(args[3])).c_str(), static_cast<unsigned>(slot),
-            xhook::HexAddress(object).c_str());
+  log::Line("call %s(%s, %s, %s, %s) at slot %u of %s", kinhook::HexAddress(function).c_str(),
+            kinhook::HexAddress(static_cast<uintptr_t>(args[0])).c_str(),
+            kinhook::HexAddress(static_cast<uintptr_t>(args[1])).c_str(),
+            kinhook::HexAddress(static_cast<uintptr_t>(args[2])).c_str(),
+            kinhook::HexAddress(static_cast<uintptr_t>(args[3])).c_str(), static_cast<unsigned>(slot),
+            kinhook::HexAddress(object).c_str());
   switch (vtable_probe::Call(object, static_cast<uint32_t>(slot > 0xFFFF ? 0xFFFF : slot), function, args, kTimeoutMs,
                              &value, &fault, &thread)) {
     case safe_point::CallStatus::Done:
       return Reply().Bool("ok", true).Addr("value", value).U64("thread", thread).Done();
     case safe_point::CallStatus::NoProbe:
-      return protocol::Error("no table probe on " + xhook::HexAddress(object) + " with that slot: add one first");
+      return protocol::Error("no table probe on " + kinhook::HexAddress(object) + " with that slot: add one first");
     case safe_point::CallStatus::TimedOut:
       return protocol::Error("the slot was not called within 3000 ms; the call was withdrawn and did not run");
     case safe_point::CallStatus::Faulted:
-      log::Line("call faulted with exception %s", xhook::HexAddress(fault).c_str());
-      return protocol::Error("the call faulted with exception " + xhook::HexAddress(fault));
+      log::Line("call faulted with exception %s", kinhook::HexAddress(fault).c_str());
+      return protocol::Error("the call faulted with exception " + kinhook::HexAddress(fault));
   }
   return protocol::Error("call failed");
 }
@@ -837,9 +837,9 @@ std::string WriteTyped(const Context& context, const Tokens& t, WriteKind kind) 
 
   uint8_t before[8]{};
   uint8_t after[8]{};
-  if (!xhook::memory::ReadSafe(address, before, width)) return protocol::Error("memory not readable");
-  if (!xhook::memory::WriteSafe(address, &value, width)) return protocol::Error("memory not writable");
-  if (!xhook::memory::ReadSafe(address, after, width)) return protocol::Error("memory not readable after the write");
+  if (!kinhook::memory::ReadSafe(address, before, width)) return protocol::Error("memory not readable");
+  if (!kinhook::memory::WriteSafe(address, &value, width)) return protocol::Error("memory not writable");
+  if (!kinhook::memory::ReadSafe(address, after, width)) return protocol::Error("memory not readable after the write");
 
   Reply reply;
   reply.Bool("ok", true).Addr("addr", address);
@@ -2925,13 +2925,13 @@ std::string Watch(const Tokens& t) {
       std::string regs = "[";
       for (int r = 0; r < 8; ++r) {
         if (r) regs.push_back(',');
-        regs += "\"" + xhook::HexAddress(static_cast<uintptr_t>(h.regs[r])) + "\"";
+        regs += "\"" + kinhook::HexAddress(static_cast<uintptr_t>(h.regs[r])) + "\"";
       }
       regs += "]";
       std::string stack = "[";
       for (int r = 0; r < 48; ++r) {
         if (r) stack.push_back(',');
-        stack += "\"" + xhook::HexAddress(static_cast<uintptr_t>(h.stack[r])) + "\"";
+        stack += "\"" + kinhook::HexAddress(static_cast<uintptr_t>(h.stack[r])) + "\"";
       }
       stack += "]";
       hits += Reply()
@@ -3011,7 +3011,7 @@ std::string Seek(const Tokens& t) {  const std::string usage = "usage: seek <val
     std::string list = "[";
     for (size_t i = 0; i < hits.size(); ++i) {
       if (i) list.push_back(',');
-      list += "\"" + xhook::HexAddress(hits[i]) + "\"";
+      list += "\"" + kinhook::HexAddress(hits[i]) + "\"";
     }
     list.push_back(']');
     return Reply().Bool("ok", true).U64("total", total).Raw("hits", list).Done();
@@ -3863,12 +3863,12 @@ std::string CursorCommand(const Context& context, const Tokens& t) {
   // The game's own state: only in the build these addresses belong to, and only by guarded reads.
   uint8_t shape_mode = 0;
   uintptr_t blank = 0;
-  if (context.build && xhook::memory::ReadValue(kCursorShapeMode, &shape_mode)) {
+  if (context.build && kinhook::memory::ReadValue(kCursorShapeMode, &shape_mode)) {
     reply.U64("game_shape_mode", shape_mode);
   } else {
     reply.Raw("game_shape_mode", "null");
   }
-  if (context.build && xhook::memory::ReadValue(kBlankCursor, &blank)) {
+  if (context.build && kinhook::memory::ReadValue(kBlankCursor, &blank)) {
     reply.Addr("game_blank_cursor", blank);
   } else {
     reply.Raw("game_blank_cursor", "null");

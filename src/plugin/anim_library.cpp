@@ -14,7 +14,7 @@
 #include <unordered_map>
 
 #include "core/anim_names.h"
-#include "xhook/core/memory.hpp"
+#include "kinhook/core/memory.hpp"
 
 namespace bf6d::anim_library {
 namespace {
@@ -126,13 +126,13 @@ bool CopyTable(std::vector<uint64_t>* words, std::string* why) {
     return false;
   }
   uintptr_t begin = 0, end = 0;
-  if (!xhook::memory::ReadValue(kAssetTable, &begin) || !xhook::memory::ReadValue(kAssetTable + 8, &end) || !begin ||
+  if (!kinhook::memory::ReadValue(kAssetTable, &begin) || !kinhook::memory::ReadValue(kAssetTable + 8, &end) || !begin ||
       end < begin || (end - begin) % 16 != 0 || end - begin > kLargestTable) {
     *why = "the engine's table of assets is not where the supported build keeps it";
     return false;
   }
   words->resize((end - begin) / 8);
-  if (!words->empty() && !xhook::memory::ReadSafe(begin, words->data(), end - begin)) {
+  if (!words->empty() && !kinhook::memory::ReadSafe(begin, words->data(), end - begin)) {
     *why = "the engine's table of assets could not be read";
     return false;
   }
@@ -140,18 +140,18 @@ bool CopyTable(std::vector<uint64_t>* words, std::string* why) {
 }
 
 bool ClipClassRange(uint16_t* first, uint16_t* last) {
-  return xhook::memory::ReadValue(kClipClass + 0x38, first) && xhook::memory::ReadValue(kClipClass + 0x3A, last) &&
+  return kinhook::memory::ReadValue(kClipClass + 0x38, first) && kinhook::memory::ReadValue(kClipClass + 0x3A, last) &&
          *first != 0 && *last >= *first;
 }
 
 // The clip's name, or false when it has none a person can read.
 bool ReadName(uintptr_t asset, std::string* out) {
   uintptr_t name = 0;
-  if (!xhook::memory::ReadValue(asset + kName, &name) || name == kEmptyName || name < 0x10000) return false;
+  if (!kinhook::memory::ReadValue(asset + kName, &name) || name == kEmptyName || name < 0x10000) return false;
   char text[kLongestName] = {};
   size_t got = sizeof(text);
   // A name near the end of its page may not have 256 readable bytes after it.
-  while (got >= 16 && !xhook::memory::ReadSafe(name, text, got)) got /= 2;
+  while (got >= 16 && !kinhook::memory::ReadSafe(name, text, got)) got /= 2;
   if (got < 16) return false;
   const void* nul = std::memchr(text, 0, got);
   if (!nul) return false;
@@ -163,8 +163,8 @@ bool ReadName(uintptr_t asset, std::string* out) {
 
 bool IsClip(uintptr_t asset) {
   uint64_t tables[3] = {};
-  return Pointer(asset) && xhook::memory::ReadValue(asset, &tables[0]) && xhook::memory::ReadValue(asset + 0x20, &tables[1]) &&
-         xhook::memory::ReadValue(asset + 0x28, &tables[2]) && tables[0] == kClipTables[0] && tables[1] == kClipTables[1] &&
+  return Pointer(asset) && kinhook::memory::ReadValue(asset, &tables[0]) && kinhook::memory::ReadValue(asset + 0x20, &tables[1]) &&
+         kinhook::memory::ReadValue(asset + 0x28, &tables[2]) && tables[0] == kClipTables[0] && tables[1] == kClipTables[1] &&
          tables[2] == kClipTables[2];
 }
 
@@ -177,28 +177,28 @@ bool ReadOne(uintptr_t asset, Clip* clip) {
   clip->asset = asset;
   clip->name = std::move(name);
   float rate = 0;
-  if (xhook::memory::ReadValue(asset + kRate, &rate) && std::isfinite(rate) && rate >= 1.0f && rate <= 240.0f) clip->fps = rate;
+  if (kinhook::memory::ReadValue(asset + kRate, &rate) && std::isfinite(rate) && rate >= 1.0f && rate <= 240.0f) clip->fps = rate;
   float scale = 0;
-  if (xhook::memory::ReadValue(asset + kScale, &scale) && std::isfinite(scale)) clip->scale = scale;
+  if (kinhook::memory::ReadValue(asset + kScale, &scale) && std::isfinite(scale)) clip->scale = scale;
   uintptr_t rig = 0;
-  if (xhook::memory::ReadValue(asset + kRig, &rig) && Pointer(rig)) clip->rig = rig;
+  if (kinhook::memory::ReadValue(asset + kRig, &rig) && Pointer(rig)) clip->rig = rig;
   uintptr_t data = 0;
-  if (!xhook::memory::ReadValue(asset + kData, &data) || !Pointer(data)) return true;
+  if (!kinhook::memory::ReadValue(asset + kData, &data) || !Pointer(data)) return true;
   uint64_t table = 0, class_info = 0;
-  if (!xhook::memory::ReadValue(data, &table) || !xhook::memory::ReadValue(data + kDataClass, &class_info)) return true;
+  if (!kinhook::memory::ReadValue(data, &table) || !kinhook::memory::ReadValue(data + kDataClass, &class_info)) return true;
   clip->codec = CodecOfClass(class_info);
   // The DCT data's own table says the codec too, where its ClassInfo does not.
   if (clip->codec == ClipCodec::Unknown && table == kDctTable) clip->codec = ClipCodec::Dct;
   if (clip->codec == ClipCodec::Unknown) return true;
   clip->animation = data;
   float frames = 0;
-  if (xhook::memory::ReadValue(data + kDataFrames, &frames) && std::isfinite(frames) && frames > 0 && frames < 1.0e6f) {
+  if (kinhook::memory::ReadValue(data + kDataFrames, &frames) && std::isfinite(frames) && frames > 0 && frames < 1.0e6f) {
     clip->frames = frames;
   }
   uintptr_t dofs = 0;
-  if (xhook::memory::ReadValue(data + kDataDofs, &dofs) && Pointer(dofs)) clip->dofs = dofs;
+  if (kinhook::memory::ReadValue(data + kDataDofs, &dofs) && Pointer(dofs)) clip->dofs = dofs;
   uint64_t samples = 0;
-  clip->loaded = xhook::memory::ReadValue(data + kDataSamples, &samples) && (samples & ~uint64_t{3}) != 0;
+  clip->loaded = kinhook::memory::ReadValue(data + kDataSamples, &samples) && (samples & ~uint64_t{3}) != 0;
   clip->sixtieths = ClipSixtieths(clip->frames, clip->scale);
   return true;
 }
@@ -241,7 +241,7 @@ std::vector<uintptr_t> ScanWorkingSet(uint64_t* read_bytes) {
         while (last < count && pages[last].VirtualAttributes.Valid) ++last;
         const uintptr_t run = at + first * kPage;
         const size_t length = (last - first) * kPage;
-        if (xhook::memory::ReadSafe(run, buffer, length)) {
+        if (kinhook::memory::ReadSafe(run, buffer, length)) {
           read += length;
           since_rest += length;
           const auto* words = reinterpret_cast<const uint64_t*>(buffer);
@@ -484,13 +484,13 @@ Still StillThere(uint64_t key, uintptr_t asset) {
     TableLock lock(3);
     if (!lock.held()) return Still::Unknown;
     uintptr_t begin = 0, end = 0;
-    if (!xhook::memory::ReadValue(kAssetTable, &begin) || !xhook::memory::ReadValue(kAssetTable + 8, &end) || !begin ||
+    if (!kinhook::memory::ReadValue(kAssetTable, &begin) || !kinhook::memory::ReadValue(kAssetTable + 8, &end) || !begin ||
         end < begin || (end - begin) % 16 != 0 || end - begin > kLargestTable) {
       return Still::Unknown;
     }
     const EntryReader read = [begin](size_t index, AssetEntry* entry) {
       uint64_t pair[2] = {};
-      if (!xhook::memory::ReadSafe(begin + index * 16, pair, sizeof(pair))) return false;
+      if (!kinhook::memory::ReadSafe(begin + index * 16, pair, sizeof(pair))) return false;
       entry->key = pair[0];
       entry->asset = pair[1];
       return true;

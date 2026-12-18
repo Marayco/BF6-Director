@@ -18,8 +18,8 @@
 #include "plugin/game_input.h"
 #include "plugin/keys.h"
 #include "plugin/log.h"
-#include "xhook/core/memory.hpp"
-#include "xhook/core/types.hpp"
+#include "kinhook/core/memory.hpp"
+#include "kinhook/core/types.hpp"
 
 namespace bf6d::fly {
 namespace {
@@ -117,7 +117,7 @@ void LogHostWish() {
   for (const HostWish& wish : copy) {
     if (!wish.registered) continue;
     log::Line("fly: the host's own registration: usage %u, flags 0x%lX, window %s", wish.device.usUsage,
-              wish.device.dwFlags, xhook::HexAddress(reinterpret_cast<uintptr_t>(wish.device.hwndTarget)).c_str());
+              wish.device.dwFlags, kinhook::HexAddress(reinterpret_cast<uintptr_t>(wish.device.hwndTarget)).c_str());
   }
 }
 
@@ -478,7 +478,7 @@ bool Step(Session* session, float seconds) {
   // else is seen, and write it only when the wheel or a command changes it.
   if (session->fov_address) {
     float fov = session->fov;
-    if (xhook::memory::ReadSafe(session->fov_address, &fov, sizeof(fov)) && std::isfinite(fov)) session->fov = fov;
+    if (kinhook::memory::ReadSafe(session->fov_address, &fov, sizeof(fov)) && std::isfinite(fov)) session->fov = fov;
     const float asked = g_fov_request.exchange(kNoRequest);
     float wanted = session->fov;
     if (on_path) {
@@ -505,7 +505,7 @@ bool Step(Session* session, float seconds) {
   }
 
   float matrix[16];
-  if (!xhook::memory::ReadSafe(session->matrix, matrix, sizeof(matrix))) return false;
+  if (!kinhook::memory::ReadSafe(session->matrix, matrix, sizeof(matrix))) return false;
   WriteFlyMatrix(session->pose, matrix);
   return WriteFast(session->matrix, matrix, sizeof(matrix));
 }
@@ -515,7 +515,7 @@ void Run(uintptr_t matrix_address, uintptr_t fov_address, HANDLE ready, bool* st
   session.matrix = matrix_address;
   session.fov_address = fov_address;
   float matrix[16];
-  bool ok = xhook::memory::ReadSafe(matrix_address, matrix, sizeof(matrix));
+  bool ok = kinhook::memory::ReadSafe(matrix_address, matrix, sizeof(matrix));
   if (!ok) *error = "cannot read a transform there";
   for (int i = 0; ok && i < 16; ++i) {
     if (!std::isfinite(matrix[i])) {
@@ -524,7 +524,7 @@ void Run(uintptr_t matrix_address, uintptr_t fov_address, HANDLE ready, bool* st
     }
   }
   if (ok && fov_address) {
-    ok = xhook::memory::ReadSafe(fov_address, &session.fov, sizeof(session.fov)) && std::isfinite(session.fov) &&
+    ok = kinhook::memory::ReadSafe(fov_address, &session.fov, sizeof(session.fov)) && std::isfinite(session.fov) &&
          session.fov >= 1.0f && session.fov <= 179.0f;
     if (!ok) *error = "what is at the second address is not a field of view in degrees";
   }
@@ -571,7 +571,7 @@ void Run(uintptr_t matrix_address, uintptr_t fov_address, HANDLE ready, bool* st
 
   log::Line("fly: flying the transform at %s from (%.2f, %.2f, %.2f), field of view %.1f; %u raw input "
             "registrations of the host set aside",
-            xhook::HexAddress(matrix_address).c_str(), session.pose.position[0], session.pose.position[1],
+            kinhook::HexAddress(matrix_address).c_str(), session.pose.position[0], session.pose.position[1],
             session.pose.position[2], session.fov, static_cast<unsigned>(g_host_count.load()));
   LogHostWish();
   LARGE_INTEGER frequency{}, last{};

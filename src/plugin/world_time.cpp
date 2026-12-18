@@ -13,8 +13,8 @@
 #include "core/vehicle_keeper.h"
 #include "plugin/log.h"
 #include "plugin/settings.h"
-#include "xhook/core/memory.hpp"
-#include "xhook/core/types.hpp"
+#include "kinhook/core/memory.hpp"
+#include "kinhook/core/types.hpp"
 
 namespace bf6d::world_time {
 namespace {
@@ -72,7 +72,7 @@ bool g_breather_stop = false;
 
 bool ReadScale(uintptr_t address, float* out) {
   float value = 0;
-  if (!address || !xhook::memory::ReadValue(address, &value)) return false;
+  if (!address || !kinhook::memory::ReadValue(address, &value)) return false;
   if (!std::isfinite(value) || value < 0.0f || value > kSaneLimit) return false;
   *out = value;
   return true;

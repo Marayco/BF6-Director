@@ -34,7 +34,7 @@ There is no packaged release yet. It is built from source and attached to the ru
 
 ## Get started
 
-You need Windows x64, your own copy of Battlefield 6, the Visual Studio C++ build tools (x64) with the Windows SDK, Python 3.12, and a checkout of [xHook](https://github.com/Marayco/xHook), the hooking library it builds on. Copy `local.example.json` to `local.json`, set `xhookRoot` and `gameDir`, then run `.\bf6 build`. Double-click **BF6 Director.cmd**, load a mission, and the free camera and editor come up by themselves.
+You need Windows x64, your own copy of Battlefield 6, the Visual Studio C++ build tools (x64) with the Windows SDK, Python 3.12, and a checkout of [KinHook](https://github.com/Marayco/KinHook), the hooking library it builds on. Copy `local.example.json` to `local.json`, set `kinhookRoot` and `gameDir`, then run `.\bf6 build`. Double-click **BF6 Director.cmd**, load a mission, and the free camera and editor come up by themselves.
 
 ## Features
 
@@ -87,7 +87,7 @@ Every key can be changed in Settings > Keys.
 .\bf6 down       # unload, close the game
 ```
 
-`local.json` keys: `xhookRoot` (xHook checkout), `gameDir` (Battlefield 6 folder, with `SP\bf6.exe` inside), and optional `machineLock` and `machineBusyProcesses`. Nothing is installed into the game folder.
+`local.json` keys: `kinhookRoot` (KinHook checkout), `gameDir` (Battlefield 6 folder, with `SP\bf6.exe` inside), and optional `machineLock` and `machineBusyProcesses`. Nothing is installed into the game folder.
 
 </details>
 

@@ -10,8 +10,8 @@
 
 #include "imgui.h"
 #include "plugin/log.h"
-#include "xhook/core/types.hpp"
-#include "xhook/hooks/iat_hook.hpp"
+#include "kinhook/core/types.hpp"
+#include "kinhook/hooks/iat_hook.hpp"
 
 namespace bf6d::native_cursor {
 namespace {
@@ -38,7 +38,7 @@ struct Inside {
 enum Hook : int { kShowHook = 0, kSetHook, kHookCount };
 constexpr const char* kHookFunctions[kHookCount] = {"ShowCursor", "SetCursor"};
 constexpr const char* kHookNames[kHookCount] = {"the game's ShowCursor", "the game's SetCursor"};
-xhook::hooks::IatHook g_hook[kHookCount];
+kinhook::hooks::IatHook g_hook[kHookCount];
 uintptr_t g_hook_detour[kHookCount] = {};
 
 // What the keeper (Take, Give, Forget) and Shutdown change, one at a time. Never taken on the
@@ -87,8 +87,8 @@ HCURSOR g_found = nullptr;       // the shape the window's thread had when it be
 bool g_wished = false;           // the game asked for a shape since
 HCURSOR g_wish = nullptr;
 
-std::string StatusText(const xhook::Status& status) {
-  return std::string(xhook::StatusCodeName(status.code)) + (status.detail.empty() ? "" : " (" + status.detail + ")");
+std::string StatusText(const kinhook::Status& status) {
+  return std::string(kinhook::StatusCodeName(status.code)) + (status.detail.empty() ? "" : " (" + status.detail + ")");
 }
 
 void Problem(const std::string& text) {
@@ -296,14 +296,14 @@ void InstallHooksLocked() {
   const uintptr_t detours[kHookCount] = {reinterpret_cast<uintptr_t>(&OnShowCursor),
                                          reinterpret_cast<uintptr_t>(&OnSetCursor)};
   for (int i = 0; i < kHookCount; ++i) {
-    xhook::hooks::IatHookConfig config;
+    kinhook::hooks::IatHookConfig config;
     config.name = kHookNames[i];
     config.module_base = reinterpret_cast<uintptr_t>(game);
     config.import_dll = "USER32.dll";
     config.import_function = kHookFunctions[i];
     config.detour = detours[i];
     g_hook_detour[i] = detours[i];
-    const xhook::Status status = g_hook[i].Install(config);
+    const kinhook::Status status = g_hook[i].Install(config);
     if (!status) {
       Problem(std::string("cannot route ") + kHookNames[i] + " through the plugin: " + StatusText(status));
       continue;
@@ -315,7 +315,7 @@ void InstallHooksLocked() {
 
 // True when the import slot holds what it held before the plugin again.
 bool RemoveHookLocked(int index) {
-  xhook::hooks::IatHook& hook = g_hook[index];
+  kinhook::hooks::IatHook& hook = g_hook[index];
   if (!hook.installed()) return true;
   // Someone who patched the slot after the plugin calls on into its detour: putting the old
   // value back would cut them out and leave them calling into this copy once it is gone. It
@@ -326,7 +326,7 @@ bool RemoveHookLocked(int index) {
     log::Line("cursor: %s was patched again by someone else: leaving the detour in", kHookNames[index]);
     return false;
   }
-  const xhook::Status status = hook.Remove();
+  const kinhook::Status status = hook.Remove();
   if (status) return true;
   log::Line("cursor: %s could not be given back: %s", kHookNames[index], StatusText(status).c_str());
   return false;

@@ -18,7 +18,7 @@
 #include "plugin/log.h"
 #include "plugin/scratch_memory.h"
 #include "plugin/stage.h"
-#include "xhook/core/memory.hpp"
+#include "kinhook/core/memory.hpp"
 
 namespace bf6d::walker {
 namespace {
@@ -47,7 +47,7 @@ constexpr int kMostOrders = 64;
 
 template <typename T>
 bool Peek(uintptr_t address, T* out) {
-  return address && xhook::memory::ReadSafe(address, out, sizeof(T));
+  return address && kinhook::memory::ReadSafe(address, out, sizeof(T));
 }
 
 uintptr_t Word(uintptr_t address) {
@@ -180,9 +180,9 @@ Counts g_counts;
 void PutSpeedBack(const Sent& sent, uintptr_t systems, int slot) {
   if (!sent.speed || !systems || slot < 0 || OrderSpeed(systems, slot) != sent.speed) return;
   uint32_t now = 0;
-  if (Peek(sent.speed, &now) && now == sent.speed_set) xhook::memory::WriteSafe(sent.speed, &sent.speed_was, sizeof(sent.speed_was));
+  if (Peek(sent.speed, &now) && now == sent.speed_set) kinhook::memory::WriteSafe(sent.speed, &sent.speed_was, sizeof(sent.speed_was));
   float scale = 0;
-  if (Peek(sent.speed - 4, &scale) && scale == sent.scale_set) xhook::memory::WriteSafe(sent.speed - 4, &sent.scale_was, sizeof(sent.scale_was));
+  if (Peek(sent.speed - 4, &scale) && scale == sent.scale_set) kinhook::memory::WriteSafe(sent.speed - 4, &sent.scale_was, sizeof(sent.scale_was));
 }
 
 void Failed(const std::string& error) {
@@ -295,7 +295,7 @@ State Read(uintptr_t client_soldier) {
     Peek(w.body + 0x190, &state.arrival_radius);
     const uintptr_t tuning = Word(w.body + 0x340);
     float f[6] = {};
-    if (tuning && xhook::memory::ReadSafe(tuning + 0x48, f, sizeof(f))) {
+    if (tuning && kinhook::memory::ReadSafe(tuning + 0x48, f, sizeof(f))) {
       state.slow_walk = f[0];
       state.investigate_run = f[1];
       state.run = f[2];
@@ -313,7 +313,7 @@ State Read(uintptr_t client_soldier) {
     if (Peek(speed, &value)) state.order_speed = static_cast<int>(value);
   }
   float place[3];
-  if (xhook::memory::ReadSafe(parts.soldier + 0x240, place, sizeof(place))) {
+  if (kinhook::memory::ReadSafe(parts.soldier + 0x240, place, sizeof(place))) {
     for (int i = 0; i < 3; ++i) state.position[i] = place[i];
   }
   actors::Actor actor;
@@ -374,7 +374,7 @@ uint32_t Go(uintptr_t client_soldier, const std::vector<WalkPoint>& points, Gait
   const uintptr_t block = scratch_memory::Alloc(kMoveRequestSize + points.size() * 16, &granted);
   if (!block) return refuse("no memory");
   const std::vector<uint8_t> bytes = PackMoveRequest(block, points, GaitMoveSpeed(gait), kArrivalRadius, pace);
-  if (bytes.empty() || !xhook::memory::WriteSafe(block, bytes.data(), bytes.size())) {
+  if (bytes.empty() || !kinhook::memory::WriteSafe(block, bytes.data(), bytes.size())) {
     scratch_memory::Free(block);
     return refuse("the request could not be written");
   }
@@ -393,13 +393,13 @@ uint32_t Go(uintptr_t client_soldier, const std::vector<WalkPoint>& points, Gait
   }
   if (sent.speed) {
     sent.speed_set = static_cast<uint32_t>(GaitMoveSpeed(gait));
-    if (!xhook::memory::WriteSafe(sent.speed, &sent.speed_set, sizeof(sent.speed_set))) sent.speed = 0;
+    if (!kinhook::memory::WriteSafe(sent.speed, &sent.speed_set, sizeof(sent.speed_set))) sent.speed = 0;
   }
   // Its speed scale (the float before the gait, {scale, DesiredMoveSpeed}) is the walk's pace too: it
   // outranks the request's as the gait does. Only a scale that reads as one is written.
   if (sent.speed && sent.scale_was > 0.0f && sent.scale_was <= 4.0f) {
     sent.scale_set = pace;
-    if (!xhook::memory::WriteSafe(sent.speed - 4, &sent.scale_set, sizeof(sent.scale_set))) sent.scale_set = sent.scale_was;
+    if (!kinhook::memory::WriteSafe(sent.speed - 4, &sent.scale_set, sizeof(sent.scale_set))) sent.scale_set = sent.scale_was;
   } else {
     sent.scale_set = sent.scale_was;
   }

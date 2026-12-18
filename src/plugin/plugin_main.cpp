@@ -123,7 +123,7 @@ DWORD WINAPI Worker(LPVOID) {
   Context context;
   context.self = g_self;
   context.pid = GetCurrentProcessId();
-  const bool queried = xhook::target::QueryMainModule(&context.exe);
+  const bool queried = kinhook::target::QueryMainModule(&context.exe);
   if (queried) {
     context.build = MatchBuild({context.exe.timestamp, context.exe.size_of_image});
   }

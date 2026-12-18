@@ -45,7 +45,7 @@ struct MachineParam {
   bool found() const { return store >= 0; }
 };
 
-// Reads `size` bytes at `address`: false when they do not read (the plugin's xhook::memory::ReadSafe; a
+// Reads `size` bytes at `address`: false when they do not read (the plugin's kinhook::memory::ReadSafe; a
 // test's own). As core/vehicle_spawner.h has it.
 using MachineRead = bool (*)(uintptr_t address, void* out, size_t size);
 

@@ -9,7 +9,7 @@
 #include "core/mission_area.h"
 #include "plugin/actors.h"
 #include "plugin/log.h"
-#include "xhook/core/memory.hpp"
+#include "kinhook/core/memory.hpp"
 
 namespace bf6d::mission_area {
 namespace {
@@ -41,7 +41,7 @@ std::string g_note;
 
 template <typename T>
 bool Read(uintptr_t address, T* out) {
-  return address > 0x10000 && xhook::memory::ReadValue(address, out);
+  return address > 0x10000 && kinhook::memory::ReadValue(address, out);
 }
 
 uintptr_t Word(uintptr_t address) {
@@ -71,8 +71,8 @@ bool ReadFence(uintptr_t array, uint32_t count, std::vector<FencePoint>* fence) 
 
 bool WriteFence(uintptr_t array, const std::vector<FencePoint>& fence) {
   for (size_t i = 0; i < fence.size(); ++i) {
-    if (!xhook::memory::WriteSafe(array + i * kCornerSize, &fence[i].x, sizeof(float)) ||
-        !xhook::memory::WriteSafe(array + i * kCornerSize + 8, &fence[i].z, sizeof(float))) {
+    if (!kinhook::memory::WriteSafe(array + i * kCornerSize, &fence[i].x, sizeof(float)) ||
+        !kinhook::memory::WriteSafe(array + i * kCornerSize + 8, &fence[i].z, sizeof(float))) {
       return false;
     }
   }

@@ -8,8 +8,8 @@
 
 #include "core/call_queue.h"
 #include "plugin/log.h"
-#include "xhook/core/memory.hpp"
-#include "xhook/hooks/mid_hook.hpp"
+#include "kinhook/core/memory.hpp"
+#include "kinhook/hooks/mid_hook.hpp"
 
 namespace bf6d::safe_point {
 namespace {
@@ -17,7 +17,7 @@ namespace {
 constexpr size_t kMaxProbes = 8;
 
 struct Probe {
-  xhook::hooks::MidHook hook;
+  kinhook::hooks::MidHook hook;
   uintptr_t address = 0;
   std::atomic<uint64_t> hits{0};
   std::atomic<uint32_t> thread{0};
@@ -33,7 +33,7 @@ struct Probe {
 std::mutex g_mutex;
 std::unique_ptr<Probe> g_probes[kMaxProbes];
 
-void OnPass(xhook::hooks::MidHookContext& context, void* user) {
+void OnPass(kinhook::hooks::MidHookContext& context, void* user) {
   auto* probe = static_cast<Probe*>(user);
   probe->hits.fetch_add(1, std::memory_order_relaxed);
   probe->thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
@@ -101,18 +101,18 @@ bool Add(uintptr_t address, std::string* error) {
   // a valid object until the old hook's own removal has drained it.
   auto probe = std::make_unique<Probe>();
   probe->address = address;
-  xhook::hooks::MidHookConfig config;
-  config.name = "probe " + xhook::HexAddress(address);
+  kinhook::hooks::MidHookConfig config;
+  config.name = "probe " + kinhook::HexAddress(address);
   config.target = address;
   config.callback = &OnPass;
   config.user_data = probe.get();
-  const xhook::Status status = probe->hook.Install(config);
+  const kinhook::Status status = probe->hook.Install(config);
   if (!status) {
-    *error = std::string("cannot hook: ") + xhook::StatusCodeName(status.code) +
+    *error = std::string("cannot hook: ") + kinhook::StatusCodeName(status.code) +
              (status.detail.empty() ? "" : " (" + status.detail + ")");
     return false;
   }
-  log::Line("probe installed at %s", xhook::HexAddress(address).c_str());
+  log::Line("probe installed at %s", kinhook::HexAddress(address).c_str());
   *slot = std::move(probe);
   return true;
 }
@@ -124,13 +124,13 @@ bool Remove(uintptr_t address, std::string* error) {
     *error = "no probe at that address";
     return false;
   }
-  const xhook::Status status = probe->hook.Remove();
+  const kinhook::Status status = probe->hook.Remove();
   if (!status) {
-    *error = std::string("cannot remove: ") + xhook::StatusCodeName(status.code) +
+    *error = std::string("cannot remove: ") + kinhook::StatusCodeName(status.code) +
              (status.detail.empty() ? "" : " (" + status.detail + ")");
     return false;
   }
-  log::Line("probe removed from %s", xhook::HexAddress(address).c_str());
+  log::Line("probe removed from %s", kinhook::HexAddress(address).c_str());
   return true;
 }
 
@@ -155,11 +155,11 @@ bool RemoveAll() {
   bool clean = true;
   for (auto& probe : g_probes) {
     if (!probe || !probe->hook.installed()) continue;
-    const xhook::Status status = probe->hook.Remove();
+    const kinhook::Status status = probe->hook.Remove();
     if (!status) {
       clean = false;
-      log::Line("probe at %s could not be removed: %s", xhook::HexAddress(probe->address).c_str(),
-                xhook::StatusCodeName(status.code));
+      log::Line("probe at %s could not be removed: %s", kinhook::HexAddress(probe->address).c_str(),
+                kinhook::StatusCodeName(status.code));
     }
   }
   return clean;
