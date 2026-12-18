@@ -24,7 +24,7 @@ if len(sys.argv) < 3:
     sys.exit(2)
 PID, ITEM = int(sys.argv[1]), int(sys.argv[2])
 INDEX = int(sys.argv[3]) if len(sys.argv) > 3 else 0
-LOG = r"F:\Development\Projects\BF6-Director\build\live\bf6director.log"
+LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "build", "live", "bf6director.log")
 p = Plugin(PID)
 fails = []
 

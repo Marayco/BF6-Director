@@ -1,7 +1,7 @@
 param([int]$GamePid = 48268, [int]$Item = 3, [int[]]$Frames = @(0, 300, 60, 200, 0, 270))
 # Regression (2026-12-08): scrubbing a glided walk with a stride on him left the actor where he was.
 # For each playhead: the plan's place (actor where) against the soldier's (actor list), after 1.5 s.
-$tool = 'F:\Development\Projects\BF6-Director\build\tool\bf6d.exe'
+$tool = Join-Path $PSScriptRoot '..\..\build\tool\bf6d.exe'
 function Cmd([string[]]$words) { (& $tool cmd --pid $GamePid @words 2>&1 | Out-String) | ConvertFrom-Json }
 $before = (Cmd @('film', 'state')).playhead
 $bad = 0

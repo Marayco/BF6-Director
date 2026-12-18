@@ -3,12 +3,12 @@ speeds given, sampling the soldier against the plan, and reads the stage's count
 t_walkcheck.py <pid> [speed ...]   (default 1 0.25)"""
 import json, math, os, sys, time
 
-sys.path.insert(0, r"F:\Development\Projects\BF6-Director\tools\live")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bf6live import Plugin  # noqa: E402
 
 PID = int(sys.argv[1])
 SPEEDS = [float(v) for v in sys.argv[2:]] or [1.0, 0.25]
-LOG = r"F:\Development\Projects\BF6-Director\build\live\bf6director.log"
+LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "build", "live", "bf6director.log")
 p = Plugin(PID)
 fails = []
 

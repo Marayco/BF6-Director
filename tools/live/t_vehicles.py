@@ -7,8 +7,8 @@ Usage: py -3 tools/live/t_vehicles.py <pid> [item] [x y z]
   x y z  a clear place for the test vehicle (default: -945 199.1053 122, clear in the Prologue's barracks)
 
 Leaves the film as it found it. Exits 1 when a check fails."""
-import sys, time, json
-sys.path.insert(0, r"F:\Development\Projects\BF6-Director\tools\live")
+import os, sys, time, json
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bf6live import Plugin
 
 MATURE = 2.0   # core/vehicle_kinds.h kVehicleMatureSeconds
