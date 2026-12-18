@@ -1,6 +1,6 @@
 # BF6 Director
 
-![License: not declared](https://img.shields.io/badge/license-not_declared-lightgrey.svg) ![Platform: Windows x64](https://img.shields.io/badge/platform-Windows_x64-blue.svg) ![Game: Battlefield 6 campaign 1.0.387.51411](https://img.shields.io/badge/game-BF6_campaign_1.0.387.51411-4b6b3c.svg)
+![License: MIT](https://img.shields.io/badge/license-MIT-green.svg) ![Platform: Windows x64](https://img.shields.io/badge/platform-Windows_x64-blue.svg) ![Game: Battlefield 6 campaign 1.0.387.51411](https://img.shields.io/badge/game-BF6_campaign_1.0.387.51411-4b6b3c.svg)
 
 An in-game film studio for the Battlefield 6 single-player campaign: fly a free camera, key camera paths on a timeline, and stage actors, vehicles, explosions and lights.
 
@@ -101,4 +101,4 @@ Every key can be changed in Settings > Keys.
 
 ## Notices
 
-Unofficial fan project, not affiliated with or endorsed by Electronic Arts or DICE. Battlefield 6 and Frostbite are trademarks of Electronic Arts. The screenshots, and the soldier and vehicle pictures in `assets/`, are captured from the game, and the artwork in them belongs to Electronic Arts. This repository ships no game files. Dear ImGui keeps its own licence ([notices](THIRD_PARTY_NOTICES.md)). No licence is declared for the rest of the project.
+Unofficial fan project, not affiliated with or endorsed by Electronic Arts or DICE. Battlefield 6 and Frostbite are trademarks of Electronic Arts. The screenshots, and the soldier and vehicle pictures in `assets/`, are captured from the game, and the artwork in them belongs to Electronic Arts. This repository ships no game files. Dear ImGui keeps its own licence ([notices](THIRD_PARTY_NOTICES.md)). The rest of the project's code is released under the [MIT licence](LICENSE); it does not cover Electronic Arts' artwork.
