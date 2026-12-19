@@ -2,13 +2,13 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-green.svg) ![Platform: Windows x64](https://img.shields.io/badge/platform-Windows_x64-blue.svg) ![Game: Battlefield 6 campaign 1.0.387.51411](https://img.shields.io/badge/game-BF6_campaign_1.0.387.51411-4b6b3c.svg)
 
-An in-game film studio for the Battlefield 6 single-player campaign: fly a free camera, key camera paths on a timeline, and stage actors, vehicles, explosions and lights.
+A filmmaking tool for the Battlefield 6 single-player campaign. Key camera paths on a timeline, stage actors and vehicles, and export stills or video.
 
-There is no packaged release yet. It is built from source and attached to the running campaign (see Get started).
+**Windows x64 · Campaign only · [Build from source](#quick-start)**
 
 <p align="center">
-  <img src="assets/screenshots/editor.jpg" width="100%" alt="The editor over a desert highway map, with attack helicopters and tanks in the picture, the camera's keys on the left, the Camera page on the right, and a timeline with an actor's walk, vehicle drives and flights"><br>
-  <sub>The editor in the running campaign: cameras on the left, properties on the right, the film's timeline along the bottom.</sub>
+  <img src="assets/screenshots/bf6-director-demo.gif" width="100%" alt="BF6 Director campaign cinematic montage with a soldier, a helicopter overhead, and an explosion"><br>
+  <sub>Campaign cinematic demo.</sub>
 </p>
 
 <table><tr>
@@ -17,10 +17,18 @@ There is no packaged release yet. It is built from source and attached to the ru
 </tr><tr>
   <td width="50%"><img src="assets/screenshots/actor-rifle-night.jpg" width="100%" alt="An actor aiming a rifle under a highway at night"><br><sub>An actor with a weapon given on the Actor page.</sub></td>
   <td width="50%"><img src="assets/screenshots/explosion.jpg" width="100%" alt="A film vehicle blown up on its cue, with a helicopter's flight path drawn in the picture"><br><sub>A vehicle explodes on its cue in the timeline.</sub></td>
+</tr><tr>
+  <td width="50%"><img src="assets/screenshots/actor-picker-close.jpg" width="100%" alt="The Select your actor picker: a grid of soldier portraits, the chosen kind outlined with a badge counting its actors in the film, its name, and Back and Select buttons"><br><sub>Select your actor: every soldier kind the level has, with a count of how many are in the film.</sub></td>
+  <td width="50%"><img src="assets/screenshots/actor-picker.jpg" width="100%" alt="The actor picker open in the running game, the chosen soldier standing in a barracks on a ring where he will be placed"><br><sub>In the game: the chosen soldier stands in the picture before you place him.</sub></td>
 </tr></table>
 
 <details>
-<summary>More screenshots</summary>
+<summary>Editor and more screenshots</summary>
+
+<p align="center">
+  <img src="assets/screenshots/editor.jpg" width="100%" alt="The editor over a desert highway map, with attack helicopters and tanks in the picture, the camera's keys on the left, the Camera page on the right, and a timeline with an actor's walk, vehicle drives and flights"><br>
+  <sub>The editor in the running campaign: cameras on the left, properties on the right, the film's timeline along the bottom.</sub>
+</p>
 
 <table><tr>
   <td width="50%"><img src="assets/screenshots/blast-actor.jpg" width="100%" alt="An actor thrown by the blast of the vehicle beside him, played at a quarter speed"><br><sub>An actor caught in the blast, scrubbed at 0.25x.</sub></td>
@@ -32,9 +40,15 @@ There is no packaged release yet. It is built from source and attached to the ru
 
 </details>
 
-## Get started
+## Quick start
 
-You need Windows x64, your own copy of Battlefield 6, the Visual Studio C++ build tools (x64) with the Windows SDK, Python 3.12, and a checkout of [KinHook](https://github.com/Marayco/KinHook), the hooking library it builds on. Copy `local.example.json` to `local.json`, set `kinhookRoot` and `gameDir`, then run `.\bf6 build`. Double-click **BF6 Director.cmd**, load a mission, and the free camera and editor come up by themselves.
+**Requires:** Windows x64, your own copy of Battlefield 6 (campaign build `1.0.387.51411`), Visual Studio C++ Build Tools (x64) with the Windows SDK, Python 3.12, and a [KinHook](https://github.com/Marayco/KinHook) checkout.
+
+1. Copy `local.example.json` to `local.json` and set `kinhookRoot` and `gameDir`.
+2. Run `.\bf6 build` from the repository root.
+3. Open **BF6 Director.cmd** and load a mission. The free camera and editor open automatically.
+
+No packaged release yet.
 
 ## Features
 
@@ -101,4 +115,4 @@ Every key can be changed in Settings > Keys.
 
 ## Notices
 
-Unofficial fan project, not affiliated with or endorsed by Electronic Arts or DICE. Battlefield 6 and Frostbite are trademarks of Electronic Arts. The screenshots, and the soldier and vehicle pictures in `assets/`, are captured from the game, and the artwork in them belongs to Electronic Arts. This repository ships no game files. Dear ImGui keeps its own licence ([notices](THIRD_PARTY_NOTICES.md)). The rest of the project's code is released under the [MIT licence](LICENSE); it does not cover Electronic Arts' artwork.
+Unofficial fan project, not affiliated with or endorsed by Electronic Arts or DICE. Battlefield 6 and Frostbite are trademarks of Electronic Arts. The demo and images in `assets/` are captured from the game. The artwork shown belongs to Electronic Arts. This repository ships no game files. Dear ImGui keeps its own licence ([notices](THIRD_PARTY_NOTICES.md)). The rest of the project's code is released under the [MIT licence](LICENSE); it does not cover Electronic Arts' artwork.
