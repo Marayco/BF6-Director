@@ -32,6 +32,7 @@
 #include "core/cast.h"
 #include "core/drive_plan.h"
 #include "core/explosion_reconstruction.h"
+#include "core/export_pacer.h"
 #include "core/export_settings.h"
 #include "core/film.h"
 #include "core/film_carry.h"
@@ -4154,6 +4155,8 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
   const Clock::time_point began = Clock::now();
   auto run_pass = [&](VideoOut* target, bool capture_depth, bool is_clean_plate, int* pass_written) {
     Clock::time_point due = Clock::now();
+    const Clock::time_point pass_began = due;
+    ExportPacer pacer(speed_before / plan.fps, frame_seconds);
     for (int i = 0; i < plan.frames && error.empty(); ++i) {
       if (g_video_cancel.load()) {
         cancelled = true;
@@ -4163,6 +4166,12 @@ void WriteVideo(const std::string& path, ExportSettings settings) {
                                ? ramped_frames[static_cast<size_t>(i)]
                                : std::min(static_cast<double>(plan.last), plan.first + i * plan.step);
       const Clock::time_point placed = Clock::now();
+      if (running) {
+        // The world's clock is steered by what each frame really took, not by the plan: at 2x detail a
+        // frame took 0.27 s where the plan said 0.12, and the world ran 2.2 times too fast (2026-12-18).
+        std::string ignored;
+        world_time::SetScale(static_cast<float>(pacer.Next(i, std::chrono::duration<double>(placed - pass_began).count())), &ignored);
+      }
       uint64_t marks_asked = 0;
       uint64_t lights_asked = 0;
       uint64_t vehicle_epoch = 0;
