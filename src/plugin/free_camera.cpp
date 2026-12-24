@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "core/director_keys.h"
+#include "plugin/current_map.h"
 #include "plugin/director.h"
 #include "plugin/fly.h"
 #include "plugin/game_input.h"
@@ -379,7 +380,9 @@ void Watch() {
       sandbox::Tick();
     }
     // Into the free camera by itself, as soon as there is a level to fly in.
-    if (!g_on.load() && !g_recording.load() && g_auto.load() && GetTickCount64() >= next_try) {
+    // Only in a mission: at the main menu the free camera blacked the picture and held the game's
+    // input, so Continue could not be pressed (2026-12-18).
+    if (!g_on.load() && !g_recording.load() && g_auto.load() && GetTickCount64() >= next_try && current_map::Mission() >= 0) {
       next_try = GetTickCount64() + 2000;
       std::string error;
       if (Enter(&error)) {
