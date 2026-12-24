@@ -522,6 +522,11 @@ bool DirectorUi::RunAction(const std::string& id) {
     AddActorHere(static_cast<size_t>(std::strtoul(id.c_str() + sizeof(kHere) - 1, nullptr, 10)));
     return true;
   }
+  constexpr const char kOpenFile[] = "open-film-file:";
+  if (id.rfind(kOpenFile, 0) == 0) {
+    ReadFilm(id.substr(sizeof(kOpenFile) - 1));
+    return true;
+  }
   constexpr const char kRemove[] = "remove-actor:";
   if (id.rfind(kRemove, 0) == 0) {
     const int item = static_cast<int>(std::strtoul(id.c_str() + sizeof(kRemove) - 1, nullptr, 10));

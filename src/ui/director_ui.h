@@ -597,7 +597,8 @@ class DirectorUi {
   // "add-actor-here:<n>" is one too: a new actor of the n-th kind in the middle of the picture. And
   // "remove-actor:<item>": that actor of the film goes, as Remove this actor (for a command).
   bool HasAction(const std::string& id) const {
-    return FindAction(id) != nullptr || id.rfind("add-actor-here:", 0) == 0 || id.rfind("remove-actor:", 0) == 0;
+    return FindAction(id) != nullptr || id.rfind("add-actor-here:", 0) == 0 || id.rfind("remove-actor:", 0) == 0 ||
+           id.rfind("open-film-file:", 0) == 0;
   }
   // The animation browser: a window of its own over the workspace.
   bool browser_open() const { return browser_open_; }
