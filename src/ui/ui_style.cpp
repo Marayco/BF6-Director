@@ -678,8 +678,7 @@ void DrawIcon(ImDrawList* list, Icon icon, ImVec2 center, float size, ImU32 colo
     case Icon::LeaveFullScreen: {
       // Four corners of a frame, as wide as the close cross: pointing out, the picture takes
       // the whole screen; pointing in, it goes back into its window. Pointing in, the corners
-      // keep a gap between them: at 7 and 9 they met in the middle and read as a plus (the
-      // person, 2026-12-07: "Why is the full screen button a plus ?").
+      // keep a gap between them: at 7 and 9 they met in the middle and read as a plus.
       const bool out = icon == Icon::FullScreen;
       const float a = out ? 4.0f : 6.5f;    // the corner's point, on the near side
       const float b = out ? 7.0f : 3.5f;    // its arms' ends
